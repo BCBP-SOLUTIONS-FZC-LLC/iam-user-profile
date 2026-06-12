@@ -1,0 +1,191 @@
+package availability_service_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func newSvc(availRepo *fixtures.FakeAvailabilityRepo, userRepo *fakeUserRepo) *service.AvailabilityService {
+	return service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+}
+
+// ── fakeUserRepo (minimal — only FindByID needed) ─────────────────────────────
+
+type fakeUserRepo struct {
+	users map[uuid.UUID]*domain.User
+}
+
+func (r *fakeUserRepo) FindByID(_ context.Context, _, userID uuid.UUID) (*domain.User, error) {
+	if u, ok := r.users[userID]; ok {
+		return u, nil
+	}
+	return nil, domain.NewError(domain.ErrUserNotFound, "not found")
+}
+
+func (r *fakeUserRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]*domain.User, error) {
+	return nil, nil
+}
+func (r *fakeUserRepo) Upsert(_ context.Context, u *domain.User) error {
+	r.users[u.ID] = u; return nil
+}
+func (r *fakeUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error { return nil }
+func (r *fakeUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error       { return nil }
+
+// ── GetAvailability ───────────────────────────────────────────────────────────
+
+func TestGetAvailability_DefaultsToAvailable(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	svc := newSvc(availRepo, &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+
+	a, err := svc.GetAvailability(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityAvailable, a.Status)
+}
+
+func TestGetAvailability_ReturnsStored(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	availRepo.Avails[userID] = &domain.Availability{
+		UserID: userID, TenantID: tenantID, Status: domain.AvailabilityBusy,
+	}
+	svc := newSvc(availRepo, &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+
+	a, err := svc.GetAvailability(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityBusy, a.Status)
+}
+
+// ── SetAvailability ───────────────────────────────────────────────────────────
+
+func TestSetAvailability_Available(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+
+	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityAvailable,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityAvailable, a.Status)
+}
+
+func TestSetAvailability_OOO_ValidWindow(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+
+	from := time.Now().UTC()
+	until := from.Add(48 * time.Hour)
+	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:   domain.AvailabilityOOO,
+		OOOFrom:  &from,
+		OOOUntil: &until,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityOOO, a.Status)
+}
+
+func TestSetAvailability_OOO_InvalidWindow(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+
+	from := time.Now().UTC().Add(48 * time.Hour) // from AFTER until
+	until := time.Now().UTC()
+	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:   domain.AvailabilityOOO,
+		OOOFrom:  &from,
+		OOOUntil: &until,
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrOOOWindowInvalid))
+}
+
+func TestSetAvailability_OOO_EqualTimesInvalid(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+
+	same := time.Now().UTC()
+	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:   domain.AvailabilityOOO,
+		OOOFrom:  &same,
+		OOOUntil: &same,
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrOOOWindowInvalid))
+}
+
+func TestSetAvailability_DelegateNotFound(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	delegateID := uuid.New() // not in user repo
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
+
+	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:     domain.AvailabilityOOO,
+		DelegateID: &delegateID,
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrInvalidDelegate))
+}
+
+func TestSetAvailability_DelegateInactive(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	delegateID := uuid.New()
+	userRepo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		delegateID: {ID: delegateID, TenantID: tenantID, Status: domain.UserStatusInactive},
+	}}
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
+
+	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:     domain.AvailabilityOOO,
+		DelegateID: &delegateID,
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrInvalidDelegate))
+}
+
+func TestSetAvailability_DelegateActive_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	delegateID := uuid.New()
+	userRepo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		delegateID: {ID: delegateID, TenantID: tenantID, Status: domain.UserStatusActive},
+	}}
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
+
+	from := time.Now().UTC()
+	until := from.Add(24 * time.Hour)
+	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:     domain.AvailabilityOOO,
+		OOOFrom:    &from,
+		OOOUntil:   &until,
+		DelegateID: &delegateID,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, a.DelegateID)
+	assert.Equal(t, delegateID, *a.DelegateID)
+}
+
+func TestSetAvailability_VersionConflict(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	availRepo.Avails[userID] = &domain.Availability{
+		UserID: userID, TenantID: tenantID, Status: domain.AvailabilityAvailable, RecordVersion: 5,
+	}
+	svc := newSvc(availRepo, &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+
+	wrongVersion := int64(2)
+	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:          domain.AvailabilityAvailable,
+		ExpectedVersion: &wrongVersion,
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrVersionConflict))
+}

@@ -1,0 +1,113 @@
+package user_service_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// ── GetUserForSignatureUpdate ─────────────────────────────────────────────────
+
+func TestGetUserForSignatureUpdate_Success(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	svc := newSvc(repo)
+
+	u, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID,
+		tenantID.String()+"/"+userID.String(), "sha256abc")
+	require.NoError(t, err)
+	assert.Equal(t, tenantID.String()+"/"+userID.String(), u.SignatureKey)
+	assert.Equal(t, "sha256abc", u.SignatureImageHash)
+}
+
+func TestGetUserForSignatureUpdate_UserNotFound(t *testing.T) {
+	tenantID := uuid.New()
+	svc := newSvc(newFakeUserRepo())
+
+	_, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, uuid.New(), "key", "hash")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
+}
+
+func TestGetUserForSignatureUpdate_UpdateFails(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := &errorOnUpdateRepo{fakeUserRepo: newFakeUserRepo()}
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+
+	_, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID, "key", "hash")
+	require.Error(t, err)
+}
+
+// ── ClearSignature ────────────────────────────────────────────────────────────
+
+func TestClearSignature_Success(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.SignatureKey = "existing-key"
+	u.SignatureImageHash = "existing-hash"
+	repo.users[userID] = u
+	svc := newSvc(repo)
+
+	err := svc.ClearSignature(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "", repo.users[userID].SignatureKey)
+	assert.Equal(t, "", repo.users[userID].SignatureImageHash)
+}
+
+func TestClearSignature_UserNotFound(t *testing.T) {
+	tenantID := uuid.New()
+	svc := newSvc(newFakeUserRepo())
+
+	err := svc.ClearSignature(context.Background(), tenantID, uuid.New())
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
+}
+
+// ── EnsureSelfProvisioned: non-UserNotFound error ─────────────────────────────
+
+func TestEnsureSelfProvisioned_NonNotFoundError_Propagated(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	dbErr := errors.New("connection refused")
+	repo := &alwaysErrorRepo{err: dbErr}
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+
+	rc := fixtures.NewRC(tenantID, userID)
+	_, err := svc.EnsureSelfProvisioned(context.Background(), rc)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, dbErr)
+}
+
+// ── helper fakes ─────────────────────────────────────────────────────────────
+
+type errorOnUpdateRepo struct{ *fakeUserRepo }
+
+func (r *errorOnUpdateRepo) Update(_ context.Context, _ *domain.User, _ *int64) error {
+	return errors.New("update failed")
+}
+
+type alwaysErrorRepo struct {
+	err error
+}
+
+func (r *alwaysErrorRepo) FindByID(_ context.Context, _, _ uuid.UUID) (*domain.User, error) {
+	return nil, r.err
+}
+func (r *alwaysErrorRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]*domain.User, error) {
+	return nil, r.err
+}
+func (r *alwaysErrorRepo) Upsert(_ context.Context, _ *domain.User) error { return nil }
+func (r *alwaysErrorRepo) Update(_ context.Context, _ *domain.User, _ *int64) error {
+	return r.err
+}
+func (r *alwaysErrorRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
+

@@ -1,0 +1,191 @@
+package llm_context_service_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func newSvc(userRepo *fakeUserRepo) *service.LLMContextService {
+	return service.NewLLMContextService(userRepo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache())
+}
+
+// ── fakeUserRepo ──────────────────────────────────────────────────────────────
+
+type fakeUserRepo struct {
+	users map[uuid.UUID]*domain.User
+	err   error
+}
+
+func (r *fakeUserRepo) FindByID(_ context.Context, _, userID uuid.UUID) (*domain.User, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	u, ok := r.users[userID]
+	if !ok {
+		return nil, domain.NewError(domain.ErrUserNotFound, "not found")
+	}
+	return u, nil
+}
+func (r *fakeUserRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]*domain.User, error) {
+	return nil, nil
+}
+func (r *fakeUserRepo) Upsert(_ context.Context, u *domain.User) error { r.users[u.ID] = u; return nil }
+func (r *fakeUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error { return nil }
+func (r *fakeUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error       { return nil }
+
+// ── tests ─────────────────────────────────────────────────────────────────────
+
+func TestGetLLMContext_FromDB(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {ID: userID, TenantID: tenantID, DisplayName: "Alice", JobTitle: "Eng",
+			Timezone: "UTC", Locale: "en-US", Status: domain.UserStatusActive,
+			Credentials: map[string]string{}},
+	}}
+	svc := newSvc(repo)
+
+	lc, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "Alice", lc.DisplayName)
+	assert.Equal(t, "Eng", lc.JobTitle)
+	assert.Equal(t, domain.AvailabilityAvailable, lc.AvailabilityStatus)
+}
+
+func TestGetLLMContext_CacheHit(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	cache := fixtures.NewMockCache()
+	svc := service.NewLLMContextService(
+		&fakeUserRepo{users: make(map[uuid.UUID]*domain.User)},
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		cache,
+	)
+
+	// Pre-warm cache
+	lc := &domain.LLMContext{UserID: userID, TenantID: tenantID, DisplayName: "Cached"}
+	raw, _ := json.Marshal(lc)
+	_ = cache.Set(context.Background(), cache.LLMContextKey(tenantID, userID), raw, 0)
+
+	got, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "Cached", got.DisplayName)
+}
+
+func TestGetLLMContext_UserNotFound(t *testing.T) {
+	tenantID := uuid.New()
+	svc := newSvc(&fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+
+	_, err := svc.GetLLMContext(context.Background(), tenantID, uuid.New())
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
+}
+
+func TestGetLLMContext_UserRepoError(t *testing.T) {
+	tenantID := uuid.New()
+	repoErr := errors.New("db connection lost")
+	svc := newSvc(&fakeUserRepo{users: make(map[uuid.UUID]*domain.User), err: repoErr})
+
+	_, err := svc.GetLLMContext(context.Background(), tenantID, uuid.New())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, repoErr)
+}
+
+func TestGetLLMContext_AvailabilityRepoError(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	availErr := errors.New("avail db error")
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {ID: userID, TenantID: tenantID, Status: domain.UserStatusActive, Credentials: map[string]string{}},
+	}}
+	svc := service.NewLLMContextService(repo, &errorAvailRepo{err: availErr}, fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache())
+
+	_, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, availErr)
+}
+
+func TestGetLLMContext_PrefsRepoError(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	prefsErr := errors.New("prefs db error")
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {ID: userID, TenantID: tenantID, Status: domain.UserStatusActive, Credentials: map[string]string{}},
+	}}
+	svc := service.NewLLMContextService(repo, fixtures.NewFakeAvailabilityRepo(), &errorPrefsRepo{err: prefsErr}, fixtures.NewMockCache())
+
+	_, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, prefsErr)
+}
+
+func TestGetLLMContext_CopiesPreferences(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	prefsRepo := fixtures.NewFakePreferencesRepo()
+	prefsRepo.LLMPrefs[userID] = &domain.LLMPreferences{
+		UserID: userID, TenantID: tenantID,
+		PreferredModel: "claude-sonnet-4-6", WritingTone: "formal",
+		Templates: []string{"tmpl-1"}, ContextDocuments: []string{"doc-1"},
+	}
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {ID: userID, TenantID: tenantID, Timezone: "Asia/Dubai",
+			Status: domain.UserStatusActive, Credentials: map[string]string{}},
+	}}
+	svc := service.NewLLMContextService(repo, fixtures.NewFakeAvailabilityRepo(), prefsRepo, fixtures.NewMockCache())
+
+	lc, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "claude-sonnet-4-6", lc.PreferredModel)
+	assert.Equal(t, "formal", lc.WritingTone)
+	assert.Equal(t, []string{"tmpl-1"}, lc.Templates)
+	assert.Equal(t, "Asia/Dubai", lc.Timezone)
+}
+
+// ── error fakes ───────────────────────────────────────────────────────────────
+
+type errorAvailRepo struct{ err error }
+
+func (r *errorAvailRepo) FindByUserID(_ context.Context, _, _ uuid.UUID) (*domain.Availability, error) {
+	return nil, r.err
+}
+func (r *errorAvailRepo) Upsert(_ context.Context, _ *domain.Availability, _ *int64) error {
+	return nil
+}
+func (r *errorAvailRepo) ResetExpiredOOO(_ context.Context) (int64, error) { return 0, nil }
+
+type errorPrefsRepo struct{ err error }
+
+func (r *errorPrefsRepo) FindLLMPrefs(_ context.Context, _, _ uuid.UUID) (*domain.LLMPreferences, error) {
+	return nil, r.err
+}
+func (r *errorPrefsRepo) UpsertLLMPrefs(_ context.Context, _ *domain.LLMPreferences, _ *int64) error {
+	return nil
+}
+func (r *errorPrefsRepo) FindNotifPrefs(_ context.Context, _, _ uuid.UUID) ([]*domain.NotificationPreference, error) {
+	return nil, nil
+}
+func (r *errorPrefsRepo) ReplaceNotifPrefs(_ context.Context, _, _ uuid.UUID, _ []*domain.NotificationPreference) error {
+	return nil
+}
+
+func TestGetLLMContext_AvailabilityStatus(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	availRepo.Avails[userID] = &domain.Availability{
+		UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO,
+	}
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {ID: userID, TenantID: tenantID, Status: domain.UserStatusActive, Credentials: map[string]string{}},
+	}}
+	svc := service.NewLLMContextService(repo, availRepo, fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache())
+
+	lc, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityOOO, lc.AvailabilityStatus)
+}

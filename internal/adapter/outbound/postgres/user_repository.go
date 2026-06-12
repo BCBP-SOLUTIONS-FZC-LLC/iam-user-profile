@@ -1,0 +1,212 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+type UserRepository struct {
+	pool *pgcommon.Pool
+}
+
+func NewUserRepository(pool *pgcommon.Pool) *UserRepository {
+	return &UserRepository{pool: pool}
+}
+
+func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, error) {
+	var u domain.User
+	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `
+			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
+			       job_title, job_title_overridden, timezone, locale, phone,
+			       signature_key, signature_image_hash, status, provisional,
+			       record_version, created_at, updated_at, deleted_at
+			FROM users
+			WHERE id = $1 AND status != 'deleted'`, userID)
+		return scanUser(row, &u)
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, domain.NewError(domain.ErrUserNotFound, fmt.Sprintf("user %s not found", userID))
+		}
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (r *UserRepository) FindManyByIDs(ctx context.Context, tenantID uuid.UUID, ids []uuid.UUID) ([]*domain.User, error) {
+	var users []*domain.User
+	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
+			       job_title, job_title_overridden, timezone, locale, phone,
+			       signature_key, signature_image_hash, status, provisional,
+			       record_version, created_at, updated_at, deleted_at
+			FROM users
+			WHERE id = ANY($1) AND status != 'deleted'`, ids)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var u domain.User
+			if err := scanUser(rows, &u); err != nil {
+				return err
+			}
+			users = append(users, &u)
+		}
+		return rows.Err()
+	})
+	return users, err
+}
+
+func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
+	if user.Credentials == nil {
+		user.Credentials = map[string]string{}
+	}
+	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO users (
+				id, tenant_id, email, username, display_name, display_name_overridden,
+				job_title, job_title_overridden, timezone, locale, phone,
+				signature_key, signature_image_hash, status, provisional, credentials,
+				created_at, updated_at
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+			ON CONFLICT (id) DO UPDATE SET
+				email                  = EXCLUDED.email,
+				username               = EXCLUDED.username,
+				display_name           = CASE WHEN users.display_name_overridden THEN users.display_name ELSE EXCLUDED.display_name END,
+				job_title              = CASE WHEN users.job_title_overridden THEN users.job_title ELSE EXCLUDED.job_title END,
+				timezone               = EXCLUDED.timezone,
+				locale                 = EXCLUDED.locale,
+				credentials            = EXCLUDED.credentials,
+				provisional            = EXCLUDED.provisional AND users.provisional,
+				status                 = EXCLUDED.status`,
+			user.ID, user.TenantID, user.Email, user.Username,
+			user.DisplayName, user.DisplayNameOverridden,
+			user.JobTitle, user.JobTitleOverridden,
+			user.Timezone, user.Locale, user.Phone,
+			user.SignatureKey, user.SignatureImageHash,
+			user.Status, user.Provisional, user.Credentials,
+			user.CreatedAt, user.UpdatedAt,
+		)
+		return err
+	})
+}
+
+func (r *UserRepository) Update(ctx context.Context, user *domain.User, expectedVersion *int64) error {
+	// Ensure Credentials is non-nil; the column is NOT NULL with default '{}.'
+	if user.Credentials == nil {
+		user.Credentials = map[string]string{}
+	}
+	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		const baseSQL = `UPDATE users SET
+			display_name           = $1,
+			display_name_overridden= $2,
+			job_title              = $3,
+			job_title_overridden   = $4,
+			timezone               = $5,
+			locale                 = $6,
+			phone                  = $7,
+			credentials            = $8,
+			signature_key          = $9,
+			signature_image_hash   = $10`
+
+		args := []any{
+			user.DisplayName, user.DisplayNameOverridden,
+			user.JobTitle, user.JobTitleOverridden,
+			user.Timezone, user.Locale, user.Phone,
+			user.Credentials, user.SignatureKey, user.SignatureImageHash,
+		}
+
+		var q string
+		if expectedVersion != nil {
+			q = baseSQL + ` WHERE id = $11 AND record_version = $12`
+			args = append(args, user.ID, *expectedVersion)
+		} else {
+			q = baseSQL + ` WHERE id = $11`
+			args = append(args, user.ID)
+		}
+
+		result, err := tx.Exec(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected() == 0 && expectedVersion != nil {
+			return domain.NewError(domain.ErrVersionConflict, "record_version mismatch")
+		}
+		return nil
+	})
+}
+
+func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.UUID) error {
+	now := time.Now().UTC()
+	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE users SET
+				status        = 'deleted',
+				deleted_at    = $1,
+				email         = 'deleted+' || id::text || '@invalid',
+				username      = NULL,
+				display_name  = 'Deleted user',
+				credentials   = '{}',
+				signature_key = NULL,
+				phone         = NULL
+			WHERE id = $2`,
+			now, userID,
+		)
+		if err != nil {
+			return err
+		}
+		for _, q := range []string{
+			`DELETE FROM user_availability WHERE user_id = $1`,
+			`DELETE FROM user_llm_preferences WHERE user_id = $1`,
+			`DELETE FROM user_notification_preferences WHERE user_id = $1`,
+			`DELETE FROM user_emails WHERE user_id = $1`,
+		} {
+			if _, err := tx.Exec(ctx, q, userID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func scanUser(row interface {
+	Scan(...any) error
+}, u *domain.User) error {
+	// Nullable columns use *string so pgx can map SQL NULL → nil without error.
+	var username, phone, signatureKey, signatureImageHash *string
+	err := row.Scan(
+		&u.ID, &u.TenantID, &u.Email, &username,
+		&u.DisplayName, &u.DisplayNameOverridden,
+		&u.JobTitle, &u.JobTitleOverridden,
+		&u.Timezone, &u.Locale, &phone,
+		&signatureKey, &signatureImageHash,
+		&u.Status, &u.Provisional,
+		&u.RecordVersion, &u.CreatedAt, &u.UpdatedAt, &u.DeletedAt,
+	)
+	if err != nil {
+		return err
+	}
+	if username != nil {
+		u.Username = *username
+	}
+	if phone != nil {
+		u.Phone = *phone
+	}
+	if signatureKey != nil {
+		u.SignatureKey = *signatureKey
+	}
+	if signatureImageHash != nil {
+		u.SignatureImageHash = *signatureImageHash
+	}
+	return nil
+}

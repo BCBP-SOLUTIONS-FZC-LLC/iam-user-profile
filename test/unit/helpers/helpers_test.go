@@ -1,0 +1,95 @@
+package helpers_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// ── cacheTTL via GetLLMContext (only caller) ──────────────────────────────────
+
+func TestCacheTTL_CalledByLLMContextService(t *testing.T) {
+	// GetLLMContext calls cacheTTL; verifying no panic and result is set.
+	tenantID, userID := uuid.New(), uuid.New()
+	prefsRepo := fixtures.NewFakePreferencesRepo()
+	prefsRepo.LLMPrefs[userID] = &domain.LLMPreferences{
+		UserID: userID, TenantID: tenantID, Templates: []string{}, ContextDocuments: []string{},
+	}
+	userRepo := &minimalUserRepo{user: &domain.User{
+		ID: userID, TenantID: tenantID, Status: domain.UserStatusActive, Credentials: map[string]string{},
+	}}
+	cache := fixtures.NewMockCache()
+	svc := service.NewLLMContextService(userRepo, fixtures.NewFakeAvailabilityRepo(), prefsRepo, cache)
+
+	_, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+
+	// Verify cache was written (cacheTTL was called)
+	key := cache.LLMContextKey(tenantID, userID)
+	cached, err := cache.Get(context.Background(), key)
+	require.NoError(t, err)
+	assert.NotNil(t, cached, "cache should be populated after GetLLMContext")
+}
+
+// ── decodeCachedUserProfile: unmarshal error ──────────────────────────────────
+
+func TestGetUser_CorruptCache_ReturnsDecodeError(t *testing.T) {
+	// decodeCachedUserProfile returns an unmarshal error on bad JSON.
+	// GetUser propagates it so callers know the cache state is invalid.
+	tenantID, userID := uuid.New(), uuid.New()
+	cache := fixtures.NewMockCache()
+	_ = cache.Set(context.Background(), cache.UserKey(tenantID, userID), []byte("not-json"), time.Minute)
+
+	repo := &minimalUserRepo{user: fixtures.NewUser(tenantID, userID)}
+	svc := service.NewUserService(
+		repo, fixtures.NewFakeAvailabilityRepo(), nil, cache, nil, &fixtures.FakeTxRunner{},
+	)
+
+	_, _, err := svc.GetUser(context.Background(), tenantID, userID)
+	require.Error(t, err, "corrupt cache entry must surface a decode error")
+}
+
+// ── validateLocale: single-char locale ───────────────────────────────────────
+
+func TestUpdateUser_SingleCharLocale_Invalid(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := &minimalUserRepo{user: fixtures.NewUser(tenantID, userID)}
+	svc := service.NewUserService(
+		repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{},
+	)
+
+	locale := "x" // len < 2
+	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
+		Locale: &locale,
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrInvalidLocale)
+}
+
+// ── helper ────────────────────────────────────────────────────────────────────
+
+type minimalUserRepo struct {
+	user *domain.User
+}
+
+func (r *minimalUserRepo) FindByID(_ context.Context, _, _ uuid.UUID) (*domain.User, error) {
+	if r.user == nil {
+		return nil, domain.NewError(domain.ErrUserNotFound, "not found")
+	}
+	return r.user, nil
+}
+func (r *minimalUserRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]*domain.User, error) {
+	return nil, nil
+}
+func (r *minimalUserRepo) Upsert(_ context.Context, _ *domain.User) error  { return nil }
+func (r *minimalUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error {
+	return nil
+}
+func (r *minimalUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }

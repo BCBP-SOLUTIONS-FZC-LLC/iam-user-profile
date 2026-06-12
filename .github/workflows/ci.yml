@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    uses: ./.github/workflows/validate.yml
+
+  coverage:
+    needs: validate
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: user_profile_app
+          POSTGRES_PASSWORD: testpassword
+          POSTGRES_DB: user_profile
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: valkey/valkey:8-alpine
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run tests with coverage
+        env:
+          PG_HOST: localhost
+          PG_USER: user_profile_app
+          PG_PASSWORD: testpassword
+          PG_DBNAME: user_profile
+          PG_SSLMODE: disable
+          VALKEY_URL: localhost:6379
+        run: make test-ci
+
+      - name: Check coverage gate (≥ 95%)
+        run: |
+          coverage=$(go tool cover -func=coverage.out | grep total | awk '{print $3}' | tr -d '%')
+          echo "Coverage: ${coverage}%"
+          if (( $(echo "$coverage < 95" | bc -l) )); then
+            echo "Coverage ${coverage}% is below 95% gate"
+            exit 1
+          fi
+
+  build:
+    needs: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build binary
+        run: make build

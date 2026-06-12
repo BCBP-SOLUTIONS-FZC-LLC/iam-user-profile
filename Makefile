@@ -1,0 +1,242 @@
+# -----------------------------
+# CONFIG
+# -----------------------------
+-include .env
+
+APP_NAME      ?= iam-user-profile
+APP_ENV       ?= dev
+GO            ?= go
+BUILD_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+
+# Private modules — resolved via SSH (git@github.com:) using the global URL rewrite.
+# No tokens needed; requires an SSH key registered with github.com/BCBP-SOLUTIONS-FZC-LLC.
+export GOPRIVATE  ?= github.com/BCBP-SOLUTIONS-FZC-LLC/*
+export GONOSUMDB  ?= github.com/BCBP-SOLUTIONS-FZC-LLC/*
+
+export APP_NAME APP_ENV BUILD_VERSION
+
+# Test package groups (explicit to handle per-group build tags cleanly)
+TEST_UNIT_PKGS     := ./test/unit/...
+TEST_POSTGRES_PKGS := ./test/postgres/...
+TEST_INT_PKGS      := ./test/integration/...
+TEST_E2E_PKGS      := ./test/e2e/...
+
+# Source packages measured for coverage (excludes test helpers and cmd).
+# Uses tr+sed instead of paste -sd, because macOS BSD paste rejects combined flags.
+COVER_PKG_LIST := $(shell $(GO) list ./internal/... ./pkg/... | tr '\n' ',' | sed 's/,$$//')
+
+# -----------------------------
+# SETUP
+# -----------------------------
+
+.PHONY: setup
+setup:
+	@test -f .env || cp .env-example .env
+	@echo "Environment ready (.env)"
+
+.PHONY: help
+help:
+	@echo "Available commands:"
+	@echo "  make setup           - copy .env-example to .env if missing"
+	@echo "  make tidy            - go mod tidy"
+	@echo "  make fmt             - go fmt ./..."
+	@echo "  make vet             - go vet all packages"
+	@echo "  make lint            - run golangci-lint"
+	@echo "  make test            - unit + postgres + integration tests (requires Docker)"
+	@echo "  make test-ci         - test with race detector + coverage (used in CI)"
+	@echo "  make test-unit       - unit tests only (no Docker required)"
+	@echo "  make test-postgres   - Postgres + RLS integration tests (requires Docker)"
+	@echo "  make test-e2e        - end-to-end tests (requires Docker)"
+	@echo "  make test-smoke      - smoke tests (requires live services)"
+	@echo "  make race            - all tests with -race flag"
+	@echo "  make build           - compile server binary to bin/"
+	@echo "  make cover           - coverage profile + open HTML report"
+	@echo "  make cover-func      - coverage summary by function"
+	@echo "  make ci              - tidy + vet + lint + test-ci + build"
+	@echo "  make docker-up       - start local PostgreSQL + Valkey (Redis)"
+	@echo "  make docker-down     - stop local containers"
+	@echo "  make fmt-check       - verify gofmt formatting (no changes applied)"
+	@echo "  make mod-verify      - go mod verify (check module download integrity)"
+	@echo "  make vuln-check      - govulncheck on internal and pkg packages"
+	@echo "  make godoc           - serve docs locally via pkgsite (http://localhost:8080)"
+	@echo "  make clean           - remove build artefacts"
+
+# -----------------------------
+# GO BASICS
+# -----------------------------
+
+.PHONY: tidy
+tidy:
+	$(GO) mod tidy
+
+.PHONY: fmt
+fmt:
+	$(GO) fmt ./...
+
+.PHONY: vet
+vet:
+	$(GO) vet ./...
+
+# -----------------------------
+# LINT
+# -----------------------------
+
+.PHONY: lint
+lint:
+	@echo "Running linter..."
+	$(GO) tool golangci-lint run
+
+# -----------------------------
+# TESTS
+# -----------------------------
+
+.PHONY: test
+test:
+	$(GO) test $(TEST_UNIT_PKGS)     -count=1 -timeout 120s -v
+	$(GO) test $(TEST_POSTGRES_PKGS) -tags=integration -count=1 -timeout 300s -v
+	$(GO) test $(TEST_INT_PKGS)      -tags=integration -count=1 -timeout 300s -v
+
+# test-ci: used by CI and release workflows; enables the race detector and coverage.
+.PHONY: test-ci
+test-ci:
+	$(GO) test $(TEST_UNIT_PKGS) \
+	  -race -count=1 -timeout 120s \
+	  -coverpkg=$(COVER_PKG_LIST) \
+	  -coverprofile=coverage.out
+	$(GO) test $(TEST_POSTGRES_PKGS) \
+	  -tags=integration -race -count=1 -timeout 300s \
+	  -coverpkg=$(COVER_PKG_LIST) \
+	  -coverprofile=coverage-postgres.out
+	$(GO) test $(TEST_INT_PKGS) \
+	  -tags=integration -race -count=1 -timeout 300s \
+	  -coverpkg=$(COVER_PKG_LIST) \
+	  -coverprofile=coverage-int.out
+
+.PHONY: test-unit
+test-unit:
+	$(GO) test $(TEST_UNIT_PKGS) -count=1 -timeout 60s -v
+
+.PHONY: test-postgres
+test-postgres:
+	$(GO) test $(TEST_POSTGRES_PKGS) -tags=integration -count=1 -timeout 300s -v
+
+.PHONY: test-e2e
+test-e2e:
+	$(GO) test $(TEST_E2E_PKGS) -tags=e2e -count=1 -timeout 300s -v
+
+.PHONY: test-smoke
+test-smoke:
+	$(GO) test ./test/smoke/... -count=1 -timeout 60s -v
+
+# -----------------------------
+# BUILD
+# -----------------------------
+
+.PHONY: build
+build:
+	@echo "Building binary..."
+	@mkdir -p bin
+	$(GO) build -ldflags "-X main.version=$(BUILD_VERSION)" -o bin/$(APP_NAME) ./cmd/server
+	@echo "Verifying library packages compile..."
+	$(GO) build ./internal/... ./pkg/...
+
+# -----------------------------
+# DOCKER (LOCAL POSTGRES + VALKEY)
+# -----------------------------
+
+.PHONY: docker-up
+docker-up:
+	@echo "Starting local PostgreSQL + Valkey..."
+	docker compose up -d postgres redis
+
+.PHONY: docker-down
+docker-down:
+	@echo "Stopping local containers..."
+	docker compose down
+
+# -----------------------------
+# CI
+# -----------------------------
+
+.PHONY: ci
+ci: tidy vet lint test-ci build
+
+# -----------------------------
+# COVERAGE
+# -----------------------------
+
+.PHONY: cover
+cover:
+	$(GO) test \
+	  $(TEST_UNIT_PKGS) $(TEST_POSTGRES_PKGS) $(TEST_INT_PKGS) \
+	  -tags='integration' \
+	  -race -count=1 -timeout 300s \
+	  -coverpkg=$(COVER_PKG_LIST) \
+	  -coverprofile=coverage.out
+	$(GO) tool cover -html=coverage.out
+
+.PHONY: cover-func
+cover-func:
+	$(GO) test \
+	  $(TEST_UNIT_PKGS) $(TEST_POSTGRES_PKGS) $(TEST_INT_PKGS) \
+	  -tags='integration' \
+	  -race -count=1 -timeout 300s \
+	  -coverpkg=$(COVER_PKG_LIST) \
+	  -coverprofile=coverage.out
+	$(GO) tool cover -func=coverage.out
+
+# -----------------------------
+# DEBUG HELPERS
+# -----------------------------
+
+.PHONY: race
+race:
+	$(GO) test \
+	  $(TEST_UNIT_PKGS) $(TEST_POSTGRES_PKGS) $(TEST_INT_PKGS) \
+	  -tags='integration' \
+	  -race -count=1 -timeout 300s
+
+# -----------------------------
+# GODOC
+# -----------------------------
+
+# godoc: serve package documentation locally using pkgsite.
+# Opens http://localhost:8080 — browse to the module path in the UI.
+.PHONY: godoc
+godoc:
+	@echo "Starting pkgsite at http://localhost:8080 — press Ctrl-C to stop"
+	$(GO) run golang.org/x/pkgsite/cmd/pkgsite@latest -open .
+
+# -----------------------------
+# CHECKS (mirror what CI runs; safe to call locally before pushing)
+# -----------------------------
+
+# fmt-check: verify formatting without modifying files (mirrors CI gofmt step).
+.PHONY: fmt-check
+fmt-check:
+	@unformatted=$$(gofmt -l cmd/ internal/ pkg/ test/); \
+	if [ -n "$$unformatted" ]; then \
+		echo "FAIL: unformatted files:"; \
+		echo "$$unformatted"; \
+		exit 1; \
+	fi
+	@echo "gofmt: all files formatted"
+
+# mod-verify: check that downloaded module zips match go.sum hashes.
+.PHONY: mod-verify
+mod-verify:
+	$(GO) mod verify
+
+# vuln-check: scan library packages for known vulnerabilities (excludes cmd/).
+.PHONY: vuln-check
+vuln-check:
+	$(GO) run golang.org/x/vuln/cmd/govulncheck@latest ./internal/... ./pkg/...
+
+# -----------------------------
+# CLEAN
+# -----------------------------
+
+.PHONY: clean
+clean:
+	rm -rf bin
+	rm -f coverage.out coverage-postgres.out coverage-int.out coverage.html

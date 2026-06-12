@@ -1,0 +1,197 @@
+//go:build integration
+
+package integration_test
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestUserRepository_FindByID_Found(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "alice@example.com")
+	repo := pgadapter.NewUserRepository(pool)
+
+	u, err := repo.FindByID(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, userID, u.ID)
+	assert.Equal(t, tenantID, u.TenantID)
+	assert.Equal(t, "alice@example.com", u.Email)
+}
+
+func TestUserRepository_FindByID_NotFound(t *testing.T) {
+	ctx := context.Background()
+	pool, _, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := pgadapter.NewUserRepository(pool)
+
+	_, err := repo.FindByID(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), tenantID, userID)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrUserNotFound)
+}
+
+func TestUserRepository_FindByID_DeletedUserNotFound(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "deleted@example.com")
+	// Mark as deleted
+	_, err := rawPool.Exec(ctx, `UPDATE users SET status = 'deleted' WHERE id = $1`, userID)
+	require.NoError(t, err)
+
+	repo := pgadapter.NewUserRepository(pool)
+	_, err = repo.FindByID(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), tenantID, userID)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrUserNotFound)
+}
+
+func TestUserRepository_FindManyByIDs(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID := uuid.New()
+	ids := make([]uuid.UUID, 3)
+	for i := range ids {
+		ids[i] = uuid.New()
+		seedUser(ctx, t, rawPool, tenantID, ids[i], fmt.Sprintf("user%d@example.com", i))
+	}
+
+	repo := pgadapter.NewUserRepository(pool)
+	users, err := repo.FindManyByIDs(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, ids[0])), tenantID, ids)
+	require.NoError(t, err)
+	assert.Len(t, users, 3)
+}
+
+func TestUserRepository_FindManyByIDs_PartialMatch(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID := uuid.New()
+	existingID := uuid.New()
+	missingID := uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, existingID, "exists@example.com")
+
+	repo := pgadapter.NewUserRepository(pool)
+	users, err := repo.FindManyByIDs(
+		fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, existingID)),
+		tenantID, []uuid.UUID{existingID, missingID},
+	)
+	require.NoError(t, err)
+	assert.Len(t, users, 1)
+	assert.Equal(t, existingID, users[0].ID)
+}
+
+func TestUserRepository_Upsert_Create(t *testing.T) {
+	ctx := context.Background()
+	pool, _, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := pgadapter.NewUserRepository(pool)
+	now := time.Now().UTC()
+	user := &domain.User{
+		ID: userID, TenantID: tenantID, Email: "new@example.com",
+		DisplayName: "New User", Timezone: "UTC", Locale: "en-US",
+		Status: domain.UserStatusActive, Credentials: map[string]string{},
+		CreatedAt: now, UpdatedAt: now,
+	}
+
+	err := repo.Upsert(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), user)
+	require.NoError(t, err)
+
+	found, err := repo.FindByID(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "new@example.com", found.Email)
+}
+
+func TestUserRepository_Update_Success(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "upd@example.com")
+	repo := pgadapter.NewUserRepository(pool)
+
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+	u, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err)
+
+	u.DisplayName = "Updated Name"
+	err = repo.Update(appCtx, u, nil)
+	require.NoError(t, err)
+
+	updated, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "Updated Name", updated.DisplayName)
+}
+
+func TestUserRepository_Update_VersionConflict(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "ver@example.com")
+	repo := pgadapter.NewUserRepository(pool)
+
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+	u, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err)
+
+	wrongVersion := u.RecordVersion + 99
+	err = repo.Update(appCtx, u, &wrongVersion)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrVersionConflict)
+}
+
+func TestUserRepository_SoftDelete(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "del@example.com")
+	repo := pgadapter.NewUserRepository(pool)
+
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+	err := repo.SoftDelete(appCtx, tenantID, userID)
+	require.NoError(t, err)
+
+	_, err = repo.FindByID(appCtx, tenantID, userID)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrUserNotFound)
+}
+
+// ── helpers ───────────────────────────────────────────────────────────────────
+
+func seedUser(ctx context.Context, t *testing.T, rawPool *pgxpool.Pool, tenantID, userID uuid.UUID, email string) {
+	t.Helper()
+	now := time.Now().UTC()
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO users (id, tenant_id, email, status, record_version, created_at, updated_at)
+		VALUES ($1, $2, $3, 'active', 1, $4, $4)`,
+		userID, tenantID, email, now,
+	)
+	require.NoError(t, err)
+}
