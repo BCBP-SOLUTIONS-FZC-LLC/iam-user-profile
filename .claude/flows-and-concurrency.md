@@ -1,0 +1,57 @@
+# Key Request Flows
+
+## Provisioning (Endpoints 15–16)
+
+1. **Event Consumer** (after HMAC verify + dedupe of Keycloak webhook) calls `POST /internal/users` with Keycloak `sub`, tenant, email, username, SAML attributes.
+2. **User Profile:** `ON CONFLICT (id) DO UPDATE` — enriches lazily-created rows, clears `provisional` flag.
+3. Seeds defaults: `user_llm_preferences`, `user_availability`, primary `user_emails` row.
+4. Enqueues `UserProvisioned` in **same transaction**.
+5. On **subsequent** federated logins, Event Consumer calls `PATCH /internal/users/:id` to refresh SAML attributes (email always follows IdP; `display_name`/`job_title` respect per-field `_overridden` flags).
+
+## Lazy self-provisioning (Endpoint 1, 9.1a)
+
+When user requests `GET /api/v1/users/:id` (self) before Event Consumer has run:
+1. Handler creates minimal row from trusted identity headers (`id`, `tenant_id`, `email`) with `provisional=true`.
+2. Seeds defaults; enqueues `UserProvisioned`.
+3. Event Consumer's later `POST /internal/users` enriches the row via `DO UPDATE`.
+4. Request for someone else's not-yet-provisioned id returns `404` (lazy creation is self-only).
+
+## OOO with delegate (Endpoint 18, Org & Membership coordinator)
+
+1. **User** → Org & Membership `POST /delegations`.
+2. **Org & Membership (pre-flight):** Validate delegate active + same tenant (fails fast → 422).
+3. **Org & Membership** → User Profile `PUT /internal/users/:id/availability` with OOO details.
+4. **User Profile:** Re-validate delegate (defense-in-depth); fail 422 if race detected.
+5. **User Profile:** `RunInTx{ UPSERT user_availability; Enqueue UserAvailabilityChanged }`.
+6. **Org & Membership (only if step 5 succeeded):** `RunInTx{ INSERT delegations; Enqueue DelegationStarted }`.
+
+**Order matters:** User Profile is called *before* Org & Membership commits its delegation row. This guarantees no `DelegationStarted` without a matching `user_availability` record.
+
+## GDPR soft-delete (Endpoint 17, 8.7)
+
+Reached only after HLD §8.9 active-workflow reconciliation passes upstream.
+
+1. Handler checks if `status='deleted'` already; if so, 200 no-op (idempotent, replay-safe).
+2. `RunInTx{`
+   - `UPDATE users SET status='deleted', deleted_at=now(), email='deleted+{id}@invalid', username=NULL, display_name='Deleted user', credentials='{}', signature_key=NULL, phone=NULL`.
+   - `DELETE user_availability, user_llm_preferences, user_notification_preferences, user_emails` (explicit; triggers don't fire on soft-delete).
+   - `Enqueue UserDeleted`.
+3. Delete S3 signature object (best-effort, post-commit).
+4. `DEL` all cache keys for the user.
+5. User `id` retained for audit FK; PII scrubbed.
+
+# Concurrency & Consistency
+
+## Optimistic concurrency (9.1)
+
+All mutable endpoints use `record_version` (monotonic counter, not timestamp) for version control:
+```go
+UPDATE ... SET ... WHERE id=$1 AND record_version=$2
+// 0 rows affected → 409 version_conflict with current version
+```
+
+Version is optional; omitting it is last-writer-wins. Reads return current version so clients can round-trip it.
+
+## Transaction discipline (9.2)
+
+All writes that emit an event use `pgcommon.RunInTx` → atomicity (business row + outbox row commit together, no dual-write risk). Contended paths may use `pgcommon.RunInTxWithRetry` for `40001`/`40P01` retries.
