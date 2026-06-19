@@ -32,10 +32,10 @@
 
 # Development Workflow
 
-1. **New feature:** Write failing test in `test/unit/` or `test/postgres/` → implement in service → wire in handler → update OpenAPI → ensure RLS tests pass.
+1. **New feature:** Write failing test in `test/unit/` or `test/postgres/` → implement in service → wire in handler → update swaggo annotations + `make swag` → ensure RLS tests pass.
 2. **DB schema change:** Write migration SQL in `internal/adapter/outbound/postgres/migrations/` → run `make test-postgres` → verify RLS tests.
 3. **Cache invalidation change:** Update both the cache writer (handler post-commit) and the cache expiry key in `Valkey` → check cache tests.
-4. **Endpoint change:** Update `api/openapi.yaml` first → implement handlers + tests → ensure backwards compatibility or mint new `/api/v2` path.
+4. **Endpoint change:** Add/update swaggo annotations in the handler first → run `make swag` to regenerate `docs/swagger/` (checked in) → implement handlers + tests → ensure backwards compatibility or mint new `/api/v2` path.
 5. **Event schema change:** Additive fields only (no removal); bump `WithSchemaVersion("1")` → "2" only for breaking changes (rare).
 
 # Troubleshooting

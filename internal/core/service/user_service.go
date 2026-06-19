@@ -127,21 +127,26 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 	}
 
 	changed := false
+	var changedFields []string
 	if input.DisplayName != nil {
 		user.DisplayName = *input.DisplayName
 		changed = true
+		changedFields = append(changedFields, domain.FieldDisplayName)
 	}
 	if input.DisplayNameOverridden != nil {
 		user.DisplayNameOverridden = *input.DisplayNameOverridden
 		changed = true
+		// internal flag — not surfaced in changed_fields
 	}
 	if input.JobTitle != nil {
 		user.JobTitle = *input.JobTitle
 		changed = true
+		changedFields = append(changedFields, domain.FieldJobTitle)
 	}
 	if input.JobTitleOverridden != nil {
 		user.JobTitleOverridden = *input.JobTitleOverridden
 		changed = true
+		// internal flag — not surfaced in changed_fields
 	}
 	if input.Timezone != nil {
 		if err := validateTimezone(*input.Timezone); err != nil {
@@ -149,6 +154,7 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 		}
 		user.Timezone = *input.Timezone
 		changed = true
+		changedFields = append(changedFields, domain.FieldTimezone)
 	}
 	if input.Locale != nil {
 		if err := validateLocale(*input.Locale); err != nil {
@@ -156,14 +162,17 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 		}
 		user.Locale = *input.Locale
 		changed = true
+		changedFields = append(changedFields, domain.FieldLocale)
 	}
 	if input.Phone != nil {
 		user.Phone = *input.Phone
 		changed = true
+		changedFields = append(changedFields, domain.FieldPhone)
 	}
 	if input.Credentials != nil {
 		user.Credentials = input.Credentials
 		changed = true
+		changedFields = append(changedFields, domain.FieldCredentials)
 	}
 
 	if !changed {
@@ -175,9 +184,8 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 		if err := s.users.Update(txCtx, user, input.ExpectedVersion); err != nil {
 			return err
 		}
-		evt := buildUserUpdatedEvent(user)
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, evt)
+			return pub.EnqueueCtx(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields))
 		}
 		return nil
 	})
@@ -205,7 +213,7 @@ func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, u
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(tenantID, userID, []string{"signature_key", "signature_image_hash"}))
+			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, []string{domain.FieldSignatureKey, domain.FieldSignatureImageHash}))
 		}
 		return nil
 	})
@@ -232,7 +240,7 @@ func (s *UserService) ClearSignature(ctx context.Context, tenantID, userID uuid.
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(tenantID, userID, []string{"signature_key", "signature_image_hash"}))
+			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, []string{domain.FieldSignatureKey, domain.FieldSignatureImageHash}))
 		}
 		return nil
 	})
@@ -290,7 +298,7 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserProvisionedEvent(newUser))
+			return pub.EnqueueCtx(txCtx, buildUserProvisionedEvent(txCtx, newUser))
 		}
 		return nil
 	})

@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/google/uuid"
 )
 
@@ -46,79 +47,99 @@ func cacheTTL(base time.Duration) time.Duration {
 	return base + jitter
 }
 
-func buildUserUpdatedEvent(u *domain.User) *domain.DomainEvent {
+// actorFromContext extracts the caller's user ID from the request context. Falls back
+// to ActorSystem for background workers and internal operations without an HTTP caller.
+func actorFromContext(ctx context.Context) string {
+	if rc, ok := requestctx.FromContext(ctx); ok && rc.UserID != uuid.Nil {
+		return rc.UserID.String()
+	}
+	return domain.ActorSystem
+}
+
+func buildUserUpdatedEvent(ctx context.Context, u *domain.User, changedFields []string) *domain.DomainEvent {
 	return &domain.DomainEvent{
 		ID:         uuid.New().String(),
 		Type:       domain.EventUserUpdated,
+		Subject:    u.ID.String(),
+		Actor:      actorFromContext(ctx),
 		TenantID:   u.TenantID,
 		UserID:     u.ID,
 		OccurredAt: time.Now().UTC(),
 		Payload: domain.UserUpdatedPayload{
-			UserID:   u.ID,
-			TenantID: u.TenantID,
+			UserID:        u.ID,
+			ChangedFields: changedFields,
 		},
 	}
 }
 
-func buildUserProvisionedEvent(u *domain.User) *domain.DomainEvent {
+func buildUserProvisionedEvent(ctx context.Context, u *domain.User) *domain.DomainEvent {
 	return &domain.DomainEvent{
 		ID:         uuid.New().String(),
 		Type:       domain.EventUserProvisioned,
+		Subject:    u.ID.String(),
+		Actor:      actorFromContext(ctx),
 		TenantID:   u.TenantID,
 		UserID:     u.ID,
 		OccurredAt: time.Now().UTC(),
 		Payload: domain.UserProvisionedPayload{
-			UserID:   u.ID,
-			TenantID: u.TenantID,
-			Email:    u.Email,
-			Username: u.Username,
+			UserID:    u.ID,
+			Email:     u.Email,
+			Username:  u.Username,
+			Source:    u.Source,
+			CreatedAt: u.CreatedAt,
 		},
 	}
 }
 
-func buildUserAvailabilityChangedEvent(a *domain.Availability) *domain.DomainEvent {
+func buildUserAvailabilityChangedEvent(ctx context.Context, a *domain.Availability) *domain.DomainEvent {
 	return &domain.DomainEvent{
 		ID:         uuid.New().String(),
 		Type:       domain.EventUserAvailabilityChanged,
+		Subject:    a.UserID.String(),
+		Actor:      actorFromContext(ctx),
 		TenantID:   a.TenantID,
 		UserID:     a.UserID,
 		OccurredAt: time.Now().UTC(),
 		Payload: domain.UserAvailabilityChangedPayload{
-			UserID:     a.UserID,
-			TenantID:   a.TenantID,
-			Status:     a.Status,
-			DelegateID: a.DelegateID,
+			UserID:         a.UserID,
+			Status:         a.Status,
+			OooFrom:        a.OOOFrom,
+			OooUntil:       a.OOOUntil,
+			DelegateUserID: a.DelegateID,
 		},
 	}
 }
 
-func buildUserDeletedEvent(tenantID, userID uuid.UUID) *domain.DomainEvent {
+func buildUserDeletedEvent(ctx context.Context, tenantID, userID uuid.UUID) *domain.DomainEvent {
 	return &domain.DomainEvent{
 		ID:         uuid.New().String(),
 		Type:       domain.EventUserDeleted,
+		Subject:    userID.String(),
+		Actor:      actorFromContext(ctx),
 		TenantID:   tenantID,
 		UserID:     userID,
 		OccurredAt: time.Now().UTC(),
 		Payload: domain.UserDeletedPayload{
-			UserID:   userID,
-			TenantID: tenantID,
+			UserID:    userID,
+			DeletedAt: time.Now().UTC(),
 		},
 	}
 }
 
 // buildUserFieldsUpdatedEvent builds a UserUpdated event for changes to non-identity
 // user fields (signature, preferences) where the full User struct is not available.
-func buildUserFieldsUpdatedEvent(tenantID, userID uuid.UUID, fields []string) *domain.DomainEvent {
+func buildUserFieldsUpdatedEvent(ctx context.Context, tenantID, userID uuid.UUID, fields []string) *domain.DomainEvent {
 	return &domain.DomainEvent{
 		ID:         uuid.New().String(),
 		Type:       domain.EventUserUpdated,
+		Subject:    userID.String(),
+		Actor:      actorFromContext(ctx),
 		TenantID:   tenantID,
 		UserID:     userID,
 		OccurredAt: time.Now().UTC(),
 		Payload: domain.UserUpdatedPayload{
-			UserID:   userID,
-			TenantID: tenantID,
-			Fields:   fields,
+			UserID:        userID,
+			ChangedFields: fields,
 		},
 	}
 }

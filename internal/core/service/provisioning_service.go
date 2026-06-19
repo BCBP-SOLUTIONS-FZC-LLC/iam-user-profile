@@ -93,7 +93,7 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserProvisionedEvent(user))
+			return pub.EnqueueCtx(txCtx, buildUserProvisionedEvent(txCtx, user))
 		}
 		return nil
 	})
@@ -113,21 +113,27 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 		return nil, err
 	}
 
+	var changedFields []string
 	if input.Email != nil {
 		user.Email = *input.Email
+		changedFields = append(changedFields, domain.FieldEmail)
 	}
 	if input.Username != nil {
 		user.Username = *input.Username
+		changedFields = append(changedFields, domain.FieldUsername)
 	}
-	// Respect _overridden flags for display fields
+	// Respect _overridden flags: only record a change when the value was actually applied.
 	if input.DisplayName != nil && !user.DisplayNameOverridden {
 		user.DisplayName = *input.DisplayName
+		changedFields = append(changedFields, domain.FieldDisplayName)
 	}
 	if input.JobTitle != nil && !user.JobTitleOverridden {
 		user.JobTitle = *input.JobTitle
+		changedFields = append(changedFields, domain.FieldJobTitle)
 	}
 	if input.Attributes != nil {
 		user.Credentials = input.Attributes
+		changedFields = append(changedFields, domain.FieldCredentials)
 	}
 
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
@@ -135,7 +141,7 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserUpdatedEvent(user))
+			return pub.EnqueueCtx(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields))
 		}
 		return nil
 	})
@@ -163,7 +169,7 @@ func (s *ProvisioningService) SoftDelete(ctx context.Context, tenantID, userID u
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserDeletedEvent(tenantID, userID))
+			return pub.EnqueueCtx(txCtx, buildUserDeletedEvent(txCtx, tenantID, userID))
 		}
 		return nil
 	})

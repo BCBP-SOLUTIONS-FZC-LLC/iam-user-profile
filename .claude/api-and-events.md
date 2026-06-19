@@ -13,17 +13,17 @@
 
 **Authorization per route:**
 - **Public:** User can always read/write their own profile. Read another user's in-tenant profile is allowed. Write another user requires `tenant_admin`/`tenant_owner`.
-- **Internal write endpoints:** Called with reserved system principal (`iam-system`, UUID `…00a1`) so the GUC bridge builds `GUCSet{UserID: system, TenantID: target}`.
+- **Internal write endpoints:** Called with reserved system principal header `x-user-id: iam-system`. `GUCBridgeMiddleware` stores the string `"iam-system"` in `GUCSet.UserID` (used for RLS), while the typed `RequestContext.UserID` receives `uuid.Nil` (all zeros) because `uuid.Parse("iam-system")` fails silently.
 
 **Hot endpoint:**
-- `POST /api/v1/users:batch` — up to 200 UUIDs, returns ordered profile + availability. Uses POST (not GET) because URL would exceed practical safe limits (~7,400 chars). Served from Valkey cache. p99 SLO: 30 ms.
+- `POST /api/v1/users/batch` — up to 200 UUIDs, returns ordered profile + availability. Uses POST (not GET) because URL would exceed practical safe limits (~7,400 chars). Served from Valkey cache. p99 SLO: 30 ms.
 
 **Key endpoints (18 total):**
 
 | # | Method | Path | Purpose |
 |---|--------|------|---------|
 | 1 | `GET` | `/users/:id` | Full profile + availability (cache hit ~95%) |
-| 2 | `POST` | `/users:batch` | **Hot path** — batch reads (max 200 ids) |
+| 2 | `POST` | `/users/batch` | **Hot path** — batch reads (max 200 ids) |
 | 3 | `PATCH` | `/users/:id` | Update display fields + override flags |
 | 4 | `GET` | `/users/:id/availability` | Availability/OOO detail |
 | 5 | `PUT` | `/users/:id/availability` | Set OOO + delegate |
@@ -87,3 +87,42 @@ Return hits + DB rows in request order
 - **Primary provisioning path is HTTP** — Event Consumer calls endpoints 15/16 (not SQS subscription).
 - **SQS consumer** is wired but empty subscription (forward-compatible for future events like `billing.events` locale/currency projections).
 - Idempotency via `processed_events` table keyed on `(event_id, consumer)`.
+
+# AsyncAPI Contract
+
+**Spec:** `api/asyncapi.yaml` (AsyncAPI 3.0). Source of truth for channel binding, message schemas, and schema version metadata. CI gate: `asyncapi validate api/asyncapi.yaml` must pass on every PR.
+
+**Envelope + payload structure:** Each SNS message body carries the platform `EventEnvelope` (event_id, event_type, source, schema_version, tenant_id, occurred_at, payload). The payload field is a typed struct per event type (see schemas below).
+
+# Glue Schema Registry Wire Format
+
+**Registry:** `iam-user-events` (ap-south-1, JSON data format). One schema per event type, named by PascalCase event type string (e.g. `UserProvisioned`). Schema version 1 (initial).
+
+**Wire format (18-byte header prepended to JSON payload):**
+```
+byte 0     : 0x03  (header version)
+byte 1     : 0x00  (no compression)
+bytes 2-17 : schema version UUID (big-endian)
+```
+
+**Encoding flow (inside `pgcommon.RunInTx`):**
+```
+json.Marshal(payload) → codec.Encode(ctx, eventType, rawJSON) → events.NewEnvelope(...) → outbox.Enqueue(ctx, tx, env)
+```
+
+**Codec selection at startup:**
+- `GLUE_REGISTRY_NAME` set → `GlueCodec` (fetches latest schema version IDs from Glue at startup; fails fast if any lookup fails).
+- `GLUE_REGISTRY_NAME` unset → `NoopCodec` (payload passes through unchanged; used in dev/test).
+
+**Pod IAM role** must have on `GLUE_REGISTRY_ARN`:
+- `glue:GetRegistry`, `glue:GetSchema`, `glue:GetSchemaVersion`, `glue:QuerySchemaVersionMetadata`
+- Schema registration (`glue:CreateSchema`, `glue:RegisterSchemaVersion`) is CD pipeline only.
+
+**Failure mode:** Schema version IDs are cached in memory after the first fetch. A cold-start failure (Glue unreachable) panics the process rather than silently dropping events. Alert on `outbox_dead_letters_total` for delivery failures after startup.
+
+**Config vars:**
+| Variable | Required in prod | Description |
+|----------|------------------|-------------|
+| `GLUE_REGISTRY_NAME` | Yes | Registry name (e.g. `iam-user-events`) |
+| `GLUE_REGISTRY_ARN` | Yes | Full ARN for IAM policy scoping |
+| `AWS_REGION` | Yes | Must be `ap-south-1` for the Glue registry |

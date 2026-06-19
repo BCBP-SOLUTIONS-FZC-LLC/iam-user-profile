@@ -23,21 +23,28 @@ This file provides guidance to Claude Code when working with the **User Profile 
 make setup           # Copy .env-example → .env (run once before anything else)
 make tidy            # go mod tidy
 make fmt             # go fmt ./...
+make fmt-check       # Verify gofmt formatting without modifying files (mirrors CI)
 make vet             # go vet ./...
-make lint            # golangci-lint
-make test            # All tests (unit + postgres integration)
-make test-unit       # Unit tests only
+make lint            # golangci-lint (via go tool golangci-lint)
+make mod-verify      # go mod verify (check module download integrity)
+make vuln-check      # govulncheck ./internal/... ./pkg/...
+make test            # All tests (unit + postgres + integration, requires Docker)
+make test-ci         # Unit + postgres + integration with -race + coverage (used in CI)
+make test-unit       # Unit tests only (no Docker required)
 make test-postgres   # Postgres + RLS integration tests (via testcontainers)
 make test-e2e        # End-to-end tests
 make test-smoke      # Smoke tests (requires live services)
 make race            # All tests with -race flag
+make run             # Run server locally (sources .env, kills port 8080 first)
 make build           # Compile to bin/iam-user-profile
 make cover           # Coverage HTML report (measures ./internal/... ./pkg/...)
 make cover-func      # Coverage summary by function (terminal)
 make ci              # tidy + vet + lint + test-ci + build (full CI pipeline)
-make docker-up       # Start PostgreSQL + Redis
+make swag            # Generate Swagger docs from handler annotations → docs/swagger/
+make godoc           # Serve package docs locally via pkgsite (http://localhost:8080)
+make docker-up       # Start PostgreSQL + Valkey + LocalStack (Docker required)
 make docker-down     # Stop containers
-make clean           # Remove bin/ artefacts
+make clean           # Remove bin/ artefacts and coverage files
 ```
 
 To run a single test:
@@ -48,7 +55,9 @@ go test ./test/postgres/... -run TestRLSPolicyEnforcement -v
 
 **Coverage note:** tests live under `test/` (separate package tree). Always use `-coverpkg=./internal/...,./pkg/...` when measuring; `make cover` handles this correctly.
 
-**Testcontainers note:** Postgres and Redis integration tests spin up real containers via `testcontainers-go`. Docker must be running. Pass `-short` to skip integration tests without Docker.
+**Testcontainers note:** Postgres and Valkey integration tests spin up real containers via `testcontainers-go`. Docker must be running. Pass `-short` to skip integration tests without Docker.
+
+**Tool directive note:** `golangci-lint` and `swag` are declared as `tool` entries in `go.mod` and invoked via `go tool <name>`. They do not need to be installed separately.
 
 ## Architecture
 
@@ -56,9 +65,12 @@ Clean Architecture — dependencies point inward; outer layers never import inne
 
 ```
 iam-user-profile/
+├── api/
+│   └── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam.user.events SNS channel + Glue schemas
 ├── cmd/
 │   └── server/
-│       └── main.go                    # composition root (wiring)
+│       ├── main.go                    # composition root (wiring)
+│       └── swagger_info.go            # swaggo metadata (@title, @version, security definitions)
 ├── internal/
 │   ├── core/
 │   │   ├── domain/                    # entities, value objects, domain errors (no external deps)
@@ -68,39 +80,69 @@ iam-user-profile/
 │   │   │   ├── notification_prefs.go  # NotificationPreference, UrgencyThreshold
 │   │   │   ├── llm_context.go         # LLMContext (composed read model)
 │   │   │   ├── events.go              # DomainEvent payload types
-│   │   │   └── errors.go              # ErrUserNotFound, ErrConflict, ...
+│   │   │   └── errors.go              # ErrUserNotFound, ErrConflict, DomainError, NewError
 │   │   ├── port/                      # interfaces required by the core
 │   │   │   ├── user_repository.go
 │   │   │   ├── availability_repository.go
 │   │   │   ├── preferences_repository.go
 │   │   │   ├── cache.go               # Valkey interface
 │   │   │   ├── object_store.go        # S3 signature put/presign
-│   │   │   └── event_publisher.go
+│   │   │   ├── event_publisher.go
+│   │   │   └── event_publisher_context.go
 │   │   └── service/                   # use cases
 │   │       ├── user_service.go
 │   │       ├── availability_service.go
 │   │       ├── preferences_service.go
 │   │       ├── llm_context_service.go
-│   │       └── provisioning_service.go
+│   │       ├── provisioning_service.go
+│   │       ├── validator.go           # ValidateDisplayName, ValidatePhone, ValidateTone, etc.
+│   │       └── helpers.go
 │   └── adapter/
 │       ├── inbound/
-│       │   ├── http/                  # Gin handlers, DTOs, route registration
+│       │   ├── http/                  # Gin handlers, DTOs, middleware
 │       │   │   ├── user_handler.go
 │       │   │   ├── availability_handler.go
 │       │   │   ├── preferences_handler.go
 │       │   │   ├── llm_context_handler.go
 │       │   │   ├── signature_handler.go
-│       │   │   └── dto.go
+│       │   │   ├── internal_handler.go    # /internal/users routes (provision, patch, delete, OOO)
+│       │   │   ├── middleware.go          # GUCBridgeMiddleware, handleError, domainErrorStatus
+│       │   │   ├── dto.go
+│       │   │   ├── errors.go              # ErrorResponse, ValidationErrorsResponse, unwrapDomainError
+│       │   │   └── validation.go          # respondValidationErrors, mustRC
 │       │   └── consumer/              # SQS consumer (wired, empty subscription at MVP)
 │       │       └── user_event_consumer.go
 │       └── outbound/
+│           ├── eventbus/              # event publishing: Glue encode → outbox.Enqueue
+│           │   ├── codec.go           # Codec interface, GlueCodec (18-byte header), NoopCodec
+│           │   └── publisher.go       # Publisher (implements port.EventPublisher)
 │           ├── postgres/              # repository impls + migrations/
+│           │   ├── user_repository.go
+│           │   ├── availability_repository.go
+│           │   ├── preferences_repository.go
+│           │   ├── outbox_publisher.go    # legacy EventPublisher impl (kept; superseded by eventbus/)
+│           │   ├── db.go                  # TxRunner, withPool helper, transaction utilities
+│           │   ├── migrate.go
+│           │   └── migrations/
 │           ├── valkey/                # cache impl (go-redis/v9)
-│           ├── eventbus/              # SNS publisher + outbox runner
-│           └── s3/                    # signature object store (aws-sdk-go-v2)
-├── api/
-│   └── openapi.yaml                   # OpenAPI 3 spec (source of truth for contracts)
-├── deploy/helm/                       # Helm chart + values-{dev,staging,prod}.yaml
+│           │   └── cache.go
+│           ├── s3/                    # signature object store (aws-sdk-go-v2)
+│           │   └── object_store.go
+│           └── metrics/               # custom Prometheus counters/histograms
+│               └── business.go
+├── pkg/
+│   └── requestctx/
+│       └── context.go                 # typed RequestContext (uuid.UUID IDs), IsAdmin()
+├── docs/
+│   ├── swagger/                       # generated by `make swag` — checked in to repo
+│   │   ├── docs.go
+│   │   ├── swagger.json
+│   │   └── swagger.yaml
+│   └── architecture/                  # mermaid diagrams (layer model, flows, etc.)
+├── scripts/
+│   ├── init-db.sql                    # local dev DB setup (roles, extensions)
+│   └── init-localstack.sh             # LocalStack S3 bucket + SNS topic bootstrap
+├── deploy/helm/                       # Helm chart + values.yaml
 ├── test/
 │   ├── unit/                          # fast unit tests (mocks, no Docker)
 │   ├── postgres/                      # RLS + DB integration (testcontainers)
@@ -109,6 +151,8 @@ iam-user-profile/
 │   ├── smoke/                         # live services
 │   └── fixtures/                      # shared test helpers
 ├── Dockerfile  docker-compose.yml  Makefile  go.mod  .golangci.yml
+├── ARCHITECTURE.md                    # detailed architecture documentation (644 lines)
+└── README.md                          # onboarding + quick-start (991 lines)
 ```
 
 ### Shared library dependencies
@@ -137,15 +181,24 @@ require (
 ## Key Files to Know
 
 - **`cmd/server/main.go`** — wiring, pool setup, middleware config, graceful shutdown.
-- **`internal/core/domain/*.go`** — entities, no business logic, no external deps.
-- **`internal/core/service/*.go`** — use cases, validation, event building.
-- **`internal/adapter/inbound/http/*.go`** — Gin handlers, DTOs, authorization checks.
-- **`internal/adapter/outbound/postgres/*.go`** — repositories, `RunInTx` wrapping, migrations.
-- **`internal/adapter/outbound/valkey/*.go`** — cache implementation.
-- **`internal/adapter/outbound/eventbus/*.go`** — SNS publisher, outbox runner wiring.
-- **`api/openapi.yaml`** — API contract (source of truth for request/response shapes).
+- **`cmd/server/swagger_info.go`** — swaggo `@title`/`@version`/security definition annotations; entry point for `make swag`.
+- **`internal/core/domain/*.go`** — entities, value objects, `DomainError`; no external deps.
+- **`internal/core/service/validator.go`** — all field-level validation functions (`ValidateDisplayName`, `ValidatePhone`, `ValidateTimezone`, `ValidateLocale`, `ValidateLLMTone`, `ValidateCredentials`).
+- **`internal/core/service/*.go`** — use cases, event building.
+- **`internal/adapter/inbound/http/middleware.go`** — `GUCBridgeMiddleware` (bridges gincommon identity headers → typed `RequestContext` + pgcommon `GUCSet`); `handleError`/`domainErrorStatus`.
+- **`internal/adapter/inbound/http/errors.go`** — `ErrorResponse`, `ValidationErrorsResponse`, `unwrapDomainError`.
+- **`internal/adapter/inbound/http/validation.go`** — `respondValidationErrors`, `mustRC` (extracts typed `RequestContext` or aborts with 401).
+- **`internal/adapter/inbound/http/internal_handler.go`** — internal-only routes: provision, patch, soft-delete, OOO delegation.
+- **`internal/adapter/outbound/postgres/user_repository.go`** — `Upsert`/`Update` pre-serialize `Credentials` via `json.Marshal` before passing to pgx (required for PgBouncer simple-protocol mode).
+- **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam.user.events`: channel, all four message types, Glue wire-format trait, per-event payload schemas.
+- **`internal/adapter/outbound/eventbus/codec.go`** — `Codec` interface; `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup); `NoopCodec` (dev/test).
+- **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → Glue-encodes → `outbox.Enqueue`.
+- **`internal/adapter/outbound/postgres/outbox_publisher.go`** — legacy `EventPublisher` impl; superseded by `eventbus/publisher.go` (kept for reference).
+- **`internal/adapter/outbound/valkey/cache.go`** — cache implementation (go-redis/v9).
+- **`pkg/requestctx/context.go`** — typed `RequestContext` (uuid.UUID IDs), `IsAdmin()`.
+- **`docs/swagger/`** — generated API spec (checked in); regenerate with `make swag`.
 - **`test/postgres/rls_test.go`** — RLS policy enforcement tests (canonical fail-closed cases).
-- **`test/fixtures/*.go`** — mock logger, mock cache, test DB bootstrap.
+- **`test/fixtures/*.go`** — mock logger, mock cache, test DB bootstrap. Note: `db.go` uses `PGBouncerMode: false` (extended protocol) — tests pass binary JSONB encoding that would fail in production's `PGBouncerMode: true` (simple protocol).
 
 ## See Also
 
@@ -155,3 +208,7 @@ Detailed reference docs in `.claude/`:
 - [Request Flows & Concurrency](flows-and-concurrency.md) — provisioning, OOO, GDPR, optimistic locking
 - [Operations](operations.md) — security, observability, configuration, CI/CD
 - [Development Guide](development-guide.md) — design decisions, extending, workflow, troubleshooting, error codes
+
+Supplementary docs in the repo root:
+- **`README.md`** — onboarding, prerequisites, quick-start, local dev setup
+- **`ARCHITECTURE.md`** — detailed architecture narrative with Mermaid diagrams

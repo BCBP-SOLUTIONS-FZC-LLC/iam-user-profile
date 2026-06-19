@@ -68,7 +68,7 @@ func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, use
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserAvailabilityChangedEvent(avail))
+			return pub.EnqueueCtx(txCtx, buildUserAvailabilityChangedEvent(txCtx, avail))
 		}
 		return nil
 	})

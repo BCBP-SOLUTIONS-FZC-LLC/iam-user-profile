@@ -9,37 +9,68 @@ const (
 	EventUserDeleted             = "UserDeleted"
 )
 
+// ActorSystem is the actor value used for events emitted by background workers,
+// provisioning pipelines, or any operation without an authenticated human caller.
+const ActorSystem = "iam-system"
+
+// ChangedField constants are the canonical values for UserUpdatedPayload.ChangedFields.
+// Using constants instead of raw strings keeps the event contract in one place and
+// avoids typos that silently produce values outside the AsyncAPI enum.
+const (
+	FieldDisplayName            = "display_name"
+	FieldJobTitle               = "job_title"
+	FieldTimezone               = "timezone"
+	FieldLocale                 = "locale"
+	FieldPhone                  = "phone"
+	FieldCredentials            = "credentials"
+	FieldEmail                  = "email"
+	FieldUsername               = "username"
+	FieldSignatureKey           = "signature_key"
+	FieldSignatureImageHash     = "signature_image_hash"
+	FieldPreferredModel         = "preferred_model"
+	FieldWritingTone            = "writing_tone"
+	FieldTemplates              = "templates"
+	FieldContextDocuments       = "context_documents"
+	FieldNotificationPreferences = "notification_preferences"
+)
+
 type DomainEvent struct {
 	ID         string
 	Type       string
+	Subject    string   // canonical entity ID (user_id.String()); maps to the CloudEvents subject attribute
+	Actor      string   // principal that triggered the event; ActorSystem for background workers
 	TenantID   TenantID
 	UserID     UserID
 	OccurredAt time.Time
 	Payload    any
 }
 
+// tenant_id is carried by DomainEvent.TenantID (and the envelope's tenant_id field);
+// it is intentionally absent from payload structs to avoid mismatch risk.
+
 type UserProvisionedPayload struct {
-	UserID   UserID   `json:"user_id"`
-	TenantID TenantID `json:"tenant_id"`
-	Email    string   `json:"email"`
-	Username string   `json:"username"`
+	UserID    UserID     `json:"user_id"`
+	Email     string     `json:"email"`
+	Username  string     `json:"username,omitempty"`
+	Source    UserSource `json:"source"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 type UserUpdatedPayload struct {
-	UserID       UserID   `json:"user_id"`
-	TenantID     TenantID `json:"tenant_id"`
-	Fields       []string `json:"fields"`
-	EmailChanged bool     `json:"email_changed,omitempty"`
+	UserID        UserID   `json:"user_id"`
+	ChangedFields []string `json:"changed_fields"`
+	Email         *string  `json:"email,omitempty"`
 }
 
 type UserAvailabilityChangedPayload struct {
-	UserID     UserID             `json:"user_id"`
-	TenantID   TenantID           `json:"tenant_id"`
-	Status     AvailabilityStatus `json:"status"`
-	DelegateID *UserID            `json:"delegate_id,omitempty"`
+	UserID         UserID             `json:"user_id"`
+	Status         AvailabilityStatus `json:"status"`
+	OooFrom        *time.Time         `json:"ooo_from,omitempty"`
+	OooUntil       *time.Time         `json:"ooo_until,omitempty"`
+	DelegateUserID *UserID            `json:"delegate_user_id,omitempty"`
 }
 
 type UserDeletedPayload struct {
-	UserID   UserID   `json:"user_id"`
-	TenantID TenantID `json:"tenant_id"`
+	UserID    UserID    `json:"user_id"`
+	DeletedAt time.Time `json:"deleted_at"`
 }

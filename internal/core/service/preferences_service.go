@@ -72,19 +72,19 @@ func (s *PreferencesService) UpdateLLMPrefs(ctx context.Context, tenantID, userI
 	var changedFields []string
 	if input.PreferredModel != nil {
 		existing.PreferredModel = *input.PreferredModel
-		changedFields = append(changedFields, "preferred_model")
+		changedFields = append(changedFields, domain.FieldPreferredModel)
 	}
 	if input.WritingTone != nil {
 		existing.WritingTone = *input.WritingTone
-		changedFields = append(changedFields, "writing_tone")
+		changedFields = append(changedFields, domain.FieldWritingTone)
 	}
 	if input.Templates != nil {
 		existing.Templates = input.Templates
-		changedFields = append(changedFields, "templates")
+		changedFields = append(changedFields, domain.FieldTemplates)
 	}
 	if input.ContextDocuments != nil {
 		existing.ContextDocuments = input.ContextDocuments
-		changedFields = append(changedFields, "context_documents")
+		changedFields = append(changedFields, domain.FieldContextDocuments)
 	}
 	existing.UpdatedAt = time.Now().UTC()
 
@@ -93,7 +93,7 @@ func (s *PreferencesService) UpdateLLMPrefs(ctx context.Context, tenantID, userI
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(tenantID, userID, changedFields))
+			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, changedFields))
 		}
 		return nil
 	})
@@ -150,7 +150,7 @@ func (s *PreferencesService) ReplaceNotifPrefs(ctx context.Context, tenantID, us
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(tenantID, userID, []string{"notification_preferences"}))
+			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, []string{domain.FieldNotificationPreferences}))
 		}
 		return nil
 	})

@@ -1,0 +1,544 @@
+asyncapi: 3.0.0
+
+info:
+  title: IAM User Profile Events
+  version: "1.0.0"
+  description: |
+    Domain events published by iam-user-profile to the iam.user.events SNS topic.
+
+    Wire format: each SNS message body is prefixed with an 18-byte AWS Glue Schema
+    Registry header before the EventEnvelope JSON:
+      byte 0     : header version (0x03)
+      byte 1     : compression    (0x00 = none)
+      bytes 2-17 : schema version UUID (big-endian)
+
+    Glue registry : iam-user-events  (ap-south-1, JSON data format)
+    Schemas       : one per event type, named by PascalCase event type string
+
+    Schema versioning: the authoritative schema version identifier is the 16-byte
+    UUID in the Glue wire-format header (bytes 2–17). The same UUID is echoed into
+    the envelope JSON as schema_version so consumers that work with the decoded body
+    can inspect or log it without re-parsing the binary header. The UUID is resolved
+    from the Glue registry at startup and cached; it changes automatically whenever
+    a new schema version is registered in Glue. In dev/test (NoopCodec) there is no
+    Glue header and schema_version is absent from the envelope.
+
+    Failure mode: the SDK caches schema version IDs at startup. A cold-start failure
+    blocks publishing and dead-letters the event. Alert on outbox_dead_letters_total.
+
+    ── Schema Evolution Rules ───────────────────────────────────────────────────
+    Backward-compatible changes (NEW Glue schema version UUID, SAME event_type):
+      • Adding optional fields to a payload — consumers ignore unknown fields.
+      • Widening an enum (e.g. adding a new changed_fields value).
+      • Making a required field optional.
+      Effect: schema_version UUID in the envelope changes; event_type stays the same.
+
+    Breaking changes (MUST bump event_type to EventName.v2, e.g. UserUpdated.v2):
+      • Removing or renaming a field.
+      • Changing a field's type or format.
+      • Narrowing an enum (removing a value).
+      • Making an optional field required.
+
+    When introducing a v2: publish BOTH the old and new event_type for one release
+    cycle to give all consumers time to migrate, then retire the old type.
+  license:
+    name: Proprietary
+
+defaultContentType: application/json
+
+servers:
+  production:
+    host: "sns.ap-south-1.amazonaws.com"
+    protocol: sns
+    description: |
+      AWS SNS in ap-south-1. Topic ARN is configured via the SNS_TOPIC_ARN env var.
+      Pod IAM role requires on GLUE_REGISTRY_ARN:
+        glue:GetRegistry, glue:GetSchema, glue:GetSchemaVersion, glue:QuerySchemaVersionMetadata
+      Schema registration (glue:CreateSchema, glue:RegisterSchemaVersion) is CD-only.
+    security:
+      - $ref: '#/components/securitySchemes/iamRole'
+
+channels:
+  iamUserEvents:
+    address: "iam.user.events"
+    description: |
+      Single SNS topic for all IAM user lifecycle events.
+      Consumers subscribe with an SNS filter policy on the event_type MessageAttribute
+      to receive only the event types they care about.
+
+      Ordering: standard SNS does not guarantee delivery order. Messages for the same
+      user may arrive out of sequence (e.g. UserUpdated before UserProvisioned). Consumers
+      must handle this explicitly:
+        • Use subject (user_id) + event_id (UUID v7, monotonically ordered by creation time)
+          to detect and discard stale events: if a stored event_id > incoming event_id for
+          the same subject, the incoming message is older and should be ignored.
+        • Use occurred_at as a secondary tiebreaker when comparing events of different types.
+        • Provision-on-demand: if UserUpdated arrives for an unknown subject, create a
+          minimal record and backfill via the HTTP API rather than dropping the event.
+
+      FIFO alternative: migrate to an SNS FIFO topic with MessageGroupId = user_id to get
+      strict per-user ordering with exactly-once delivery (10 msg/s per group limit applies).
+      This is not the current deployment — document the migration path in ops runbook before
+      switching, as FIFO topics require SQS FIFO queues on all subscriptions.
+
+      Replayability: SNS standard topics do not retain messages. Events cannot be
+      replayed from the broker after delivery — a consumer that misses an event cannot
+      retrieve it by re-subscribing or seeking to an offset.
+
+      Four replay mechanisms are available, in order of preference:
+
+      1. SQS DLQ redrive (broker-level, recent failures only):
+           Messages that failed processing and landed in a DLQ can be moved back to
+           the source queue via SQS StartMessageMoveTask API (or console redrive).
+           Covers delivery/processing failures within the SQS retention window
+           (default 4 days). Does not replay successfully delivered events.
+
+      2. Outbox-based replay (within outbox retention window):
+           The platform-events outbox table retains event records for a configurable
+           period (default: 7 days after successful SNS delivery). Within that window
+           the IAM team can re-enqueue targeted events by event_id, subject (user_id),
+           or event_type + time range. Contact the IAM team with the scope of events
+           needed; they will re-enqueue from the outbox. This does NOT result in
+           duplicate event_ids — new outbox rows with new event_ids are created so
+           consumer idempotency keys are not bypassed.
+
+      3. State-based backfill (recommended for new consumers or full recovery):
+           Bootstrap from the REST API instead of replaying events:
+             GET /internal/users?tenant_id={id}  — paginated user snapshots
+             GET /users/{id}                      — single user snapshot
+           Apply the current state directly to your read model, then subscribe to
+           future events. Synthetic UserProvisioned events are NOT published during
+           a backfill — construct your initial state from the REST snapshots.
+           This is the correct approach when events older than the outbox retention
+           window are needed, or when setting up a net-new consumer.
+
+      4. No event store / time-travel:
+           This service uses the transactional outbox as a delivery mechanism, not
+           an event store. Arbitrary historical replay and point-in-time queries are
+           not supported. Consumers that require a durable event history should
+           archive received events in their own store (e.g. S3 + Athena, DynamoDB).
+    messages:
+      UserProvisioned:
+        $ref: '#/components/messages/UserProvisioned'
+      UserUpdated:
+        $ref: '#/components/messages/UserUpdated'
+      UserAvailabilityChanged:
+        $ref: '#/components/messages/UserAvailabilityChanged'
+      UserDeleted:
+        $ref: '#/components/messages/UserDeleted'
+
+operations:
+  publishUserEvents:
+    action: send
+    channel:
+      $ref: '#/channels/iamUserEvents'
+    summary: Publish user lifecycle events
+    description: |
+      iam-user-profile publishes these events atomically with the business write
+      via the transactional outbox (same pgx.Tx). The outbox runner polls every
+      500 ms and delivers to SNS with at-least-once semantics — duplicate delivery
+      is possible and consumers MUST be idempotent.
+
+      event_id is a UUID v7 (monotonically ordered at publish time). It is the
+      canonical idempotency key: consumers should record (event_id, consumer) in a
+      unique index before committing side-effects and discard re-deliveries silently.
+      This service's own SQS consumer uses the processed_events table for exactly
+      this purpose — the same pattern is recommended for all downstream consumers.
+
+      Note: monotonic event_id reflects publish order within this service but SNS
+      does not preserve that order end-to-end — see channel description for the
+      consumer-side ordering strategy.
+
+      ── Retry & DLQ behavior ─────────────────────────────────────────────────
+      Outbox → SNS:
+        The platform-events outbox runner retries failed SNS publishes with
+        exponential backoff (initial 1 s, doubles each attempt, capped at 5 min).
+        Events that exhaust all retries are moved to the outbox_dead_letters table
+        and increment the outbox_dead_letters_total Prometheus counter. Alert on
+        this counter so dead-lettered events are investigated promptly.
+
+      SNS → SQS subscriber:
+        SNS delivers with at-least-once semantics to each subscribed SQS queue.
+        SQS retries visibility-timeout-expired messages up to maxReceiveCount
+        before routing to the queue's Dead Letter Queue. Recommended configuration:
+          visibilityTimeout : must exceed the consumer's max processing time
+          maxReceiveCount   : 5 (gives 5 attempts before DLQ routing)
+          DLQ alarm         : ApproximateNumberOfMessagesVisible > 0
+        Consumers MUST configure a DLQ. Without one, poison-pill messages loop
+        indefinitely and block healthy message processing on the same queue.
+
+      Fan-out note: SNS delivers a separate copy to each subscription. DLQ
+      configuration is per SQS queue — each downstream team owns their own DLQ.
+    messages:
+      - $ref: '#/channels/iamUserEvents/messages/UserProvisioned'
+      - $ref: '#/channels/iamUserEvents/messages/UserUpdated'
+      - $ref: '#/channels/iamUserEvents/messages/UserAvailabilityChanged'
+      - $ref: '#/channels/iamUserEvents/messages/UserDeleted'
+
+components:
+  securitySchemes:
+    iamRole:
+      type: httpApiKey
+      name: Authorization
+      in: header
+      description: AWS IAM role attached to the pod via IRSA (IAM Roles for Service Accounts).
+
+  messageTraits:
+    glueWireFormat:
+      description: |
+        Message body is prefixed with the 18-byte Glue Schema Registry wire-format header:
+        [0x03][0x00][16-byte schema version UUID (big-endian)] followed by the JSON payload.
+        Consumers must strip this header before parsing the EventEnvelope JSON.
+
+  messages:
+    UserProvisioned:
+      name: UserProvisioned
+      title: User Provisioned
+      summary: Emitted when a new user row is created for the first time (HTTP endpoint 15).
+      contentType: application/json
+      traits:
+        - $ref: '#/components/messageTraits/glueWireFormat'
+      payload:
+        $ref: '#/components/schemas/UserProvisionedEnvelope'
+      bindings:
+        sns:
+          messageAttributes:
+            event_type:
+              dataType: String
+              value: UserProvisioned
+            tenant_id:
+              dataType: String
+              description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
+            schema_version:
+              dataType: String
+              description: Dynamic — Glue schema version UUID echoed from the wire-format header. Set from envelope.schema_version at publish time.
+
+    UserUpdated:
+      name: UserUpdated
+      title: User Updated
+      summary: |
+        Emitted when a user's display identity (name, job title, timezone, locale,
+        credentials) or preferences (signature, LLM prefs, notification prefs) change.
+        AuthZ Enrichment Service subscribes to receive the email field when it changes.
+      contentType: application/json
+      traits:
+        - $ref: '#/components/messageTraits/glueWireFormat'
+      payload:
+        $ref: '#/components/schemas/UserUpdatedEnvelope'
+      bindings:
+        sns:
+          messageAttributes:
+            event_type:
+              dataType: String
+              value: UserUpdated
+            tenant_id:
+              dataType: String
+              description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
+            schema_version:
+              dataType: String
+              description: Dynamic — Glue schema version UUID echoed from the wire-format header. Set from envelope.schema_version at publish time.
+
+    UserAvailabilityChanged:
+      name: UserAvailabilityChanged
+      title: User Availability Changed
+      summary: |
+        Emitted when a user's availability status, OOO window, or delegate pointer
+        is updated. Consumed by Workflow Service (task reassignment) and AuthZ.
+      contentType: application/json
+      traits:
+        - $ref: '#/components/messageTraits/glueWireFormat'
+      payload:
+        $ref: '#/components/schemas/UserAvailabilityChangedEnvelope'
+      bindings:
+        sns:
+          messageAttributes:
+            event_type:
+              dataType: String
+              value: UserAvailabilityChanged
+            tenant_id:
+              dataType: String
+              description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
+            schema_version:
+              dataType: String
+              description: Dynamic — Glue schema version UUID echoed from the wire-format header. Set from envelope.schema_version at publish time.
+
+    UserDeleted:
+      name: UserDeleted
+      title: User Deleted
+      summary: |
+        Emitted after soft-delete and PII scrub (GDPR Art. 17, HTTP endpoint 17).
+        The user row still exists with status=deleted and all PII fields zeroed.
+        Consumed by Audit, AuthZ, and Workflow Service (safety-net reassignment).
+      contentType: application/json
+      traits:
+        - $ref: '#/components/messageTraits/glueWireFormat'
+      payload:
+        $ref: '#/components/schemas/UserDeletedEnvelope'
+      bindings:
+        sns:
+          messageAttributes:
+            event_type:
+              dataType: String
+              value: UserDeleted
+            tenant_id:
+              dataType: String
+              description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
+            schema_version:
+              dataType: String
+              description: Dynamic — Glue schema version UUID echoed from the wire-format header. Set from envelope.schema_version at publish time.
+
+  schemas:
+    # ── Shared envelope base ─────────────────────────────────────────────────
+    EventEnvelopeBase:
+      type: object
+      required:
+        - event_id
+        - event_type
+        - subject
+        - source
+        - tenant_id
+        - occurred_at
+      properties:
+        event_id:
+          type: string
+          format: uuid
+          description: |
+            UUID v7 — monotonically ordered at publish time.
+            Consumers MUST treat event_id as an idempotency key and enforce
+            exactly-once processing at the application layer. SNS delivers
+            with at-least-once semantics; duplicate event_ids will occur.
+            Recommended implementation: record processed event_ids in a
+            (event_id, consumer) unique index before committing side-effects,
+            and discard any message whose event_id is already present.
+          example: "018f4c3e-a1b2-7000-9d3e-4f8c1a2b3d4e"
+        event_type:
+          type: string
+          enum:
+            - UserProvisioned
+            - UserUpdated
+            - UserAvailabilityChanged
+            - UserDeleted
+        subject:
+          type: string
+          format: uuid
+          description: |
+            Canonical entity identifier — the user_id this event is about.
+            Aligns with the CloudEvents subject attribute; simplifies consumer
+            routing and log indexing without parsing the payload.
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        source:
+          type: string
+          example: "iam-user-profile"
+        schema_version:
+          type: string
+          format: uuid
+          description: |
+            Glue schema version UUID echoed from the 18-byte wire-format header
+            (bytes 2–17). Uniquely identifies the exact schema definition in the
+            iam-user-events Glue registry that was used to validate this payload.
+            Consumers can call glue:GetSchemaVersion with this UUID to retrieve
+            the full JSON Schema definition.
+            Absent when no Glue registry is configured (dev/test, NoopCodec).
+            Changes automatically when a new schema version is registered in Glue
+            for a backward-compatible update; breaking changes use a new event_type.
+          example: "018f4c3e-a1b2-7000-9d3e-4f8c1a2b3d4e"
+        tenant_id:
+          type: string
+          format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        occurred_at:
+          type: string
+          format: date-time
+          example: "2026-06-13T10:30:00Z"
+        trace_id:
+          type: string
+          description: |
+            OTel W3C trace ID propagated from the originating HTTP request.
+            Use to correlate this event with spans in the distributed trace.
+            Absent for events emitted by background workers (OOO sweep, etc.)
+            where no inbound request context is available.
+          example: "4bf92f3577b34da6a3ce929d0e0e4736"
+        correlation_id:
+          type: string
+          description: |
+            Caller-supplied correlation token for end-to-end request tracing
+            across service boundaries. Propagated from the x-correlation-id
+            request header when present; omitted otherwise.
+          example: "req-2026-06-13-abc123"
+        actor:
+          type: string
+          description: |
+            Principal that triggered the event. For HTTP-triggered operations
+            this is the caller's user_id (UUID string) extracted from the
+            authenticated request context. For system-generated events
+            (background OOO sweep, GDPR scrub, provisioning pipeline) this
+            is "iam-system".
+            Useful for audit trails: distinguishes "user X deleted user Y"
+            from an automated process performing the same action.
+            NOTE: pending platform-events >= v1.3.0 WithActor support; the
+            field is populated on DomainEvent.Actor today but propagation to
+            the wire envelope awaits the library update.
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+
+    # ── Per-event envelopes (base + typed payload) ───────────────────────────
+    UserProvisionedEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelopeBase'
+        - type: object
+          required:
+            - payload
+          properties:
+            payload:
+              $ref: '#/components/schemas/UserProvisionedPayload'
+
+    UserUpdatedEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelopeBase'
+        - type: object
+          required:
+            - payload
+          properties:
+            payload:
+              $ref: '#/components/schemas/UserUpdatedPayload'
+
+    UserAvailabilityChangedEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelopeBase'
+        - type: object
+          required:
+            - payload
+          properties:
+            payload:
+              $ref: '#/components/schemas/UserAvailabilityChangedPayload'
+
+    UserDeletedEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelopeBase'
+        - type: object
+          required:
+            - payload
+          properties:
+            payload:
+              $ref: '#/components/schemas/UserDeletedPayload'
+
+    # ── Event payload schemas ────────────────────────────────────────────────
+    # tenant_id is NOT repeated here — it is authoritative in EventEnvelopeBase.
+    UserProvisionedPayload:
+      type: object
+      required:
+        - user_id
+        - email
+        - source
+        - created_at
+      properties:
+        user_id:
+          type: string
+          format: uuid
+          description: Keycloak subject UUID (primary key in the users table).
+        email:
+          type: string
+          format: email
+          example: "alice@example.com"
+        username:
+          type: string
+          description: |
+            Optional Keycloak username. Omitted for federated users where the IdP
+            does not supply a distinct username.
+        source:
+          type: string
+          enum:
+            - local
+            - federated
+          description: Whether the user was created locally or via an external IdP (OIDC/SAML).
+        created_at:
+          type: string
+          format: date-time
+
+    UserUpdatedPayload:
+      type: object
+      required:
+        - user_id
+        - changed_fields
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        changed_fields:
+          type: array
+          items:
+            type: string
+            enum:
+              - display_name
+              - job_title
+              - timezone
+              - locale
+              - phone
+              - credentials
+              - email
+              - username
+              - signature_key
+              - signature_image_hash
+              - preferred_model
+              - writing_tone
+              - templates
+              - context_documents
+              - notification_preferences
+          description: |
+            Names of the user fields that changed. Each value is one of the
+            well-known field constants defined above; consumers can switch on
+            them without fragile string matching.
+            May be empty when only internal flags (display_name_overridden,
+            job_title_overridden) changed and no consumer-visible field was affected.
+          example:
+            - display_name
+            - timezone
+        email:
+          type: string
+          format: email
+          description: |
+            New email value. Present only when the email address changed.
+            AuthZ Enrichment Service subscribes to receive this field.
+
+    UserAvailabilityChangedPayload:
+      type: object
+      required:
+        - user_id
+        - status
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+            - available
+            - busy
+            - ooo
+        ooo_from:
+          type: string
+          format: date-time
+          description: OOO window start. Present only when status is ooo.
+        ooo_until:
+          type: string
+          format: date-time
+          description: OOO window end. Present only when status is ooo.
+        delegate_user_id:
+          type: string
+          format: uuid
+          description: |
+            Display pointer to the designated delegate.
+            Authoritative delegation grants are owned by Org & Membership Service.
+
+    UserDeletedPayload:
+      type: object
+      required:
+        - user_id
+        - deleted_at
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        deleted_at:
+          type: string
+          format: date-time
+          description: UTC timestamp of the soft-delete and PII scrub.

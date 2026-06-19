@@ -14,6 +14,7 @@ import (
 	"time"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/glue"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/gin-gonic/gin"
@@ -24,9 +25,11 @@ import (
 	_ "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/docs/swagger"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/consumer"
 	httpadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/http"
+	eventbusadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
 	valkeyAdapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/valkey"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
@@ -116,9 +119,6 @@ func main() {
 		panic(fmt.Sprintf("outbox schema: %v", err))
 	}
 
-	outboxPublisher := pgadapter.NewOutboxPublisher("iam-user-profile")
-	txRunner := pgadapter.NewTxRunner(pool, outboxPublisher)
-
 	// 4. Cache
 	cache := valkeyAdapter.New(envOr("VALKEY_URL", "localhost:6379"))
 
@@ -132,12 +132,35 @@ func main() {
 
 	var s3Opts []func(*s3.Options)
 	var sqsOpts []func(*sqs.Options)
+	var glueOpts []func(*glue.Options)
 	if ep := os.Getenv("AWS_ENDPOINT_URL"); ep != "" {
 		s3Opts = append(s3Opts, func(o *s3.Options) { o.BaseEndpoint = &ep; o.UsePathStyle = true })
 		sqsOpts = append(sqsOpts, func(o *sqs.Options) { o.BaseEndpoint = &ep })
+		glueOpts = append(glueOpts, func(o *glue.Options) { o.BaseEndpoint = &ep })
 	}
 	s3Client := s3.NewFromConfig(awsCfg, s3Opts...)
 	sqsClient := sqs.NewFromConfig(awsCfg, sqsOpts...)
+	glueClient := glue.NewFromConfig(awsCfg, glueOpts...)
+
+	// Build the event codec. When GLUE_REGISTRY_NAME is set, use the Glue Schema
+	// Registry wire format (production). Fall back to a noop codec in dev/test
+	// environments where no registry is configured.
+	var codec eventbusadapter.Codec = eventbusadapter.NoopCodec{}
+	if registryName := os.Getenv("GLUE_REGISTRY_NAME"); registryName != "" {
+		glueSchemas := []string{
+			domain.EventUserProvisioned,
+			domain.EventUserUpdated,
+			domain.EventUserAvailabilityChanged,
+			domain.EventUserDeleted,
+		}
+		gc, err := eventbusadapter.NewGlueCodec(ctx, glueClient, registryName, glueSchemas)
+		if err != nil {
+			panic(fmt.Sprintf("init glue codec: %v", err))
+		}
+		codec = gc
+	}
+	outboxPublisher := eventbusadapter.New("iam-user-profile", codec)
+	txRunner := pgadapter.NewTxRunner(pool, outboxPublisher)
 
 	// 6. Events publisher + outbox runner
 	snsPublisher, err := events.NewSNSPublisher(events.SNSConfig{
@@ -414,6 +437,8 @@ func validateRequiredEnv(appEnv string) {
 		{"VALKEY_URL", false, "Valkey address is required for caching"},
 		{"S3_BUCKET", false, "S3 bucket name is required for signature storage"},
 		{"SNS_TOPIC_ARN", true, "SNS topic ARN is required; events will queue but never publish without it"},
+		{"GLUE_REGISTRY_NAME", true, "Glue registry name required for schema-encoded events; noop codec used without it"},
+		{"GLUE_REGISTRY_ARN", true, "Glue registry ARN required for IAM policy scoping"},
 	}
 
 	var missing []string
