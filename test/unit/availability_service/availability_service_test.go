@@ -128,8 +128,12 @@ func TestSetAvailability_DelegateNotFound(t *testing.T) {
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
 
+	from := time.Now().UTC()
+	until := from.Add(24 * time.Hour)
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
 		Status:     domain.AvailabilityOOO,
+		OOOFrom:    &from,
+		OOOUntil:   &until,
 		DelegateID: &delegateID,
 	})
 	require.Error(t, err)
@@ -140,12 +144,16 @@ func TestSetAvailability_DelegateInactive(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	delegateID := uuid.New()
 	userRepo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
-		delegateID: {ID: delegateID, TenantID: tenantID, Status: domain.UserStatusInactive},
+		delegateID: {ID: delegateID, TenantID: tenantID, Status: domain.UserStatusDisabled},
 	}}
 	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
 
+	from := time.Now().UTC()
+	until := from.Add(24 * time.Hour)
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
 		Status:     domain.AvailabilityOOO,
+		OOOFrom:    &from,
+		OOOUntil:   &until,
 		DelegateID: &delegateID,
 	})
 	require.Error(t, err)

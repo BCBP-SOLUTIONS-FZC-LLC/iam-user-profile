@@ -26,7 +26,7 @@ func (r *PreferencesRepository) FindLLMPrefs(ctx context.Context, tenantID, user
 			SELECT user_id, tenant_id, preferred_model, writing_tone,
 			       templates, context_documents, record_version, updated_at
 			FROM user_llm_preferences
-			WHERE user_id = $1`, userID)
+			WHERE user_id = $1 AND tenant_id = $2`, userID, tenantID)
 		return row.Scan(
 			&p.UserID, &p.TenantID, &p.PreferredModel, &p.WritingTone,
 			&p.Templates, &p.ContextDocuments, &p.RecordVersion, &p.UpdatedAt,
@@ -95,8 +95,8 @@ func (r *PreferencesRepository) FindNotifPrefs(ctx context.Context, tenantID, us
 		rows, err := tx.Query(ctx, `
 			SELECT user_id, tenant_id, event_type, channel, urgency_threshold, updated_at
 			FROM user_notification_preferences
-			WHERE user_id = $1
-			ORDER BY event_type`, userID)
+			WHERE user_id = $1 AND tenant_id = $2
+			ORDER BY event_type`, userID, tenantID)
 		if err != nil {
 			return err
 		}
@@ -115,7 +115,7 @@ func (r *PreferencesRepository) FindNotifPrefs(ctx context.Context, tenantID, us
 
 func (r *PreferencesRepository) ReplaceNotifPrefs(ctx context.Context, tenantID, userID uuid.UUID, prefs []*domain.NotificationPreference) error {
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `DELETE FROM user_notification_preferences WHERE user_id = $1`, userID); err != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM user_notification_preferences WHERE user_id = $1 AND tenant_id = $2`, userID, tenantID); err != nil {
 			return err
 		}
 		for _, p := range prefs {

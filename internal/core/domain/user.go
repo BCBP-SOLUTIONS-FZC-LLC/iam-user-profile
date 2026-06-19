@@ -9,12 +9,21 @@ import (
 type UserID = uuid.UUID
 type TenantID = uuid.UUID
 
+// UserStatus mirrors the user_status PostgreSQL ENUM.
 type UserStatus string
 
 const (
 	UserStatusActive   UserStatus = "active"
-	UserStatusInactive UserStatus = "inactive"
+	UserStatusDisabled UserStatus = "disabled" // replaces the old "inactive" value
 	UserStatusDeleted  UserStatus = "deleted"
+)
+
+// UserSource mirrors the user_source PostgreSQL ENUM.
+type UserSource string
+
+const (
+	UserSourceLocal     UserSource = "local"
+	UserSourceFederated UserSource = "federated"
 )
 
 type User struct {
@@ -30,9 +39,10 @@ type User struct {
 	Timezone              string
 	Locale                string
 	Phone                 string
-	SignatureKey          string
-	SignatureImageHash    string
+	SignatureKey           string
+	SignatureImageHash     string
 	Status                UserStatus
+	Source                UserSource
 	Provisional           bool
 	RecordVersion         int64
 	CreatedAt             time.Time

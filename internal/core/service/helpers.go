@@ -60,6 +60,69 @@ func buildUserUpdatedEvent(u *domain.User) *domain.DomainEvent {
 	}
 }
 
+func buildUserProvisionedEvent(u *domain.User) *domain.DomainEvent {
+	return &domain.DomainEvent{
+		ID:         uuid.New().String(),
+		Type:       domain.EventUserProvisioned,
+		TenantID:   u.TenantID,
+		UserID:     u.ID,
+		OccurredAt: time.Now().UTC(),
+		Payload: domain.UserProvisionedPayload{
+			UserID:   u.ID,
+			TenantID: u.TenantID,
+			Email:    u.Email,
+			Username: u.Username,
+		},
+	}
+}
+
+func buildUserAvailabilityChangedEvent(a *domain.Availability) *domain.DomainEvent {
+	return &domain.DomainEvent{
+		ID:         uuid.New().String(),
+		Type:       domain.EventUserAvailabilityChanged,
+		TenantID:   a.TenantID,
+		UserID:     a.UserID,
+		OccurredAt: time.Now().UTC(),
+		Payload: domain.UserAvailabilityChangedPayload{
+			UserID:     a.UserID,
+			TenantID:   a.TenantID,
+			Status:     a.Status,
+			DelegateID: a.DelegateID,
+		},
+	}
+}
+
+func buildUserDeletedEvent(tenantID, userID uuid.UUID) *domain.DomainEvent {
+	return &domain.DomainEvent{
+		ID:         uuid.New().String(),
+		Type:       domain.EventUserDeleted,
+		TenantID:   tenantID,
+		UserID:     userID,
+		OccurredAt: time.Now().UTC(),
+		Payload: domain.UserDeletedPayload{
+			UserID:   userID,
+			TenantID: tenantID,
+		},
+	}
+}
+
+// buildUserFieldsUpdatedEvent builds a UserUpdated event for changes to non-identity
+// user fields (signature, preferences) where the full User struct is not available.
+func buildUserFieldsUpdatedEvent(tenantID, userID uuid.UUID, fields []string) *domain.DomainEvent {
+	return &domain.DomainEvent{
+		ID:         uuid.New().String(),
+		Type:       domain.EventUserUpdated,
+		TenantID:   tenantID,
+		UserID:     userID,
+		OccurredAt: time.Now().UTC(),
+		Payload: domain.UserUpdatedPayload{
+			UserID:   userID,
+			TenantID: tenantID,
+			Fields:   fields,
+		},
+	}
+}
+
 
 func isDomainError(err error, sentinel error) bool {
 	return errors.Is(err, sentinel)

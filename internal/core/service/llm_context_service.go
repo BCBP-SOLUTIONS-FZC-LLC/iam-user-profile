@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -48,6 +49,15 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 		return nil, err
 	}
 
+	templates := llmPrefs.Templates
+	if templates == nil {
+		templates = []string{}
+	}
+	contextDocs := llmPrefs.ContextDocuments
+	if contextDocs == nil {
+		contextDocs = []string{}
+	}
+
 	lc := &domain.LLMContext{
 		UserID:             userID,
 		TenantID:           tenantID,
@@ -57,13 +67,15 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 		Locale:             user.Locale,
 		PreferredModel:     llmPrefs.PreferredModel,
 		WritingTone:        llmPrefs.WritingTone,
-		Templates:          llmPrefs.Templates,
-		ContextDocuments:   llmPrefs.ContextDocuments,
+		Templates:          templates,
+		ContextDocuments:   contextDocs,
 		AvailabilityStatus: avail.Status,
 	}
 
 	if raw, err := json.Marshal(lc); err == nil {
-		_ = s.cache.Set(ctx, cacheKey, raw, cacheTTL(300*time.Second))
+		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(300*time.Second)); err != nil {
+			slog.Warn("cache set failed", "op", "get_llm_context", "error", err.Error())
+		}
 	}
 	return lc, nil
 }

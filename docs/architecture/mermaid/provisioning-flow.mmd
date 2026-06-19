@@ -1,0 +1,54 @@
+sequenceDiagram
+    participant KC as Keycloak
+    participant EC as Event Consumer
+    participant API as POST /internal/users
+    participant VAL as service/validator.go
+    participant PROV as ProvisioningService
+    participant DB as PostgreSQL
+    participant OB as outbox_events
+    participant Cache as Valkey
+
+    KC ->>+ EC: Keycloak user.created webhook (HMAC signed)
+    Note over EC: verify HMAC signature<br/>dedup: check processed_events(event_id, consumer)<br/>extract: user_id, tenant_id, email, username, attributes
+
+    EC ->>+ API: POST /api/v1/internal/users\n{user_id, tenant_id, email, username, display_name, ...}
+    Note over API: x-tenant-roles: iam-system\nGUCBridgeMiddleware sets RLS GUC
+
+    API ->>+ VAL: ValidateEmail, ValidateDisplayName, ValidateUsername
+    Note over VAL: email — RFC 5322, lowercase, max 254, TLD≥2\nusername — 3-64 chars, [a-z0-9_-] after ToLower\ndisplay_name — 1-255 chars, no control chars
+
+    alt validation fails
+        VAL -->> API: []FieldError
+        API -->> EC: 422 {"errors":[...]}
+        EC -->> KC: NACK / retry
+    else validation passes
+        VAL -->>- API: nil
+
+        API ->>+ PROV: Provision(ctx, input)
+
+        PROV ->>+ DB: INSERT users (...) ON CONFLICT (id) DO UPDATE SET ...\n  WHERE provisional = true OR keycloak fields differ
+        Note over DB: idempotent — safe to replay\nclears provisional=true flag\nrespects display_name_overridden / job_title_overridden flags
+        DB -->>- PROV: upserted row
+
+        PROV ->>+ DB: INSERT user_llm_preferences (defaults) ON CONFLICT DO NOTHING
+        PROV ->>+ DB: INSERT user_availability (available) ON CONFLICT DO NOTHING
+        DB -->>- PROV: seeded
+
+        PROV ->>+ OB: INSERT outbox_events(UserProvisioned payload)
+        Note over OB: same transaction as user INSERT — atomic
+        OB -->>- PROV: inserted
+
+        PROV -->>- API: *domain.User
+
+        API ->>+ Cache: DEL up:user:{tenant}:{user}
+        Cache -->>- API: ok
+
+        API -->>- EC: 201 UserResponse{provisional: false}
+
+        EC ->>+ DB: INSERT processed_events(event_id, consumer, processed_at)
+        DB -->>- EC: idempotency record stored
+
+        EC -->>- KC: ACK
+    end
+
+    Note over EC,API: Subsequent Keycloak user.updated events<br/>call PATCH /internal/users/:id instead<br/>— refreshes SAML attributes, email, username

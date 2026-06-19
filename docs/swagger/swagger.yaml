@@ -1,0 +1,1265 @@
+basePath: /api/v1
+definitions:
+  http.AvailabilityResp:
+    properties:
+      delegate_id:
+        type: string
+      note:
+        example: Annual leave
+        type: string
+      ooo_from:
+        type: string
+      ooo_until:
+        type: string
+      status:
+        enum:
+        - available
+        - busy
+        - ooo
+        example: ooo
+        type: string
+    type: object
+  http.AvailabilityResponse:
+    properties:
+      delegate_id:
+        example: b2c3d4e5-f6a7-8901-bcde-f12345678901
+        type: string
+      note:
+        example: Annual leave
+        type: string
+      ooo_from:
+        example: "2026-07-01T00:00:00Z"
+        type: string
+      ooo_until:
+        example: "2026-07-14T23:59:59Z"
+        type: string
+      record_version:
+        example: 2
+        type: integer
+      status:
+        enum:
+        - available
+        - busy
+        - ooo
+        example: ooo
+        type: string
+      updated_at:
+        type: string
+      user_id:
+        example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+        type: string
+    type: object
+  http.BatchRequest:
+    properties:
+      ids:
+        items:
+          type: string
+        maxItems: 200
+        minItems: 1
+        type: array
+    required:
+    - ids
+    type: object
+  http.BatchUsersResponse:
+    properties:
+      missing:
+        items:
+          type: string
+        type: array
+      users:
+        items:
+          $ref: '#/definitions/http.UserResponse'
+        type: array
+    type: object
+  http.ConfirmSignatureRequest:
+    properties:
+      expected_version:
+        example: 1
+        minimum: 1
+        type: integer
+      object_key:
+        example: f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png
+        maxLength: 500
+        minLength: 1
+        type: string
+      signature_image_hash:
+        example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        type: string
+    required:
+    - object_key
+    - signature_image_hash
+    type: object
+  http.ErrorResponse:
+    properties:
+      code:
+        example: user_not_found
+        type: string
+      message:
+        example: user not found
+        type: string
+    type: object
+  http.LLMContextResponse:
+    properties:
+      availability_status:
+        example: ooo
+        type: string
+      context_documents:
+        items:
+          type: string
+        type: array
+      display_name:
+        example: Alice Smith
+        type: string
+      job_title:
+        example: Staff Engineer
+        type: string
+      locale:
+        example: en-US
+        type: string
+      preferred_model:
+        example: claude-opus-4-7
+        type: string
+      templates:
+        items:
+          type: string
+        type: array
+      tenant_id:
+        example: f0e1d2c3-b4a5-6789-0fed-cba987654321
+        type: string
+      timezone:
+        example: America/New_York
+        type: string
+      user_id:
+        example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+        type: string
+      writing_tone:
+        example: technical
+        type: string
+    type: object
+  http.LLMPrefsResponse:
+    properties:
+      context_documents:
+        items:
+          type: string
+        type: array
+      preferred_model:
+        example: claude-opus-4-7
+        type: string
+      record_version:
+        example: 2
+        type: integer
+      templates:
+        items:
+          type: string
+        type: array
+      updated_at:
+        type: string
+      writing_tone:
+        example: technical
+        type: string
+    type: object
+  http.NotifPrefItem:
+    properties:
+      channel:
+        enum:
+        - email
+        - sms
+        - in_app
+        - push
+        example: email
+        type: string
+      event_type:
+        example: document.approved
+        maxLength: 100
+        type: string
+      urgency_threshold:
+        enum:
+        - any
+        - normal
+        - high
+        - critical
+        example: normal
+        type: string
+    required:
+    - channel
+    - event_type
+    - urgency_threshold
+    type: object
+  http.NotifPrefItemResponse:
+    properties:
+      channel:
+        enum:
+        - email
+        - sms
+        - in_app
+        - push
+        example: email
+        type: string
+      event_type:
+        example: document.approved
+        type: string
+      urgency_threshold:
+        enum:
+        - any
+        - normal
+        - high
+        - critical
+        example: normal
+        type: string
+    type: object
+  http.NotifPrefsListResponse:
+    properties:
+      preferences:
+        items:
+          $ref: '#/definitions/http.NotifPrefItemResponse'
+        type: array
+    type: object
+  http.PatchIdentityRequest:
+    properties:
+      attributes:
+        additionalProperties:
+          type: string
+        type: object
+      display_name:
+        example: Alice Smith
+        maxLength: 255
+        type: string
+      email:
+        example: alice.smith@acmecorp.com
+        maxLength: 254
+        type: string
+      job_title:
+        example: Staff Engineer
+        maxLength: 255
+        type: string
+      username:
+        example: alice_smith
+        maxLength: 64
+        minLength: 3
+        type: string
+    type: object
+  http.PatchUserRequest:
+    properties:
+      credentials:
+        additionalProperties:
+          type: string
+        type: object
+      display_name:
+        example: Alice Smith
+        maxLength: 255
+        type: string
+      display_name_overridden:
+        example: true
+        type: boolean
+      expected_version:
+        example: 2
+        minimum: 1
+        type: integer
+      job_title:
+        example: Staff Engineer
+        maxLength: 255
+        type: string
+      job_title_overridden:
+        example: false
+        type: boolean
+      locale:
+        example: en-US
+        maxLength: 20
+        minLength: 2
+        type: string
+      phone:
+        example: "+12125551234"
+        type: string
+      timezone:
+        example: America/New_York
+        maxLength: 64
+        minLength: 1
+        type: string
+    type: object
+  http.PresignRequest:
+    properties:
+      content_type:
+        enum:
+        - image/png
+        - image/jpeg
+        example: image/png
+        type: string
+    required:
+    - content_type
+    type: object
+  http.PresignResponse:
+    properties:
+      expires_in_seconds:
+        example: 300
+        type: integer
+      object_key:
+        example: f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png
+        type: string
+      upload_url:
+        example: https://s3.amazonaws.com/bucket/key?X-Amz-Signature=...
+        type: string
+    type: object
+  http.ProvisionRequest:
+    properties:
+      attributes:
+        additionalProperties:
+          type: string
+        type: object
+      display_name:
+        example: Alice Smith
+        maxLength: 255
+        type: string
+      email:
+        example: alice.smith@acmecorp.com
+        maxLength: 254
+        type: string
+      job_title:
+        example: Senior Engineer
+        maxLength: 255
+        type: string
+      tenant_id:
+        example: f0e1d2c3-b4a5-6789-0fed-cba987654321
+        type: string
+      user_id:
+        example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+        type: string
+      username:
+        example: alice_smith
+        maxLength: 64
+        minLength: 3
+        type: string
+    required:
+    - email
+    - tenant_id
+    - user_id
+    type: object
+  http.PutAvailabilityRequest:
+    properties:
+      delegate_id:
+        example: b2c3d4e5-f6a7-8901-bcde-f12345678901
+        type: string
+      expected_version:
+        example: 1
+        minimum: 1
+        type: integer
+      note:
+        example: Annual leave — contact delegate
+        maxLength: 500
+        type: string
+      ooo_from:
+        example: "2026-07-01T00:00:00Z"
+        type: string
+      ooo_until:
+        example: "2026-07-14T23:59:59Z"
+        type: string
+      status:
+        enum:
+        - available
+        - busy
+        - ooo
+        example: ooo
+        type: string
+    required:
+    - status
+    type: object
+  http.PutLLMPrefsRequest:
+    properties:
+      context_documents:
+        items:
+          type: string
+        maxItems: 10
+        type: array
+      expected_version:
+        example: 1
+        minimum: 1
+        type: integer
+      preferred_model:
+        example: claude-opus-4-7
+        maxLength: 128
+        minLength: 1
+        type: string
+      templates:
+        items:
+          type: string
+        maxItems: 20
+        type: array
+      writing_tone:
+        enum:
+        - formal
+        - casual
+        - technical
+        - conversational
+        example: technical
+        maxLength: 64
+        minLength: 1
+        type: string
+    type: object
+  http.PutNotifPrefsRequest:
+    properties:
+      preferences:
+        items:
+          $ref: '#/definitions/http.NotifPrefItem'
+        maxItems: 50
+        minItems: 1
+        type: array
+    required:
+    - preferences
+    type: object
+  http.SignatureConfirmResponse:
+    properties:
+      signature_image_hash:
+        example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        type: string
+      signature_key:
+        example: f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png
+        type: string
+      user_id:
+        example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+        type: string
+    type: object
+  http.SignatureURLResponse:
+    properties:
+      expires_in_seconds:
+        example: 300
+        type: integer
+      signature_image_hash:
+        example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        type: string
+      url:
+        example: https://s3.amazonaws.com/bucket/key?X-Amz-Signature=...
+        type: string
+    type: object
+  http.UserResponse:
+    properties:
+      availability:
+        $ref: '#/definitions/http.AvailabilityResp'
+      display_name:
+        example: Alice Smith
+        type: string
+      display_name_overridden:
+        example: true
+        type: boolean
+      email:
+        example: alice.smith@acmecorp.com
+        type: string
+      id:
+        example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+        type: string
+      job_title:
+        example: Senior Engineer
+        type: string
+      job_title_overridden:
+        example: false
+        type: boolean
+      locale:
+        example: en-US
+        type: string
+      phone:
+        example: "+12125551234"
+        type: string
+      provisional:
+        example: false
+        type: boolean
+      record_version:
+        example: 3
+        type: integer
+      source:
+        example: local
+        type: string
+      status:
+        example: active
+        type: string
+      tenant_id:
+        example: f0e1d2c3-b4a5-6789-0fed-cba987654321
+        type: string
+      timezone:
+        example: America/New_York
+        type: string
+      updated_at:
+        type: string
+      username:
+        example: Alice Smith
+        type: string
+    type: object
+  http.ValidationError:
+    properties:
+      code:
+        example: too_long
+        type: string
+      field:
+        example: display_name
+        type: string
+      message:
+        example: must be 255 characters or fewer
+        type: string
+    type: object
+  http.ValidationErrorsResponse:
+    properties:
+      errors:
+        items:
+          $ref: '#/definitions/http.ValidationError'
+        type: array
+    type: object
+host: localhost:8080
+info:
+  contact:
+    email: sharmila.dayalan@bcbpsolutions.com
+    name: BCBP Solutions
+  description: User profile microservice — owns display identity, availability, LLM
+    preferences, notification preferences, and approver signatures.
+  license:
+    name: Proprietary
+  title: IAM User Profile API
+  version: "1.0"
+paths:
+  /internal/users:
+    post:
+      consumes:
+      - application/json
+      description: Creates or upserts a user profile record triggered by a Keycloak
+        user-created event. Idempotent — safe to call multiple times with the same
+        user_id. email must be a valid lowercase RFC 5322 address. display_name must
+        be 1-255 chars with no control characters (optional).
+      parameters:
+      - description: User provisioning payload
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/http.ProvisionRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/http.UserResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "422":
+          description: input validation failed (email format or display_name)
+          schema:
+            $ref: '#/definitions/http.ValidationErrorsResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      - TenantRoles: []
+      summary: Provision user (internal)
+      tags:
+      - Internal
+  /internal/users/{id}:
+    delete:
+      description: Soft-deletes the user profile and replaces PII fields with anonymous
+        placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted
+        event.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      - TenantRoles: []
+      summary: Delete user (internal)
+      tags:
+      - Internal
+    patch:
+      consumes:
+      - application/json
+      description: Updates identity fields (email, username, display name, job title,
+        attributes) derived from a Keycloak user-updated event. If provided, email
+        must be a valid lowercase RFC 5322 address and display_name must be 1-255
+        chars with no control characters.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Identity fields to update
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/http.PatchIdentityRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.UserResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "422":
+          description: input validation failed (email or display_name)
+          schema:
+            $ref: '#/definitions/http.ValidationErrorsResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      - TenantRoles: []
+      summary: Patch user identity (internal)
+      tags:
+      - Internal
+  /internal/users/{id}/llm-context:
+    get:
+      description: Returns a denormalised snapshot combining identity, availability,
+        and LLM preference fields. Consumed by the RAG & Generation Service to build
+        personalised system prompts.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.LLMContextResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      - TenantRoles: []
+      summary: Get LLM context (internal)
+      tags:
+      - Internal
+  /internal/users/{id}/signature:
+    get:
+      description: Returns a short-lived presigned GET URL for the user's stored signature
+        image. Called by the Approver workflow service.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.SignatureURLResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      - TenantRoles: []
+      summary: Get signature download URL (internal)
+      tags:
+      - Internal
+  /users/{id}:
+    get:
+      description: Returns the full user profile. If the caller requests their own
+        profile and it does not exist, it is provisioned lazily.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.UserResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Get user profile
+      tags:
+      - Users
+    patch:
+      consumes:
+      - application/json
+      description: 'Applies partial updates to a user profile. Users may only update
+        their own profile unless they hold the admin role. Supports optimistic locking
+        via expected_version. Validation: display_name (1-255 chars, no control chars),
+        phone (E.164 or empty), timezone (IANA), locale (BCP-47), credentials values
+        (alphanumeric + - / . ( ) space).'
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Fields to update
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/http.PatchUserRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.UserResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "422":
+          description: input validation failed
+          schema:
+            $ref: '#/definitions/http.ValidationErrorsResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Update user profile
+      tags:
+      - Users
+  /users/{id}/availability:
+    get:
+      description: Returns the user's current availability status including any active
+        OOO window and optional delegate.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.AvailabilityResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Get user availability
+      tags:
+      - Availability
+    put:
+      consumes:
+      - application/json
+      description: Replaces the user's availability record. Users may only update
+        their own status unless they hold the admin role. Supports optimistic locking
+        via expected_version. When status is "ooo", ooo_from and ooo_until are required;
+        ooo_until must be after ooo_from and the window must not exceed 180 days.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Availability payload
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/http.PutAvailabilityRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.AvailabilityResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "422":
+          description: input validation failed (ooo_window)
+          schema:
+            $ref: '#/definitions/http.ValidationErrorsResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Set user availability
+      tags:
+      - Availability
+  /users/{id}/llm-preferences:
+    get:
+      description: Returns the user's LLM model selection, writing tone, prompt templates,
+        and context documents.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.LLMPrefsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Get LLM preferences
+      tags:
+      - LLM Preferences
+    put:
+      consumes:
+      - application/json
+      description: 'Replaces the user''s LLM preferences. Users may only update their
+        own preferences unless they hold the admin role. Supports optimistic locking
+        via expected_version. writing_tone must be one of: formal, casual, technical,
+        conversational.'
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: LLM preferences payload
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/http.PutLLMPrefsRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.LLMPrefsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "422":
+          description: input validation failed (writing_tone)
+          schema:
+            $ref: '#/definitions/http.ValidationErrorsResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Update LLM preferences
+      tags:
+      - LLM Preferences
+  /users/{id}/notification-preferences:
+    get:
+      description: Returns the user's per-event-type notification channel and urgency
+        threshold settings.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.NotifPrefsListResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Get notification preferences
+      tags:
+      - Notification Preferences
+    put:
+      consumes:
+      - application/json
+      description: Replaces all notification preferences for the user. Users may only
+        update their own preferences unless they hold the admin role.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Notification preferences payload
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/http.PutNotifPrefsRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.NotifPrefsListResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Replace notification preferences
+      tags:
+      - Notification Preferences
+  /users/{id}/signature:
+    delete:
+      description: Soft-deletes the signature record on the user profile and schedules
+        asynchronous S3 object deletion.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Delete user signature
+      tags:
+      - Signature
+    post:
+      consumes:
+      - application/json
+      description: 'Returns a short-lived presigned S3 PUT URL. Accepted content types:
+        image/png, image/jpeg. Rate-limited to 10 requests per burst per user.'
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Content type for the upload
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/http.PresignRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.PresignResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Too Many Requests
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Request signature upload URL
+      tags:
+      - Signature
+    put:
+      consumes:
+      - application/json
+      description: Verifies the SHA-256 hash of the uploaded object against the server-side
+        hash, then records the signature key on the user profile. signature_image_hash
+        must be 64 lowercase hex chars (SHA-256). object_key must be scoped under
+        the caller's tenant prefix.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Object key and expected hash
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/http.ConfirmSignatureRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.SignatureConfirmResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "422":
+          description: input validation failed (hash format or key prefix)
+          schema:
+            $ref: '#/definitions/http.ValidationErrorsResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Confirm signature upload
+      tags:
+      - Signature
+  /users/batch:
+    post:
+      consumes:
+      - application/json
+      description: Returns profiles for up to 200 user IDs. IDs with no matching user
+        are listed in the "missing" array.
+      parameters:
+      - description: Array of user UUIDs (max 200)
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/http.BatchRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.BatchUsersResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "422":
+          description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Batch get user profiles
+      tags:
+      - Users
+securityDefinitions:
+  TenantID:
+    description: Tenant UUID injected by the API gateway.
+    in: header
+    name: x-tenant-id
+    type: apiKey
+  TenantRoles:
+    description: Comma-separated role list injected by the API gateway. Internal endpoints
+      require the "iam-system" role.
+    in: header
+    name: x-tenant-roles
+    type: apiKey
+  UserID:
+    description: Authenticated user UUID injected by the API gateway.
+    in: header
+    name: x-user-id
+    type: apiKey
+swagger: "2.0"

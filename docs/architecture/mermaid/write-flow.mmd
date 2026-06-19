@@ -1,0 +1,51 @@
+sequenceDiagram
+    participant H as Handler
+    participant SVC as service (e.g. UserService)
+    participant TX as pgcommon.RunInTx
+    participant DB as PostgreSQL
+    participant OB as outbox_events table
+    participant Cache as Valkey
+    participant Runner as OutboxRunner
+    participant SNS as AWS SNS
+
+    H ->>+ SVC: UpdateUser(ctx, tenantID, userID, input)
+    Note over SVC: load entity from DB<br/>apply field changes<br/>validate domain rules (e.g. IANA timezone)
+
+    SVC ->>+ TX: RunInTx(ctx, func)
+
+    TX ->>+ DB: BEGIN
+    DB -->> TX: tx started
+
+    TX ->>+ DB: UPDATE users SET ... WHERE id=$1 AND record_version=$2
+    alt record_version mismatch (0 rows affected)
+        DB -->> TX: 0 rows
+        TX -->> SVC: ErrVersionConflict
+        SVC -->> H: 409 version_conflict
+    else update succeeds
+        DB -->>- TX: 1 row updated
+
+        TX ->>+ OB: INSERT outbox_events(id, type, tenant_id, payload, created_at)
+        Note over OB: same transaction — atomicity guaranteed<br/>no dual-write risk
+        OB -->>- TX: inserted
+
+        TX ->>+ DB: COMMIT
+        DB -->>- TX: committed
+    end
+
+    TX -->>- SVC: nil (success)
+
+    SVC ->>+ Cache: DEL up:user:{tenant}:{user}
+    Note over Cache: best-effort — short TTL self-heals on cache miss
+    Cache -->>- SVC: ok
+
+    SVC -->>- H: updated entity
+
+    Note over Runner: polls outbox_events every 500ms
+    Runner ->>+ OB: SELECT ... WHERE published_at IS NULL LIMIT 50
+    OB -->>- Runner: unpublished events
+
+    Runner ->>+ SNS: Publish(topicARN, event JSON)
+    SNS -->>- Runner: MessageID
+
+    Runner ->>+ OB: UPDATE outbox_events SET published_at=now() WHERE id=...
+    OB -->>- Runner: marked published

@@ -1,0 +1,234 @@
+package service
+
+import (
+	"net/mail"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/google/uuid"
+)
+
+// FieldError describes a single input validation failure.
+type FieldError struct {
+	Field   string `json:"field"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+var (
+	// E.164: + followed by 7-15 digits (country code first digit is non-zero).
+	// Allows no spaces, dashes, or other chars — digits + leading + only.
+	e164Re = regexp.MustCompile(`^\+[1-9]\d{6,14}$`)
+
+	// BCP-47: 2-3 letter language tag with optional subtags (e.g. en-US, zh-Hans-CN).
+	bcp47Re = regexp.MustCompile(`^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$`)
+
+	// credItemRe validates a single item in a comma-separated credential value.
+	// Allowed: alphanumeric, hyphen, slash, parentheses, dot, ASCII space.
+	credItemRe = regexp.MustCompile(`^[a-zA-Z0-9\-/(). ]+$`)
+
+	// SHA-256 hex: exactly 64 lowercase hex characters.
+	sha256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+	// usernameValRe is the service-layer username validator (post-normalization).
+	// Accepts lowercase letters, digits, hyphens, and underscores only.
+	usernameValRe = regexp.MustCompile(`^[a-z0-9_-]+$`)
+
+	validLLMTones = map[string]bool{
+		"formal": true, "casual": true, "technical": true, "conversational": true,
+	}
+)
+
+const (
+	oooMaxDays     = 180
+	emailMaxLen    = 254  // RFC 5321 §4.5.3
+	usernameMinLen = 3
+	usernameMaxLen = 64
+	credItemMaxLen = 100
+)
+
+func fe(field, code, msg string) FieldError {
+	return FieldError{Field: field, Code: code, Message: msg}
+}
+
+// ValidateDisplayName checks v is 1-255 chars with no control characters.
+func ValidateDisplayName(field, v string) []FieldError {
+	if v == "" {
+		return []FieldError{fe(field, "required", "must not be empty")}
+	}
+	var errs []FieldError
+	if len([]rune(v)) > 255 {
+		errs = append(errs, fe(field, "too_long", "must be 255 characters or fewer"))
+	}
+	for _, r := range v {
+		if unicode.IsControl(r) {
+			errs = append(errs, fe(field, "invalid_chars", "must not contain control characters"))
+			break
+		}
+	}
+	return errs
+}
+
+// ValidateEmail checks v is RFC 5322 compliant, normalized to lowercase,
+// at most 254 chars, and has a TLD of at least 2 characters.
+// It rejects display-name syntax (e.g. "Alice <a@b.com>").
+// The IdP is the source of truth; users cannot change their own email.
+func ValidateEmail(field, v string) []FieldError {
+	if v == "" {
+		return []FieldError{fe(field, "required", "must not be empty")}
+	}
+	if len(v) > emailMaxLen {
+		return []FieldError{fe(field, "too_long", "must not exceed 254 characters")}
+	}
+	addr, err := mail.ParseAddress(v)
+	if err != nil || addr.Address != v {
+		return []FieldError{fe(field, "invalid_format", "must be a valid RFC 5322 email address")}
+	}
+	if v != strings.ToLower(v) {
+		return []FieldError{fe(field, "not_lowercase", "email address must be lowercase")}
+	}
+	// TLD must be at least 2 chars to prevent injection and spoofing.
+	domain := v[strings.LastIndex(v, "@")+1:]
+	lastDot := strings.LastIndex(domain, ".")
+	if lastDot < 0 || len(domain[lastDot+1:]) < 2 {
+		return []FieldError{fe(field, "invalid_tld", "email domain must have a TLD of at least 2 characters")}
+	}
+	return nil
+}
+
+// ValidatePhone checks v is strict E.164 format (digits + leading + only, max 15 digits)
+// or empty. Prevents injection — no spaces, dashes, or parentheses are permitted.
+func ValidatePhone(field, v string) []FieldError {
+	if v == "" {
+		return nil
+	}
+	if !e164Re.MatchString(v) {
+		return []FieldError{fe(field, "invalid_format", "must be in E.164 format (+<digits>, e.g. +12125551234) or empty")}
+	}
+	return nil
+}
+
+// ValidateTimezone checks v is a non-empty, valid IANA timezone name.
+func ValidateTimezone(field, v string) []FieldError {
+	if v == "" {
+		return []FieldError{fe(field, "invalid_timezone", "must be a valid IANA timezone (e.g. America/New_York)")}
+	}
+	if err := validateTimezone(v); err != nil {
+		return []FieldError{fe(field, "invalid_timezone", "must be a valid IANA timezone (e.g. America/New_York)")}
+	}
+	return nil
+}
+
+// ValidateLocale checks v matches the BCP-47 pattern. Empty values are accepted.
+func ValidateLocale(field, v string) []FieldError {
+	if v == "" {
+		return nil
+	}
+	if !bcp47Re.MatchString(v) {
+		return []FieldError{fe(field, "invalid_locale", "must be a valid BCP-47 locale tag (e.g. en-US)")}
+	}
+	return nil
+}
+
+// ValidateUsername checks v is 3-64 chars of lowercase letters, digits, hyphens,
+// and underscores only (no spaces, unicode, or other special characters).
+// The caller must normalize to lowercase with strings.ToLower before calling.
+// Username is immutable from the IdP; users cannot change it directly.
+func ValidateUsername(field, v string) []FieldError {
+	if v == "" {
+		return nil
+	}
+	if len(v) < usernameMinLen {
+		return []FieldError{fe(field, "too_short", "must be at least 3 characters")}
+	}
+	if len(v) > usernameMaxLen {
+		return []FieldError{fe(field, "too_long", "must be 64 characters or fewer")}
+	}
+	if !usernameValRe.MatchString(v) {
+		return []FieldError{fe(field, "invalid_format", "must contain only lowercase letters, digits, hyphens, and underscores")}
+	}
+	return nil
+}
+
+// ValidateCredentials validates credential map values as comma-separated lists.
+// Each comma-separated item must be 1-100 chars of alphanumeric, -, /, (, ), ., or space.
+// Example value: "AWS-SAA, GCP-Associate, CISM".
+// Prevents log-line injection and display confusion.
+func ValidateCredentials(field string, creds map[string]string) []FieldError {
+	var errs []FieldError
+	for k, v := range creds {
+		if v == "" {
+			continue
+		}
+		items := strings.Split(v, ",")
+		for _, raw := range items {
+			item := strings.TrimSpace(raw)
+			if item == "" {
+				errs = append(errs, fe(field+"."+k, "invalid_item",
+					"comma-separated items must not be empty"))
+				continue
+			}
+			if len(item) > credItemMaxLen {
+				errs = append(errs, fe(field+"."+k, "item_too_long",
+					"each credential item must be 100 characters or fewer"))
+				continue
+			}
+			if !credItemRe.MatchString(item) {
+				errs = append(errs, fe(field+"."+k, "invalid_chars",
+					"each item must contain only alphanumeric, -, /, (, ), ., and space characters"))
+			}
+		}
+	}
+	return errs
+}
+
+// ValidateOOOWindow validates that until is after from and the window is at most 180 days.
+// Both from and until must be non-nil when status is OOO.
+func ValidateOOOWindow(fromField, untilField string, from, until *time.Time) []FieldError {
+	var errs []FieldError
+	if from == nil {
+		errs = append(errs, fe(fromField, "required", "ooo_from is required when status is ooo"))
+	}
+	if until == nil {
+		errs = append(errs, fe(untilField, "required", "ooo_until is required when status is ooo"))
+	}
+	if from != nil && until != nil {
+		if !until.After(*from) {
+			errs = append(errs, fe(untilField, "invalid_window", "ooo_until must be after ooo_from"))
+		} else if until.Sub(*from) > oooMaxDays*24*time.Hour {
+			errs = append(errs, fe(untilField, "window_too_large", "OOO window must not exceed 180 days"))
+		}
+	}
+	return errs
+}
+
+// ValidateLLMTone checks v is one of the allowed writing tone values.
+// Empty values are accepted (field is optional).
+func ValidateLLMTone(field, v string) []FieldError {
+	if v == "" {
+		return nil
+	}
+	if !validLLMTones[v] {
+		return []FieldError{fe(field, "invalid_tone", "must be one of: formal, casual, technical, conversational")}
+	}
+	return nil
+}
+
+// ValidateSignatureHash checks v is a 64-character lowercase hex SHA-256 digest.
+func ValidateSignatureHash(field, v string) []FieldError {
+	if !sha256Re.MatchString(v) {
+		return []FieldError{fe(field, "invalid_hash", "must be a 64-character lowercase hex SHA-256 hash")}
+	}
+	return nil
+}
+
+// ValidateSignatureKey checks v starts with the tenant-scoped S3 prefix (<tenantID>/).
+func ValidateSignatureKey(field, v string, tenantID uuid.UUID) []FieldError {
+	prefix := tenantID.String() + "/"
+	if !strings.HasPrefix(v, prefix) {
+		return []FieldError{fe(field, "invalid_key", "object key must be scoped under the caller's tenant prefix")}
+	}
+	return nil
+}

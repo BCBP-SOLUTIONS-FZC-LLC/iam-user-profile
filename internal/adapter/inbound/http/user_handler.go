@@ -5,23 +5,52 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"golang.org/x/time/rate"
+)
+
+const (
+	batchRateLimit = 20  // max batch requests per second per process
+	batchRateBurst = 5   // burst allowance
 )
 
 type UserHandler struct {
-	svc *service.UserService
+	svc          *service.UserService
+	avail        *service.AvailabilityService
+	log          HandlerLogger
+	batchLimiter *rate.Limiter
 }
 
-func NewUserHandler(svc *service.UserService) *UserHandler {
-	return &UserHandler{svc: svc}
+func NewUserHandler(svc *service.UserService, avail *service.AvailabilityService, log HandlerLogger) *UserHandler {
+	return &UserHandler{
+		svc:          svc,
+		avail:        avail,
+		log:          log,
+		batchLimiter: rate.NewLimiter(rate.Limit(batchRateLimit), batchRateBurst),
+	}
 }
 
-// GET /api/v1/users/:id
+// GetUser returns a user profile by ID.
+//
+// @Summary      Get user profile
+// @Description  Returns the full user profile. If the caller requests their own profile and it does not exist, it is provisioned lazily.
+// @Tags         Users
+// @Produce      json
+// @Param        id   path      string        true  "User UUID"  format(uuid)
+// @Success      200  {object}  UserResponse
+// @Failure      400  {object}  ErrorResponse
+// @Failure      404  {object}  ErrorResponse
+// @Failure      500  {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /users/{id} [get]
 func (h *UserHandler) GetUser(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -50,14 +79,41 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 	c.JSON(http.StatusOK, toUserResponse(user, avail))
 }
 
-// POST /api/v1/users:batch
+// BatchGetUsers retrieves multiple user profiles in a single request.
+//
+// @Summary      Batch get user profiles
+// @Description  Returns profiles for up to 200 user IDs. IDs with no matching user are listed in the "missing" array.
+// @Tags         Users
+// @Accept       json
+// @Produce      json
+// @Param        request  body      BatchRequest       true  "Array of user UUIDs (max 200)"
+// @Success      200      {object}  BatchUsersResponse
+// @Failure      400      {object}  ErrorResponse
+// @Failure      422      {object}  ErrorResponse
+// @Failure      429      {object}  ErrorResponse  "rate limited"
+// @Failure      500      {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /users/batch [post]
 func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
+
+	if !h.batchLimiter.Allow() {
+		c.JSON(http.StatusTooManyRequests, ErrorResponse{Code: "rate_limited", Message: "too many batch requests"})
+		return
+	}
 
 	var req BatchRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		return
+	}
+	if len(req.IDs) == 0 {
+		c.JSON(http.StatusUnprocessableEntity, ErrorResponse{Code: "empty_batch", Message: "at least 1 id is required"})
 		return
 	}
 	if len(req.IDs) > 200 {
@@ -71,17 +127,47 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		return
 	}
 
+	found := make(map[uuid.UUID]struct{}, len(users))
 	resp := make([]UserResponse, 0, len(users))
 	for _, u := range users {
+		found[u.ID] = struct{}{}
 		resp = append(resp, toUserResponse(u, nil))
 	}
-	c.JSON(http.StatusOK, gin.H{"users": resp})
+
+	missing := make([]uuid.UUID, 0)
+	for _, id := range req.IDs {
+		if _, ok := found[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+
+	c.JSON(http.StatusOK, BatchUsersResponse{Users: resp, Missing: missing})
 }
 
-// PATCH /api/v1/users/:id
+// PatchUser partially updates a user profile.
+//
+// @Summary      Update user profile
+// @Description  Applies partial updates to a user profile. Users may only update their own profile unless they hold the admin role. Supports optimistic locking via expected_version. Validation: display_name (1-255 chars, no control chars), phone (E.164 or empty), timezone (IANA), locale (BCP-47), credentials values (alphanumeric + - / . ( ) space).
+// @Tags         Users
+// @Accept       json
+// @Produce      json
+// @Param        id       path      string           true  "User UUID"  format(uuid)
+// @Param        request  body      PatchUserRequest  true  "Fields to update"
+// @Success      200      {object}  UserResponse
+// @Failure      400      {object}  ErrorResponse
+// @Failure      403      {object}  ErrorResponse
+// @Failure      409      {object}  ErrorResponse
+// @Failure      422      {object}  ValidationErrorsResponse  "input validation failed"
+// @Failure      500      {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /users/{id} [patch]
 func (h *UserHandler) PatchUser(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -89,7 +175,6 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 		return
 	}
 
-	// AuthZ: can only write own profile unless admin
 	if userID != rc.UserID && !rc.IsAdmin() {
 		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "write requires admin role"})
 		return
@@ -98,6 +183,26 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 	var req PatchUserRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		return
+	}
+
+	var errs []service.FieldError
+	if req.DisplayName != nil {
+		errs = append(errs, service.ValidateDisplayName("display_name", *req.DisplayName)...)
+	}
+	if req.Phone != nil {
+		errs = append(errs, service.ValidatePhone("phone", *req.Phone)...)
+	}
+	if req.Timezone != nil {
+		errs = append(errs, service.ValidateTimezone("timezone", *req.Timezone)...)
+	}
+	if req.Locale != nil {
+		errs = append(errs, service.ValidateLocale("locale", *req.Locale)...)
+	}
+	if req.Credentials != nil {
+		errs = append(errs, service.ValidateCredentials("credentials", req.Credentials)...)
+	}
+	if respondValidationErrors(c, h.log, errs, rc) {
 		return
 	}
 
@@ -122,5 +227,12 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 }
 
 func (h *UserHandler) getAvailability(c *gin.Context, tenantID, userID uuid.UUID) (*domain.Availability, bool, error) {
-	return nil, false, nil
+	if h.avail == nil {
+		return nil, false, nil
+	}
+	avail, err := h.avail.GetAvailability(c.Request.Context(), tenantID, userID)
+	if err != nil {
+		return nil, false, err
+	}
+	return avail, true, nil
 }

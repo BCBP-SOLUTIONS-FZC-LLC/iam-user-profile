@@ -8,6 +8,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -72,7 +73,11 @@ func (s *ObjectStore) Delete(ctx context.Context, objectKey string) error {
 	return err
 }
 
-// ComputeHash downloads the object and returns its SHA-256 hex digest.
+// maxSignatureSizeBytes is the upper bound for signature images streamed during
+// hash verification. Rejects oversized objects before they can exhaust memory.
+const maxSignatureSizeBytes = 10 * 1024 * 1024 // 10 MB
+
+// ComputeHash downloads the object (up to 10 MB) and returns its SHA-256 hex digest.
 func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string, error) {
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
@@ -84,8 +89,13 @@ func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string
 	defer out.Body.Close() //nolint:errcheck
 
 	h := sha256.New()
-	if _, err := io.Copy(h, out.Body); err != nil {
+	limited := io.LimitReader(out.Body, maxSignatureSizeBytes+1)
+	n, err := io.Copy(h, limited)
+	if err != nil {
 		return "", fmt.Errorf("hash object: %w", err)
+	}
+	if n > maxSignatureSizeBytes {
+		return "", domain.NewError(domain.ErrInvalidSize, fmt.Sprintf("signature image exceeds the %d byte limit", maxSignatureSizeBytes))
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

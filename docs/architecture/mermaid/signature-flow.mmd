@@ -1,0 +1,75 @@
+sequenceDiagram
+    participant Client
+    participant Presign as POST /users/:id/signature
+    participant S3Store as s3.ObjectStore
+    participant S3 as AWS S3
+    participant Confirm as PUT /users/:id/signature
+    participant VAL as service/validator.go
+    participant SVC as UserService
+    participant DB as PostgreSQL
+    participant Cache as Valkey
+    participant Approver as Approver Workflow Service
+
+    Note over Client,S3: Phase 1 — Request presigned upload URL
+
+    Client ->>+ Presign: POST /api/v1/users/:id/signature\n{content_type: "image/png"}
+    Note over Presign: rate limit: 10 req/burst (Valkey token bucket in prod)\nauthZ: self or admin
+
+    Presign ->>+ S3Store: PresignPut(ctx, tenantID, userID, contentType)
+    Note over S3Store: key = {tenantID}/{userID}/sig-{uuid}.png\nTTL = 300s
+
+    S3Store ->>+ S3: CreatePresignedPutObjectRequest
+    S3 -->>- S3Store: presigned URL
+
+    S3Store -->>- Presign: {URL, ObjectKey, ExpiresIn:300}
+    Presign -->>- Client: 200 {upload_url, object_key, expires_in_seconds}
+
+    Note over Client,S3: Phase 2 — Client uploads directly to S3 (no proxy)
+    Client ->>+ S3: HTTP PUT {upload_url}\nContent-Type: image/png\nbody: image bytes
+    S3 -->>- Client: 200 OK (ETag, x-amz-checksum-sha256)
+
+    Note over Client,DB: Phase 3 — Confirm upload and store key
+
+    Client ->>+ Confirm: PUT /api/v1/users/:id/signature\n{object_key, signature_image_hash, expected_version}
+
+    Confirm ->>+ VAL: ValidateSignatureHash("signature_image_hash", hash)
+    Note over VAL: must be 64 lowercase hex chars (SHA-256)
+    VAL -->>- Confirm: nil or []FieldError
+
+    Confirm ->>+ VAL: ValidateSignatureKey("object_key", key, tenantID)
+    Note over VAL: must start with "{tenantID}/" prefix
+    VAL -->>- Confirm: nil or []FieldError
+
+    alt validation fails
+        Confirm -->> Client: 422 {"errors":[...]}
+    else validation passes
+
+        Confirm ->>+ S3Store: ComputeHash(ctx, object_key)
+        Note over S3Store: fetches object from S3, streams SHA-256
+        S3Store ->>+ S3: GetObject(object_key)
+        S3 -->>- S3Store: object bytes
+        S3Store -->>- Confirm: serverHash
+
+        alt serverHash != client hash
+            Confirm -->> Client: 422 hash_mismatch\n"SHA-256 hash does not match uploaded object"
+        else hashes match
+
+            Confirm ->>+ SVC: GetUserForSignatureUpdate(ctx, tenantID, userID, objectKey, hash)
+            SVC ->>+ DB: UPDATE users SET signature_key=?, signature_image_hash=?
+            DB -->>- SVC: updated
+            SVC ->>+ Cache: DEL up:user:{tenant}:{user}, up:sig:{tenant}:{user}
+            Cache -->>- SVC: ok
+            SVC -->>- Confirm: *domain.User
+
+            Confirm -->>- Client: 200 {user_id, signature_key, signature_image_hash}
+        end
+    end
+
+    Note over Approver,S3: Phase 4 — Approver service retrieves signature
+    Approver ->>+ S3Store: GET /internal/users/:id/signature
+    Note over S3Store: 404 if user has no signature
+    S3Store ->>+ S3: CreatePresignedGetObjectRequest(objectKey, TTL=300s)
+    S3 -->>- S3Store: presigned GET URL
+    S3Store -->>- Approver: 200 {url, signature_image_hash, expires_in_seconds:300}
+
+    Note over Approver: verify hash client-side if tamper detection required\nfetch fresh URL per render — do not cache presigned URL

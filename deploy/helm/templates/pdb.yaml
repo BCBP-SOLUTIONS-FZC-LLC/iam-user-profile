@@ -1,0 +1,14 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "iam-user-profile.fullname" . }}
+  labels:
+    {{- include "iam-user-profile.labels" . | nindent 4 }}
+spec:
+  # At least 2 pods must remain available during voluntary disruptions
+  # (node drains, rolling updates). With minReplicas: 3 this allows
+  # one pod to be evicted at a time.
+  minAvailable: 2
+  selector:
+    matchLabels:
+      {{- include "iam-user-profile.selectorLabels" . | nindent 6 }}

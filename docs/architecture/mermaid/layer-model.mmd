@@ -1,0 +1,60 @@
+graph TD
+    subgraph cmd["Composition Root  —  cmd/server/"]
+        main["main.go\nwire all dependencies · pool setup\ngraceful shutdown · router registration"]
+        swagger_info["swagger_info.go\nSwaggo API metadata annotations"]
+    end
+
+    subgraph adapters_in["Inbound Adapters  —  internal/adapter/inbound/"]
+        http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nvalidation.go — HandlerLogger · RegisterValidators · respondValidationErrors\ndto.go — request/response DTOs · ValidationErrorsResponse"]
+        consumer["consumer/\nUserEventConsumer\n(wired, empty subscription at MVP)"]
+    end
+
+    subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
+        postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository\nmigrations/ (golang-migrate SQL)"]
+        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · Signature · NotifPrefs keys"]
+        eventbus["eventbus/\nSNSPublisher · OutboxRunner"]
+        s3["s3/\nObjectStore — PresignPut · PresignGet\nComputeHash · Delete"]
+    end
+
+    subgraph core["Core  —  internal/core/"]
+        service["service/\nUserService · AvailabilityService\nPreferencesService · LLMContextService\nProvisioningService\nvalidator.go — ValidateEmail · ValidatePhone\nValidateUsername · ValidateDisplayName\nValidateTimezone · ValidateLocale\nValidateCredentials · ValidateOOOWindow\nValidateLLMTone · ValidateSignatureHash\nValidateSignatureKey"]
+        port["port/\nUserRepository · AvailabilityRepository\nPreferencesRepository · Cache\nObjectStore · EventPublisher"]
+        domain["domain/\nUser · Availability · LLMPreferences\nNotificationPreference · LLMContext\nDomainEvent · DomainError\nUserStatus · AvailabilityStatus\nUserProvisioned · UserUpdated\nUserAvailabilityChanged · UserDeleted"]
+    end
+
+    subgraph pkg["Shared Packages  —  pkg/"]
+        requestctx["requestctx/\nRequestContext{UserID,TenantID,Roles}\nWithContext · FromContext · IsAdmin"]
+    end
+
+    subgraph tests["Tests  —  test/"]
+        unit["unit/\nvalidator · user_service\navailability_service · preferences_service\nprovisioning_service · llm_context_service\ndomain · port · helpers · requestctx"]
+        postgres_t["postgres/\nRLS policy enforcement (testcontainers)"]
+        integration["integration/\ncross-layer tests"]
+        fixtures["fixtures/\nFakeAvailabilityRepo · MockCache\nFakeTxRunner · MockEventPublisher\nNewUser · NewRequestContext"]
+    end
+
+    main        --> http_h
+    main        --> consumer
+    main        --> postgres
+    main        --> valkey
+    main        --> eventbus
+    main        --> s3
+    http_h      --> service
+    http_h      --> port
+    http_h      --> requestctx
+    consumer    --> service
+    service     --> port
+    service     --> domain
+    service     --> requestctx
+    postgres    --> port
+    postgres    --> domain
+    valkey      --> port
+    eventbus    --> port
+    s3          --> port
+    port        --> domain
+    unit        -.->|"imports"| service
+    unit        -.->|"imports"| domain
+    postgres_t  -.->|"imports"| postgres
+    integration -.->|"imports"| http_h
+    unit        -.-> fixtures
+    integration -.-> fixtures

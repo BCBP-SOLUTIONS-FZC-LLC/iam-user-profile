@@ -1,3 +1,4 @@
+
 package consumer
 
 import (
@@ -76,6 +77,15 @@ func (c *UserEventConsumer) receive(ctx context.Context) error {
 				"message_id": aws.ToString(msg.MessageId),
 				"error":      err.Error(),
 			})
+			// Best-effort delete after a process failure so the message does not
+			// re-deliver indefinitely. Configure an SQS Dead Letter Queue (maxReceiveCount)
+			// on the queue for true dead-lettering of messages that keep failing.
+			if delErr := c.delete(ctx, msg); delErr != nil {
+				c.log.Error("failed to delete unprocessable message", map[string]interface{}{
+					"message_id": aws.ToString(msg.MessageId),
+					"error":      delErr.Error(),
+				})
+			}
 		}
 	}
 	return nil

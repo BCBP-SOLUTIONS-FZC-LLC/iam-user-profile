@@ -76,6 +76,10 @@ func (c *Cache) LLMContextKey(tenantID, userID uuid.UUID) string {
 	return fmt.Sprintf("up:llmctx:%s:%s", tenantID, userID)
 }
 
+func (c *Cache) LLMPrefsKey(tenantID, userID uuid.UUID) string {
+	return fmt.Sprintf("up:llmprefs:%s:%s", tenantID, userID)
+}
+
 func (c *Cache) SignatureKey(tenantID, userID uuid.UUID) string {
 	return fmt.Sprintf("up:sig:%s:%s", tenantID, userID)
 }

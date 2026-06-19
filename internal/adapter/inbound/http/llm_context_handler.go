@@ -4,7 +4,6 @@ import (
 	"net/http"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
@@ -17,10 +16,31 @@ func NewLLMContextHandler(svc *service.LLMContextService) *LLMContextHandler {
 	return &LLMContextHandler{svc: svc}
 }
 
-// GET /api/v1/internal/users/:id/llm-context
+// GetLLMContext returns the composed LLM context snapshot for a user.
+//
+// @Summary      Get LLM context (internal)
+// @Description  Returns a denormalised snapshot combining identity, availability, and LLM preference fields. Consumed by the RAG & Generation Service to build personalised system prompts.
+// @Tags         Internal
+// @Produce      json
+// @Param        id   path      string              true  "User UUID"  format(uuid)
+// @Success      200  {object}  LLMContextResponse
+// @Failure      400  {object}  ErrorResponse
+// @Failure      404  {object}  ErrorResponse
+// @Failure      500  {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Security     TenantRoles
+// @Router       /internal/users/{id}/llm-context [get]
 func (h *LLMContextHandler) GetLLMContext(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
+	if !rc.HasRole("iam-system") {
+		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -34,15 +54,6 @@ func (h *LLMContextHandler) GetLLMContext(c *gin.Context) {
 		return
 	}
 
-	templates := lc.Templates
-	if templates == nil {
-		templates = []string{}
-	}
-	docs := lc.ContextDocuments
-	if docs == nil {
-		docs = []string{}
-	}
-
 	c.JSON(http.StatusOK, gin.H{
 		"user_id":             lc.UserID,
 		"tenant_id":           lc.TenantID,
@@ -52,8 +63,8 @@ func (h *LLMContextHandler) GetLLMContext(c *gin.Context) {
 		"locale":              lc.Locale,
 		"preferred_model":     lc.PreferredModel,
 		"writing_tone":        lc.WritingTone,
-		"templates":           templates,
-		"context_documents":   docs,
+		"templates":           lc.Templates,
+		"context_documents":   lc.ContextDocuments,
 		"availability_status": lc.AvailabilityStatus,
 	})
 }

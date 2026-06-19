@@ -44,7 +44,7 @@ envFromSecret:
   - AWS_SECRET_ACCESS_KEY
   - S3_BUCKET
 
-terminationGracePeriodSeconds: 45
+terminationGracePeriodSeconds: 75   # 30 s HTTP drain + 30 s outbox drain + 15 s buffer
 
 livenessProbe:
   httpGet:

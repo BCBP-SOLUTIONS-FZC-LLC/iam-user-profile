@@ -1,0 +1,66 @@
+graph LR
+    main(["cmd/server/main.go"])
+
+    http_h(["adapter/inbound/http"])
+    consumer(["adapter/inbound/consumer"])
+
+    postgres(["adapter/outbound/postgres"])
+    valkey(["adapter/outbound/valkey"])
+    eventbus(["adapter/outbound/eventbus"])
+    s3(["adapter/outbound/s3"])
+
+    user_svc(["core/service — UserService"])
+    avail_svc(["core/service — AvailabilityService"])
+    prefs_svc(["core/service — PreferencesService"])
+    llm_svc(["core/service — LLMContextService"])
+    prov_svc(["core/service — ProvisioningService"])
+    validator(["core/service — validator.go"])
+
+    port(["core/port"])
+    domain(["core/domain"])
+    requestctx(["pkg/requestctx"])
+
+    main        --> http_h
+    main        --> consumer
+    main        --> postgres
+    main        --> valkey
+    main        --> eventbus
+    main        --> s3
+    main        --> user_svc
+    main        --> avail_svc
+    main        --> prefs_svc
+    main        --> llm_svc
+    main        --> prov_svc
+
+    http_h      --> user_svc
+    http_h      --> avail_svc
+    http_h      --> prefs_svc
+    http_h      --> llm_svc
+    http_h      --> prov_svc
+    http_h      --> validator
+    http_h      --> port
+    http_h      --> domain
+    http_h      --> requestctx
+
+    consumer    --> prov_svc
+
+    user_svc    --> port
+    user_svc    --> domain
+    user_svc    --> requestctx
+    avail_svc   --> port
+    avail_svc   --> domain
+    prefs_svc   --> port
+    prefs_svc   --> domain
+    llm_svc     --> port
+    llm_svc     --> domain
+    prov_svc    --> port
+    prov_svc    --> domain
+    validator   --> domain
+
+    postgres    --> port
+    postgres    --> domain
+    valkey      --> port
+    eventbus    --> port
+    s3          --> port
+
+    port        --> domain

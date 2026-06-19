@@ -5,23 +5,39 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
 
 type AvailabilityHandler struct {
 	svc *service.AvailabilityService
+	log HandlerLogger
 }
 
-func NewAvailabilityHandler(svc *service.AvailabilityService) *AvailabilityHandler {
-	return &AvailabilityHandler{svc: svc}
+func NewAvailabilityHandler(svc *service.AvailabilityService, log HandlerLogger) *AvailabilityHandler {
+	return &AvailabilityHandler{svc: svc, log: log}
 }
 
-// GET /api/v1/users/:id/availability
+// GetAvailability returns the current availability status for a user.
+//
+// @Summary      Get user availability
+// @Description  Returns the user's current availability status including any active OOO window and optional delegate.
+// @Tags         Availability
+// @Produce      json
+// @Param        id   path      string               true  "User UUID"  format(uuid)
+// @Success      200  {object}  AvailabilityResponse
+// @Failure      400  {object}  ErrorResponse
+// @Failure      404  {object}  ErrorResponse
+// @Failure      500  {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /users/{id}/availability [get]
 func (h *AvailabilityHandler) GetAvailability(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -37,10 +53,30 @@ func (h *AvailabilityHandler) GetAvailability(c *gin.Context) {
 	c.JSON(http.StatusOK, toAvailabilityResponse(avail))
 }
 
-// PUT /api/v1/users/:id/availability (public) or PUT /api/v1/internal/users/:id/availability
+// PutAvailability sets the availability status for a user.
+//
+// @Summary      Set user availability
+// @Description  Replaces the user's availability record. Users may only update their own status unless they hold the admin role. Supports optimistic locking via expected_version. When status is "ooo", ooo_from and ooo_until are required; ooo_until must be after ooo_from and the window must not exceed 180 days.
+// @Tags         Availability
+// @Accept       json
+// @Produce      json
+// @Param        id       path      string                  true  "User UUID"  format(uuid)
+// @Param        request  body      PutAvailabilityRequest  true  "Availability payload"
+// @Success      200      {object}  AvailabilityResponse
+// @Failure      400      {object}  ErrorResponse
+// @Failure      403      {object}  ErrorResponse
+// @Failure      409      {object}  ErrorResponse
+// @Failure      422      {object}  ValidationErrorsResponse  "input validation failed (ooo_window)"
+// @Failure      500      {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /users/{id}/availability [put]
 func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -56,6 +92,14 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 	var req PutAvailabilityRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		return
+	}
+
+	var errs []service.FieldError
+	if req.Status == string(domain.AvailabilityOOO) {
+		errs = append(errs, service.ValidateOOOWindow("ooo_from", "ooo_until", req.OOOFrom, req.OOOUntil)...)
+	}
+	if respondValidationErrors(c, h.log, errs, rc) {
 		return
 	}
 

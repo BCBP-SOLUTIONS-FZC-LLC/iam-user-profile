@@ -69,7 +69,7 @@ func (r *fakeUserRepo) SoftDelete(_ context.Context, _, userID uuid.UUID) error 
 }
 
 func newSvc(repo *fakeUserRepo) *service.UserService {
-	return service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	return service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 }
 
 // ── GetUser ───────────────────────────────────────────────────────────────────
@@ -328,6 +328,30 @@ func TestEnsureSelfProvisioned_CreatesProvisionalRow(t *testing.T) {
 	assert.Equal(t, userID, u.ID)
 	assert.True(t, u.Provisional)
 	assert.Equal(t, domain.UserStatusActive, u.Status)
+}
+
+func TestEnsureSelfProvisioned_PublishesUserProvisionedEvent(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewUserService(
+		newFakeUserRepo(),
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(),
+		nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+	rc := &requestctx.RequestContext{UserID: userID, TenantID: tenantID}
+
+	_, err := svc.EnsureSelfProvisioned(context.Background(), rc)
+	require.NoError(t, err)
+
+	events := pub.Events()
+	require.Len(t, events, 1, "expected exactly one UserProvisioned event")
+	assert.Equal(t, domain.EventUserProvisioned, events[0].Type)
+	assert.Equal(t, userID, events[0].UserID)
+	assert.Equal(t, tenantID, events[0].TenantID)
 }
 
 func TestEnsureSelfProvisioned_ReturnsExistingUser(t *testing.T) {

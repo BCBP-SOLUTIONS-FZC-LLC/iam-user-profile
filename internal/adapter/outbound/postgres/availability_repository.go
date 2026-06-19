@@ -35,7 +35,7 @@ func (r *AvailabilityRepository) FindByUserID(ctx context.Context, tenantID, use
 			SELECT user_id, tenant_id, status, ooo_from, ooo_until,
 			       delegate_id, note, record_version, updated_at
 			FROM user_availability
-			WHERE user_id = $1`, userID)
+			WHERE user_id = $1 AND tenant_id = $2`, userID, tenantID)
 		return row.Scan(
 			&a.UserID, &a.TenantID, &a.Status,
 			&a.OOOFrom, &a.OOOUntil, &a.DelegateID,

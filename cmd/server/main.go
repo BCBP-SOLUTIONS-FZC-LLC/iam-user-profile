@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,13 +18,17 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	swaggerFiles "github.com/swaggo/files"
+	ginSwagger "github.com/swaggo/gin-swagger"
 
+	_ "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/docs/swagger"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/consumer"
 	httpadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/http"
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
 	valkeyAdapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/valkey"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
@@ -38,15 +43,29 @@ func main() {
 		gin.SetMode(gin.ReleaseMode)
 	}
 
+	// Fail fast on missing required environment variables before any connections
+	// are attempted, so operators get a clear startup error instead of a
+	// confusing runtime failure deep in the first request.
+	validateRequiredEnv(appEnv)
+
 	// 1. Logger — Zap adapter implementing port.Logger
 	log, err := logger.NewLogger(appEnv)
 	if err != nil {
 		panic("failed to init logger: " + err.Error())
 	}
 
-	// 2. Tracing — initialise OTLP export before the router handles any traffic.
-	//    shutdownTracing flushes buffered spans; called after srv.Shutdown() below.
-	shutdownTracing := gincommon.InitTracingFromEnv()
+	// Register custom validators (username, phone, event_type) with Gin's engine.
+	httpadapter.RegisterValidators()
+
+	// 2. Tracing — only initialise when an explicit OTLP endpoint is configured.
+	//    The library defaults to localhost:4317 when the env var is empty, which
+	//    causes noisy export-timeout errors in dev where no collector is running.
+	var shutdownTracing func()
+	if otelEndpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"); otelEndpoint != "" {
+		shutdownTracing = gincommon.InitTracingFromEnv()
+	} else {
+		shutdownTracing = func() {}
+	}
 
 	cfg := gincommon.Config{
 		Logger:       log,
@@ -57,20 +76,39 @@ func main() {
 	// 3. Database
 	dsn := pgadapter.DSNFromEnv()
 	maxConns, _ := strconv.Atoi(envOr("PG_MAX_CONNS", "10"))
+	minConns, _ := strconv.Atoi(envOr("PG_MIN_CONNS", "0"))
+	slowQueryThreshold := 200 * time.Millisecond
+	if s := os.Getenv("PG_SLOW_QUERY_THRESHOLD"); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			slowQueryThreshold = d
+		}
+	}
 
+	// NOTE: pgcommon.Config.Logger uses an internal port.Logger type that cannot be
+	// implemented from outside the module (internal package import restriction).
+	// SlowQueryThreshold is set here for future use once platform-pgcommon exposes
+	// a public Logger interface. Until then, slow query tracing is unavailable.
+	// TODO: upgrade platform-pgcommon when it exports a public Logger interface.
 	pool, err := pgcommon.NewPool(context.Background(), pgcommon.Config{
-		DSN:           dsn,
-		MaxConns:      int32(maxConns),
-		MinConns:      0,
-		PGBouncerMode: true,
-		GUCProvider:   pgcommon.GUCSetFromContext,
+		DSN:                dsn,
+		MaxConns:           int32(maxConns),
+		MinConns:           int32(minConns),
+		PGBouncerMode:      true,
+		GUCProvider:        pgcommon.GUCSetFromContext,
+		SlowQueryThreshold: slowQueryThreshold,
 	})
 	if err != nil {
 		panic(fmt.Sprintf("connect to postgres: %v", err))
 	}
 	defer pool.Close()
 
-	ctx := context.Background()
+	// Create a cancellable root context for background goroutines (OOO sweep,
+	// model fetcher, SQS consumer). Cancelled during graceful shutdown after the
+	// HTTP server has drained, so goroutines exit cleanly rather than being
+	// force-killed by Kubernetes at terminationGracePeriodSeconds.
+	ctx, cancelBackgroundWork := context.WithCancel(context.Background())
+	defer cancelBackgroundWork() // safety net — cancel() is also called explicitly in shutdown
+
 	if err := pgadapter.RunMigrations(ctx, dsn); err != nil {
 		panic(fmt.Sprintf("domain migrations: %v", err))
 	}
@@ -78,7 +116,8 @@ func main() {
 		panic(fmt.Sprintf("outbox schema: %v", err))
 	}
 
-	txRunner := pgadapter.NewTxRunner(pool)
+	outboxPublisher := pgadapter.NewOutboxPublisher("iam-user-profile")
+	txRunner := pgadapter.NewTxRunner(pool, outboxPublisher)
 
 	// 4. Cache
 	cache := valkeyAdapter.New(envOr("VALKEY_URL", "localhost:6379"))
@@ -110,12 +149,27 @@ func main() {
 		panic(fmt.Sprintf("create SNS publisher: %v", err))
 	}
 
+	outboxPollInterval := 500 * time.Millisecond
+	if s := os.Getenv("OUTBOX_POLL_INTERVAL"); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			outboxPollInterval = d
+		}
+	}
+	outboxBatchSize := 50
+	if n, err := strconv.Atoi(os.Getenv("OUTBOX_BATCH_SIZE")); err == nil && n > 0 {
+		outboxBatchSize = n
+	}
+	outboxMaxAttempts := 5
+	if n, err := strconv.Atoi(os.Getenv("OUTBOX_MAX_ATTEMPTS")); err == nil && n > 0 {
+		outboxMaxAttempts = n
+	}
+
 	outboxRunner, err := outbox.NewRunner(outbox.Config{
 		Pool:         pool,
 		Publisher:    snsPublisher,
-		PollInterval: 500 * time.Millisecond,
-		BatchSize:    50,
-		MaxAttempts:  5,
+		PollInterval: outboxPollInterval,
+		BatchSize:    outboxBatchSize,
+		MaxAttempts:  outboxMaxAttempts,
 	})
 	if err != nil {
 		panic(fmt.Sprintf("create outbox runner: %v", err))
@@ -125,7 +179,13 @@ func main() {
 	userRepo := pgadapter.NewUserRepository(pool)
 	availRepo := pgadapter.NewAvailabilityRepository(pool)
 	prefsRepo := pgadapter.NewPreferencesRepository(pool)
-	objectStore := s3adapter.New(s3Client, envOr("S3_BUCKET", "user-profile-signatures"), 5*time.Minute)
+	presignExpiry := 5 * time.Minute
+	if s := os.Getenv("S3_PRESIGN_EXPIRY_SECONDS"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			presignExpiry = time.Duration(n) * time.Second
+		}
+	}
+	objectStore := s3adapter.New(s3Client, envOr("S3_BUCKET", "user-profile-signatures"), presignExpiry)
 
 	allowedModels := startModelFetcher(ctx)
 
@@ -148,6 +208,19 @@ func main() {
 	//    TimeoutMiddleware → ObservabilityMiddlewares → public routes
 	//    → ProtectedMiddlewares → GUCBridgeMiddleware → API routes
 	r := gin.New()
+
+	// Swagger UI is registered BEFORE any middleware so the timeout and
+	// observability wrappers don't interfere with its streaming response writer.
+	if appEnv != "production" {
+		r.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+	}
+
+	// Enforce a 1 MB body size limit on all routes to prevent memory exhaustion
+	// via oversized credentials maps, template arrays, or context-document lists.
+	r.Use(func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20) // 1 MB
+		c.Next()
+	})
 
 	// Optional: 30 s hard deadline on every request (wrap the full chain).
 	r.Use(gincommon.TimeoutMiddleware(30 * time.Second))
@@ -175,12 +248,12 @@ func main() {
 	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
 	// Protected API routes — RequireAuth + ContextMiddleware + GUC bridge.
-	userH := httpadapter.NewUserHandler(userSvc)
-	availH := httpadapter.NewAvailabilityHandler(availSvc)
-	prefsH := httpadapter.NewPreferencesHandler(prefsSvc)
+	userH := httpadapter.NewUserHandler(userSvc, availSvc, log)
+	availH := httpadapter.NewAvailabilityHandler(availSvc, log)
+	prefsH := httpadapter.NewPreferencesHandler(prefsSvc, log)
 	llmH := httpadapter.NewLLMContextHandler(llmCtxSvc)
-	sigH := httpadapter.NewSignatureHandler(userSvc, objectStore)
-	internalH := httpadapter.NewInternalHandler(provSvc)
+	sigH := httpadapter.NewSignatureHandler(userSvc, objectStore, log)
+	internalH := httpadapter.NewInternalHandler(provSvc, log)
 
 	protected := append(
 		gincommon.ProtectedMiddlewares(cfg),
@@ -191,7 +264,7 @@ func main() {
 	{
 		u := v1.Group("/users")
 		u.GET("/:id", userH.GetUser)
-		u.POST(":batch", userH.BatchGetUsers)
+		u.POST("/batch", userH.BatchGetUsers)
 		u.PATCH("/:id", userH.PatchUser)
 		u.GET("/:id/availability", availH.GetAvailability)
 		u.PUT("/:id/availability", availH.PutAvailability)
@@ -226,6 +299,12 @@ func main() {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
+	log.Info("service starting", map[string]interface{}{
+		"service": "iam-user-profile",
+		"version": envOr("BUILD_VERSION", "dev"),
+		"env":     appEnv,
+		"addr":    srv.Addr,
+	})
 	go func() {
 		log.Info("server listening", map[string]interface{}{"addr": srv.Addr})
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -236,14 +315,18 @@ func main() {
 	<-quit
 	log.Info("shutdown signal received — draining", nil)
 
-	// Give in-flight requests up to 30 s to finish.
+	// 1. Stop accepting new requests; drain in-flight ones (30 s max).
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("HTTP server shutdown error", map[string]interface{}{"error": err.Error()})
 	}
 
-	// Stop outbox runner (drains current poll cycle up to DrainTimeout).
+	// 2. Cancel background goroutines (OOO sweep, model fetcher, SQS consumer).
+	//    Called after HTTP drains so goroutines remain available during request handling.
+	cancelBackgroundWork()
+
+	// 3. Drain outbox runner — publishes any events committed before shutdown.
 	if err := outboxRunner.Stop(); err != nil {
 		log.Error("outbox runner drain error", map[string]interface{}{"error": err.Error()})
 	}
@@ -265,9 +348,19 @@ func envOr(key, def string) string {
 
 func startModelFetcher(ctx context.Context) func() []string {
 	ragURL := envOr("RAG_SERVICE_URL", "http://localhost:8081")
+
+	pollInterval := 5 * time.Minute
+	if s := os.Getenv("RAG_MODELS_CACHE_TTL"); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			pollInterval = d
+		}
+	}
+
+	var mu sync.RWMutex
 	models := []string{"claude-sonnet-4-6", "claude-opus-4-7"}
+
 	go func() {
-		ticker := time.NewTicker(5 * time.Minute)
+		ticker := time.NewTicker(pollInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -275,12 +368,18 @@ func startModelFetcher(ctx context.Context) func() []string {
 				return
 			case <-ticker.C:
 				if fetched, err := fetchModels(ctx, ragURL); err == nil {
+					mu.Lock()
 					models = fetched
+					mu.Unlock()
 				}
 			}
 		}
 	}()
-	return func() []string { return models }
+	return func() []string {
+		mu.RLock()
+		defer mu.RUnlock()
+		return models
+	}
 }
 
 func fetchModels(ctx context.Context, ragURL string) ([]string, error) {
@@ -301,10 +400,51 @@ func fetchModels(ctx context.Context, ragURL string) ([]string, error) {
 	return result.Models, json.NewDecoder(resp.Body).Decode(&result)
 }
 
+// validateRequiredEnv panics with a descriptive message if any environment
+// variable that is required for correct operation is absent.
+// In dev mode the check is relaxed so local setups without SNS/S3 still start.
+func validateRequiredEnv(appEnv string) {
+	type req struct {
+		key    string
+		devOK  bool   // true = allowed to be empty in dev/test
+		reason string // shown in the panic message
+	}
+
+	reqs := []req{
+		{"VALKEY_URL", false, "Valkey address is required for caching"},
+		{"S3_BUCKET", false, "S3 bucket name is required for signature storage"},
+		{"SNS_TOPIC_ARN", true, "SNS topic ARN is required; events will queue but never publish without it"},
+	}
+
+	var missing []string
+	for _, r := range reqs {
+		if os.Getenv(r.key) != "" {
+			continue
+		}
+		if r.devOK && (appEnv == "dev" || appEnv == "development" || appEnv == "local" || appEnv == "test") {
+			continue
+		}
+		missing = append(missing, r.key+": "+r.reason)
+	}
+
+	if len(missing) > 0 {
+		msg := "startup aborted — required environment variables are not set:\n"
+		for _, m := range missing {
+			msg += "  • " + m + "\n"
+		}
+		panic(msg)
+	}
+}
+
 func runOOOSweep(ctx context.Context, availRepo *pgadapter.AvailabilityRepository, log consumer.Logger) {
 	interval, _ := strconv.Atoi(envOr("OOO_SWEEP_INTERVAL_SECONDS", "60"))
-	ticker := time.NewTicker(time.Duration(interval) * time.Second)
+	base := time.Duration(interval) * time.Second
+	const maxBackoff = 10 * time.Minute
+
+	backoff := base
+	ticker := time.NewTicker(base)
 	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -312,10 +452,19 @@ func runOOOSweep(ctx context.Context, availRepo *pgadapter.AvailabilityRepositor
 		case <-ticker.C:
 			n, err := availRepo.ResetExpiredOOO(ctx)
 			if err != nil {
-				log.Error("OOO sweep error", map[string]interface{}{"error": err.Error()})
-			} else if n > 0 {
-				log.Info("OOO sweep reset", map[string]interface{}{"count": n})
+				log.Error("OOO sweep error", map[string]any{"error": err.Error(), "next_retry": backoff.String()})
+				if backoff < maxBackoff {
+					backoff = min(backoff*2, maxBackoff)
+					ticker.Reset(backoff)
+				}
+			} else {
+				if backoff != base {
+					backoff = base
+					ticker.Reset(backoff)
+				}
+				log.Info("OOO sweep completed", map[string]any{"reset_count": n})
 			}
 		}
 	}
 }
+

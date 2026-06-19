@@ -51,3 +51,17 @@ jobs:
           go install github.com/fe3dback/go-arch-lint@latest
           go-arch-lint check --project-path .
         continue-on-error: true
+
+      - name: Check Swagger docs are up to date
+        run: |
+          go tool swag init \
+            -g swagger_info.go \
+            -d cmd/server,internal/adapter/inbound/http \
+            --output docs/swagger \
+            --parseDependency \
+            --parseInternal \
+            --quiet
+          if ! git diff --exit-code docs/swagger/; then
+            echo "Swagger docs are stale — run 'make swag' and commit the result."
+            exit 1
+          fi

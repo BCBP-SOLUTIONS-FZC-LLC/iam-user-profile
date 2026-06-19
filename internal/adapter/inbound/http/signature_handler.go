@@ -1,11 +1,12 @@
 package http
 
 import (
+	"context"
 	"net/http"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"golang.org/x/time/rate"
@@ -19,22 +20,44 @@ const (
 type SignatureHandler struct {
 	users *service.UserService
 	store port.ObjectStore
+	log   HandlerLogger
 	// per-user rate limiters are managed externally (valkey token bucket in prod)
 	limiter *rate.Limiter
 }
 
-func NewSignatureHandler(users *service.UserService, store port.ObjectStore) *SignatureHandler {
+func NewSignatureHandler(users *service.UserService, store port.ObjectStore, log HandlerLogger) *SignatureHandler {
 	return &SignatureHandler{
 		users:   users,
 		store:   store,
+		log:     log,
 		limiter: rate.NewLimiter(rate.Limit(signaturePresignLimit), signaturePresignBurst),
 	}
 }
 
-// POST /api/v1/users/:id/signature — request presigned upload URL
+// PresignSignature requests a presigned S3 URL for uploading a signature image.
+//
+// @Summary      Request signature upload URL
+// @Description  Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. Rate-limited to 10 requests per burst per user.
+// @Tags         Signature
+// @Accept       json
+// @Produce      json
+// @Param        id       path      string          true  "User UUID"  format(uuid)
+// @Param        request  body      PresignRequest   true  "Content type for the upload"
+// @Success      200      {object}  PresignResponse
+// @Failure      400      {object}  ErrorResponse
+// @Failure      403      {object}  ErrorResponse
+// @Failure      422      {object}  ErrorResponse
+// @Failure      429      {object}  ErrorResponse
+// @Failure      500      {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /users/{id}/signature [post]
 func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -58,14 +81,6 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 		return
 	}
 
-	if req.ContentType != "image/png" && req.ContentType != "image/jpeg" {
-		c.JSON(http.StatusUnprocessableEntity, ErrorResponse{
-			Code:    "invalid_content_type",
-			Message: "only image/png and image/jpeg are accepted",
-		})
-		return
-	}
-
 	result, err := h.store.PresignPut(ctx, rc.TenantID, userID, req.ContentType)
 	if err != nil {
 		handleError(c, err)
@@ -79,10 +94,29 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 	})
 }
 
-// PUT /api/v1/users/:id/signature — confirm upload
+// ConfirmSignature confirms a completed signature upload and stores the object key on the user record.
+//
+// @Summary      Confirm signature upload
+// @Description  Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix.
+// @Tags         Signature
+// @Accept       json
+// @Produce      json
+// @Param        id       path      string                   true  "User UUID"  format(uuid)
+// @Param        request  body      ConfirmSignatureRequest   true  "Object key and expected hash"
+// @Success      200      {object}  SignatureConfirmResponse
+// @Failure      400      {object}  ErrorResponse
+// @Failure      403      {object}  ErrorResponse
+// @Failure      422      {object}  ValidationErrorsResponse  "input validation failed (hash format or key prefix)"
+// @Failure      500      {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /users/{id}/signature [put]
 func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -101,13 +135,10 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 		return
 	}
 
-	// Ensure object key is under caller's tenant prefix
-	expectedPrefix := rc.TenantID.String() + "/"
-	if len(req.ObjectKey) < len(expectedPrefix) || req.ObjectKey[:len(expectedPrefix)] != expectedPrefix {
-		c.JSON(http.StatusUnprocessableEntity, ErrorResponse{
-			Code:    "invalid_key",
-			Message: "object_key must be under caller's tenant prefix",
-		})
+	var errs []service.FieldError
+	errs = append(errs, service.ValidateSignatureHash("signature_image_hash", req.SignatureImageHash)...)
+	errs = append(errs, service.ValidateSignatureKey("object_key", req.ObjectKey, rc.TenantID)...)
+	if respondValidationErrors(c, h.log, errs, rc) {
 		return
 	}
 
@@ -125,12 +156,8 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 		return
 	}
 
-	input := service.UpdateUserInput{
-		ExpectedVersion: req.ExpectedVersion,
-	}
-	_ = input
-	// Store the signature key directly on the user
-	user, err := h.users.GetUserForSignatureUpdate(ctx, rc.TenantID, userID, req.ObjectKey, serverHash)
+	// Store the signature key directly on the user; pass expected_version for optimistic locking
+	user, err := h.users.GetUserForSignatureUpdate(ctx, rc.TenantID, userID, req.ObjectKey, serverHash, req.ExpectedVersion)
 	if err != nil {
 		handleError(c, err)
 		return
@@ -143,10 +170,27 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 	})
 }
 
-// DELETE /api/v1/users/:id/signature
+// DeleteSignature removes the stored signature from a user profile.
+//
+// @Summary      Delete user signature
+// @Description  Soft-deletes the signature record on the user profile and schedules asynchronous S3 object deletion.
+// @Tags         Signature
+// @Produce      json
+// @Param        id   path      string  true  "User UUID"  format(uuid)
+// @Success      204  "No Content"
+// @Failure      400  {object}  ErrorResponse
+// @Failure      403  {object}  ErrorResponse
+// @Failure      404  {object}  ErrorResponse
+// @Failure      500  {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /users/{id}/signature [delete]
 func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -166,8 +210,18 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 	}
 
 	if user.SignatureKey != "" {
-		// Best-effort S3 delete (post-commit)
-		go func() { _ = h.store.Delete(ctx, user.SignatureKey) }()
+		key := user.SignatureKey
+		// Best-effort async S3 delete — log failures so orphaned objects are visible.
+		go func() {
+			delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := h.store.Delete(delCtx, key); err != nil {
+				h.log.Warn("s3 signature delete failed", map[string]any{
+					"object_key": key,
+					"error":      err.Error(),
+				})
+			}
+		}()
 	}
 
 	if err := h.users.ClearSignature(ctx, rc.TenantID, userID); err != nil {
@@ -178,10 +232,27 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-// GET /api/v1/internal/users/:id/signature — returns presigned GET URL
+// GetSignatureURL returns a presigned S3 GET URL for downloading a user's signature image.
+//
+// @Summary      Get signature download URL (internal)
+// @Description  Returns a short-lived presigned GET URL for the user's stored signature image. Called by the Approver workflow service.
+// @Tags         Internal
+// @Produce      json
+// @Param        id   path      string               true  "User UUID"  format(uuid)
+// @Success      200  {object}  SignatureURLResponse
+// @Failure      400  {object}  ErrorResponse
+// @Failure      404  {object}  ErrorResponse
+// @Failure      500  {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Security     TenantRoles
+// @Router       /internal/users/{id}/signature [get]
 func (h *SignatureHandler) GetSignatureURL(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {

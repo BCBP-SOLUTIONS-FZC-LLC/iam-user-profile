@@ -2,8 +2,10 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -26,7 +28,7 @@ func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUI
 		row := tx.QueryRow(ctx, `
 			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
 			       job_title, job_title_overridden, timezone, locale, phone,
-			       signature_key, signature_image_hash, status, provisional,
+			       signature_key, signature_image_hash, status, source, provisional,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
 			WHERE id = $1 AND status != 'deleted'`, userID)
@@ -42,15 +44,27 @@ func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUI
 }
 
 func (r *UserRepository) FindManyByIDs(ctx context.Context, tenantID uuid.UUID, ids []uuid.UUID) ([]*domain.User, error) {
+	if len(ids) == 0 {
+		return []*domain.User{}, nil
+	}
+	// Build a Postgres array literal (e.g. "{uuid1,uuid2}") and cast with ::uuid[].
+	// Passing []uuid.UUID directly fails in PgBouncer mode (simple query protocol)
+	// because pgx cannot infer the array OID without a prepared statement.
+	strs := make([]string, len(ids))
+	for i, id := range ids {
+		strs[i] = id.String()
+	}
+	pgArrayLiteral := "{" + strings.Join(strs, ",") + "}"
+
 	var users []*domain.User
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
 			       job_title, job_title_overridden, timezone, locale, phone,
-			       signature_key, signature_image_hash, status, provisional,
+			       signature_key, signature_image_hash, status, source, provisional,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
-			WHERE id = ANY($1) AND status != 'deleted'`, ids)
+			WHERE id = ANY($1::uuid[]) AND status != 'deleted'`, pgArrayLiteral)
 		if err != nil {
 			return err
 		}
@@ -71,14 +85,22 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 	if user.Credentials == nil {
 		user.Credentials = map[string]string{}
 	}
+	if user.Source == "" {
+		user.Source = domain.UserSourceLocal
+	}
+	credRaw, err := json.Marshal(user.Credentials)
+	if err != nil {
+		return fmt.Errorf("encoding credentials: %w", err)
+	}
+	credJSON := string(credRaw)
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO users (
 				id, tenant_id, email, username, display_name, display_name_overridden,
 				job_title, job_title_overridden, timezone, locale, phone,
-				signature_key, signature_image_hash, status, provisional, credentials,
+				signature_key, signature_image_hash, status, source, provisional, credentials,
 				created_at, updated_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19)
 			ON CONFLICT (id) DO UPDATE SET
 				email                  = EXCLUDED.email,
 				username               = EXCLUDED.username,
@@ -94,7 +116,7 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 			user.JobTitle, user.JobTitleOverridden,
 			user.Timezone, user.Locale, user.Phone,
 			user.SignatureKey, user.SignatureImageHash,
-			user.Status, user.Provisional, user.Credentials,
+			user.Status, user.Source, user.Provisional, credJSON,
 			user.CreatedAt, user.UpdatedAt,
 		)
 		return err
@@ -106,6 +128,11 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 	if user.Credentials == nil {
 		user.Credentials = map[string]string{}
 	}
+	credRaw, err := json.Marshal(user.Credentials)
+	if err != nil {
+		return fmt.Errorf("encoding credentials: %w", err)
+	}
+	credJSON := string(credRaw)
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		const baseSQL = `UPDATE users SET
 			display_name           = $1,
@@ -115,7 +142,7 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 			timezone               = $5,
 			locale                 = $6,
 			phone                  = $7,
-			credentials            = $8,
+			credentials            = $8::jsonb,
 			signature_key          = $9,
 			signature_image_hash   = $10`
 
@@ -123,7 +150,7 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 			user.DisplayName, user.DisplayNameOverridden,
 			user.JobTitle, user.JobTitleOverridden,
 			user.Timezone, user.Locale, user.Phone,
-			user.Credentials, user.SignatureKey, user.SignatureImageHash,
+			credJSON, user.SignatureKey, user.SignatureImageHash,
 		}
 
 		var q string
@@ -149,16 +176,26 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.UUID) error {
 	now := time.Now().UTC()
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		// Scrub ALL PII fields (GDPR Art. 17 — right to erasure).
+		// job_title, timezone, locale, and the *_overridden flags are included
+		// because job title can identify an individual and the flags reveal that
+		// the user actively customised their profile.
 		_, err := tx.Exec(ctx, `
 			UPDATE users SET
-				status        = 'deleted',
-				deleted_at    = $1,
-				email         = 'deleted+' || id::text || '@invalid',
-				username      = NULL,
-				display_name  = 'Deleted user',
-				credentials   = '{}',
-				signature_key = NULL,
-				phone         = NULL
+				status                  = 'deleted',
+				deleted_at              = $1,
+				email                   = 'deleted+' || id::text || '@invalid',
+				username                = NULL,
+				display_name            = 'Deleted user',
+				display_name_overridden = false,
+				job_title               = '',
+				job_title_overridden    = false,
+				timezone                = 'UTC',
+				locale                  = 'en-US',
+				credentials             = '{}',
+				signature_key           = NULL,
+				signature_image_hash    = NULL,
+				phone                   = NULL
 			WHERE id = $2`,
 			now, userID,
 		)
@@ -190,7 +227,7 @@ func scanUser(row interface {
 		&u.JobTitle, &u.JobTitleOverridden,
 		&u.Timezone, &u.Locale, &phone,
 		&signatureKey, &signatureImageHash,
-		&u.Status, &u.Provisional,
+		&u.Status, &u.Source, &u.Provisional,
 		&u.RecordVersion, &u.CreatedAt, &u.UpdatedAt, &u.DeletedAt,
 	)
 	if err != nil {

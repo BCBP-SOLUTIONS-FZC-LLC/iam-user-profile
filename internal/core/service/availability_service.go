@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -63,22 +64,37 @@ func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, use
 	}
 
 	err := s.db.RunInTx(ctx, func(txCtx context.Context) error {
-		return s.avail.Upsert(txCtx, avail, input.ExpectedVersion)
+		if err := s.avail.Upsert(txCtx, avail, input.ExpectedVersion); err != nil {
+			return err
+		}
+		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+			return pub.EnqueueCtx(txCtx, buildUserAvailabilityChangedEvent(avail))
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	_ = s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID))
+	cacheKey := s.cache.UserKey(tenantID, userID)
+	if err := s.cache.Delete(ctx, cacheKey); err != nil {
+		slog.Warn("cache invalidation failed", "op", "availability_set", "error", err.Error())
+	}
 	return s.avail.FindByUserID(ctx, tenantID, userID)
 }
 
+// validateOOOWindow enforces that until is after from and the window does not
+// exceed 180 days. Called at the service layer in addition to HTTP handler
+// validation to protect against direct internal callers.
 func (s *AvailabilityService) validateOOOWindow(from, until *time.Time) error {
 	if from == nil || until == nil {
-		return nil
+		return domain.NewError(domain.ErrOOOWindowInvalid, "ooo_from and ooo_until are required when status is ooo")
 	}
 	if !until.After(*from) {
 		return domain.NewError(domain.ErrOOOWindowInvalid, "ooo_until must be after ooo_from")
+	}
+	if until.Sub(*from) > oooMaxDays*24*time.Hour {
+		return domain.NewError(domain.ErrOOOWindowInvalid, "OOO window must not exceed 180 days")
 	}
 	return nil
 }

@@ -1,0 +1,58 @@
+sequenceDiagram
+    participant SVC as core/service
+    participant TX as pgcommon.RunInTx
+    participant DB as PostgreSQL (business table)
+    participant OB as outbox_events table
+    participant Runner as OutboxRunner (goroutine)
+    participant SNS as AWS SNS  iam.user.events
+    participant SQS as AWS SQS (subscriber)
+    participant Consumer as Downstream Consumer
+
+    Note over SVC,OB: Phase 1 — Atomic write + event enqueue (same transaction)
+
+    SVC ->>+ TX: RunInTx(ctx, func(txCtx))
+    TX ->>+ DB: UPDATE / INSERT business row
+    DB -->>- TX: row affected
+
+    TX ->>+ SVC: pub.EnqueueCtx(txCtx, domainEvent)
+    SVC ->>+ OB: INSERT outbox_events(\n  id        UUID v7,\n  type      VARCHAR,\n  tenant_id UUID,\n  user_id   UUID,\n  payload   JSONB,\n  created_at TIMESTAMPTZ,\n  published_at NULL\n)
+    OB -->>- SVC: inserted
+
+    TX ->>+ DB: COMMIT
+    DB -->>- TX: committed — both rows durable
+    TX -->>- SVC: nil
+
+    Note over Runner,Consumer: Phase 2 — Outbox polling and SNS publish (at-least-once)
+
+    loop every 500ms (OUTBOX_POLL_INTERVAL)
+        Runner ->>+ OB: SELECT * FROM outbox_events\nWHERE published_at IS NULL\nORDER BY created_at\nLIMIT 50 FOR UPDATE SKIP LOCKED
+        OB -->>- Runner: unpublished events batch
+
+        alt batch empty
+            Runner ->> Runner: sleep OUTBOX_POLL_INTERVAL
+        else events to publish
+
+            loop for each event
+                Runner ->>+ SNS: Publish(\n  TopicArn: iam.user.events,\n  Message: JSON envelope,\n  MessageAttributes: {event_type}\n)
+                SNS -->>- Runner: MessageID
+
+                Runner ->>+ OB: UPDATE outbox_events\nSET published_at = now()\nWHERE id = $1
+                OB -->>- Runner: marked published
+
+                alt publish fails (network / SNS unavailable)
+                    Runner ->> OB: increment attempts\nretry up to OUTBOX_MAX_ATTEMPTS (5)
+                    Note over Runner: exponential backoff with jitter\nafter max attempts → dead-letter alert
+                end
+            end
+        end
+    end
+
+    SNS ->>+ SQS: fan-out to subscriber queues\n(filter by event_type MessageAttribute)
+    SQS -->>- Consumer: SQS message
+
+    Consumer ->>+ DB: INSERT processed_events(event_id, consumer, processed_at)\nON CONFLICT DO NOTHING
+    Note over Consumer: idempotency guard — UUID v7 id is the dedup key\nprocessed_events prevents double-processing on redelivery
+    DB -->>- Consumer: idempotency checked
+
+    Consumer ->>+ SQS: DeleteMessage (ACK)
+    SQS -->>- Consumer: deleted

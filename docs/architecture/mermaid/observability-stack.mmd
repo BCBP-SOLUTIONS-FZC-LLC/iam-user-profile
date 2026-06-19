@@ -1,0 +1,47 @@
+graph LR
+    subgraph request["Per-request (every HTTP call)"]
+        panic["PanicRecovery\n· defer recover()\n· log panic + stack\n· record OTel error on span\n· emit http_panic_total\n· return 500 JSON"]
+        reqid["RequestID\n· read x-request-id or generate UUID\n· store in Gin context\n· echo X-Request-ID header"]
+        trace["Tracing (OTel)\n· extract W3C traceparent\n· start HTTP server span\n· set attributes: method, route, status\n· echo X-Trace-ID header"]
+        metrics["Metrics\n· increment http_active_requests\n· defer: duration, sizes, status class\n· log WARN on 429"]
+        logging["Logging\n· defer: structured http_request log\n· sanitize header values\n  (control chars stripped, ≤256 bytes)"]
+        guc["GUCBridgeMiddleware\n· set pgcommon.GUCSet{UserID,TenantID,Roles}\n· pgx injects GUC on every transaction\n· enables PostgreSQL RLS enforcement"]
+    end
+
+    subgraph prom["Prometheus metrics  →  /metrics"]
+        p1["http_requests_total\n{method, route, status_class, error_class}"]
+        p2["http_request_duration_seconds\n{method, route, status_class, error_class}"]
+        p3["http_request/response_size_bytes\n{method, route}"]
+        p4["http_active_requests\n{route}"]
+        p5["http_panic_total\n{method, route}"]
+        p6["build_info{service, version} = 1"]
+    end
+
+    subgraph otel["OpenTelemetry Traces"]
+        ot1["OTel HTTP span\n· scope = iam-user-profile\n· attributes: http.method, http.route,\n  http.status_code, user_id, tenant_id\n· span error recorded on panic"]
+        ot2["OTLP/gRPC export\n→ OTel Collector\n→ Tempo"]
+    end
+
+    subgraph logs["Structured Logs  (Zap → Loki)"]
+        l1["http_request log\n· level: Info (2xx) / Warn (4xx,429) / Error (5xx)\n· fields: method, route, status, duration_ms,\n  request_id, trace_id, user_id, tenant_id"]
+        l2["input_validation_failed log\n· level: Warn\n· fields: field, code, user_id, tenant_id, trace_id\n· NO PII values logged"]
+        l3["panic recovered log\n· level: Error\n· fields: error, stack, route, trace_id, duration_ms"]
+        l4["outbox log\n· published / failed events\n· attempts count"]
+    end
+
+    subgraph db_obs["Database observability  (platform-pgcommon)"]
+        db1["slow query log\n> PG_SLOW_QUERY_THRESHOLD (200ms default)\nfields: query, duration_ms, tenant_id"]
+        db2["pgx pool metrics\n· acquire_count · acquire_duration\n· acquired_conns · idle_conns\n· max_conns · total_conns"]
+    end
+
+    metrics --> p1
+    metrics --> p2
+    metrics --> p3
+    metrics --> p4
+    panic   --> p5
+    trace   --> ot1
+    panic   --> ot1
+    ot1     --> ot2
+    logging --> l1
+    guc     --> l2
+    panic   --> l3

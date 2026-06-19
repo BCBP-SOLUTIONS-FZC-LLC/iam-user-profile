@@ -2,6 +2,7 @@ package http
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
@@ -11,15 +12,40 @@ import (
 
 type InternalHandler struct {
 	prov *service.ProvisioningService
+	log  HandlerLogger
 }
 
-func NewInternalHandler(prov *service.ProvisioningService) *InternalHandler {
-	return &InternalHandler{prov: prov}
+func NewInternalHandler(prov *service.ProvisioningService, log HandlerLogger) *InternalHandler {
+	return &InternalHandler{prov: prov, log: log}
 }
 
-// POST /api/v1/internal/users — provision or JIT-create
+// ProvisionUser provisions or JIT-creates a user profile record.
+//
+// @Summary      Provision user (internal)
+// @Description  Creates or upserts a user profile record triggered by a Keycloak user-created event. Idempotent — safe to call multiple times with the same user_id. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional).
+// @Tags         Internal
+// @Accept       json
+// @Produce      json
+// @Param        request  body      ProvisionRequest  true  "User provisioning payload"
+// @Success      201      {object}  UserResponse
+// @Failure      400      {object}  ErrorResponse
+// @Failure      409      {object}  ErrorResponse
+// @Failure      422      {object}  ValidationErrorsResponse  "input validation failed (email format or display_name)"
+// @Failure      500      {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Security     TenantRoles
+// @Router       /internal/users [post]
 func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	ctx := c.Request.Context()
+
+	// Explicit role guard — defence-in-depth on top of middleware network policy.
+	if callerRC, ok := mustRC(c); !ok {
+		return
+	} else if !callerRC.HasRole("iam-system") {
+		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
+		return
+	}
 
 	var req ProvisionRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -27,13 +53,30 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		return
 	}
 
-	// Override context with target tenant/user for GUC injection
-	rc := &requestctx.RequestContext{
+	// Normalize username to lowercase before validation (IdP may send mixed case).
+	if req.Username != "" {
+		req.Username = strings.ToLower(req.Username)
+	}
+
+	var errs []service.FieldError
+	errs = append(errs, service.ValidateEmail("email", req.Email)...)
+	if req.DisplayName != "" {
+		errs = append(errs, service.ValidateDisplayName("display_name", req.DisplayName)...)
+	}
+	if req.Username != "" {
+		errs = append(errs, service.ValidateUsername("username", req.Username)...)
+	}
+	// Provision runs as system; use a minimal requestctx for WARN logging.
+	rc := &requestctx.RequestContext{UserID: req.UserID, TenantID: req.TenantID}
+	if respondValidationErrors(c, h.log, errs, rc) {
+		return
+	}
+
+	ctx = requestctx.WithContext(ctx, &requestctx.RequestContext{
 		UserID:   req.UserID,
 		TenantID: req.TenantID,
 		Roles:    []string{"iam-system"},
-	}
-	ctx = requestctx.WithContext(ctx, rc)
+	})
 
 	input := service.ProvisionInput{
 		UserID:      req.UserID,
@@ -53,10 +96,34 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	c.JSON(http.StatusCreated, toUserResponse(user, nil))
 }
 
-// PATCH /api/v1/internal/users/:id — apply Keycloak-derived change
+// PatchIdentity applies a Keycloak-sourced identity change to a user profile.
+//
+// @Summary      Patch user identity (internal)
+// @Description  Updates identity fields (email, username, display name, job title, attributes) derived from a Keycloak user-updated event. If provided, email must be a valid lowercase RFC 5322 address and display_name must be 1-255 chars with no control characters.
+// @Tags         Internal
+// @Accept       json
+// @Produce      json
+// @Param        id       path      string               true  "User UUID"  format(uuid)
+// @Param        request  body      PatchIdentityRequest  true  "Identity fields to update"
+// @Success      200      {object}  UserResponse
+// @Failure      400      {object}  ErrorResponse
+// @Failure      404      {object}  ErrorResponse
+// @Failure      422      {object}  ValidationErrorsResponse  "input validation failed (email or display_name)"
+// @Failure      500      {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Security     TenantRoles
+// @Router       /internal/users/{id} [patch]
 func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
+	if !rc.HasRole("iam-system") {
+		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -67,6 +134,26 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 	var req PatchIdentityRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		return
+	}
+
+	// Normalize username to lowercase before validation (IdP may send mixed case).
+	if req.Username != nil {
+		normalized := strings.ToLower(*req.Username)
+		req.Username = &normalized
+	}
+
+	var errs []service.FieldError
+	if req.Email != nil {
+		errs = append(errs, service.ValidateEmail("email", *req.Email)...)
+	}
+	if req.DisplayName != nil && *req.DisplayName != "" {
+		errs = append(errs, service.ValidateDisplayName("display_name", *req.DisplayName)...)
+	}
+	if req.Username != nil {
+		errs = append(errs, service.ValidateUsername("username", *req.Username)...)
+	}
+	if respondValidationErrors(c, h.log, errs, rc) {
 		return
 	}
 
@@ -88,10 +175,31 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 	c.JSON(http.StatusOK, toUserResponse(user, nil))
 }
 
-// DELETE /api/v1/internal/users/:id — soft-delete + PII scrub
+// DeleteUser soft-deletes a user and scrubs PII from the profile record.
+//
+// @Summary      Delete user (internal)
+// @Description  Soft-deletes the user profile and replaces PII fields with anonymous placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted event.
+// @Tags         Internal
+// @Produce      json
+// @Param        id   path      string  true  "User UUID"  format(uuid)
+// @Success      204  "No Content"
+// @Failure      400  {object}  ErrorResponse
+// @Failure      404  {object}  ErrorResponse
+// @Failure      500  {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Security     TenantRoles
+// @Router       /internal/users/{id} [delete]
 func (h *InternalHandler) DeleteUser(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
+	if !rc.HasRole("iam-system") {
+		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/jackc/pgx/v5"
 )
@@ -32,19 +34,38 @@ func envOrDB(key, def string) string {
 }
 
 // TxRunner wraps pgcommon.Pool to implement service.TxRunner.
-// GUC injection is handled automatically by the pool when GUCProvider is set.
+// When a port.EventPublisher is provided it is injected into the transaction
+// context so services can call port.EventPublisherFromContext(txCtx).
 type TxRunner struct {
-	pool *pgcommon.Pool
+	pool   *pgcommon.Pool
+	events port.EventPublisher
 }
 
-func NewTxRunner(pool *pgcommon.Pool) *TxRunner {
-	return &TxRunner{pool: pool}
+func NewTxRunner(pool *pgcommon.Pool, events port.EventPublisher) *TxRunner {
+	return &TxRunner{pool: pool, events: events}
 }
 
 func (r *TxRunner) RunInTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	return pgcommon.RunInTx(ctx, r.pool, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
-		return fn(withTx(ctx, tx))
+		txCtx := withTx(ctx, tx)
+		if r.events != nil {
+			// Inject a ContextEventPublisher that uses the active transaction so
+			// services can enqueue events atomically without importing this package.
+			txCtx = port.WithEventPublisher(txCtx, &txBoundPublisher{pub: r.events, tx: tx})
+		}
+		return fn(txCtx)
 	})
+}
+
+// txBoundPublisher adapts port.EventPublisher (requires pgx.Tx) to
+// port.ContextEventPublisher (used by service layer via context lookup).
+type txBoundPublisher struct {
+	pub port.EventPublisher
+	tx  pgx.Tx
+}
+
+func (p *txBoundPublisher) EnqueueCtx(ctx context.Context, event *domain.DomainEvent) error {
+	return p.pub.Enqueue(ctx, p.tx, event)
 }
 
 // txKey stores an active pgx.Tx in context so repository methods can join it.

@@ -1,0 +1,593 @@
+package validator_test
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// hasErr reports whether errs contains a FieldError with the given field and code.
+func hasErr(errs []service.FieldError, field, code string) bool {
+	for _, e := range errs {
+		if e.Field == field && e.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+// noErr asserts there are no errors and provides a useful failure message.
+func noErr(t *testing.T, errs []service.FieldError, context string) {
+	t.Helper()
+	assert.Empty(t, errs, "expected no validation errors for: %s", context)
+}
+
+// ── ValidateDisplayName ───────────────────────────────────────────────────────
+
+func TestDisplayName_Valid(t *testing.T) {
+	cases := []string{
+		"Alice",
+		"Alice Smith",
+		strings.Repeat("a", 255), // exactly at limit
+		"Ünïcödé Näme",           // unicode OK (no control chars)
+		"O'Brien",                 // apostrophe
+		"100% Engineer",           // special chars
+	}
+	for _, v := range cases {
+		noErr(t, service.ValidateDisplayName("display_name", v), v)
+	}
+}
+
+func TestDisplayName_Empty(t *testing.T) {
+	errs := service.ValidateDisplayName("display_name", "")
+	assert.True(t, hasErr(errs, "display_name", "required"))
+}
+
+func TestDisplayName_TooLong(t *testing.T) {
+	errs := service.ValidateDisplayName("display_name", strings.Repeat("a", 256))
+	assert.True(t, hasErr(errs, "display_name", "too_long"))
+}
+
+func TestDisplayName_ControlChars(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"null byte", "Alice\x00Smith"},
+		{"tab", "Alice\tSmith"},
+		{"newline", "Alice\nSmith"},
+		{"carriage return", "Alice\rSmith"},
+		{"escape", "Alice\x1bSmith"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := service.ValidateDisplayName("display_name", tc.input)
+			assert.True(t, hasErr(errs, "display_name", "invalid_chars"), "input: %q", tc.input)
+		})
+	}
+}
+
+func TestDisplayName_MultiError_TooLongAndControlChar(t *testing.T) {
+	// Both too_long and invalid_chars should be returned.
+	input := strings.Repeat("a", 256) + "\x00"
+	errs := service.ValidateDisplayName("display_name", input)
+	assert.True(t, hasErr(errs, "display_name", "too_long"))
+	assert.True(t, hasErr(errs, "display_name", "invalid_chars"))
+}
+
+// ── ValidateEmail ─────────────────────────────────────────────────────────────
+
+func TestEmail_Valid(t *testing.T) {
+	cases := []string{
+		"user@example.com",
+		"user.name+tag@sub.domain.org",
+		"a@b.co",
+		"first.last@company.io",
+	}
+	for _, v := range cases {
+		noErr(t, service.ValidateEmail("email", v), v)
+	}
+}
+
+func TestEmail_Empty(t *testing.T) {
+	errs := service.ValidateEmail("email", "")
+	assert.True(t, hasErr(errs, "email", "required"))
+}
+
+func TestEmail_TooLong(t *testing.T) {
+	// Build a 255-char email: local@<long-domain>.com
+	local := strings.Repeat("a", 243)
+	email := local + "@example.com" // 243 + 12 = 255 chars
+	require.Len(t, email, 255, "test setup error")
+	errs := service.ValidateEmail("email", email)
+	assert.True(t, hasErr(errs, "email", "too_long"))
+}
+
+func TestEmail_ExactlyMaxLen(t *testing.T) {
+	// 254 chars is the maximum — should be valid (format permitting).
+	// Build something mail.ParseAddress will actually accept.
+	local := strings.Repeat("a", 242)
+	email := local + "@example.com" // 242 + 12 = 254 chars
+	require.Len(t, email, 254, "test setup error")
+	// This is syntactically valid RFC 5322 so no too_long error.
+	errs := service.ValidateEmail("email", email)
+	assert.False(t, hasErr(errs, "email", "too_long"))
+}
+
+func TestEmail_InvalidFormat(t *testing.T) {
+	cases := []string{
+		"not-an-email",
+		"@nodomain",
+		"noatsign",
+		"user @example.com", // space in local part
+		"user@@example.com",
+	}
+	for _, v := range cases {
+		errs := service.ValidateEmail("email", v)
+		assert.True(t, hasErr(errs, "email", "invalid_format"), "expected invalid_format for %q", v)
+	}
+}
+
+func TestEmail_DisplayNameRejected(t *testing.T) {
+	errs := service.ValidateEmail("email", "Alice <alice@example.com>")
+	assert.True(t, hasErr(errs, "email", "invalid_format"))
+}
+
+func TestEmail_UppercaseRejected(t *testing.T) {
+	errs := service.ValidateEmail("email", "User@Example.COM")
+	assert.True(t, hasErr(errs, "email", "not_lowercase"))
+}
+
+func TestEmail_TLDTooShort(t *testing.T) {
+	// TLD is only 1 char — invalid.
+	errs := service.ValidateEmail("email", "user@domain.c")
+	assert.True(t, hasErr(errs, "email", "invalid_tld"))
+}
+
+func TestEmail_NoDotInDomain(t *testing.T) {
+	// No dot in domain means no TLD at all.
+	errs := service.ValidateEmail("email", "user@localhost")
+	assert.True(t, hasErr(errs, "email", "invalid_tld"))
+}
+
+func TestEmail_TLDExactlyTwoChars(t *testing.T) {
+	noErr(t, service.ValidateEmail("email", "user@example.uk"), "2-char TLD")
+	noErr(t, service.ValidateEmail("email", "user@example.de"), "2-char TLD")
+}
+
+func TestEmail_TLDLong(t *testing.T) {
+	noErr(t, service.ValidateEmail("email", "user@example.travel"), "long TLD")
+}
+
+// ── ValidatePhone ─────────────────────────────────────────────────────────────
+
+func TestPhone_ValidE164(t *testing.T) {
+	cases := []string{
+		"+12125551234",    // US (11 digits)
+		"+447911123456",   // UK (12 digits)
+		"+33612345678",    // France (11 digits)
+		"+1234567",        // minimum — 7 digits total (+ + 7)
+		"+999999999999999", // maximum — 15 digits total (+ + 15)
+	}
+	for _, v := range cases {
+		noErr(t, service.ValidatePhone("phone", v), v)
+	}
+}
+
+func TestPhone_Empty(t *testing.T) {
+	noErr(t, service.ValidatePhone("phone", ""), "empty string")
+}
+
+func TestPhone_InvalidFormat(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"missing plus", "12125551234"},
+		{"dashes", "+1-800-555-1234"},
+		{"spaces", "+1 800 555 1234"},
+		{"leading zero country", "+0123456789"},
+		{"too short", "+123456"},  // only 6 digits after +
+		{"letters", "+1abc567890"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := service.ValidatePhone("phone", tc.input)
+			assert.True(t, hasErr(errs, "phone", "invalid_format"), "input: %q", tc.input)
+		})
+	}
+}
+
+// ── ValidateTimezone ──────────────────────────────────────────────────────────
+
+func TestTimezone_Valid(t *testing.T) {
+	cases := []string{"UTC", "America/New_York", "Europe/London", "Asia/Tokyo", "Pacific/Auckland"}
+	for _, v := range cases {
+		noErr(t, service.ValidateTimezone("timezone", v), v)
+	}
+}
+
+func TestTimezone_Invalid(t *testing.T) {
+	// Note: Go's time.LoadLocation accepts some abbreviations (EST, GMT, UTC) as
+	// fixed-offset zones, so we only test strings that are genuinely unrecognised.
+	cases := []string{"Not/A/Timezone", "America/Fake", "ZZZZ", "random_garbage"}
+	for _, v := range cases {
+		errs := service.ValidateTimezone("timezone", v)
+		assert.True(t, hasErr(errs, "timezone", "invalid_timezone"), "expected error for %q", v)
+	}
+}
+
+func TestTimezone_Empty(t *testing.T) {
+	errs := service.ValidateTimezone("timezone", "")
+	assert.True(t, hasErr(errs, "timezone", "invalid_timezone"))
+}
+
+// ── ValidateLocale ────────────────────────────────────────────────────────────
+
+func TestLocale_Valid(t *testing.T) {
+	cases := []string{"en", "en-US", "zh-Hans-CN", "sr-Latn-RS", "pt-BR", "ar"}
+	for _, v := range cases {
+		noErr(t, service.ValidateLocale("locale", v), v)
+	}
+}
+
+func TestLocale_Empty(t *testing.T) {
+	noErr(t, service.ValidateLocale("locale", ""), "empty is OK (optional)")
+}
+
+func TestLocale_Invalid(t *testing.T) {
+	cases := []string{"1234", "e", "en_US", "toolongsubtag-xxxxxxxxx"}
+	for _, v := range cases {
+		errs := service.ValidateLocale("locale", v)
+		assert.True(t, hasErr(errs, "locale", "invalid_locale"), "expected error for %q", v)
+	}
+}
+
+// ── ValidateUsername ──────────────────────────────────────────────────────────
+
+func TestUsername_Valid(t *testing.T) {
+	cases := []string{
+		"alice",
+		"alice_smith",
+		"alice-smith",
+		"alice123",
+		"a1b",       // exactly 3 chars
+		strings.Repeat("a", 64), // exactly 64 chars
+		"user_123-name",
+	}
+	for _, v := range cases {
+		noErr(t, service.ValidateUsername("username", v), v)
+	}
+}
+
+func TestUsername_Empty(t *testing.T) {
+	// Username is optional — empty string returns no errors.
+	noErr(t, service.ValidateUsername("username", ""), "empty is optional")
+}
+
+func TestUsername_TooShort(t *testing.T) {
+	cases := []string{"a", "ab"}
+	for _, v := range cases {
+		errs := service.ValidateUsername("username", v)
+		assert.True(t, hasErr(errs, "username", "too_short"), "expected too_short for %q", v)
+	}
+}
+
+func TestUsername_TooLong(t *testing.T) {
+	errs := service.ValidateUsername("username", strings.Repeat("a", 65))
+	assert.True(t, hasErr(errs, "username", "too_long"))
+}
+
+func TestUsername_InvalidChars(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"space", "alice smith"},
+		{"uppercase", "Alice"},
+		{"at sign", "alice@example"},
+		{"dot", "alice.smith"},
+		{"unicode", "aliceé"},
+		{"emoji", "alice\U0001F600"},
+		{"slash", "alice/smith"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := service.ValidateUsername("username", tc.input)
+			assert.True(t, hasErr(errs, "username", "invalid_format"), "input: %q", tc.input)
+		})
+	}
+}
+
+func TestUsername_ExactlyThreeChars(t *testing.T) {
+	noErr(t, service.ValidateUsername("username", "abc"), "3 chars is the minimum")
+}
+
+func TestUsername_ExactlySixtyFourChars(t *testing.T) {
+	noErr(t, service.ValidateUsername("username", strings.Repeat("a", 64)), "64 chars is the maximum")
+}
+
+func TestUsername_SixtyFiveCharsIsInvalid(t *testing.T) {
+	errs := service.ValidateUsername("username", strings.Repeat("a", 65))
+	assert.True(t, hasErr(errs, "username", "too_long"))
+}
+
+// ── ValidateCredentials ───────────────────────────────────────────────────────
+
+func TestCredentials_Valid(t *testing.T) {
+	creds := map[string]string{
+		"certifications": "AWS-SAA, GCP-Associate, CISM",
+		"license":        "PE-12345",
+		"degree":         "B.Sc. (Hons)",
+		"single":         "AWS-Developer",
+		"empty_val":      "", // empty values are skipped
+	}
+	noErr(t, service.ValidateCredentials("credentials", creds), "valid comma-separated creds")
+}
+
+func TestCredentials_NilMap(t *testing.T) {
+	noErr(t, service.ValidateCredentials("credentials", nil), "nil map")
+}
+
+func TestCredentials_EmptyMap(t *testing.T) {
+	noErr(t, service.ValidateCredentials("credentials", map[string]string{}), "empty map")
+}
+
+func TestCredentials_SingleValidItem(t *testing.T) {
+	creds := map[string]string{"cert": "CISSP"}
+	noErr(t, service.ValidateCredentials("credentials", creds), "single item")
+}
+
+func TestCredentials_ItemWithAllowedSpecialChars(t *testing.T) {
+	creds := map[string]string{
+		"a": "AWS/GCP (Professional). v2",
+	}
+	noErr(t, service.ValidateCredentials("credentials", creds), "slashes, parens, dot, space")
+}
+
+func TestCredentials_EmptyItemAfterSplit(t *testing.T) {
+	// Trailing comma produces an empty item after split.
+	creds := map[string]string{"key": "AWS-SAA,"}
+	errs := service.ValidateCredentials("credentials", creds)
+	assert.True(t, hasErr(errs, "credentials.key", "invalid_item"))
+}
+
+func TestCredentials_ConsecutiveCommas(t *testing.T) {
+	// Two commas adjacent produce an empty item.
+	creds := map[string]string{"key": "AWS-SAA,,CISSP"}
+	errs := service.ValidateCredentials("credentials", creds)
+	assert.True(t, hasErr(errs, "credentials.key", "invalid_item"))
+}
+
+func TestCredentials_ItemTooLong(t *testing.T) {
+	longItem := strings.Repeat("a", 101)
+	creds := map[string]string{"key": longItem}
+	errs := service.ValidateCredentials("credentials", creds)
+	assert.True(t, hasErr(errs, "credentials.key", "item_too_long"))
+}
+
+func TestCredentials_ItemExactlyMaxLen(t *testing.T) {
+	exactItem := strings.Repeat("a", 100)
+	creds := map[string]string{"key": exactItem}
+	noErr(t, service.ValidateCredentials("credentials", creds), "100-char item is at limit")
+}
+
+func TestCredentials_InvalidCharsAtSign(t *testing.T) {
+	creds := map[string]string{"email": "user@example.com"}
+	errs := service.ValidateCredentials("credentials", creds)
+	assert.True(t, hasErr(errs, "credentials.email", "invalid_chars"))
+}
+
+func TestCredentials_InvalidCharsNullByte(t *testing.T) {
+	creds := map[string]string{"key": "val\x00ue"}
+	errs := service.ValidateCredentials("credentials", creds)
+	assert.True(t, hasErr(errs, "credentials.key", "invalid_chars"))
+}
+
+func TestCredentials_InvalidCharsPlus(t *testing.T) {
+	// '+' is not in the allowed set for credential items.
+	creds := map[string]string{"key": "A+B"}
+	errs := service.ValidateCredentials("credentials", creds)
+	assert.True(t, hasErr(errs, "credentials.key", "invalid_chars"))
+}
+
+func TestCredentials_MultipleInvalidItems(t *testing.T) {
+	// Two bad items in the same value — both reported.
+	creds := map[string]string{"key": "good, ba@d, al$o-bad"}
+	errs := service.ValidateCredentials("credentials", creds)
+	assert.GreaterOrEqual(t, len(errs), 2)
+}
+
+// ── ValidateOOOWindow ─────────────────────────────────────────────────────────
+
+func nowUTC() time.Time { return time.Now().UTC() }
+
+func TestOOO_Valid(t *testing.T) {
+	from := nowUTC()
+	until := from.Add(48 * time.Hour)
+	noErr(t, service.ValidateOOOWindow("ooo_from", "ooo_until", &from, &until), "48h window")
+}
+
+func TestOOO_UntilBeforeFrom(t *testing.T) {
+	from := nowUTC()
+	until := from.Add(-1 * time.Hour)
+	errs := service.ValidateOOOWindow("ooo_from", "ooo_until", &from, &until)
+	assert.True(t, hasErr(errs, "ooo_until", "invalid_window"))
+}
+
+func TestOOO_UntilEqualsFrom(t *testing.T) {
+	from := nowUTC()
+	until := from
+	errs := service.ValidateOOOWindow("ooo_from", "ooo_until", &from, &until)
+	assert.True(t, hasErr(errs, "ooo_until", "invalid_window"))
+}
+
+func TestOOO_ExceedsMaxDays(t *testing.T) {
+	from := nowUTC()
+	until := from.Add(181 * 24 * time.Hour)
+	errs := service.ValidateOOOWindow("ooo_from", "ooo_until", &from, &until)
+	assert.True(t, hasErr(errs, "ooo_until", "window_too_large"))
+}
+
+func TestOOO_ExactlyMaxDays(t *testing.T) {
+	from := nowUTC()
+	until := from.Add(180 * 24 * time.Hour)
+	noErr(t, service.ValidateOOOWindow("ooo_from", "ooo_until", &from, &until), "exactly 180 days")
+}
+
+func TestOOO_OneNanosecondOverMaxDays(t *testing.T) {
+	from := nowUTC()
+	until := from.Add(180*24*time.Hour + time.Nanosecond)
+	errs := service.ValidateOOOWindow("ooo_from", "ooo_until", &from, &until)
+	assert.True(t, hasErr(errs, "ooo_until", "window_too_large"), "180 days + 1ns must be rejected")
+}
+
+func TestOOO_NilFrom(t *testing.T) {
+	until := nowUTC()
+	errs := service.ValidateOOOWindow("ooo_from", "ooo_until", nil, &until)
+	assert.True(t, hasErr(errs, "ooo_from", "required"))
+	assert.False(t, hasErr(errs, "ooo_until", "required"), "until was provided")
+}
+
+func TestOOO_NilUntil(t *testing.T) {
+	from := nowUTC()
+	errs := service.ValidateOOOWindow("ooo_from", "ooo_until", &from, nil)
+	assert.True(t, hasErr(errs, "ooo_until", "required"))
+	assert.False(t, hasErr(errs, "ooo_from", "required"), "from was provided")
+}
+
+func TestOOO_BothNil(t *testing.T) {
+	errs := service.ValidateOOOWindow("ooo_from", "ooo_until", nil, nil)
+	assert.True(t, hasErr(errs, "ooo_from", "required"))
+	assert.True(t, hasErr(errs, "ooo_until", "required"))
+}
+
+// ── ValidateLLMTone ───────────────────────────────────────────────────────────
+
+func TestLLMTone_Valid(t *testing.T) {
+	for _, v := range []string{"formal", "casual", "technical", "conversational"} {
+		noErr(t, service.ValidateLLMTone("writing_tone", v), v)
+	}
+}
+
+func TestLLMTone_Empty(t *testing.T) {
+	noErr(t, service.ValidateLLMTone("writing_tone", ""), "empty is optional")
+}
+
+func TestLLMTone_Invalid(t *testing.T) {
+	cases := []string{"Formal", "CASUAL", "friendly", "professional", "random", "formal "}
+	for _, v := range cases {
+		errs := service.ValidateLLMTone("writing_tone", v)
+		assert.True(t, hasErr(errs, "writing_tone", "invalid_tone"), "expected error for %q", v)
+	}
+}
+
+// ── ValidateSignatureHash ─────────────────────────────────────────────────────
+
+func TestSignatureHash_Valid(t *testing.T) {
+	cases := []string{
+		strings.Repeat("a", 64),
+		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		strings.Repeat("0", 64),
+		strings.Repeat("f", 64),
+	}
+	for _, v := range cases {
+		noErr(t, service.ValidateSignatureHash("sig_hash", v), v[:8]+"...")
+	}
+}
+
+func TestSignatureHash_TooShort(t *testing.T) {
+	errs := service.ValidateSignatureHash("sig_hash", strings.Repeat("a", 63))
+	assert.True(t, hasErr(errs, "sig_hash", "invalid_hash"))
+}
+
+func TestSignatureHash_TooLong(t *testing.T) {
+	errs := service.ValidateSignatureHash("sig_hash", strings.Repeat("a", 65))
+	assert.True(t, hasErr(errs, "sig_hash", "invalid_hash"))
+}
+
+func TestSignatureHash_Uppercase(t *testing.T) {
+	errs := service.ValidateSignatureHash("sig_hash", strings.Repeat("A", 64))
+	assert.True(t, hasErr(errs, "sig_hash", "invalid_hash"))
+}
+
+func TestSignatureHash_NonHex(t *testing.T) {
+	errs := service.ValidateSignatureHash("sig_hash", strings.Repeat("g", 64))
+	assert.True(t, hasErr(errs, "sig_hash", "invalid_hash"))
+}
+
+func TestSignatureHash_Empty(t *testing.T) {
+	errs := service.ValidateSignatureHash("sig_hash", "")
+	assert.True(t, hasErr(errs, "sig_hash", "invalid_hash"))
+}
+
+func TestSignatureHash_MixedCase(t *testing.T) {
+	// Mix of valid hex but uppercase chars — rejected.
+	hash := strings.Repeat("Ab", 32)
+	errs := service.ValidateSignatureHash("sig_hash", hash)
+	assert.True(t, hasErr(errs, "sig_hash", "invalid_hash"))
+}
+
+// ── ValidateSignatureKey ──────────────────────────────────────────────────────
+
+func TestSignatureKey_Valid(t *testing.T) {
+	tenantID := uuid.New()
+	cases := []string{
+		tenantID.String() + "/sig.png",
+		tenantID.String() + "/users/abc/sig.png",
+		tenantID.String() + "/deep/nested/path/file",
+	}
+	for _, v := range cases {
+		noErr(t, service.ValidateSignatureKey("object_key", v, tenantID), v)
+	}
+}
+
+func TestSignatureKey_WrongTenant(t *testing.T) {
+	tenantID := uuid.New()
+	otherTenant := uuid.New()
+	key := otherTenant.String() + "/users/sig.png"
+	errs := service.ValidateSignatureKey("object_key", key, tenantID)
+	assert.True(t, hasErr(errs, "object_key", "invalid_key"))
+}
+
+func TestSignatureKey_NoPrefix(t *testing.T) {
+	tenantID := uuid.New()
+	errs := service.ValidateSignatureKey("object_key", "users/sig.png", tenantID)
+	assert.True(t, hasErr(errs, "object_key", "invalid_key"))
+}
+
+func TestSignatureKey_Empty(t *testing.T) {
+	tenantID := uuid.New()
+	errs := service.ValidateSignatureKey("object_key", "", tenantID)
+	assert.True(t, hasErr(errs, "object_key", "invalid_key"))
+}
+
+func TestSignatureKey_OnlyPrefixSlash(t *testing.T) {
+	// Exactly the prefix with trailing slash — passes (S3 layer validates object existence).
+	tenantID := uuid.New()
+	key := tenantID.String() + "/"
+	noErr(t, service.ValidateSignatureKey("object_key", key, tenantID), "prefix-only key")
+}
+
+func TestSignatureKey_PartialPrefixMatch(t *testing.T) {
+	// Key starts with a partial UUID that is not a proper prefix.
+	tenantID := uuid.MustParse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+	key := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaX/file.png"
+	errs := service.ValidateSignatureKey("object_key", key, tenantID)
+	assert.True(t, hasErr(errs, "object_key", "invalid_key"))
+}
+
+// ── FieldError JSON marshaling (structural) ───────────────────────────────────
+
+func TestFieldError_Fields(t *testing.T) {
+	e := service.ValidateEmail("email", "")
+	require.Len(t, e, 1)
+	assert.Equal(t, "email", e[0].Field)
+	assert.Equal(t, "required", e[0].Code)
+	assert.NotEmpty(t, e[0].Message)
+}

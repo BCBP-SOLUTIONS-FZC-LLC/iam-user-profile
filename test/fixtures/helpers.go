@@ -2,10 +2,12 @@ package fixtures
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/google/uuid"
 )
@@ -126,10 +128,59 @@ func (r *FakePreferencesRepo) ReplaceNotifPrefs(_ context.Context, _, userID uui
 
 // ── Fake TxRunner ─────────────────────────────────────────────────────────────
 
-type FakeTxRunner struct{}
+// FakeTxRunner simulates a transaction boundary. When Publisher is set it is
+// injected into the transaction context so services can call
+// port.EventPublisherFromContext — enabling unit tests to verify event publishing.
+type FakeTxRunner struct {
+	Publisher *MockContextEventPublisher
+}
 
 func (f *FakeTxRunner) RunInTx(ctx context.Context, fn func(context.Context) error) error {
+	if f.Publisher != nil {
+		ctx = port.WithEventPublisher(ctx, f.Publisher)
+	}
 	return fn(ctx)
+}
+
+// ── Mock ContextEventPublisher ────────────────────────────────────────────────
+
+// MockContextEventPublisher captures domain events published inside RunInTx.
+// Inject it via FakeTxRunner.Publisher to verify event publishing in unit tests:
+//
+//	pub := fixtures.NewMockContextEventPublisher()
+//	svc := service.NewUserService(repo, ..., &fixtures.FakeTxRunner{Publisher: pub})
+//	// after svc.UpdateUser(...)
+//	assert.Len(t, pub.Events(), 1)
+type MockContextEventPublisher struct {
+	mu     sync.Mutex
+	events []*domain.DomainEvent
+}
+
+func NewMockContextEventPublisher() *MockContextEventPublisher {
+	return &MockContextEventPublisher{}
+}
+
+func (m *MockContextEventPublisher) EnqueueCtx(_ context.Context, event *domain.DomainEvent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.events = append(m.events, event)
+	return nil
+}
+
+// Events returns a snapshot of all captured events. Safe for concurrent use.
+func (m *MockContextEventPublisher) Events() []*domain.DomainEvent {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*domain.DomainEvent, len(m.events))
+	copy(out, m.events)
+	return out
+}
+
+// Reset clears all captured events.
+func (m *MockContextEventPublisher) Reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.events = m.events[:0]
 }
 
 // ── Mock EventPublisher ───────────────────────────────────────────────────────
@@ -177,12 +228,18 @@ func (c *MockCache) Delete(_ context.Context, keys ...string) error {
 	return nil
 }
 
+func (c *MockCache) Health(_ context.Context) error { return nil }
+
 func (c *MockCache) UserKey(tenantID, userID uuid.UUID) string {
 	return "up:user:" + tenantID.String() + ":" + userID.String()
 }
 
 func (c *MockCache) LLMContextKey(tenantID, userID uuid.UUID) string {
 	return "up:llmctx:" + tenantID.String() + ":" + userID.String()
+}
+
+func (c *MockCache) LLMPrefsKey(tenantID, userID uuid.UUID) string {
+	return "up:llmprefs:" + tenantID.String() + ":" + userID.String()
 }
 
 func (c *MockCache) SignatureKey(tenantID, userID uuid.UUID) string {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -74,7 +75,6 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 		if err := s.users.Upsert(txCtx, user); err != nil {
 			return err
 		}
-		// Seed defaults
 		avail := &domain.Availability{
 			UserID:    input.UserID,
 			TenantID:  input.TenantID,
@@ -89,13 +89,21 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 			TenantID:  input.TenantID,
 			UpdatedAt: now,
 		}
-		return s.prefs.UpsertLLMPrefs(txCtx, prefs, nil)
+		if err := s.prefs.UpsertLLMPrefs(txCtx, prefs, nil); err != nil {
+			return err
+		}
+		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+			return pub.EnqueueCtx(txCtx, buildUserProvisionedEvent(user))
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	_ = s.cache.Delete(ctx, s.cache.UserKey(input.TenantID, input.UserID))
+	if err := s.cache.Delete(ctx, s.cache.UserKey(input.TenantID, input.UserID)); err != nil {
+		slog.Warn("cache invalidation failed", "op", "provision", "error", err.Error())
+	}
 	return s.users.FindByID(ctx, input.TenantID, input.UserID)
 }
 
@@ -123,13 +131,21 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 	}
 
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
-		return s.users.Update(txCtx, user, nil)
+		if err := s.users.Update(txCtx, user, nil); err != nil {
+			return err
+		}
+		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+			return pub.EnqueueCtx(txCtx, buildUserUpdatedEvent(user))
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	_ = s.cache.Delete(ctx, s.cache.UserKey(input.TenantID, input.UserID))
+	if err := s.cache.Delete(ctx, s.cache.UserKey(input.TenantID, input.UserID)); err != nil {
+		slog.Warn("cache invalidation failed", "op", "patch_identity", "error", err.Error())
+	}
 	return s.users.FindByID(ctx, input.TenantID, input.UserID)
 }
 
@@ -143,18 +159,26 @@ func (s *ProvisioningService) SoftDelete(ctx context.Context, tenantID, userID u
 	}
 
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
-		return s.users.SoftDelete(txCtx, tenantID, userID)
+		if err := s.users.SoftDelete(txCtx, tenantID, userID); err != nil {
+			return err
+		}
+		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+			return pub.EnqueueCtx(txCtx, buildUserDeletedEvent(tenantID, userID))
+		}
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 
-	// Invalidate all cache keys for user
-	_ = s.cache.Delete(ctx,
+	keys := []string{
 		s.cache.UserKey(tenantID, userID),
 		s.cache.LLMContextKey(tenantID, userID),
 		s.cache.SignatureKey(tenantID, userID),
 		s.cache.NotifPrefsKey(tenantID, userID),
-	)
+	}
+	if err := s.cache.Delete(ctx, keys...); err != nil {
+		slog.Warn("cache invalidation failed", "op", "soft_delete", "error", err.Error())
+	}
 	return nil
 }

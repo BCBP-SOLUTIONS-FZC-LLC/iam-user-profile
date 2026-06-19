@@ -49,6 +49,7 @@ help:
 	@echo "  make test-e2e        - end-to-end tests (requires Docker)"
 	@echo "  make test-smoke      - smoke tests (requires live services)"
 	@echo "  make race            - all tests with -race flag"
+	@echo "  make run             - run the server locally (go run)"
 	@echo "  make build           - compile server binary to bin/"
 	@echo "  make cover           - coverage profile + open HTML report"
 	@echo "  make cover-func      - coverage summary by function"
@@ -58,6 +59,7 @@ help:
 	@echo "  make fmt-check       - verify gofmt formatting (no changes applied)"
 	@echo "  make mod-verify      - go mod verify (check module download integrity)"
 	@echo "  make vuln-check      - govulncheck on internal and pkg packages"
+	@echo "  make swag            - generate Swagger docs from annotations (output: docs/swagger/)"
 	@echo "  make godoc           - serve docs locally via pkgsite (http://localhost:8080)"
 	@echo "  make clean           - remove build artefacts"
 
@@ -129,6 +131,15 @@ test-smoke:
 	$(GO) test ./test/smoke/... -count=1 -timeout 60s -v
 
 # -----------------------------
+# RUN
+# -----------------------------
+
+.PHONY: run
+run:
+	@-lsof -ti :$${APP_PORT:-8080} | xargs kill -9 2>/dev/null; true
+	bash -c 'set -a && source .env && set +a && BUILD_VERSION=$(BUILD_VERSION) $(GO) run ./cmd/server'
+
+# -----------------------------
 # BUILD
 # -----------------------------
 
@@ -146,8 +157,8 @@ build:
 
 .PHONY: docker-up
 docker-up:
-	@echo "Starting local PostgreSQL + Valkey..."
-	docker compose up -d postgres redis
+	@echo "Starting local PostgreSQL + Valkey + LocalStack..."
+	docker compose up -d postgres redis localstack
 
 .PHONY: docker-down
 docker-down:
@@ -195,6 +206,23 @@ race:
 	  $(TEST_UNIT_PKGS) $(TEST_POSTGRES_PKGS) $(TEST_INT_PKGS) \
 	  -tags='integration' \
 	  -race -count=1 -timeout 300s
+
+# -----------------------------
+# SWAGGER
+# -----------------------------
+
+# swag: generate Swagger JSON/YAML from handler annotations into docs/swagger/.
+# Re-run whenever annotations change. The output is checked in to the repo.
+.PHONY: swag
+swag:
+	@echo "Generating Swagger docs..."
+	$(GO) tool swag init \
+	  -g swagger_info.go \
+	  -d cmd/server,internal/adapter/inbound/http \
+	  --output docs/swagger \
+	  --parseDependency \
+	  --parseInternal
+	@echo "Swagger docs written to docs/swagger/"
 
 # -----------------------------
 # GODOC

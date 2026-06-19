@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"log/slog"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -26,7 +28,25 @@ func NewPreferencesService(
 }
 
 func (s *PreferencesService) GetLLMPrefs(ctx context.Context, tenantID, userID uuid.UUID) (*domain.LLMPreferences, error) {
-	return s.prefs.FindLLMPrefs(ctx, tenantID, userID)
+	cacheKey := s.cache.LLMPrefsKey(tenantID, userID)
+	if raw, err := s.cache.Get(ctx, cacheKey); err == nil && raw != nil {
+		var p domain.LLMPreferences
+		if err := json.Unmarshal(raw, &p); err == nil {
+			return &p, nil
+		}
+	}
+
+	prefs, err := s.prefs.FindLLMPrefs(ctx, tenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	if raw, err := json.Marshal(prefs); err == nil {
+		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(300*time.Second)); err != nil {
+			slog.Warn("cache set failed", "op", "get_llm_prefs", "error", err.Error())
+		}
+	}
+	return prefs, nil
 }
 
 type UpdateLLMPrefsInput struct {
@@ -49,33 +69,68 @@ func (s *PreferencesService) UpdateLLMPrefs(ctx context.Context, tenantID, userI
 		return nil, err
 	}
 
+	var changedFields []string
 	if input.PreferredModel != nil {
 		existing.PreferredModel = *input.PreferredModel
+		changedFields = append(changedFields, "preferred_model")
 	}
 	if input.WritingTone != nil {
 		existing.WritingTone = *input.WritingTone
+		changedFields = append(changedFields, "writing_tone")
 	}
 	if input.Templates != nil {
 		existing.Templates = input.Templates
+		changedFields = append(changedFields, "templates")
 	}
 	if input.ContextDocuments != nil {
 		existing.ContextDocuments = input.ContextDocuments
+		changedFields = append(changedFields, "context_documents")
 	}
 	existing.UpdatedAt = time.Now().UTC()
 
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
-		return s.prefs.UpsertLLMPrefs(txCtx, existing, input.ExpectedVersion)
+		if err := s.prefs.UpsertLLMPrefs(txCtx, existing, input.ExpectedVersion); err != nil {
+			return err
+		}
+		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(tenantID, userID, changedFields))
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	_ = s.cache.Delete(ctx, s.cache.LLMContextKey(tenantID, userID))
+	// Invalidate both the raw prefs cache and the aggregated LLM context cache.
+	if err := s.cache.Delete(ctx,
+		s.cache.LLMPrefsKey(tenantID, userID),
+		s.cache.LLMContextKey(tenantID, userID),
+	); err != nil {
+		slog.Warn("cache invalidation failed", "op", "update_llm_prefs", "error", err.Error())
+	}
 	return s.prefs.FindLLMPrefs(ctx, tenantID, userID)
 }
 
 func (s *PreferencesService) GetNotifPrefs(ctx context.Context, tenantID, userID uuid.UUID) ([]*domain.NotificationPreference, error) {
-	return s.prefs.FindNotifPrefs(ctx, tenantID, userID)
+	cacheKey := s.cache.NotifPrefsKey(tenantID, userID)
+	if raw, err := s.cache.Get(ctx, cacheKey); err == nil && raw != nil {
+		var prefs []*domain.NotificationPreference
+		if err := json.Unmarshal(raw, &prefs); err == nil {
+			return prefs, nil
+		}
+	}
+
+	prefs, err := s.prefs.FindNotifPrefs(ctx, tenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	if raw, err := json.Marshal(prefs); err == nil {
+		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(300*time.Second)); err != nil {
+			slog.Warn("cache set failed", "op", "get_notif_prefs", "error", err.Error())
+		}
+	}
+	return prefs, nil
 }
 
 func (s *PreferencesService) ReplaceNotifPrefs(ctx context.Context, tenantID, userID uuid.UUID, prefs []*domain.NotificationPreference) ([]*domain.NotificationPreference, error) {
@@ -91,13 +146,21 @@ func (s *PreferencesService) ReplaceNotifPrefs(ctx context.Context, tenantID, us
 	}
 
 	err := s.db.RunInTx(ctx, func(txCtx context.Context) error {
-		return s.prefs.ReplaceNotifPrefs(txCtx, tenantID, userID, prefs)
+		if err := s.prefs.ReplaceNotifPrefs(txCtx, tenantID, userID, prefs); err != nil {
+			return err
+		}
+		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(tenantID, userID, []string{"notification_preferences"}))
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	_ = s.cache.Delete(ctx, s.cache.NotifPrefsKey(tenantID, userID))
+	if err := s.cache.Delete(ctx, s.cache.NotifPrefsKey(tenantID, userID)); err != nil {
+		slog.Warn("cache invalidation failed", "op", "replace_notif_prefs", "error", err.Error())
+	}
 	return s.prefs.FindNotifPrefs(ctx, tenantID, userID)
 }
 

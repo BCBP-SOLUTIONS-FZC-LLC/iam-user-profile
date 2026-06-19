@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -9,6 +11,8 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/google/uuid"
 )
+
+const batchGetMaxIDs = 200
 
 type UpdateUserInput struct {
 	DisplayName           *string
@@ -58,12 +62,17 @@ func (s *UserService) GetUser(ctx context.Context, tenantID, userID uuid.UUID) (
 	}
 
 	if data, err := encodeCachedUserProfile(user, avail); err == nil {
-		_ = s.cache.Set(ctx, cacheKey, data, cacheUserTTL())
+		if err := s.cache.Set(ctx, cacheKey, data, cacheUserTTL()); err != nil {
+			slog.Warn("cache set failed", "op", "get_user", "error", err.Error())
+		}
 	}
 	return user, avail, nil
 }
 
 func (s *UserService) BatchGetUsers(ctx context.Context, tenantID uuid.UUID, ids []uuid.UUID) ([]*domain.User, error) {
+	if len(ids) > batchGetMaxIDs {
+		return nil, fmt.Errorf("batch size %d exceeds maximum of %d", len(ids), batchGetMaxIDs)
+	}
 	keys := make([]string, len(ids))
 	for i, id := range ids {
 		keys[i] = s.cache.UserKey(tenantID, id)
@@ -94,7 +103,9 @@ func (s *UserService) BatchGetUsers(ctx context.Context, tenantID uuid.UUID, ids
 		for _, u := range dbUsers {
 			results[u.ID] = u
 			if data, err := encodeCachedUserProfile(u, nil); err == nil {
-				_ = s.cache.Set(ctx, s.cache.UserKey(tenantID, u.ID), data, cacheUserTTL())
+				if err := s.cache.Set(ctx, s.cache.UserKey(tenantID, u.ID), data, cacheUserTTL()); err != nil {
+					slog.Warn("cache set failed", "op", "batch_get_users", "error", err.Error())
+				}
 			}
 		}
 	}
@@ -174,22 +185,37 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 		return nil, err
 	}
 
-	_ = s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID))
+	if err := s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID)); err != nil {
+		slog.Warn("cache invalidation failed", "op", "update_user", "error", err.Error())
+	}
 	updatedUser, err = s.users.FindByID(ctx, tenantID, userID)
 	return updatedUser, err
 }
 
-func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, userID uuid.UUID, objectKey, hash string) (*domain.User, error) {
+func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, userID uuid.UUID, objectKey, hash string, expectedVersion *int64) (*domain.User, error) {
 	user, err := s.users.FindByID(ctx, tenantID, userID)
 	if err != nil {
 		return nil, err
 	}
 	user.SignatureKey = objectKey
 	user.SignatureImageHash = hash
-	if err := s.users.Update(ctx, user, nil); err != nil {
+
+	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
+		if err := s.users.Update(txCtx, user, expectedVersion); err != nil {
+			return err
+		}
+		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(tenantID, userID, []string{"signature_key", "signature_image_hash"}))
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	_ = s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID), s.cache.SignatureKey(tenantID, userID))
+
+	if err := s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID), s.cache.SignatureKey(tenantID, userID)); err != nil {
+		slog.Warn("cache invalidation failed", "op", "signature_update", "error", err.Error())
+	}
 	return s.users.FindByID(ctx, tenantID, userID)
 }
 
@@ -200,10 +226,23 @@ func (s *UserService) ClearSignature(ctx context.Context, tenantID, userID uuid.
 	}
 	user.SignatureKey = ""
 	user.SignatureImageHash = ""
-	if err := s.users.Update(ctx, user, nil); err != nil {
+
+	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
+		if err := s.users.Update(txCtx, user, nil); err != nil {
+			return err
+		}
+		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(tenantID, userID, []string{"signature_key", "signature_image_hash"}))
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	_ = s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID), s.cache.SignatureKey(tenantID, userID))
+
+	if err := s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID), s.cache.SignatureKey(tenantID, userID)); err != nil {
+		slog.Warn("cache invalidation failed", "op", "clear_signature", "error", err.Error())
+	}
 	return nil
 }
 
@@ -215,7 +254,9 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 	if !isDomainError(err, domain.ErrUserNotFound) {
 		return nil, err
 	}
-	// Lazy self-provision
+
+	// Lazy self-provision: create the user, seed availability and LLM preference
+	// defaults, and publish UserProvisioned — all in one transaction.
 	now := time.Now().UTC()
 	newUser := &domain.User{
 		ID:          rc.UserID,
@@ -228,8 +269,37 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := s.users.Upsert(ctx, newUser); err != nil {
+
+	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
+		if err := s.users.Upsert(txCtx, newUser); err != nil {
+			return err
+		}
+		if err := s.avail.Upsert(txCtx, &domain.Availability{
+			UserID:    rc.UserID,
+			TenantID:  rc.TenantID,
+			Status:    domain.AvailabilityAvailable,
+			UpdatedAt: now,
+		}, nil); err != nil {
+			return err
+		}
+		if err := s.prefs.UpsertLLMPrefs(txCtx, &domain.LLMPreferences{
+			UserID:    rc.UserID,
+			TenantID:  rc.TenantID,
+			UpdatedAt: now,
+		}, nil); err != nil {
+			return err
+		}
+		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+			return pub.EnqueueCtx(txCtx, buildUserProvisionedEvent(newUser))
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
+	}
+
+	if err := s.cache.Delete(ctx, s.cache.UserKey(rc.TenantID, rc.UserID)); err != nil {
+		slog.Warn("cache invalidation failed", "op", "ensure_self_provisioned", "error", err.Error())
 	}
 	return s.users.FindByID(ctx, rc.TenantID, rc.UserID)
 }

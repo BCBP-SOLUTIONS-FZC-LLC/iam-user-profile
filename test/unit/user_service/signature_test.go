@@ -22,7 +22,7 @@ func TestGetUserForSignatureUpdate_Success(t *testing.T) {
 	svc := newSvc(repo)
 
 	u, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID,
-		tenantID.String()+"/"+userID.String(), "sha256abc")
+		tenantID.String()+"/"+userID.String(), "sha256abc", nil)
 	require.NoError(t, err)
 	assert.Equal(t, tenantID.String()+"/"+userID.String(), u.SignatureKey)
 	assert.Equal(t, "sha256abc", u.SignatureImageHash)
@@ -32,7 +32,7 @@ func TestGetUserForSignatureUpdate_UserNotFound(t *testing.T) {
 	tenantID := uuid.New()
 	svc := newSvc(newFakeUserRepo())
 
-	_, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, uuid.New(), "key", "hash")
+	_, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, uuid.New(), "key", "hash", nil)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
 }
@@ -43,7 +43,7 @@ func TestGetUserForSignatureUpdate_UpdateFails(t *testing.T) {
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 
-	_, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID, "key", "hash")
+	_, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID, "key", "hash", nil)
 	require.Error(t, err)
 }
 

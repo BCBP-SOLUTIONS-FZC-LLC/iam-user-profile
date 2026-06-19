@@ -39,3 +39,9 @@ go.work.sum
 
 # Build output
 bin/
+
+# root-level binary (go build ./cmd/server without -o)
+/server
+
+# local docker overrides
+docker-compose.override.yml

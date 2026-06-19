@@ -10,42 +10,50 @@ import (
 // ── User ──────────────────────────────────────────────────────────────────────
 
 type UserResponse struct {
-	ID                    uuid.UUID         `json:"id"`
-	TenantID              uuid.UUID         `json:"tenant_id"`
-	Email                 string            `json:"email"`
-	Username              string            `json:"username,omitempty"`
-	DisplayName           string            `json:"display_name"`
-	DisplayNameOverridden bool              `json:"display_name_overridden"`
-	JobTitle              string            `json:"job_title"`
-	JobTitleOverridden    bool              `json:"job_title_overridden"`
-	Timezone              string            `json:"timezone"`
-	Locale                string            `json:"locale"`
-	Phone                 string            `json:"phone,omitempty"`
-	Status                string            `json:"status"`
-	Provisional           bool              `json:"provisional"`
-	RecordVersion         int64             `json:"record_version"`
+	ID                    uuid.UUID         `json:"id"                      example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	TenantID              uuid.UUID         `json:"tenant_id"               example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
+	Email                 string            `json:"email"                   example:"alice.smith@acmecorp.com"`
+	Username              string            `json:"username,omitempty"      example:"Alice Smith"`
+	DisplayName           string            `json:"display_name"            example:"Alice Smith"`
+	DisplayNameOverridden bool              `json:"display_name_overridden" example:"true"`
+	JobTitle              string            `json:"job_title"               example:"Senior Engineer"`
+	JobTitleOverridden    bool              `json:"job_title_overridden"    example:"false"`
+	Timezone              string            `json:"timezone"                example:"America/New_York"`
+	Locale                string            `json:"locale"                  example:"en-US"`
+	Phone                 string            `json:"phone,omitempty"         example:"+12125551234"`
+	Status                string            `json:"status"                  example:"active"`
+	Source                string            `json:"source"                  example:"local"`
+	Provisional           bool              `json:"provisional"             example:"false"`
+	RecordVersion         int64             `json:"record_version"          example:"3"`
 	UpdatedAt             time.Time         `json:"updated_at"`
 	Availability          *AvailabilityResp `json:"availability,omitempty"`
 }
 
 type AvailabilityResp struct {
-	Status     string     `json:"status"`
+	Status     string     `json:"status"               example:"ooo"      enums:"available,busy,ooo"`
 	OOOFrom    *time.Time `json:"ooo_from,omitempty"`
 	OOOUntil   *time.Time `json:"ooo_until,omitempty"`
 	DelegateID *uuid.UUID `json:"delegate_id,omitempty"`
-	Note       string     `json:"note,omitempty"`
+	Note       string     `json:"note,omitempty"       example:"Annual leave"`
 }
 
+// PatchUserRequest updates mutable user profile fields.
+// All fields are optional; omitted fields are left unchanged.
+// phone must be E.164 format (e.g. +12125551234) or omitted.
+// timezone must be a valid IANA timezone name (e.g. America/New_York).
+// locale must be a valid BCP-47 locale tag (e.g. en-US).
+// display_name must be 1-255 chars with no control characters.
+// credentials values may contain alphanumeric, +, -, /, ., (, ), and spaces only.
 type PatchUserRequest struct {
-	DisplayName           *string           `json:"display_name"`
-	DisplayNameOverridden *bool             `json:"display_name_overridden"`
-	JobTitle              *string           `json:"job_title"`
-	JobTitleOverridden    *bool             `json:"job_title_overridden"`
-	Timezone              *string           `json:"timezone"`
-	Locale                *string           `json:"locale"`
-	Phone                 *string           `json:"phone"`
+	DisplayName           *string           `json:"display_name"            binding:"omitempty,max=255"       example:"Alice Smith"`
+	DisplayNameOverridden *bool             `json:"display_name_overridden"                                   example:"true"`
+	JobTitle              *string           `json:"job_title"               binding:"omitempty,max=255"       example:"Staff Engineer"`
+	JobTitleOverridden    *bool             `json:"job_title_overridden"                                      example:"false"`
+	Timezone              *string           `json:"timezone"                binding:"omitempty,min=1,max=64"  example:"America/New_York"`
+	Locale                *string           `json:"locale"                  binding:"omitempty,min=2,max=20"  example:"en-US"`
+	Phone                 *string           `json:"phone"                   binding:"omitempty,phone"         example:"+12125551234"`
 	Credentials           map[string]string `json:"credentials"`
-	ExpectedVersion       *int64            `json:"expected_version"`
+	ExpectedVersion       *int64            `json:"expected_version"        binding:"omitempty,min=1"         example:"2"`
 }
 
 type BatchRequest struct {
@@ -54,89 +62,176 @@ type BatchRequest struct {
 
 // ── Availability ──────────────────────────────────────────────────────────────
 
+// PutAvailabilityRequest sets the user's availability status.
+// When status is "ooo", ooo_from and ooo_until are required.
+// ooo_until must be after ooo_from; the window must not exceed 180 days.
 type PutAvailabilityRequest struct {
-	Status          string     `json:"status" binding:"required"`
-	OOOFrom         *time.Time `json:"ooo_from"`
-	OOOUntil        *time.Time `json:"ooo_until"`
-	DelegateID      *uuid.UUID `json:"delegate_id"`
-	Note            string     `json:"note"`
-	ExpectedVersion *int64     `json:"expected_version"`
+	Status          string     `json:"status"           binding:"required,oneof=available busy ooo"  example:"ooo"      enums:"available,busy,ooo"`
+	OOOFrom         *time.Time `json:"ooo_from"                                                                         example:"2026-07-01T00:00:00Z"`
+	OOOUntil        *time.Time `json:"ooo_until"                                                                        example:"2026-07-14T23:59:59Z"`
+	DelegateID      *uuid.UUID `json:"delegate_id"                                                                      example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	Note            string     `json:"note"             binding:"omitempty,max=500"                  example:"Annual leave — contact delegate"`
+	ExpectedVersion *int64     `json:"expected_version" binding:"omitempty,min=1"                    example:"1"`
 }
 
 // ── LLM Preferences ───────────────────────────────────────────────────────────
 
 type LLMPrefsResponse struct {
-	PreferredModel   string    `json:"preferred_model"`
-	WritingTone      string    `json:"writing_tone"`
+	PreferredModel   string    `json:"preferred_model"  example:"claude-opus-4-7"`
+	WritingTone      string    `json:"writing_tone"     example:"technical"`
 	Templates        []string  `json:"templates"`
 	ContextDocuments []string  `json:"context_documents"`
-	RecordVersion    int64     `json:"record_version"`
+	RecordVersion    int64     `json:"record_version"   example:"2"`
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 
+// PutLLMPrefsRequest replaces the user's LLM model and writing preferences.
+// writing_tone must be one of: formal, casual, technical, conversational.
 type PutLLMPrefsRequest struct {
-	PreferredModel   *string  `json:"preferred_model"`
-	WritingTone      *string  `json:"writing_tone"`
-	Templates        []string `json:"templates"`
-	ContextDocuments []string `json:"context_documents"`
-	ExpectedVersion  *int64   `json:"expected_version"`
+	PreferredModel   *string  `json:"preferred_model"    binding:"omitempty,min=1,max=128"              example:"claude-opus-4-7"`
+	WritingTone      *string  `json:"writing_tone"       binding:"omitempty,min=1,max=64"               example:"technical"  enums:"formal,casual,technical,conversational"`
+	Templates        []string `json:"templates"          binding:"omitempty,max=20,dive,min=1,max=500"`
+	ContextDocuments []string `json:"context_documents"  binding:"omitempty,max=10,dive,min=1,max=1000"`
+	ExpectedVersion  *int64   `json:"expected_version"   binding:"omitempty,min=1"                       example:"1"`
 }
 
 // ── Notification Preferences ─────────────────────────────────────────────────
 
+// NotifPrefItem is a single event-type notification routing rule.
 type NotifPrefItem struct {
-	EventType        string `json:"event_type" binding:"required"`
-	Channel          string `json:"channel" binding:"required"`
-	UrgencyThreshold string `json:"urgency_threshold" binding:"required"`
+	EventType        string `json:"event_type"        binding:"required,event_type,max=100"                          example:"document.approved"`
+	Channel          string `json:"channel"           binding:"required,oneof=email sms in_app push"                example:"email"   enums:"email,sms,in_app,push"`
+	UrgencyThreshold string `json:"urgency_threshold" binding:"required,oneof=any normal high critical"             example:"normal"  enums:"any,normal,high,critical"`
 }
 
 type PutNotifPrefsRequest struct {
-	Preferences []NotifPrefItem `json:"preferences" binding:"required"`
+	Preferences []NotifPrefItem `json:"preferences" binding:"required,min=1,max=50,dive"`
 }
 
 // ── Signature ─────────────────────────────────────────────────────────────────
 
+// PresignRequest requests a presigned upload URL for a signature image.
 type PresignRequest struct {
-	ContentType string `json:"content_type" binding:"required"`
+	ContentType string `json:"content_type" binding:"required,oneof=image/png image/jpeg" example:"image/png" enums:"image/png,image/jpeg"`
 }
 
 type PresignResponse struct {
-	UploadURL string `json:"upload_url"`
-	ObjectKey string `json:"object_key"`
-	ExpiresIn int    `json:"expires_in_seconds"`
+	UploadURL string `json:"upload_url"        example:"https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."`
+	ObjectKey string `json:"object_key"        example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
+	ExpiresIn int    `json:"expires_in_seconds" example:"300"`
 }
 
+// ConfirmSignatureRequest confirms a completed signature upload.
+// signature_image_hash must be exactly 64 lowercase hex characters (SHA-256).
+// object_key must be scoped under the caller's tenant prefix (<tenant_id>/).
 type ConfirmSignatureRequest struct {
-	ObjectKey          string `json:"object_key" binding:"required"`
-	SignatureImageHash string `json:"signature_image_hash" binding:"required"`
-	ExpectedVersion    *int64 `json:"expected_version"`
+	ObjectKey          string `json:"object_key"           binding:"required,min=1,max=500" example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
+	SignatureImageHash string `json:"signature_image_hash" binding:"required,len=64"        example:"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`
+	ExpectedVersion    *int64 `json:"expected_version"     binding:"omitempty,min=1"        example:"1"`
 }
 
 // ── Internal provisioning ─────────────────────────────────────────────────────
 
+// ProvisionRequest provisions a new user profile record.
+// email must be a valid RFC 5322 address in lowercase.
+// display_name must be 1-255 chars with no control characters (optional).
 type ProvisionRequest struct {
-	UserID      uuid.UUID         `json:"user_id" binding:"required"`
-	TenantID    uuid.UUID         `json:"tenant_id" binding:"required"`
-	Email       string            `json:"email" binding:"required"`
-	Username    string            `json:"username"`
-	DisplayName string            `json:"display_name"`
-	JobTitle    string            `json:"job_title"`
+	UserID      uuid.UUID         `json:"user_id"      binding:"required"                             example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	TenantID    uuid.UUID         `json:"tenant_id"    binding:"required"                             example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
+	Email       string            `json:"email"        binding:"required,email,max=254"               example:"alice.smith@acmecorp.com"`
+	Username    string            `json:"username"     binding:"omitempty,username,min=3,max=64"      example:"alice_smith"`
+	DisplayName string            `json:"display_name" binding:"omitempty,max=255"                    example:"Alice Smith"`
+	JobTitle    string            `json:"job_title"    binding:"omitempty,max=255"                    example:"Senior Engineer"`
 	Attributes  map[string]string `json:"attributes"`
 }
 
+// PatchIdentityRequest updates Keycloak-sourced identity fields on an existing profile.
+// email must be a valid RFC 5322 address in lowercase (optional).
+// display_name must be 1-255 chars with no control characters (optional).
 type PatchIdentityRequest struct {
-	Email       *string           `json:"email"`
-	Username    *string           `json:"username"`
-	DisplayName *string           `json:"display_name"`
-	JobTitle    *string           `json:"job_title"`
+	Email       *string           `json:"email"        binding:"omitempty,email,max=254"         example:"alice.smith@acmecorp.com"`
+	Username    *string           `json:"username"     binding:"omitempty,username,min=3,max=64" example:"alice_smith"`
+	DisplayName *string           `json:"display_name" binding:"omitempty,max=255"               example:"Alice Smith"`
+	JobTitle    *string           `json:"job_title"    binding:"omitempty,max=255"               example:"Staff Engineer"`
 	Attributes  map[string]string `json:"attributes"`
 }
 
-// ── Error response ────────────────────────────────────────────────────────────
+// ── Error responses ───────────────────────────────────────────────────────────
 
+// ErrorResponse is the standard error body for 400, 403, 404, 409, and 500 responses.
 type ErrorResponse struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code    string `json:"code"    example:"user_not_found"`
+	Message string `json:"message" example:"user not found"`
+}
+
+// ValidationError is a single field-level validation failure.
+type ValidationError struct {
+	Field   string `json:"field"   example:"display_name"`
+	Code    string `json:"code"    example:"too_long"`
+	Message string `json:"message" example:"must be 255 characters or fewer"`
+}
+
+// ValidationErrorsResponse is the HTTP 422 response body for input validation failures.
+// Multiple errors may be returned in a single response (all fields are validated before responding).
+type ValidationErrorsResponse struct {
+	Errors []ValidationError `json:"errors"`
+}
+
+// ── Swagger-only response types ───────────────────────────────────────────────
+// These typed structs mirror the gin.H maps returned by several handlers and
+// are referenced solely in Swaggo @Success/@Failure annotations so that the
+// generated spec contains accurate JSON schemas.
+
+type AvailabilityResponse struct {
+	UserID        uuid.UUID  `json:"user_id"        example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	Status        string     `json:"status"         example:"ooo"      enums:"available,busy,ooo"`
+	OOOFrom       *time.Time `json:"ooo_from"       example:"2026-07-01T00:00:00Z"`
+	OOOUntil      *time.Time `json:"ooo_until"      example:"2026-07-14T23:59:59Z"`
+	DelegateID    *uuid.UUID `json:"delegate_id"    example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	Note          string     `json:"note"           example:"Annual leave"`
+	RecordVersion int64      `json:"record_version" example:"2"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+type NotifPrefItemResponse struct {
+	EventType        string `json:"event_type"        example:"document.approved"`
+	Channel          string `json:"channel"           example:"email"  enums:"email,sms,in_app,push"`
+	UrgencyThreshold string `json:"urgency_threshold" example:"normal" enums:"any,normal,high,critical"`
+}
+
+type NotifPrefsListResponse struct {
+	Preferences []NotifPrefItemResponse `json:"preferences"`
+}
+
+type LLMContextResponse struct {
+	UserID             uuid.UUID `json:"user_id"             example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	TenantID           uuid.UUID `json:"tenant_id"           example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
+	DisplayName        string    `json:"display_name"        example:"Alice Smith"`
+	JobTitle           string    `json:"job_title"           example:"Staff Engineer"`
+	Timezone           string    `json:"timezone"            example:"America/New_York"`
+	Locale             string    `json:"locale"              example:"en-US"`
+	PreferredModel     string    `json:"preferred_model"     example:"claude-opus-4-7"`
+	WritingTone        string    `json:"writing_tone"        example:"technical"`
+	Templates          []string  `json:"templates"`
+	ContextDocuments   []string  `json:"context_documents"`
+	AvailabilityStatus string    `json:"availability_status" example:"ooo"`
+}
+
+type SignatureConfirmResponse struct {
+	UserID             uuid.UUID `json:"user_id"              example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	SignatureKey       string    `json:"signature_key"        example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
+	SignatureImageHash string    `json:"signature_image_hash" example:"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`
+}
+
+type SignatureURLResponse struct {
+	URL                string `json:"url"                  example:"https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."`
+	SignatureImageHash string `json:"signature_image_hash" example:"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`
+	ExpiresInSeconds   int    `json:"expires_in_seconds"   example:"300"`
+}
+
+type BatchUsersResponse struct {
+	Users   []UserResponse `json:"users"`
+	Missing []uuid.UUID    `json:"missing"`
 }
 
 // ── Converters ────────────────────────────────────────────────────────────────
@@ -155,6 +250,7 @@ func toUserResponse(u *domain.User, a *domain.Availability) UserResponse {
 		Locale:                u.Locale,
 		Phone:                 u.Phone,
 		Status:                string(u.Status),
+		Source:                string(u.Source),
 		Provisional:           u.Provisional,
 		RecordVersion:         u.RecordVersion,
 		UpdatedAt:             u.UpdatedAt,

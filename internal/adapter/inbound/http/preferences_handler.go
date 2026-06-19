@@ -5,23 +5,39 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
 
 type PreferencesHandler struct {
 	svc *service.PreferencesService
+	log HandlerLogger
 }
 
-func NewPreferencesHandler(svc *service.PreferencesService) *PreferencesHandler {
-	return &PreferencesHandler{svc: svc}
+func NewPreferencesHandler(svc *service.PreferencesService, log HandlerLogger) *PreferencesHandler {
+	return &PreferencesHandler{svc: svc, log: log}
 }
 
-// GET /api/v1/users/:id/llm-preferences
+// GetLLMPrefs returns the LLM preferences for a user.
+//
+// @Summary      Get LLM preferences
+// @Description  Returns the user's LLM model selection, writing tone, prompt templates, and context documents.
+// @Tags         LLM Preferences
+// @Produce      json
+// @Param        id   path      string            true  "User UUID"  format(uuid)
+// @Success      200  {object}  LLMPrefsResponse
+// @Failure      400  {object}  ErrorResponse
+// @Failure      404  {object}  ErrorResponse
+// @Failure      500  {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /users/{id}/llm-preferences [get]
 func (h *PreferencesHandler) GetLLMPrefs(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -37,10 +53,30 @@ func (h *PreferencesHandler) GetLLMPrefs(c *gin.Context) {
 	c.JSON(http.StatusOK, toLLMPrefsResponse(prefs))
 }
 
-// PUT /api/v1/users/:id/llm-preferences
+// PutLLMPrefs replaces the LLM preferences for a user.
+//
+// @Summary      Update LLM preferences
+// @Description  Replaces the user's LLM preferences. Users may only update their own preferences unless they hold the admin role. Supports optimistic locking via expected_version. writing_tone must be one of: formal, casual, technical, conversational.
+// @Tags         LLM Preferences
+// @Accept       json
+// @Produce      json
+// @Param        id       path      string             true  "User UUID"  format(uuid)
+// @Param        request  body      PutLLMPrefsRequest  true  "LLM preferences payload"
+// @Success      200      {object}  LLMPrefsResponse
+// @Failure      400      {object}  ErrorResponse
+// @Failure      403      {object}  ErrorResponse
+// @Failure      409      {object}  ErrorResponse
+// @Failure      422      {object}  ValidationErrorsResponse  "input validation failed (writing_tone)"
+// @Failure      500      {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /users/{id}/llm-preferences [put]
 func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -56,6 +92,14 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 	var req PutLLMPrefsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		return
+	}
+
+	var errs []service.FieldError
+	if req.WritingTone != nil {
+		errs = append(errs, service.ValidateLLMTone("writing_tone", *req.WritingTone)...)
+	}
+	if respondValidationErrors(c, h.log, errs, rc) {
 		return
 	}
 
@@ -75,10 +119,26 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 	c.JSON(http.StatusOK, toLLMPrefsResponse(prefs))
 }
 
-// GET /api/v1/users/:id/notification-preferences
+// GetNotifPrefs returns notification preferences for a user.
+//
+// @Summary      Get notification preferences
+// @Description  Returns the user's per-event-type notification channel and urgency threshold settings.
+// @Tags         Notification Preferences
+// @Produce      json
+// @Param        id   path      string                  true  "User UUID"  format(uuid)
+// @Success      200  {object}  NotifPrefsListResponse
+// @Failure      400  {object}  ErrorResponse
+// @Failure      404  {object}  ErrorResponse
+// @Failure      500  {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /users/{id}/notification-preferences [get]
 func (h *PreferencesHandler) GetNotifPrefs(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -94,10 +154,29 @@ func (h *PreferencesHandler) GetNotifPrefs(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"preferences": toNotifPrefsResponse(prefs)})
 }
 
-// PUT /api/v1/users/:id/notification-preferences
+// PutNotifPrefs replaces all notification preferences for a user.
+//
+// @Summary      Replace notification preferences
+// @Description  Replaces all notification preferences for the user. Users may only update their own preferences unless they hold the admin role.
+// @Tags         Notification Preferences
+// @Accept       json
+// @Produce      json
+// @Param        id       path      string               true  "User UUID"  format(uuid)
+// @Param        request  body      PutNotifPrefsRequest  true  "Notification preferences payload"
+// @Success      200      {object}  NotifPrefsListResponse
+// @Failure      400      {object}  ErrorResponse
+// @Failure      403      {object}  ErrorResponse
+// @Failure      422      {object}  ErrorResponse
+// @Failure      500      {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /users/{id}/notification-preferences [put]
 func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 	ctx := c.Request.Context()
-	rc, _ := requestctx.FromContext(ctx)
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
