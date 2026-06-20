@@ -174,6 +174,25 @@ func (r *errorPrefsRepo) ReplaceNotifPrefs(_ context.Context, _, _ uuid.UUID, _ 
 	return nil
 }
 
+// ── GetLLMContext: cache.Set failure is non-fatal ─────────────────────────────
+
+func TestGetLLMContext_CacheSetError_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {ID: userID, TenantID: tenantID, Status: domain.UserStatusActive, Credentials: map[string]string{}},
+	}}
+	svc := service.NewLLMContextService(
+		repo,
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewFailingOnSetMockCache(errors.New("cache down")),
+	)
+
+	lc, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, userID, lc.UserID)
+}
+
 func TestGetLLMContext_AvailabilityStatus(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()

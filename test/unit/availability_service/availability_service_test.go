@@ -198,3 +198,73 @@ func TestSetAvailability_VersionConflict(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrVersionConflict))
 }
+
+// ── SetAvailability: EventPublisher branch ──────────────────────────────────
+
+func TestSetAvailability_PublishesAvailabilityChangedEvent(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityBusy,
+	})
+	require.NoError(t, err)
+
+	events := pub.Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, domain.EventUserAvailabilityChanged, events[0].Type)
+	assert.Equal(t, userID, events[0].UserID)
+	assert.Equal(t, tenantID, events[0].TenantID)
+}
+
+// ── validateOOOWindow: nil from or until ──────────────────────────────────────
+
+func TestSetAvailability_OOO_NilWindow_Error(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+
+	// Both OOOFrom and OOOUntil nil → triggers nil-pointer guard in validateOOOWindow.
+	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityOOO,
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrOOOWindowInvalid))
+}
+
+// ── validateOOOWindow: window exceeds 180 days ────────────────────────────────
+
+func TestSetAvailability_OOO_ExceedsMaxDays_Error(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+
+	from := time.Now().UTC()
+	until := from.Add(181 * 24 * time.Hour) // 181 days > 180-day maximum
+	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:   domain.AvailabilityOOO,
+		OOOFrom:  &from,
+		OOOUntil: &until,
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrOOOWindowInvalid))
+}
+
+// ── SetAvailability: cache.Delete failure is non-fatal ────────────────────────
+
+func TestSetAvailability_CacheDeleteError_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	cache := fixtures.NewFailingOnDeleteMockCache(errors.New("cache down"))
+	svc := service.NewAvailabilityService(availRepo, userRepo, cache, nil, &fixtures.FakeTxRunner{})
+
+	// Cache delete failure must not propagate — service returns the availability.
+	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityBusy,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityBusy, a.Status)
+}

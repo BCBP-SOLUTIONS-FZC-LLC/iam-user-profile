@@ -249,3 +249,36 @@ func (c *MockCache) SignatureKey(tenantID, userID uuid.UUID) string {
 func (c *MockCache) NotifPrefsKey(tenantID, userID uuid.UUID) string {
 	return "up:notif:" + tenantID.String() + ":" + userID.String()
 }
+
+// ── Failing Mock Cache ────────────────────────────────────────────────────────
+
+// FailingMockCache wraps MockCache but returns a caller-supplied error on Delete
+// or Set so tests can exercise the slog.Warn / non-fatal cache-failure branches
+// in service methods without requiring a real Valkey connection.
+type FailingMockCache struct {
+	*MockCache
+	DeleteErr error
+	SetErr    error
+}
+
+func NewFailingOnDeleteMockCache(err error) *FailingMockCache {
+	return &FailingMockCache{MockCache: NewMockCache(), DeleteErr: err}
+}
+
+func NewFailingOnSetMockCache(err error) *FailingMockCache {
+	return &FailingMockCache{MockCache: NewMockCache(), SetErr: err}
+}
+
+func (c *FailingMockCache) Delete(ctx context.Context, keys ...string) error {
+	if c.DeleteErr != nil {
+		return c.DeleteErr
+	}
+	return c.MockCache.Delete(ctx, keys...)
+}
+
+func (c *FailingMockCache) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	if c.SetErr != nil {
+		return c.SetErr
+	}
+	return c.MockCache.Set(ctx, key, value, ttl)
+}

@@ -283,3 +283,147 @@ func TestSoftDelete_UserNotFound(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
 }
+
+// ── Provision: EventPublisher branch ─────────────────────────────────────────
+
+func TestProvision_PublishesEvent(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewProvisioningService(
+		newFakeUserRepo(),
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(),
+		nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	_, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID: userID, TenantID: tenantID, Email: "pub@example.com",
+	})
+	require.NoError(t, err)
+
+	events := pub.Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, domain.EventUserProvisioned, events[0].Type)
+	assert.Equal(t, userID, events[0].UserID)
+	assert.Equal(t, tenantID, events[0].TenantID)
+}
+
+// ── Provision: cache.Delete failure is non-fatal ─────────────────────────────
+
+func TestProvision_CacheDeleteError_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := service.NewProvisioningService(
+		newFakeUserRepo(),
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
+		nil,
+		&fixtures.FakeTxRunner{},
+	)
+
+	u, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID: userID, TenantID: tenantID, Email: "cache-fail@example.com",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, userID, u.ID)
+}
+
+// ── PatchIdentity: EventPublisher branch ─────────────────────────────────────
+
+func TestPatchIdentity_PublishesEvent(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewProvisioningService(
+		repo,
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(),
+		nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	email := "patched@example.com"
+	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, Email: &email,
+	})
+	require.NoError(t, err)
+
+	events := pub.Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, domain.EventUserUpdated, events[0].Type)
+	assert.Equal(t, userID, events[0].UserID)
+}
+
+// ── PatchIdentity: cache.Delete failure is non-fatal ─────────────────────────
+
+func TestPatchIdentity_CacheDeleteError_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	svc := service.NewProvisioningService(
+		repo,
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
+		nil,
+		&fixtures.FakeTxRunner{},
+	)
+
+	email := "patched@example.com"
+	u, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, Email: &email,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "patched@example.com", u.Email)
+}
+
+// ── SoftDelete: EventPublisher branch ────────────────────────────────────────
+
+func TestSoftDelete_PublishesEvent(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewProvisioningService(
+		repo,
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(),
+		nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	err := svc.SoftDelete(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+
+	events := pub.Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, domain.EventUserDeleted, events[0].Type)
+	assert.Equal(t, userID, events[0].UserID)
+}
+
+// ── SoftDelete: cache.Delete failure is non-fatal ─────────────────────────────
+
+func TestSoftDelete_CacheDeleteError_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	svc := service.NewProvisioningService(
+		repo,
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
+		nil,
+		&fixtures.FakeTxRunner{},
+	)
+
+	err := svc.SoftDelete(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.UserStatusDeleted, repo.users[userID].Status)
+}

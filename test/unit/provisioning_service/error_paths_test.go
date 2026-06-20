@@ -128,3 +128,30 @@ func (r *errorAvailUpsertRepo) Upsert(_ context.Context, _ *domain.Availability,
 	return r.err
 }
 func (r *errorAvailUpsertRepo) ResetExpiredOOO(_ context.Context) (int64, error) { return 0, nil }
+
+// ── Provision: prefs.UpsertLLMPrefs error ─────────────────────────────────────
+
+func TestProvision_PrefsUpsertFails(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	prefsErr := errors.New("prefs upsert failed")
+	prefsRepo := &errorOnUpsertPrefsRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), err: prefsErr}
+	svc := service.NewProvisioningService(newFakeUserRepo(), fixtures.NewFakeAvailabilityRepo(), prefsRepo,
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+
+	_, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID: userID, TenantID: tenantID, Email: "prefs-err@example.com",
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, prefsErr)
+}
+
+// ── helper fakes ──────────────────────────────────────────────────────────────
+
+type errorOnUpsertPrefsRepo struct {
+	*fixtures.FakePreferencesRepo
+	err error
+}
+
+func (r *errorOnUpsertPrefsRepo) UpsertLLMPrefs(_ context.Context, _ *domain.LLMPreferences, _ *int64) error {
+	return r.err
+}

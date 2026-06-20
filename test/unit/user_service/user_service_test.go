@@ -369,3 +369,37 @@ func TestEnsureSelfProvisioned_ReturnsExistingUser(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// ── BatchGetUsers: exceeds max ID limit ───────────────────────────────────────
+
+func TestBatchGetUsers_ExceedsMaxIDs_Error(t *testing.T) {
+	tenantID := uuid.New()
+	ids := make([]uuid.UUID, 201) // > batchGetMaxIDs (200)
+	for i := range ids {
+		ids[i] = uuid.New()
+	}
+	svc := newSvc(newFakeUserRepo())
+
+	_, err := svc.BatchGetUsers(context.Background(), tenantID, ids)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds maximum")
+}
+
+// ── UpdateUser: cache.Delete failure is non-fatal ─────────────────────────────
+
+func TestUpdateUser_CacheDeleteError_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	svc := service.NewUserService(
+		repo, fixtures.NewFakeAvailabilityRepo(), nil,
+		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
+		nil, &fixtures.FakeTxRunner{},
+	)
+
+	u, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
+		DisplayName: strPtr("New Name"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "New Name", u.DisplayName)
+}

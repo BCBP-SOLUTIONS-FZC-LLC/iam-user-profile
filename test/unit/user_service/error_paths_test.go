@@ -103,6 +103,91 @@ func TestEnsureSelfProvisioned_UpsertFails(t *testing.T) {
 	assert.ErrorIs(t, err, upsertErr)
 }
 
+// ── GetUser: cache.Set failure is non-fatal ───────────────────────────────────
+
+func TestGetUser_CacheSetError_ReturnsUser(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	svc := service.NewUserService(
+		repo, fixtures.NewFakeAvailabilityRepo(), nil,
+		fixtures.NewFailingOnSetMockCache(errors.New("cache down")),
+		nil, &fixtures.FakeTxRunner{},
+	)
+
+	u, _, err := svc.GetUser(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, userID, u.ID)
+}
+
+// ── BatchGetUsers: cache.Set failure is non-fatal ─────────────────────────────
+
+func TestBatchGetUsers_CacheSetError_ReturnsUsers(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	svc := service.NewUserService(
+		repo, fixtures.NewFakeAvailabilityRepo(), nil,
+		fixtures.NewFailingOnSetMockCache(errors.New("cache down")),
+		nil, &fixtures.FakeTxRunner{},
+	)
+
+	users, err := svc.BatchGetUsers(context.Background(), tenantID, []uuid.UUID{userID})
+	require.NoError(t, err)
+	require.Len(t, users, 1)
+	assert.Equal(t, userID, users[0].ID)
+}
+
+// ── EnsureSelfProvisioned: avail.Upsert error inside RunInTx ─────────────────
+
+func TestEnsureSelfProvisioned_AvailUpsertFails(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	availErr := errors.New("avail upsert failed")
+	// repo: FindByID returns ErrUserNotFound (triggers provisioning path), Upsert succeeds
+	repo := newFakeUserRepo()
+	availRepo := &errorOnUpsertAvailRepo2{err: availErr}
+	svc := service.NewUserService(repo, availRepo, fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+
+	rc := fixtures.NewRC(tenantID, userID)
+	_, err := svc.EnsureSelfProvisioned(context.Background(), rc)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, availErr)
+}
+
+// ── EnsureSelfProvisioned: prefs.UpsertLLMPrefs error inside RunInTx ──────────
+
+func TestEnsureSelfProvisioned_PrefsUpsertFails(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	prefsErr := errors.New("prefs upsert failed")
+	// repo: FindByID returns ErrUserNotFound, Upsert succeeds
+	repo := newFakeUserRepo()
+	prefsRepo := &errorOnUpsertLLMPrefsRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), upsertErr: prefsErr}
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), prefsRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+
+	rc := fixtures.NewRC(tenantID, userID)
+	_, err := svc.EnsureSelfProvisioned(context.Background(), rc)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, prefsErr)
+}
+
+// ── EnsureSelfProvisioned: cache.Delete failure is non-fatal ─────────────────
+
+func TestEnsureSelfProvisioned_CacheDeleteError_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	svc := service.NewUserService(
+		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
+		nil, &fixtures.FakeTxRunner{},
+	)
+
+	rc := fixtures.NewRC(tenantID, userID)
+	u, err := svc.EnsureSelfProvisioned(context.Background(), rc)
+	require.NoError(t, err)
+	assert.Equal(t, userID, u.ID)
+	assert.True(t, u.Provisional)
+}
+
 // ── helper fakes ──────────────────────────────────────────────────────────────
 
 type errorAvailRepo struct {
@@ -153,3 +238,26 @@ func (r *errorOnUpsertRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uu
 func (r *errorOnUpsertRepo) Upsert(_ context.Context, _ *domain.User) error           { return r.err }
 func (r *errorOnUpsertRepo) Update(_ context.Context, _ *domain.User, _ *int64) error { return nil }
 func (r *errorOnUpsertRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error       { return nil }
+
+// errorOnUpsertAvailRepo2: Upsert always fails; FindByUserID succeeds.
+type errorOnUpsertAvailRepo2 struct {
+	err error
+}
+
+func (r *errorOnUpsertAvailRepo2) FindByUserID(_ context.Context, tenantID, userID uuid.UUID) (*domain.Availability, error) {
+	return &domain.Availability{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityAvailable}, nil
+}
+func (r *errorOnUpsertAvailRepo2) Upsert(_ context.Context, _ *domain.Availability, _ *int64) error {
+	return r.err
+}
+func (r *errorOnUpsertAvailRepo2) ResetExpiredOOO(_ context.Context) (int64, error) { return 0, nil }
+
+// errorOnUpsertLLMPrefsRepo: UpsertLLMPrefs always fails; other methods delegate to FakePreferencesRepo.
+type errorOnUpsertLLMPrefsRepo struct {
+	*fixtures.FakePreferencesRepo
+	upsertErr error
+}
+
+func (r *errorOnUpsertLLMPrefsRepo) UpsertLLMPrefs(_ context.Context, _ *domain.LLMPreferences, _ *int64) error {
+	return r.upsertErr
+}

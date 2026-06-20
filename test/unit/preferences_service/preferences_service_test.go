@@ -2,8 +2,10 @@ package preferences_service_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
@@ -209,4 +211,166 @@ func TestReplaceNotifPrefs_ReplacesAll(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	assert.Equal(t, "new.event", result[0].EventType)
+}
+
+// ── GetLLMPrefs: cache hit ─────────────────────────────────────────────────────
+
+func TestGetLLMPrefs_CacheHit(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	cache := fixtures.NewMockCache()
+	prefs := &domain.LLMPreferences{UserID: userID, TenantID: tenantID, PreferredModel: "cached-model"}
+	raw, _ := json.Marshal(prefs)
+	_ = cache.Set(context.Background(), cache.LLMPrefsKey(tenantID, userID), raw, time.Minute)
+
+	// Failing repo proves the cache path is taken (DB would error if called).
+	svc := service.NewPreferencesService(
+		&errorOnFindLLMPrefsRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), err: errors.New("db")},
+		cache, &fixtures.FakeTxRunner{},
+		func() []string { return allowedModels },
+	)
+
+	p, err := svc.GetLLMPrefs(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "cached-model", p.PreferredModel)
+}
+
+// ── GetNotifPrefs: cache hit ───────────────────────────────────────────────────
+
+func TestGetNotifPrefs_CacheHit(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	cache := fixtures.NewMockCache()
+	prefs := []*domain.NotificationPreference{
+		{EventType: "task.assigned", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+	}
+	raw, _ := json.Marshal(prefs)
+	_ = cache.Set(context.Background(), cache.NotifPrefsKey(tenantID, userID), raw, time.Minute)
+
+	// Failing repo proves the cache path is taken.
+	svc := service.NewPreferencesService(
+		&errorOnFindNotifRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), err: errors.New("db")},
+		cache, &fixtures.FakeTxRunner{},
+		func() []string { return allowedModels },
+	)
+
+	result, err := svc.GetNotifPrefs(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	assert.Equal(t, "task.assigned", result[0].EventType)
+}
+
+// ── GetLLMPrefs: cache.Set failure is non-fatal ───────────────────────────────
+
+func TestGetLLMPrefs_CacheSetError_DoesNotFail(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := service.NewPreferencesService(
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewFailingOnSetMockCache(errors.New("cache down")),
+		&fixtures.FakeTxRunner{},
+		func() []string { return allowedModels },
+	)
+
+	p, err := svc.GetLLMPrefs(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, userID, p.UserID)
+}
+
+// ── GetNotifPrefs: cache.Set failure is non-fatal ─────────────────────────────
+
+func TestGetNotifPrefs_CacheSetError_DoesNotFail(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := service.NewPreferencesService(
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewFailingOnSetMockCache(errors.New("cache down")),
+		&fixtures.FakeTxRunner{},
+		func() []string { return allowedModels },
+	)
+
+	result, err := svc.GetNotifPrefs(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Empty(t, result)
+}
+
+// ── UpdateLLMPrefs: EventPublisher branch ─────────────────────────────────────
+
+func TestUpdateLLMPrefs_PublishesEvent(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewPreferencesService(
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(),
+		&fixtures.FakeTxRunner{Publisher: pub},
+		func() []string { return allowedModels },
+	)
+
+	model := "claude-sonnet-4-6"
+	_, err := svc.UpdateLLMPrefs(context.Background(), tenantID, userID, service.UpdateLLMPrefsInput{
+		PreferredModel: &model,
+	})
+	require.NoError(t, err)
+
+	events := pub.Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, domain.EventUserUpdated, events[0].Type)
+	assert.Equal(t, userID, events[0].UserID)
+}
+
+// ── UpdateLLMPrefs: cache.Delete failure is non-fatal ─────────────────────────
+
+func TestUpdateLLMPrefs_CacheDeleteError_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := service.NewPreferencesService(
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
+		&fixtures.FakeTxRunner{},
+		func() []string { return allowedModels },
+	)
+
+	model := "claude-sonnet-4-6"
+	p, err := svc.UpdateLLMPrefs(context.Background(), tenantID, userID, service.UpdateLLMPrefsInput{
+		PreferredModel: &model,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "claude-sonnet-4-6", p.PreferredModel)
+}
+
+// ── ReplaceNotifPrefs: EventPublisher branch ──────────────────────────────────
+
+func TestReplaceNotifPrefs_PublishesEvent(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewPreferencesService(
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(),
+		&fixtures.FakeTxRunner{Publisher: pub},
+		func() []string { return allowedModels },
+	)
+
+	prefs := []*domain.NotificationPreference{
+		{EventType: "task.assigned", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+	}
+	_, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
+	require.NoError(t, err)
+
+	events := pub.Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, domain.EventUserUpdated, events[0].Type)
+}
+
+// ── ReplaceNotifPrefs: cache.Delete failure is non-fatal ──────────────────────
+
+func TestReplaceNotifPrefs_CacheDeleteError_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := service.NewPreferencesService(
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
+		&fixtures.FakeTxRunner{},
+		func() []string { return allowedModels },
+	)
+
+	prefs := []*domain.NotificationPreference{
+		{EventType: "task.assigned", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+	}
+	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
 }

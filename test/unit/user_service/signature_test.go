@@ -87,6 +87,79 @@ func TestEnsureSelfProvisioned_NonNotFoundError_Propagated(t *testing.T) {
 	assert.ErrorIs(t, err, dbErr)
 }
 
+// ── GetUserForSignatureUpdate: EventPublisher branch ─────────────────────────
+
+func TestGetUserForSignatureUpdate_PublishesEvent(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	_, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID,
+		"tenant/user/sig.png", "sha256abc", nil)
+	require.NoError(t, err)
+
+	events := pub.Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, domain.EventUserUpdated, events[0].Type)
+	assert.Equal(t, userID, events[0].UserID)
+}
+
+// ── GetUserForSignatureUpdate: cache.Delete failure is non-fatal ──────────────
+
+func TestGetUserForSignatureUpdate_CacheDeleteError_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	svc := service.NewUserService(
+		repo, fixtures.NewFakeAvailabilityRepo(), nil,
+		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
+		nil, &fixtures.FakeTxRunner{},
+	)
+
+	u, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID, "key", "hash", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "key", u.SignatureKey)
+}
+
+// ── ClearSignature: EventPublisher branch ─────────────────────────────────────
+
+func TestClearSignature_PublishesEvent(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.SignatureKey = "existing-key"
+	repo.users[userID] = u
+
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	err := svc.ClearSignature(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+
+	events := pub.Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, domain.EventUserUpdated, events[0].Type)
+}
+
+// ── ClearSignature: cache.Delete failure is non-fatal ─────────────────────────
+
+func TestClearSignature_CacheDeleteError_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	svc := service.NewUserService(
+		repo, fixtures.NewFakeAvailabilityRepo(), nil,
+		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
+		nil, &fixtures.FakeTxRunner{},
+	)
+
+	err := svc.ClearSignature(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+}
+
 // ── helper fakes ─────────────────────────────────────────────────────────────
 
 type errorOnUpdateRepo struct{ *fakeUserRepo }
