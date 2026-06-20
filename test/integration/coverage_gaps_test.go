@@ -28,7 +28,7 @@ func TestTxRunner_RunInTx_Success(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	seedUser(ctx, t, rawPool, tenantID, userID, "txrunner@example.com")
 
-	txRunner := pgadapter.NewTxRunner(pool)
+	txRunner := pgadapter.NewTxRunner(pool, nil)
 	repo := pgadapter.NewUserRepository(pool)
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 
@@ -177,7 +177,7 @@ func TestUserRepository_FindManyByIDs_QueryError(t *testing.T) {
 	defer cleanup()
 
 	tenantID, userID := uuid.New(), uuid.New()
-	txRunner := pgadapter.NewTxRunner(pool)
+	txRunner := pgadapter.NewTxRunner(pool, nil)
 	repo := pgadapter.NewUserRepository(pool)
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 
@@ -199,7 +199,7 @@ func TestPreferencesRepository_FindNotifPrefs_QueryError(t *testing.T) {
 	defer cleanup()
 
 	tenantID, userID := uuid.New(), uuid.New()
-	txRunner := pgadapter.NewTxRunner(pool)
+	txRunner := pgadapter.NewTxRunner(pool, nil)
 	repo := pgadapter.NewPreferencesRepository(pool)
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 
@@ -220,7 +220,7 @@ func TestUserRepository_Update_ExecError(t *testing.T) {
 	defer cleanup()
 
 	tenantID, userID := uuid.New(), uuid.New()
-	txRunner := pgadapter.NewTxRunner(pool)
+	txRunner := pgadapter.NewTxRunner(pool, nil)
 	repo := pgadapter.NewUserRepository(pool)
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 
@@ -243,7 +243,7 @@ func TestAvailabilityRepository_Upsert_ExecError(t *testing.T) {
 	defer cleanup()
 
 	tenantID, userID := uuid.New(), uuid.New()
-	txRunner := pgadapter.NewTxRunner(pool)
+	txRunner := pgadapter.NewTxRunner(pool, nil)
 	repo := pgadapter.NewAvailabilityRepository(pool)
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 
@@ -266,7 +266,7 @@ func TestPreferencesRepository_UpsertLLMPrefs_ExecError(t *testing.T) {
 	defer cleanup()
 
 	tenantID, userID := uuid.New(), uuid.New()
-	txRunner := pgadapter.NewTxRunner(pool)
+	txRunner := pgadapter.NewTxRunner(pool, nil)
 	repo := pgadapter.NewPreferencesRepository(pool)
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 
@@ -291,7 +291,7 @@ func TestPreferencesRepository_ReplaceNotifPrefs_DeleteError(t *testing.T) {
 	defer cleanup()
 
 	tenantID, userID := uuid.New(), uuid.New()
-	txRunner := pgadapter.NewTxRunner(pool)
+	txRunner := pgadapter.NewTxRunner(pool, nil)
 	repo := pgadapter.NewPreferencesRepository(pool)
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 
@@ -313,7 +313,7 @@ func TestUserRepository_SoftDelete_UpdateError(t *testing.T) {
 	defer cleanup()
 
 	tenantID, userID := uuid.New(), uuid.New()
-	txRunner := pgadapter.NewTxRunner(pool)
+	txRunner := pgadapter.NewTxRunner(pool, nil)
 	repo := pgadapter.NewUserRepository(pool)
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 

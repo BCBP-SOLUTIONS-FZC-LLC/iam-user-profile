@@ -40,7 +40,7 @@ func TestOutboxPublisher_Enqueue_WritesRow(t *testing.T) {
 		TenantID:   tenantID,
 		UserID:     userID,
 		OccurredAt: now,
-		Payload:    domain.UserProvisionedPayload{UserID: userID, TenantID: tenantID, Email: "outbox@example.com"},
+		Payload:    domain.UserProvisionedPayload{UserID: userID, Email: "outbox@example.com"},
 	}
 
 	// Enqueue inside a transaction.
@@ -69,7 +69,7 @@ func TestOutboxPublisher_Enqueue_RollsBackWithTx(t *testing.T) {
 		Type:     domain.EventUserUpdated,
 		TenantID: tenantID,
 		UserID:   userID,
-		Payload:  domain.UserUpdatedPayload{UserID: userID, TenantID: tenantID},
+		Payload:  domain.UserUpdatedPayload{UserID: userID},
 	}
 
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
