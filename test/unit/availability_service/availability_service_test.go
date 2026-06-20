@@ -35,7 +35,8 @@ func (r *fakeUserRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UU
 	return nil, nil
 }
 func (r *fakeUserRepo) Upsert(_ context.Context, u *domain.User) error {
-	r.users[u.ID] = u; return nil
+	r.users[u.ID] = u
+	return nil
 }
 func (r *fakeUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error { return nil }
 func (r *fakeUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error       { return nil }

@@ -35,8 +35,8 @@ func TestDisplayName_Valid(t *testing.T) {
 		"Alice Smith",
 		strings.Repeat("a", 255), // exactly at limit
 		"Ünïcödé Näme",           // unicode OK (no control chars)
-		"O'Brien",                 // apostrophe
-		"100% Engineer",           // special chars
+		"O'Brien",                // apostrophe
+		"100% Engineer",          // special chars
 	}
 	for _, v := range cases {
 		noErr(t, service.ValidateDisplayName("display_name", v), v)
@@ -168,10 +168,10 @@ func TestEmail_TLDLong(t *testing.T) {
 
 func TestPhone_ValidE164(t *testing.T) {
 	cases := []string{
-		"+12125551234",    // US (11 digits)
-		"+447911123456",   // UK (12 digits)
-		"+33612345678",    // France (11 digits)
-		"+1234567",        // minimum — 7 digits total (+ + 7)
+		"+12125551234",     // US (11 digits)
+		"+447911123456",    // UK (12 digits)
+		"+33612345678",     // France (11 digits)
+		"+1234567",         // minimum — 7 digits total (+ + 7)
 		"+999999999999999", // maximum — 15 digits total (+ + 15)
 	}
 	for _, v := range cases {
@@ -192,7 +192,7 @@ func TestPhone_InvalidFormat(t *testing.T) {
 		{"dashes", "+1-800-555-1234"},
 		{"spaces", "+1 800 555 1234"},
 		{"leading zero country", "+0123456789"},
-		{"too short", "+123456"},  // only 6 digits after +
+		{"too short", "+123456"}, // only 6 digits after +
 		{"letters", "+1abc567890"},
 	}
 	for _, tc := range cases {
@@ -256,7 +256,7 @@ func TestUsername_Valid(t *testing.T) {
 		"alice_smith",
 		"alice-smith",
 		"alice123",
-		"a1b",       // exactly 3 chars
+		"a1b",                   // exactly 3 chars
 		strings.Repeat("a", 64), // exactly 64 chars
 		"user_123-name",
 	}

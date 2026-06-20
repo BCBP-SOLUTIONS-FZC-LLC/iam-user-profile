@@ -150,6 +150,6 @@ func (r *errorOnUpsertRepo) FindByID(_ context.Context, _, _ uuid.UUID) (*domain
 func (r *errorOnUpsertRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]*domain.User, error) {
 	return nil, nil
 }
-func (r *errorOnUpsertRepo) Upsert(_ context.Context, _ *domain.User) error { return r.err }
+func (r *errorOnUpsertRepo) Upsert(_ context.Context, _ *domain.User) error           { return r.err }
 func (r *errorOnUpsertRepo) Update(_ context.Context, _ *domain.User, _ *int64) error { return nil }
-func (r *errorOnUpsertRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error        { return nil }
+func (r *errorOnUpsertRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error       { return nil }

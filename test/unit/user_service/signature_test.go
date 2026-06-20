@@ -110,4 +110,3 @@ func (r *alwaysErrorRepo) Update(_ context.Context, _ *domain.User, _ *int64) er
 	return r.err
 }
 func (r *alwaysErrorRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
-

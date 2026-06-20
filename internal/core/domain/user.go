@@ -39,8 +39,8 @@ type User struct {
 	Timezone              string
 	Locale                string
 	Phone                 string
-	SignatureKey           string
-	SignatureImageHash     string
+	SignatureKey          string
+	SignatureImageHash    string
 	Status                UserStatus
 	Source                UserSource
 	Provisional           bool

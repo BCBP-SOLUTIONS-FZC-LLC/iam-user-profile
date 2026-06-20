@@ -17,28 +17,28 @@ const ActorSystem = "iam-system"
 // Using constants instead of raw strings keeps the event contract in one place and
 // avoids typos that silently produce values outside the AsyncAPI enum.
 const (
-	FieldDisplayName            = "display_name"
-	FieldJobTitle               = "job_title"
-	FieldTimezone               = "timezone"
-	FieldLocale                 = "locale"
-	FieldPhone                  = "phone"
-	FieldCredentials            = "credentials"
-	FieldEmail                  = "email"
-	FieldUsername               = "username"
-	FieldSignatureKey           = "signature_key"
-	FieldSignatureImageHash     = "signature_image_hash"
-	FieldPreferredModel         = "preferred_model"
-	FieldWritingTone            = "writing_tone"
-	FieldTemplates              = "templates"
-	FieldContextDocuments       = "context_documents"
+	FieldDisplayName             = "display_name"
+	FieldJobTitle                = "job_title"
+	FieldTimezone                = "timezone"
+	FieldLocale                  = "locale"
+	FieldPhone                   = "phone"
+	FieldCredentials             = "credentials"
+	FieldEmail                   = "email"
+	FieldUsername                = "username"
+	FieldSignatureKey            = "signature_key"
+	FieldSignatureImageHash      = "signature_image_hash"
+	FieldPreferredModel          = "preferred_model"
+	FieldWritingTone             = "writing_tone"
+	FieldTemplates               = "templates"
+	FieldContextDocuments        = "context_documents"
 	FieldNotificationPreferences = "notification_preferences"
 )
 
 type DomainEvent struct {
 	ID         string
 	Type       string
-	Subject    string   // canonical entity ID (user_id.String()); maps to the CloudEvents subject attribute
-	Actor      string   // principal that triggered the event; ActorSystem for background workers
+	Subject    string // canonical entity ID (user_id.String()); maps to the CloudEvents subject attribute
+	Actor      string // principal that triggered the event; ActorSystem for background workers
 	TenantID   TenantID
 	UserID     UserID
 	OccurredAt time.Time

@@ -108,4 +108,3 @@ func TestAvailabilityRepository_ResetExpiredOOO_FallbackPath_ReturnsZero(t *test
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), n, "without sysPool RLS filters all rows; 0 rows updated")
 }
-

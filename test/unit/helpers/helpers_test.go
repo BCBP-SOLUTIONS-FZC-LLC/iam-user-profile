@@ -88,7 +88,7 @@ func (r *minimalUserRepo) FindByID(_ context.Context, _, _ uuid.UUID) (*domain.U
 func (r *minimalUserRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]*domain.User, error) {
 	return nil, nil
 }
-func (r *minimalUserRepo) Upsert(_ context.Context, _ *domain.User) error  { return nil }
+func (r *minimalUserRepo) Upsert(_ context.Context, _ *domain.User) error { return nil }
 func (r *minimalUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error {
 	return nil
 }

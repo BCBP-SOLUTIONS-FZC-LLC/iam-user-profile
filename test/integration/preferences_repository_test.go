@@ -41,11 +41,11 @@ func TestPreferencesRepository_UpsertLLMPrefs_Create(t *testing.T) {
 
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 	prefs := &domain.LLMPreferences{
-		UserID:         userID,
-		TenantID:       tenantID,
-		PreferredModel: "claude-sonnet-4-6",
-		WritingTone:    "professional",
-		Templates:      []string{"tmpl-a"},
+		UserID:           userID,
+		TenantID:         tenantID,
+		PreferredModel:   "claude-sonnet-4-6",
+		WritingTone:      "professional",
+		Templates:        []string{"tmpl-a"},
 		ContextDocuments: []string{"doc-1"},
 	}
 	err := repo.UpsertLLMPrefs(appCtx, prefs, nil)

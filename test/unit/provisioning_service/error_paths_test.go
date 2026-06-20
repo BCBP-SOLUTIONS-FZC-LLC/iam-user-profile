@@ -83,7 +83,8 @@ func (r *errorOnUpdateUserRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ 
 	return nil, nil
 }
 func (r *errorOnUpdateUserRepo) Upsert(_ context.Context, u *domain.User) error {
-	r.users[u.ID] = u; return nil
+	r.users[u.ID] = u
+	return nil
 }
 func (r *errorOnUpdateUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error {
 	return r.updateErr
@@ -105,10 +106,12 @@ func (r *errorOnSoftDeleteRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ 
 	return nil, nil
 }
 func (r *errorOnSoftDeleteRepo) Upsert(_ context.Context, u *domain.User) error {
-	r.users[u.ID] = u; return nil
+	r.users[u.ID] = u
+	return nil
 }
 func (r *errorOnSoftDeleteRepo) Update(_ context.Context, u *domain.User, _ *int64) error {
-	r.users[u.ID] = u; return nil
+	r.users[u.ID] = u
+	return nil
 }
 func (r *errorOnSoftDeleteRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error {
 	return r.deleteErr

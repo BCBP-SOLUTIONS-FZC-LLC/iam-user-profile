@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	batchRateLimit = 20  // max batch requests per second per process
-	batchRateBurst = 5   // burst allowance
+	batchRateLimit = 20 // max batch requests per second per process
+	batchRateBurst = 5  // burst allowance
 )
 
 type UserHandler struct {

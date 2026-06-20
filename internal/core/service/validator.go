@@ -43,7 +43,7 @@ var (
 
 const (
 	oooMaxDays     = 180
-	emailMaxLen    = 254  // RFC 5321 §4.5.3
+	emailMaxLen    = 254 // RFC 5321 §4.5.3
 	usernameMinLen = 3
 	usernameMaxLen = 64
 	credItemMaxLen = 100

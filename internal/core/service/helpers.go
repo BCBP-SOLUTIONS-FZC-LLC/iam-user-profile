@@ -144,7 +144,6 @@ func buildUserFieldsUpdatedEvent(ctx context.Context, tenantID, userID uuid.UUID
 	}
 }
 
-
 func isDomainError(err error, sentinel error) bool {
 	return errors.Is(err, sentinel)
 }
