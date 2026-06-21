@@ -2,8 +2,9 @@ flowchart TD
     subgraph keys["Cache Key Namespace  (Valkey)"]
         k1["up:user:{tenant}:{user}\n→ Profile + Availability JSON\nTTL: 300s ± 30s jitter"]
         k2["up:llmctx:{tenant}:{user}\n→ LLM context projection\nTTL: 300s ± 30s jitter"]
-        k3["up:sig:{tenant}:{user}\n→ {signature_key, signature_image_hash}\nTTL: 600s"]
+        k3["up:llmprefs:{tenant}:{user}\n→ LLMPreferences JSON\nTTL: 300s ± 30s jitter"]
         k4["up:notif:{tenant}:{user}\n→ NotificationPreference array\nTTL: 300s ± 30s jitter"]
+        k5["up:sig:{tenant}:{user}\n→ invalidation-only (no read/set path)\nSignature data served via k1 user profile\nDEL called on signature write to pre-evict if ever cached"]
     end
 
     subgraph read["Read Path"]

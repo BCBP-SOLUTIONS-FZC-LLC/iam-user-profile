@@ -19,7 +19,7 @@ func TestGetUser_DBError_Propagated(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	dbErr := errors.New("network timeout")
 	repo := &alwaysErrorRepo{err: dbErr}
-	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	_, _, err := svc.GetUser(context.Background(), tenantID, userID)
 	require.Error(t, err)
@@ -35,7 +35,7 @@ func TestGetUser_AvailError_Propagated(t *testing.T) {
 
 	availErr := errors.New("avail db error")
 	availRepo := &errorAvailRepo{err: availErr}
-	svc := service.NewUserService(repo, availRepo, nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	svc := service.NewUserService(repo, availRepo, nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	_, _, err := svc.GetUser(context.Background(), tenantID, userID)
 	require.Error(t, err)
@@ -48,7 +48,7 @@ func TestBatchGetUsers_FindManyError_Propagated(t *testing.T) {
 	tenantID := uuid.New()
 	dbErr := errors.New("batch query failed")
 	repo := &alwaysErrorRepo{err: dbErr}
-	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	_, err := svc.BatchGetUsers(context.Background(), tenantID, []uuid.UUID{uuid.New()})
 	require.Error(t, err)
@@ -64,7 +64,7 @@ func TestUpdateUser_UpdateTxError_Propagated(t *testing.T) {
 		users:     map[uuid.UUID]*domain.User{userID: fixtures.NewUser(tenantID, userID)},
 		updateErr: updateErr,
 	}
-	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
 		DisplayName: strPtr("new"),
@@ -82,7 +82,7 @@ func TestClearSignature_UpdateError_Propagated(t *testing.T) {
 		users:     map[uuid.UUID]*domain.User{userID: fixtures.NewUser(tenantID, userID)},
 		updateErr: updateErr,
 	}
-	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	err := svc.ClearSignature(context.Background(), tenantID, userID)
 	require.Error(t, err)
@@ -95,7 +95,7 @@ func TestEnsureSelfProvisioned_UpsertFails(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	upsertErr := errors.New("upsert failed")
 	repo := &errorOnUpsertRepo{err: upsertErr}
-	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	rc := fixtures.NewRC(tenantID, userID)
 	_, err := svc.EnsureSelfProvisioned(context.Background(), rc)
@@ -112,7 +112,7 @@ func TestGetUser_CacheSetError_ReturnsUser(t *testing.T) {
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), nil,
 		fixtures.NewFailingOnSetMockCache(errors.New("cache down")),
-		nil, &fixtures.FakeTxRunner{},
+		&fixtures.FakeTxRunner{},
 	)
 
 	u, _, err := svc.GetUser(context.Background(), tenantID, userID)
@@ -129,7 +129,7 @@ func TestBatchGetUsers_CacheSetError_ReturnsUsers(t *testing.T) {
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), nil,
 		fixtures.NewFailingOnSetMockCache(errors.New("cache down")),
-		nil, &fixtures.FakeTxRunner{},
+		&fixtures.FakeTxRunner{},
 	)
 
 	users, err := svc.BatchGetUsers(context.Background(), tenantID, []uuid.UUID{userID})
@@ -146,7 +146,7 @@ func TestEnsureSelfProvisioned_AvailUpsertFails(t *testing.T) {
 	// repo: FindByID returns ErrUserNotFound (triggers provisioning path), Upsert succeeds
 	repo := newFakeUserRepo()
 	availRepo := &errorOnUpsertAvailRepo2{err: availErr}
-	svc := service.NewUserService(repo, availRepo, fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	svc := service.NewUserService(repo, availRepo, fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	rc := fixtures.NewRC(tenantID, userID)
 	_, err := svc.EnsureSelfProvisioned(context.Background(), rc)
@@ -162,7 +162,7 @@ func TestEnsureSelfProvisioned_PrefsUpsertFails(t *testing.T) {
 	// repo: FindByID returns ErrUserNotFound, Upsert succeeds
 	repo := newFakeUserRepo()
 	prefsRepo := &errorOnUpsertLLMPrefsRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), upsertErr: prefsErr}
-	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), prefsRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), prefsRepo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	rc := fixtures.NewRC(tenantID, userID)
 	_, err := svc.EnsureSelfProvisioned(context.Background(), rc)
@@ -178,7 +178,7 @@ func TestEnsureSelfProvisioned_CacheDeleteError_Succeeds(t *testing.T) {
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
-		nil, &fixtures.FakeTxRunner{},
+		&fixtures.FakeTxRunner{},
 	)
 
 	rc := fixtures.NewRC(tenantID, userID)

@@ -5,6 +5,7 @@ package handler_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -59,7 +60,7 @@ func TestMustRC_Returns401WhenContextAbsent(t *testing.T) {
 	})
 
 	w := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil)
 	r.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
@@ -82,7 +83,7 @@ func TestMustRC_Passes200WhenContextPresent(t *testing.T) {
 	})
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/test", nil))
+	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil))
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	var body map[string]bool
@@ -110,7 +111,7 @@ func TestIamSystemRoleGuard_Returns403ForRegularUser(t *testing.T) {
 	})
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/test", nil))
+	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil))
 
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	var body map[string]string
@@ -136,7 +137,7 @@ func TestIamSystemRoleGuard_Passes200ForSystemRole(t *testing.T) {
 	})
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/test", nil))
+	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil))
 	assert.Equal(t, http.StatusOK, w.Code)
 }
 
@@ -155,7 +156,7 @@ func TestBodySizeLimit_RejectsOversizedPayload(t *testing.T) {
 	// 1 MB + 1 byte — just over the limit
 	oversized := `{"data":"` + strings.Repeat("x", 1<<20) + `"}`
 	w := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/test", bytes.NewBufferString(oversized))
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/test", bytes.NewBufferString(oversized))
 	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(w, req)
 
@@ -175,7 +176,7 @@ func TestBodySizeLimit_AcceptsNormalPayload(t *testing.T) {
 
 	payload := `{"key":"value"}`
 	w := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/test", bytes.NewBufferString(payload))
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/test", bytes.NewBufferString(payload))
 	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(w, req)
 

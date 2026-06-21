@@ -27,12 +27,11 @@ type UpdateUserInput struct {
 }
 
 type UserService struct {
-	users  port.UserRepository
-	avail  port.AvailabilityRepository
-	prefs  port.PreferencesRepository
-	cache  port.Cache
-	events port.EventPublisher
-	db     TxRunner
+	users port.UserRepository
+	avail port.AvailabilityRepository
+	prefs port.PreferencesRepository
+	cache port.Cache
+	db    TxRunner
 }
 
 func NewUserService(
@@ -40,16 +39,21 @@ func NewUserService(
 	avail port.AvailabilityRepository,
 	prefs port.PreferencesRepository,
 	cache port.Cache,
-	events port.EventPublisher,
 	db TxRunner,
 ) *UserService {
-	return &UserService{users: users, avail: avail, prefs: prefs, cache: cache, events: events, db: db}
+	return &UserService{users: users, avail: avail, prefs: prefs, cache: cache, db: db}
 }
 
 func (s *UserService) GetUser(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, *domain.Availability, error) {
 	cacheKey := s.cache.UserKey(tenantID, userID)
 	if cached, err := s.cache.Get(ctx, cacheKey); err == nil && cached != nil {
-		return decodeCachedUserProfile(cached)
+		if u, a, err := decodeCachedUserProfile(cached); err == nil {
+			return u, a, nil
+		}
+		slog.Warn("cache decode failed, evicting key", "op", "get_user", "key", cacheKey)
+		if err := s.cache.Delete(ctx, cacheKey); err != nil {
+			slog.Warn("cache eviction failed", "op", "get_user", "error", err.Error())
+		}
 	}
 
 	user, err := s.users.FindByID(ctx, tenantID, userID)
@@ -92,6 +96,10 @@ func (s *UserService) BatchGetUsers(ctx context.Context, tenantID uuid.UUID, ids
 			results[ids[i]] = u
 		} else {
 			missIDs = append(missIDs, ids[i])
+			slog.Warn("cache decode failed, evicting key", "op", "batch_get_users", "key", keys[i])
+			if evictErr := s.cache.Delete(ctx, keys[i]); evictErr != nil {
+				slog.Warn("cache eviction failed", "op", "batch_get_users", "error", evictErr.Error())
+			}
 		}
 	}
 

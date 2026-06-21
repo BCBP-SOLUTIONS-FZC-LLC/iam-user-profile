@@ -78,6 +78,10 @@ func main() {
 
 	// 3. Database
 	dsn := pgadapter.DSNFromEnv()
+	// Migrations must bypass PgBouncer (transaction pooling) because golang-migrate
+	// uses pg_advisory_lock which is session-scoped and breaks in transaction pooling.
+	// MIGRATION_DATABASE_URL points directly at Postgres; falls back to dsn when unset.
+	migrationDSN := pgadapter.MigrationDSNFromEnv()
 	maxConns, _ := strconv.Atoi(envOr("PG_MAX_CONNS", "10"))
 	minConns, _ := strconv.Atoi(envOr("PG_MIN_CONNS", "0"))
 	slowQueryThreshold := 200 * time.Millisecond
@@ -87,16 +91,12 @@ func main() {
 		}
 	}
 
-	// NOTE: pgcommon.Config.Logger uses an internal port.Logger type that cannot be
-	// implemented from outside the module (internal package import restriction).
-	// SlowQueryThreshold is set here for future use once platform-pgcommon exposes
-	// a public Logger interface. Until then, slow query tracing is unavailable.
-	// TODO: upgrade platform-pgcommon when it exports a public Logger interface.
+	pgBouncerMode := os.Getenv("PG_BOUNCER_MODE") == "true"
 	pool, err := pgcommon.NewPool(context.Background(), pgcommon.Config{
 		DSN:                dsn,
 		MaxConns:           int32(maxConns),
 		MinConns:           int32(minConns),
-		PGBouncerMode:      true,
+		PGBouncerMode:      pgBouncerMode,
 		GUCProvider:        pgcommon.GUCSetFromContext,
 		SlowQueryThreshold: slowQueryThreshold,
 	})
@@ -112,10 +112,10 @@ func main() {
 	ctx, cancelBackgroundWork := context.WithCancel(context.Background())
 	defer cancelBackgroundWork() // safety net — cancel() is also called explicitly in shutdown
 
-	if err := pgadapter.RunMigrations(ctx, dsn); err != nil {
+	if err := pgadapter.RunMigrations(ctx, migrationDSN); err != nil {
 		panic(fmt.Sprintf("domain migrations: %v", err))
 	}
-	if err := outbox.ApplySchema(ctx, &pgmigrate.Runner{DSN: dsn}); err != nil {
+	if err := outbox.ApplySchema(ctx, &pgmigrate.Runner{DSN: migrationDSN}); err != nil {
 		panic(fmt.Sprintf("outbox schema: %v", err))
 	}
 
@@ -212,11 +212,11 @@ func main() {
 
 	allowedModels := startModelFetcher(ctx)
 
-	userSvc := service.NewUserService(userRepo, availRepo, prefsRepo, cache, nil, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, nil, txRunner)
+	userSvc := service.NewUserService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, txRunner)
 	prefsSvc := service.NewPreferencesService(prefsRepo, cache, txRunner, allowedModels)
 	llmCtxSvc := service.NewLLMContextService(userRepo, availRepo, prefsRepo, cache)
-	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, nil, txRunner)
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
 
 	// 8. Background workers
 	go func() {

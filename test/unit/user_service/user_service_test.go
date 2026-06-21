@@ -69,7 +69,7 @@ func (r *fakeUserRepo) SoftDelete(_ context.Context, _, userID uuid.UUID) error 
 }
 
 func newSvc(repo *fakeUserRepo) *service.UserService {
-	return service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	return service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 }
 
 // ── GetUser ───────────────────────────────────────────────────────────────────
@@ -339,7 +339,6 @@ func TestEnsureSelfProvisioned_PublishesUserProvisionedEvent(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(),
-		nil,
 		&fixtures.FakeTxRunner{Publisher: pub},
 	)
 	rc := &requestctx.RequestContext{UserID: userID, TenantID: tenantID}
@@ -394,7 +393,7 @@ func TestUpdateUser_CacheDeleteError_Succeeds(t *testing.T) {
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), nil,
 		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
-		nil, &fixtures.FakeTxRunner{},
+		&fixtures.FakeTxRunner{},
 	)
 
 	u, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{

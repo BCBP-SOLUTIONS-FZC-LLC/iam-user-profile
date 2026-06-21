@@ -4,7 +4,7 @@
 
 1. **Event Consumer** (after HMAC verify + dedupe of Keycloak webhook) calls `POST /internal/users` with Keycloak `sub`, tenant, email, username, SAML attributes.
 2. **User Profile:** `ON CONFLICT (id) DO UPDATE` — enriches lazily-created rows, clears `provisional` flag.
-3. Seeds defaults: `user_llm_preferences`, `user_availability`, primary `user_emails` row.
+3. Seeds defaults: `user_llm_preferences`, `user_availability`.
 4. Enqueues `UserProvisioned` in **same transaction**.
 5. On **subsequent** federated logins, Event Consumer calls `PATCH /internal/users/:id` to refresh SAML attributes (email always follows IdP; `display_name`/`job_title` respect per-field `_overridden` flags).
 

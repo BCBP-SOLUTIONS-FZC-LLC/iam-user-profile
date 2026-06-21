@@ -41,20 +41,22 @@ func TestCacheTTL_CalledByLLMContextService(t *testing.T) {
 
 // ── decodeCachedUserProfile: unmarshal error ──────────────────────────────────
 
-func TestGetUser_CorruptCache_ReturnsDecodeError(t *testing.T) {
-	// decodeCachedUserProfile returns an unmarshal error on bad JSON.
-	// GetUser propagates it so callers know the cache state is invalid.
+func TestGetUser_CorruptCache_EvictsAndFallsThrough(t *testing.T) {
+	// Corrupt cache entry must be evicted; GetUser falls through to DB and
+	// returns the user without error (defensive decode — Issue 5 hardening).
 	tenantID, userID := uuid.New(), uuid.New()
 	cache := fixtures.NewMockCache()
 	_ = cache.Set(context.Background(), cache.UserKey(tenantID, userID), []byte("not-json"), time.Minute)
 
 	repo := &minimalUserRepo{user: fixtures.NewUser(tenantID, userID)}
 	svc := service.NewUserService(
-		repo, fixtures.NewFakeAvailabilityRepo(), nil, cache, nil, &fixtures.FakeTxRunner{},
+		repo, fixtures.NewFakeAvailabilityRepo(), nil, cache, &fixtures.FakeTxRunner{},
 	)
 
-	_, _, err := svc.GetUser(context.Background(), tenantID, userID)
-	require.Error(t, err, "corrupt cache entry must surface a decode error")
+	u, _, err := svc.GetUser(context.Background(), tenantID, userID)
+	require.NoError(t, err, "corrupt cache entry must not surface an error — evict and fall through to DB")
+	require.NotNil(t, u)
+	assert.Equal(t, userID, u.ID, "DB fallback must return the correct user")
 }
 
 // ── validateLocale: single-char locale ───────────────────────────────────────
@@ -63,7 +65,7 @@ func TestUpdateUser_SingleCharLocale_Invalid(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := &minimalUserRepo{user: fixtures.NewUser(tenantID, userID)}
 	svc := service.NewUserService(
-		repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{},
+		repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{},
 	)
 
 	locale := "x" // len < 2
@@ -85,7 +87,7 @@ func TestActorFromContext_ValidRC_ReturnsUserID(t *testing.T) {
 	repo := &minimalUserRepo{user: fixtures.NewUser(tenantID, targetID)}
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewUserService(
-		repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil,
+		repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(),
 		&fixtures.FakeTxRunner{Publisher: pub},
 	)
 

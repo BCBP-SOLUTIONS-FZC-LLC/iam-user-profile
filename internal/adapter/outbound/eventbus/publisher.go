@@ -9,7 +9,6 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -53,5 +52,34 @@ func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.Domain
 		opts = append(opts, events.WithTraceID(spanCtx.TraceID().String()))
 	}
 	env := events.NewEnvelope(event.Type, p.source, json.RawMessage(encoded), opts...)
-	return outbox.Enqueue(ctx, tx, env)
+	return insertEnvelope(ctx, tx, env)
+}
+
+// insertEnvelope writes the envelope to outbox_events using json.RawMessage for the
+// JSONB payload parameter. platform-events/outbox.Enqueue passes the marshalled bytes
+// as []byte, which pgx encodes as bytea hex (\x...) in simple-protocol mode (required
+// for PgBouncer transaction pooling). Bytea hex is not valid JSONB. Passing
+// json.RawMessage causes pgx to use the JSON text encoder regardless of protocol,
+// so the insert works with both direct Postgres and PgBouncer connections.
+func insertEnvelope(ctx context.Context, tx pgx.Tx, env events.Envelope[json.RawMessage]) error {
+	b, err := json.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("marshal envelope: %w", err)
+	}
+	const maxEnvelopeBytes = 240 * 1024
+	if len(b) > maxEnvelopeBytes {
+		return fmt.Errorf("outbox: envelope is %d bytes — exceeds SNS limit (%d bytes); reduce payload size", len(b), maxEnvelopeBytes)
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO outbox_events
+			(id, event_type, payload, tenant_id, trace_id, created_at, scheduled_at)
+		VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+	`,
+		env.ID,
+		env.Type,
+		json.RawMessage(b),
+		env.TenantID,
+		env.TraceID,
+	)
+	return err
 }

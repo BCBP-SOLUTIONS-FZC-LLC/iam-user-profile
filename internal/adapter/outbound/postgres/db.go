@@ -11,7 +11,11 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// DSNFromEnv builds a PostgreSQL DSN from environment variables.
+// DSNFromEnv builds a PostgreSQL connection URL for the application pool.
+// When PG_BOUNCER_MODE=true this should point at PgBouncer (typically port 5433).
+// URL format is required because the migration runner (pgmigrate.Runner) calls
+// url.Parse on the DSN after prepending "pgx5://"; a keyword/value DSN would
+// produce invalid URL escapes (%20 for spaces) and fail at startup.
 func DSNFromEnv() string {
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
 		return dsn
@@ -22,8 +26,20 @@ func DSNFromEnv() string {
 	pass := os.Getenv("PG_PASSWORD")
 	dbname := envOrDB("PG_DBNAME", "user_profile")
 	sslmode := envOrDB("PG_SSLMODE", "require")
-	return fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
-		host, port, user, pass, dbname, sslmode)
+	return fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s",
+		user, pass, host, port, dbname, sslmode)
+}
+
+// MigrationDSNFromEnv returns the DSN to use for schema migrations.
+// Migrations must bypass PgBouncer (transaction pooling) because golang-migrate
+// uses pg_advisory_lock which is session-scoped and breaks across pooled
+// connections. MIGRATION_DATABASE_URL overrides to a direct Postgres connection;
+// falls back to DSNFromEnv() when not set (safe for direct-Postgres setups).
+func MigrationDSNFromEnv() string {
+	if dsn := os.Getenv("MIGRATION_DATABASE_URL"); dsn != "" {
+		return dsn
+	}
+	return DSNFromEnv()
 }
 
 func envOrDB(key, def string) string {

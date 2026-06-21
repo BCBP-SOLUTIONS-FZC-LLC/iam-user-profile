@@ -1,0 +1,394 @@
+//go:build e2e
+
+package e2e_test
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	eventbusadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
+	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// glueHeaderSize is the Glue Schema Registry wire-format prefix:
+// [0x03][0x00][16-byte schema version UUID] = 18 bytes.
+const glueHeaderSize = 18
+
+// ── TestE2E_EventPublishing_OutboxPipeline ────────────────────────────────────
+//
+// Full service → transactional outbox pipeline using NoopCodec.
+// NoopCodec passes the payload through as-is (plain JSON), which is compatible
+// with the JSONB outbox_events.payload column. GlueCodec prepends an 18-byte
+// binary header that is not valid JSONB; it is tested separately in
+// TestE2E_EventPublishing_GlueEncoding.
+func TestE2E_EventPublishing_OutboxPipeline(t *testing.T) {
+	ctx := context.Background()
+
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	publisher := eventbusadapter.New("iam-user-profile", eventbusadapter.NoopCodec{})
+	txRunner := pgadapter.NewTxRunner(pool, publisher)
+	cache := fixtures.NewMockCache()
+
+	userRepo := pgadapter.NewUserRepository(pool)
+	availRepo := pgadapter.NewAvailabilityRepository(pool)
+	prefsRepo := pgadapter.NewPreferencesRepository(pool)
+
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	userSvc := service.NewUserService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, txRunner)
+
+	tenantID := uuid.New()
+	userID := uuid.New()
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	// ── 1. Provision → UserProvisioned ───────────────────────────────────────
+	_, err := provSvc.Provision(appCtx, service.ProvisionInput{
+		UserID: userID, TenantID: tenantID,
+		Email: "pub-test@example.com", DisplayName: "Pub User",
+	})
+	require.NoError(t, err)
+
+	rows := queryOutboxByType(ctx, t, rawPool, domain.EventUserProvisioned)
+	require.Len(t, rows, 1, "Provision must enqueue exactly one UserProvisioned event")
+
+	env := decodeEnvelope(t, rows[0])
+	assert.Equal(t, domain.EventUserProvisioned, env.Type)
+	assert.Equal(t, tenantID.String(), env.TenantID)
+	assert.Equal(t, "iam-user-profile", env.Source)
+
+	var provPayload domain.UserProvisionedPayload
+	require.NoError(t, json.Unmarshal(env.Payload, &provPayload))
+	assert.Equal(t, userID, provPayload.UserID)
+	assert.Equal(t, "pub-test@example.com", provPayload.Email)
+
+	// ── 2. Update → UserUpdated ───────────────────────────────────────────────
+	_, err = userSvc.UpdateUser(appCtx, tenantID, userID, service.UpdateUserInput{
+		DisplayName: strPtr("Pub Updated"),
+	})
+	require.NoError(t, err)
+
+	rows = queryOutboxByType(ctx, t, rawPool, domain.EventUserUpdated)
+	require.Len(t, rows, 1, "UpdateUser must enqueue exactly one UserUpdated event")
+
+	env = decodeEnvelope(t, rows[0])
+	assert.Equal(t, domain.EventUserUpdated, env.Type)
+	assert.Equal(t, tenantID.String(), env.TenantID)
+
+	var updPayload domain.UserUpdatedPayload
+	require.NoError(t, json.Unmarshal(env.Payload, &updPayload))
+	assert.Equal(t, userID, updPayload.UserID)
+	assert.Contains(t, updPayload.ChangedFields, domain.FieldDisplayName)
+
+	// ── 3. Availability change → UserAvailabilityChanged ─────────────────────
+	_, err = availSvc.SetAvailability(appCtx, tenantID, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityBusy,
+	})
+	require.NoError(t, err)
+
+	rows = queryOutboxByType(ctx, t, rawPool, domain.EventUserAvailabilityChanged)
+	require.Len(t, rows, 1, "SetAvailability must enqueue exactly one UserAvailabilityChanged event")
+
+	env = decodeEnvelope(t, rows[0])
+	assert.Equal(t, domain.EventUserAvailabilityChanged, env.Type)
+
+	var availPayload domain.UserAvailabilityChangedPayload
+	require.NoError(t, json.Unmarshal(env.Payload, &availPayload))
+	assert.Equal(t, userID, availPayload.UserID)
+	assert.Equal(t, domain.AvailabilityBusy, availPayload.Status)
+
+	// ── 4. Soft delete → UserDeleted ──────────────────────────────────────────
+	err = provSvc.SoftDelete(appCtx, tenantID, userID)
+	require.NoError(t, err)
+
+	rows = queryOutboxByType(ctx, t, rawPool, domain.EventUserDeleted)
+	require.Len(t, rows, 1, "SoftDelete must enqueue exactly one UserDeleted event")
+
+	env = decodeEnvelope(t, rows[0])
+	assert.Equal(t, domain.EventUserDeleted, env.Type)
+	assert.Equal(t, tenantID.String(), env.TenantID)
+
+	var delPayload domain.UserDeletedPayload
+	require.NoError(t, json.Unmarshal(env.Payload, &delPayload))
+	assert.Equal(t, userID, delPayload.UserID)
+}
+
+// ── TestE2E_EventPublishing_GlueEncoding ─────────────────────────────────────
+//
+// Validates the GlueCodec encoding contract against a real LocalStack Glue
+// Schema Registry. For each domain event type it verifies:
+//   - The 18-byte Glue wire-format header is prepended (magic 0x03, compression 0x00)
+//   - The 16-byte schema version UUID in the header matches the version stored in
+//     the registry (i.e. the correct schema was looked up)
+//   - The JSON payload after the header is byte-identical to the input
+func TestE2E_EventPublishing_GlueEncoding(t *testing.T) {
+	ctx := context.Background()
+	ls := fixtures.NewLocalStackGlue(ctx, t)
+
+	codec, err := eventbusadapter.NewGlueCodec(ctx, ls.GlueClient, fixtures.GlueRegistryName, fixtures.GlueEventSchemas)
+	require.NoError(t, err, "GlueCodec must initialise from LocalStack registry")
+
+	cases := []struct {
+		schemaName string
+		payload    string
+	}{
+		{domain.EventUserProvisioned, `{"user_id":"aabbccdd-0000-0000-0000-000000000001"}`},
+		{domain.EventUserUpdated, `{"user_id":"aabbccdd-0000-0000-0000-000000000002","changed_fields":["display_name"]}`},
+		{domain.EventUserAvailabilityChanged, `{"user_id":"aabbccdd-0000-0000-0000-000000000003","status":"busy"}`},
+		{domain.EventUserDeleted, `{"user_id":"aabbccdd-0000-0000-0000-000000000004"}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.schemaName, func(t *testing.T) {
+			encoded, schemaVersionID, err := codec.Encode(ctx, tc.schemaName, []byte(tc.payload))
+			require.NoError(t, err)
+			require.NotEmpty(t, schemaVersionID)
+
+			require.Greater(t, len(encoded), glueHeaderSize,
+				"encoded length must exceed the 18-byte header")
+
+			// Header magic byte and compression byte.
+			assert.Equal(t, byte(0x03), encoded[0], "byte 0 must be Glue magic 0x03")
+			assert.Equal(t, byte(0x00), encoded[1], "byte 1 must be 0x00 (uncompressed)")
+
+			// Extract the 16-byte UUID from the header and compare to the registry.
+			var raw [16]byte
+			copy(raw[:], encoded[2:18])
+			headerVersionID := uuid.UUID(raw).String()
+
+			registryVersionID := ls.SchemaVersionID(ctx, t, tc.schemaName)
+			assert.Equal(t, registryVersionID, headerVersionID,
+				"UUID in header must match the schema version in the registry")
+			assert.Equal(t, registryVersionID, schemaVersionID,
+				"returned schemaVersionID must match the registry version")
+
+			// Payload bytes after the header must equal the original JSON verbatim.
+			assert.Equal(t, tc.payload, string(encoded[glueHeaderSize:]),
+				"bytes after the header must be the original JSON payload unchanged")
+		})
+	}
+}
+
+// ── TestE2E_EventPublishing_OutboxSubjectAndActor ─────────────────────────────
+//
+// Verifies the envelope subject (canonical user URI) and actor (principal that
+// triggered the event) fields are populated correctly:
+//   - subject is always the target user's UUID
+//   - actor is the caller's UserID when a non-nil RequestContext is present;
+//     ActorSystem ("iam-system") otherwise
+func TestE2E_EventPublishing_OutboxSubjectAndActor(t *testing.T) {
+	ctx := context.Background()
+
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	publisher := eventbusadapter.New("iam-user-profile", eventbusadapter.NoopCodec{})
+	txRunner := pgadapter.NewTxRunner(pool, publisher)
+	cache := fixtures.NewMockCache()
+
+	tenantID, userID, callerID := uuid.New(), uuid.New(), uuid.New()
+	userCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	provSvc := service.NewProvisioningService(
+		pgadapter.NewUserRepository(pool),
+		pgadapter.NewAvailabilityRepository(pool),
+		pgadapter.NewPreferencesRepository(pool),
+		cache, txRunner,
+	)
+	_, err := provSvc.Provision(userCtx, service.ProvisionInput{
+		UserID: userID, TenantID: tenantID, Email: "actor-test@example.com",
+	})
+	require.NoError(t, err)
+
+	// Provision has no authenticated caller in its context path → ActorSystem.
+	provRows := queryOutboxByType(ctx, t, rawPool, domain.EventUserProvisioned)
+	require.Len(t, provRows, 1)
+	provEnv := decodeEnvelope(t, provRows[0])
+	assert.Equal(t, userID.String(), provEnv.Subject,
+		"subject must always be the target user's UUID")
+
+	// UpdateUser with a caller context → actor must equal callerID.
+	callerCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, callerID))
+	userSvc := service.NewUserService(
+		pgadapter.NewUserRepository(pool),
+		pgadapter.NewAvailabilityRepository(pool),
+		pgadapter.NewPreferencesRepository(pool),
+		cache, txRunner,
+	)
+	_, err = userSvc.UpdateUser(callerCtx, tenantID, userID, service.UpdateUserInput{
+		DisplayName: strPtr("Actor Name"),
+	})
+	require.NoError(t, err)
+
+	updRows := queryOutboxByType(ctx, t, rawPool, domain.EventUserUpdated)
+	require.Len(t, updRows, 1)
+	updEnv := decodeEnvelope(t, updRows[0])
+	assert.Equal(t, callerID.String(), updEnv.Actor,
+		"actor must be the caller's UserID when RequestContext carries a non-nil UserID")
+	assert.Equal(t, userID.String(), updEnv.Subject,
+		"subject must always be the target user's UUID")
+}
+
+// ── helpers ───────────────────────────────────────────────────────────────────
+
+// queryOutboxByType queries outbox_events for unpublished rows with the given
+// event_type (superuser pool, bypasses RLS) and returns each row's payload bytes.
+func queryOutboxByType(ctx context.Context, t *testing.T, rawPool *pgxpool.Pool, eventType string) [][]byte {
+	t.Helper()
+	rows, err := rawPool.Query(ctx,
+		`SELECT payload FROM outbox_events WHERE event_type = $1 AND published_at IS NULL ORDER BY created_at`,
+		eventType,
+	)
+	require.NoError(t, err)
+	defer rows.Close()
+
+	var payloads [][]byte
+	for rows.Next() {
+		var p []byte
+		require.NoError(t, rows.Scan(&p))
+		payloads = append(payloads, p)
+	}
+	require.NoError(t, rows.Err())
+	return payloads
+}
+
+// ── TestE2E_EventPublishing_FullPipeline ──────────────────────────────────────
+//
+// End-to-end test of the complete event delivery pipeline:
+//
+//	service call → outbox_events (DB) → outbox runner → SNS (LocalStack) → SQS → verify
+//
+// Two testcontainers are started: one for PostgreSQL (test DB) and one for
+// LocalStack (SNS + SQS). The outbox runner polls outbox_events using the same
+// app pool as the services and publishes to LocalStack SNS. The SQS queue is
+// subscribed with RawMessageDelivery=true so the message body is the raw
+// envelope JSON. After the runner signals it has completed its first poll cycle
+// (runner.Ready()), we drain SQS to confirm the events arrived.
+func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
+	ctx := context.Background()
+
+	// Supply static credentials so events.NewSNSPublisher / awsconfig.LoadDefaultConfig
+	// has something to sign with — LocalStack does not validate credentials.
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+
+	pool, _, dbCleanup := fixtures.NewTestDB(ctx, t)
+	defer dbCleanup()
+
+	ls := fixtures.NewLocalStackSNSSQS(ctx, t)
+
+	// ── Wire up services with NoopCodec (plain JSON outbox writes). ──────────
+	// The eventbus publisher writes JSON envelopes to outbox_events. The outbox
+	// runner (below) reads them and publishes to SNS.
+	outboxPublisher := eventbusadapter.New("iam-user-profile", eventbusadapter.NoopCodec{})
+	txRunner := pgadapter.NewTxRunner(pool, outboxPublisher)
+	cache := fixtures.NewMockCache()
+
+	provSvc := service.NewProvisioningService(
+		pgadapter.NewUserRepository(pool),
+		pgadapter.NewAvailabilityRepository(pool),
+		pgadapter.NewPreferencesRepository(pool),
+		cache, txRunner,
+	)
+	userSvc := service.NewUserService(
+		pgadapter.NewUserRepository(pool),
+		pgadapter.NewAvailabilityRepository(pool),
+		pgadapter.NewPreferencesRepository(pool),
+		cache, txRunner,
+	)
+
+	tenantID := uuid.New()
+	userID := uuid.New()
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	// ── Trigger two events that will land in outbox_events. ──────────────────
+	_, err := provSvc.Provision(appCtx, service.ProvisionInput{
+		UserID: userID, TenantID: tenantID,
+		Email: "pipeline-test@example.com", DisplayName: "Pipeline User",
+	})
+	require.NoError(t, err)
+
+	_, err = userSvc.UpdateUser(appCtx, tenantID, userID, service.UpdateUserInput{
+		DisplayName: strPtr("Pipeline Updated"),
+	})
+	require.NoError(t, err)
+
+	// ── Create SNS publisher pointing at LocalStack. ──────────────────────────
+	// events.NewSNSPublisher loads AWS config from the environment; the Setenv
+	// calls above ensure credentials are present.
+	snsPublisher, err := events.NewSNSPublisher(events.SNSConfig{
+		TopicARN:    ls.TopicARN,
+		Region:      "us-east-1",
+		EndpointURL: ls.EndpointURL,
+	})
+	require.NoError(t, err, "must construct SNS publisher for LocalStack")
+
+	// ── Create outbox runner: reads outbox_events → publishes to SNS. ────────
+	runner, err := outbox.NewRunner(outbox.Config{
+		Pool:         pool,
+		Publisher:    snsPublisher,
+		PollInterval: 100 * time.Millisecond,
+		BatchSize:    50,
+	})
+	require.NoError(t, err)
+
+	// Start runner in background; cancel its context on test exit.
+	runCtx, cancelRunner := context.WithCancel(ctx)
+	t.Cleanup(func() { cancelRunner(); _ = runner.Stop() })
+	go func() { _ = runner.Start(runCtx) }()
+
+	// Wait for the runner to complete its first poll cycle — all pending outbox
+	// rows should have been published to SNS by this point.
+	select {
+	case <-runner.Ready():
+	case <-time.After(15 * time.Second):
+		t.Fatal("outbox runner did not become ready within 15s")
+	}
+
+	// ── Poll SQS until both events arrive (or 10 s timeout). ─────────────────
+	bodies := ls.PollQueue(ctx, t, 2, 10*time.Second)
+	require.GreaterOrEqual(t, len(bodies), 2,
+		"expected at least 2 SQS messages (UserProvisioned + UserUpdated)")
+
+	// ── Decode and assert envelope fields. ───────────────────────────────────
+	receivedTypes := make(map[string]bool)
+	for _, body := range bodies {
+		var env events.Envelope[json.RawMessage]
+		require.NoError(t, json.Unmarshal([]byte(body), &env),
+			"SQS message body must be valid envelope JSON")
+		require.NotEmpty(t, env.ID)
+		require.NotEmpty(t, env.Type)
+		assert.Equal(t, "iam-user-profile", env.Source)
+		assert.Equal(t, tenantID.String(), env.TenantID)
+		receivedTypes[env.Type] = true
+	}
+
+	assert.True(t, receivedTypes[domain.EventUserProvisioned],
+		"SQS must contain a UserProvisioned event")
+	assert.True(t, receivedTypes[domain.EventUserUpdated],
+		"SQS must contain a UserUpdated event")
+}
+
+// decodeEnvelope decodes an outbox_events.payload JSONB value into a generic
+// envelope whose Payload is kept as raw JSON for subsequent type-specific decode.
+func decodeEnvelope(t *testing.T, payload []byte) events.Envelope[json.RawMessage] {
+	t.Helper()
+	var env events.Envelope[json.RawMessage]
+	require.NoError(t, json.Unmarshal(payload, &env),
+		"outbox payload must be a valid envelope JSON (NoopCodec path stores plain JSON)")
+	require.NotEmpty(t, env.ID)
+	require.NotEmpty(t, env.Type)
+	return env
+}

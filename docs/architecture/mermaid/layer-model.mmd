@@ -11,8 +11,8 @@ graph TD
 
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
         postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository\nmigrations/ (golang-migrate SQL)"]
-        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · Signature · NotifPrefs keys"]
-        eventbus["eventbus/\nSNSPublisher · OutboxRunner"]
+        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only)"]
+        eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec"]
         s3["s3/\nObjectStore — PresignPut · PresignGet\nComputeHash · Delete"]
     end
 
@@ -30,7 +30,7 @@ graph TD
         unit["unit/\nvalidator · user_service\navailability_service · preferences_service\nprovisioning_service · llm_context_service\ndomain · port · helpers · requestctx"]
         postgres_t["postgres/\nRLS policy enforcement (testcontainers)"]
         integration["integration/\ncross-layer tests"]
-        fixtures["fixtures/\nFakeAvailabilityRepo · MockCache\nFakeTxRunner · MockEventPublisher\nNewUser · NewRequestContext"]
+        fixtures["fixtures/\nFakeAvailabilityRepo · MockCache · FailingMockCache\nFakeTxRunner · MockContextEventPublisher\nNewUser · NewRequestContext"]
     end
 
     main        --> http_h

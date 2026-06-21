@@ -31,12 +31,11 @@ type PatchIdentityInput struct {
 }
 
 type ProvisioningService struct {
-	users  port.UserRepository
-	avail  port.AvailabilityRepository
-	prefs  port.PreferencesRepository
-	cache  port.Cache
-	events port.EventPublisher
-	db     TxRunner
+	users port.UserRepository
+	avail port.AvailabilityRepository
+	prefs port.PreferencesRepository
+	cache port.Cache
+	db    TxRunner
 }
 
 func NewProvisioningService(
@@ -44,12 +43,11 @@ func NewProvisioningService(
 	avail port.AvailabilityRepository,
 	prefs port.PreferencesRepository,
 	cache port.Cache,
-	events port.EventPublisher,
 	db TxRunner,
 ) *ProvisioningService {
 	return &ProvisioningService{
 		users: users, avail: avail, prefs: prefs,
-		cache: cache, events: events, db: db,
+		cache: cache, db: db,
 	}
 }
 

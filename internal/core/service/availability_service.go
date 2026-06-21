@@ -20,21 +20,19 @@ type SetAvailabilityInput struct {
 }
 
 type AvailabilityService struct {
-	avail  port.AvailabilityRepository
-	users  port.UserRepository
-	cache  port.Cache
-	events port.EventPublisher
-	db     TxRunner
+	avail port.AvailabilityRepository
+	users port.UserRepository
+	cache port.Cache
+	db    TxRunner
 }
 
 func NewAvailabilityService(
 	avail port.AvailabilityRepository,
 	users port.UserRepository,
 	cache port.Cache,
-	events port.EventPublisher,
 	db TxRunner,
 ) *AvailabilityService {
-	return &AvailabilityService{avail: avail, users: users, cache: cache, events: events, db: db}
+	return &AvailabilityService{avail: avail, users: users, cache: cache, db: db}
 }
 
 func (s *AvailabilityService) GetAvailability(ctx context.Context, tenantID, userID uuid.UUID) (*domain.Availability, error) {

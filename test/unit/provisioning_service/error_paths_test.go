@@ -23,7 +23,7 @@ func TestPatchIdentity_UpdateFails(t *testing.T) {
 		updateErr: updateErr,
 	}
 	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	email := "new@example.com"
 	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
@@ -43,7 +43,7 @@ func TestSoftDelete_SoftDeleteFails(t *testing.T) {
 		deleteErr: softDeleteErr,
 	}
 	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	err := svc.SoftDelete(context.Background(), tenantID, userID)
 	require.Error(t, err)
@@ -57,7 +57,7 @@ func TestProvision_AvailUpsertFails(t *testing.T) {
 	availErr := errors.New("avail upsert failed")
 	availRepo := &errorAvailUpsertRepo{err: availErr}
 	svc := service.NewProvisioningService(newFakeUserRepo(), availRepo, fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	_, err := svc.Provision(context.Background(), service.ProvisionInput{
 		UserID: userID, TenantID: tenantID, Email: "a@b.com",
@@ -136,7 +136,7 @@ func TestProvision_PrefsUpsertFails(t *testing.T) {
 	prefsErr := errors.New("prefs upsert failed")
 	prefsRepo := &errorOnUpsertPrefsRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), err: prefsErr}
 	svc := service.NewProvisioningService(newFakeUserRepo(), fixtures.NewFakeAvailabilityRepo(), prefsRepo,
-		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	_, err := svc.Provision(context.Background(), service.ProvisionInput{
 		UserID: userID, TenantID: tenantID, Email: "prefs-err@example.com",

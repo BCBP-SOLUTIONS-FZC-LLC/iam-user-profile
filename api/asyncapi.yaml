@@ -41,6 +41,10 @@ info:
 
     When introducing a v2: publish BOTH the old and new event_type for one release
     cycle to give all consumers time to migrate, then retire the old type.
+
+    ── Consumer Conformance ─────────────────────────────────────────────────────
+    See ARCHITECTURE.md § "Consumer conformance checklist" for the full checklist
+    that downstream services must satisfy before subscribing to this channel.
   license:
     name: Proprietary
 
@@ -117,6 +121,30 @@ channels:
            an event store. Arbitrary historical replay and point-in-time queries are
            not supported. Consumers that require a durable event history should
            archive received events in their own store (e.g. S3 + Athena, DynamoDB).
+
+      Queue security: every SQS queue that subscribes to this topic MUST enforce
+      a resource-based policy restricting delivery to this SNS topic ARN. Without
+      this, a misconfigured queue policy allows any AWS principal to inject forged
+      messages directly into the queue, bypassing SNS entirely.
+
+      Required SQS queue policy condition:
+        "Condition": {
+          "ArnEquals": { "aws:SourceArn": "<SNS_TOPIC_ARN>" }
+        }
+
+      Idempotency guards (event_id deduplication) do NOT protect against forgery —
+      an attacker can generate arbitrary UUID v7 values. The queue policy is the only
+      enforcement point for message authenticity in the SQS subscription model.
+
+      SNS Signature Verification: not applicable here (SNS → SQS delivery uses
+      IAM-level trust, not HTTP endpoint signatures). If this topic ever gains an
+      HTTP/S subscription, consumers at that endpoint must verify the SNS Signature
+      Version 1 header before processing (see AWS docs: Verifying the signatures of
+      Amazon SNS messages).
+
+      Schema note: the Glue schema version UUID in the wire-format header (bytes 2–17)
+      is authoritative for schema resolution; schema_version in the envelope JSON is
+      informational only (echoed for logging — do not use it as a serialisation key).
     messages:
       UserProvisioned:
         $ref: '#/components/messages/UserProvisioned'
@@ -328,6 +356,14 @@ components:
           example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
         source:
           type: string
+          description: |
+            Publishing-service identifier — the microservice that produced this event.
+            Always "iam-user-profile" for this topic.
+            NOTE: UserProvisionedPayload also has a field named "source" at the payload
+            level, but that field means the IdP origin of the user account (local |
+            federated). The two fields are at different nesting levels and have no
+            semantic relationship. Use envelope.source for routing/observability;
+            use payload.source for user provisioning logic.
           example: "iam-user-profile"
         schema_version:
           type: string
@@ -341,6 +377,13 @@ components:
             Absent when no Glue registry is configured (dev/test, NoopCodec).
             Changes automatically when a new schema version is registered in Glue
             for a backward-compatible update; breaking changes use a new event_type.
+
+            NOTE: The Glue wire-format header UUID (bytes 2–17) is the authoritative
+            schema identifier for programmatic resolution — use it with glue:GetSchemaVersion.
+            schema_version in the envelope JSON is informational: it echoes the header
+            value for human readability and structured logging without requiring consumers
+            to re-parse the binary prefix. Do not use the envelope field as a
+            serialisation key or schema-routing signal in production code.
           example: "018f4c3e-a1b2-7000-9d3e-4f8c1a2b3d4e"
         tenant_id:
           type: string
@@ -375,9 +418,9 @@ components:
             is "iam-system".
             Useful for audit trails: distinguishes "user X deleted user Y"
             from an automated process performing the same action.
-            NOTE: pending platform-events >= v1.3.0 WithActor support; the
-            field is populated on DomainEvent.Actor today but propagation to
-            the wire envelope awaits the library update.
+            Propagated to the wire envelope via platform-events v1.3.0
+            events.WithActor — the field is present on all events emitted
+            by this service.
           example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
 
     # ── Per-event envelopes (base + typed payload) ───────────────────────────
@@ -449,7 +492,15 @@ components:
           enum:
             - local
             - federated
-          description: Whether the user was created locally or via an external IdP (OIDC/SAML).
+          description: |
+            IdP origin of the user account — whether the account was created locally
+            (Keycloak-managed credentials) or via an external IdP (OIDC/SAML federation).
+            NOTE: this field shares the name "source" with the envelope-level field, but
+            they are at different nesting levels and mean different things. This payload
+            field describes the user's identity origin; envelope.source identifies the
+            publishing microservice. If renaming is ever needed, prefer "identity_source"
+            here to eliminate ambiguity — it is a breaking change requiring a new Glue
+            schema version.
         created_at:
           type: string
           format: date-time

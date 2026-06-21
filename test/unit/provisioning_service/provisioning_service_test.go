@@ -63,7 +63,7 @@ func newSvc(userRepo *fakeUserRepo) *service.ProvisioningService {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(),
-		nil,
+		
 		&fixtures.FakeTxRunner{},
 	)
 }
@@ -294,7 +294,7 @@ func TestProvision_PublishesEvent(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(),
-		nil,
+		
 		&fixtures.FakeTxRunner{Publisher: pub},
 	)
 
@@ -319,7 +319,7 @@ func TestProvision_CacheDeleteError_Succeeds(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
-		nil,
+		
 		&fixtures.FakeTxRunner{},
 	)
 
@@ -343,7 +343,7 @@ func TestPatchIdentity_PublishesEvent(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(),
-		nil,
+		
 		&fixtures.FakeTxRunner{Publisher: pub},
 	)
 
@@ -370,7 +370,7 @@ func TestPatchIdentity_CacheDeleteError_Succeeds(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
-		nil,
+		
 		&fixtures.FakeTxRunner{},
 	)
 
@@ -395,7 +395,7 @@ func TestSoftDelete_PublishesEvent(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(),
-		nil,
+		
 		&fixtures.FakeTxRunner{Publisher: pub},
 	)
 
@@ -419,7 +419,7 @@ func TestSoftDelete_CacheDeleteError_Succeeds(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
-		nil,
+		
 		&fixtures.FakeTxRunner{},
 	)
 

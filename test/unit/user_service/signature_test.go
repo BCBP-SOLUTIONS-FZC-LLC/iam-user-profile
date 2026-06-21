@@ -41,7 +41,7 @@ func TestGetUserForSignatureUpdate_UpdateFails(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := &errorOnUpdateRepo{fakeUserRepo: newFakeUserRepo()}
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
-	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	_, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID, "key", "hash", nil)
 	require.Error(t, err)
@@ -79,7 +79,7 @@ func TestEnsureSelfProvisioned_NonNotFoundError_Propagated(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	dbErr := errors.New("connection refused")
 	repo := &alwaysErrorRepo{err: dbErr}
-	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	rc := fixtures.NewRC(tenantID, userID)
 	_, err := svc.EnsureSelfProvisioned(context.Background(), rc)
@@ -95,7 +95,7 @@ func TestGetUserForSignatureUpdate_PublishesEvent(t *testing.T) {
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
 	pub := fixtures.NewMockContextEventPublisher()
-	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub})
 
 	_, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID,
 		"tenant/user/sig.png", "sha256abc", nil)
@@ -116,7 +116,7 @@ func TestGetUserForSignatureUpdate_CacheDeleteError_Succeeds(t *testing.T) {
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), nil,
 		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
-		nil, &fixtures.FakeTxRunner{},
+		&fixtures.FakeTxRunner{},
 	)
 
 	u, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID, "key", "hash", nil)
@@ -134,7 +134,7 @@ func TestClearSignature_PublishesEvent(t *testing.T) {
 	repo.users[userID] = u
 
 	pub := fixtures.NewMockContextEventPublisher()
-	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub})
 
 	err := svc.ClearSignature(context.Background(), tenantID, userID)
 	require.NoError(t, err)
@@ -153,7 +153,7 @@ func TestClearSignature_CacheDeleteError_Succeeds(t *testing.T) {
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), nil,
 		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
-		nil, &fixtures.FakeTxRunner{},
+		&fixtures.FakeTxRunner{},
 	)
 
 	err := svc.ClearSignature(context.Background(), tenantID, userID)

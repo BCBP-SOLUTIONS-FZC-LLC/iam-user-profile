@@ -1,7 +1,6 @@
 package postgres_test
 
 import (
-	"strings"
 	"testing"
 
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
@@ -27,12 +26,8 @@ func TestDSNFromEnv_PGVars(t *testing.T) {
 	t.Setenv("PG_SSLMODE", "disable")
 
 	dsn := pgadapter.DSNFromEnv()
-	assert.Contains(t, dsn, "host=myhost")
-	assert.Contains(t, dsn, "port=5433")
-	assert.Contains(t, dsn, "user=appuser")
-	assert.Contains(t, dsn, "password=secret")
-	assert.Contains(t, dsn, "dbname=mydb")
-	assert.Contains(t, dsn, "sslmode=disable")
+	// DSNFromEnv returns a URL: postgres://user:pass@host:port/dbname?sslmode=...
+	assert.Equal(t, "postgres://appuser:secret@myhost:5433/mydb?sslmode=disable", dsn)
 }
 
 func TestDSNFromEnv_Defaults(t *testing.T) {
@@ -43,7 +38,20 @@ func TestDSNFromEnv_Defaults(t *testing.T) {
 
 	dsn := pgadapter.DSNFromEnv()
 	require.NotEmpty(t, dsn)
-	assert.True(t, strings.Contains(dsn, "host=localhost"), "default host must be localhost")
-	assert.True(t, strings.Contains(dsn, "port=5432"), "default port must be 5432")
-	assert.True(t, strings.Contains(dsn, "sslmode=require"), "default sslmode must be require")
+	assert.Contains(t, dsn, "localhost", "default host must be localhost")
+	assert.Contains(t, dsn, ":5432/", "default port must be 5432")
+	assert.Contains(t, dsn, "sslmode=require", "default sslmode must be require")
+}
+
+func TestMigrationDSNFromEnv_ExplicitURL(t *testing.T) {
+	t.Setenv("MIGRATION_DATABASE_URL", "postgres://migrator:pass@dbhost:5432/mydb?sslmode=disable")
+	dsn := pgadapter.MigrationDSNFromEnv()
+	assert.Equal(t, "postgres://migrator:pass@dbhost:5432/mydb?sslmode=disable", dsn)
+}
+
+func TestMigrationDSNFromEnv_FallsBackToDSNFromEnv(t *testing.T) {
+	t.Setenv("MIGRATION_DATABASE_URL", "")
+	t.Setenv("DATABASE_URL", "postgres://user:pass@host:5432/db?sslmode=disable")
+	dsn := pgadapter.MigrationDSNFromEnv()
+	assert.Equal(t, "postgres://user:pass@host:5432/db?sslmode=disable", dsn)
 }

@@ -76,7 +76,7 @@
 
 ---
 
-**Document version:** 0.3 (aligned with platform-pgcommon v1.1.1 and platform-events v1.2.0)
+**Document version:** 0.4 (aligned with platform-pgcommon v1.1.1 and platform-events v1.3.0)
 
 **Date:** June 2026
 

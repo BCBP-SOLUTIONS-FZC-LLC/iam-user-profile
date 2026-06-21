@@ -112,7 +112,7 @@ All write endpoints collect **all** field errors before responding. Validation f
 | Field | Rule | Error codes |
 |-------|------|-------------|
 | `display_name` | 1–255 chars, no control characters | `required` · `too_long` · `invalid_chars` |
-| `email` | RFC 5322, lowercase only, max 254 chars, TLD ≥ 2 chars. IdP is source of truth — users cannot change directly. | `required` · `too_long` · `invalid_format` · `not_lowercase` · `invalid_tld` |
+| `email` | RFC 5322, lowercase only, max 254 chars, TLD ≥ 2 chars. IdP is source of truth — validated on ingest from the IdP but not user-mutable here. | `required` · `too_long` · `invalid_format` · `not_lowercase` · `invalid_tld` |
 | `phone` | E.164 format (`+` followed by 7–15 digits, no spaces/dashes) or empty | `invalid_format` |
 | `timezone` | Non-empty valid IANA timezone name (e.g. `America/New_York`) | `invalid_timezone` |
 | `locale` | BCP-47 tag (e.g. `en-US`, `zh-Hans-CN`) or empty | `invalid_locale` |
@@ -148,7 +148,7 @@ iam-user-profile/
 │           ├── valkey/                # Cache (go-redis/v9)
 │           ├── eventbus/              # SNS publisher + transactional outbox runner
 │           └── s3/                    # Signature object store (aws-sdk-go-v2)
-├── api/openapi.yaml                   # OpenAPI 3 spec (source of truth for contracts)
+├── api/asyncapi.yaml                  # AsyncAPI 3.0 spec — iam.user.events SNS channel + Glue schemas
 ├── docs/swagger/                      # Auto-generated Swaggo output (checked in)
 ├── deploy/helm/                       # Helm chart + environment values
 └── test/
@@ -185,7 +185,7 @@ iam-user-profile/
 |---------|---------|---------|
 | `platform-gincommon` | v1.2.0 | HTTP middleware, Zap logging, OTel tracing, Prometheus metrics |
 | `platform-pgcommon` | v1.1.1 | pgx/v5 pool, RLS GUC injection, migrations, error helpers |
-| `platform-events` | v1.2.0 | Transactional outbox, SNS publisher, SQS consumer |
+| `platform-events` | v1.3.0 | Transactional outbox, SNS publisher, SQS consumer |
 
 ---
 
@@ -400,30 +400,35 @@ req.Header.Set("x-tenant-roles","iam-system")
 
 User Profile publishes to **`iam.user.events`** via a transactional outbox. Subscribe via SQS filter policy on `event_type`.
 
+`tenant_id` is in the **envelope**, not the payload. Read it from `envelope.tenant_id` — it is never duplicated inside the `payload` object.
+
 | Event type | Payload fields | When to consume |
 |------------|---------------|-----------------|
-| `UserProvisioned` | `user_id`, `tenant_id`, `email`, `username` | Seed user records in other services (Audit, AuthZ cache warmup) |
-| `UserUpdated` | `user_id`, `tenant_id`, `fields[]`, `email_changed` | Invalidate downstream caches; re-enrich AuthZ context if `email_changed=true` |
-| `UserAvailabilityChanged` | `user_id`, `tenant_id`, `status`, `delegate_id?` | Trigger workflow reassignment; update routing tables |
-| `UserDeleted` | `user_id`, `tenant_id` | Hard-delete or anonymise references in your own tables |
+| `UserProvisioned` | `user_id`, `email`, `username` | Seed user records in other services (Audit, AuthZ cache warmup) |
+| `UserUpdated` | `user_id`, `changed_fields[]`, `email?` | Invalidate downstream caches; re-enrich AuthZ context if `email` is present in the payload |
+| `UserAvailabilityChanged` | `user_id`, `status`, `delegate_user_id?` | Trigger workflow reassignment; update routing tables |
+| `UserDeleted` | `user_id` | Hard-delete or anonymise references in your own tables |
 
 **Envelope shape (SNS → SQS):**
 
 ```json
 {
-  "id":           "01926f3a-...",
-  "type":         "UserAvailabilityChanged",
-  "tenant_id":    "f0e1d2c3-...",
-  "user_id":      "a1b2c3d4-...",
-  "occurred_at":  "2026-06-19T10:30:00Z",
+  "id":            "01926f3a-...",
+  "event_type":    "UserAvailabilityChanged",
+  "tenant_id":     "f0e1d2c3-...",
+  "subject":       "a1b2c3d4-...",    // duplicates payload.user_id — present for broker-level filtering
+  "source":        "iam-user-profile",
+  "occurred_at":   "2026-06-19T10:30:00Z",
+  "schema_version": "018f4c3e-...",
   "payload": {
-    "user_id":     "a1b2c3d4-...",
-    "tenant_id":   "f0e1d2c3-...",
-    "status":      "ooo",
-    "delegate_id": "b2c3d4e5-..."
+    "user_id":      "a1b2c3d4-...",
+    "status":       "ooo",
+    "delegate_user_id": "b2c3d4e5-..."
   }
 }
 ```
+
+`tenant_id` appears only at the top-level envelope — it is intentionally absent from `payload`.
 
 **Idempotency:** The `id` field is a UUID v7. Record `(id, consumer_name)` in a `processed_events` table and skip duplicates — the outbox uses at-least-once delivery.
 
@@ -490,7 +495,7 @@ Omit `expected_version` for last-writer-wins semantics (acceptable for low-conte
 
 | Endpoint | Limit | Scope |
 |----------|-------|-------|
-| `POST /users/:id/signature` | 10 req / burst | Per process (Valkey token bucket in production) |
+| `POST /users/:id/signature` | 10 req / burst | Per process (Valkey token bucket in production) — acceptable behind the API gateway; 429s are cheap to retry |
 | All other endpoints | No hard limit | Subject to API gateway throttling |
 
 A `429 Too Many Requests` response on the signature endpoint means the caller should back off and retry after a short delay.
@@ -520,10 +525,14 @@ make docker-up  # start PostgreSQL + Valkey via docker-compose
 | `make setup` | Copy `.env-example` → `.env` |
 | `make tidy` | `go mod tidy` |
 | `make fmt` | `go fmt ./...` |
+| `make fmt-check` | Verify formatting without modifying files (mirrors CI) |
 | `make vet` | `go vet ./...` |
 | `make lint` | `golangci-lint run` |
+| `make mod-verify` | `go mod verify` — check module download integrity |
+| `make vuln-check` | `govulncheck ./internal/... ./pkg/...` |
 | `make build` | Compile to `bin/iam-user-profile` |
-| `make test` | All tests (unit + postgres integration) |
+| `make test` | All tests (unit + postgres + integration, requires Docker) |
+| `make test-ci` | Unit + postgres + integration with `-race` + coverage (CI) |
 | `make test-unit` | Unit tests only — no Docker |
 | `make test-postgres` | PostgreSQL + RLS integration (testcontainers-go, Docker required) |
 | `make test-e2e` | End-to-end tests |
@@ -533,7 +542,7 @@ make docker-up  # start PostgreSQL + Valkey via docker-compose
 | `make cover-func` | Per-function coverage summary (terminal) |
 | `make swag` | Regenerate Swagger docs from handler annotations → `docs/swagger/` |
 | `make ci` | `tidy` + `vet` + `lint` + `test-ci` + `build` (full pipeline) |
-| `make docker-up` | Start PostgreSQL + Valkey |
+| `make docker-up` | Start PostgreSQL + Valkey + LocalStack |
 | `make docker-down` | Stop containers |
 | `make clean` | Remove `bin/` artefacts |
 
@@ -581,20 +590,250 @@ curl -i -X POST http://localhost:8080/api/v1/internal/users \
 
 ---
 
+### Testing domain events locally
+
+Every write that mutates a user (provision, update, availability change, delete) publishes a domain event through a **transactional outbox → SNS → SQS** pipeline. This section shows how to observe that pipeline end-to-end without deploying anything outside your laptop.
+
+#### How the pipeline works
+
+```
+HTTP write
+    │
+    ▼
+service layer  ──(same tx)──▶  outbox_events (Postgres)
+                                      │
+                               outbox runner (500 ms poll)
+                                      │
+                                      ▼
+                               SNS topic: iam-user-events        (LocalStack)
+                                      │
+                               SQS queue: iam-user-events-dev    (LocalStack)
+                                      │
+                               your consumer / curl / LocalStack Desktop
+```
+
+The outbox insert is atomic with the business write — if the HTTP request succeeds (2xx) an event **will** appear in `outbox_events`. The runner delivers it to SNS within one poll interval (default 500 ms).
+
+#### Step 1 — Start infrastructure
+
+```bash
+make docker-up
+```
+
+`docker-compose.yml` starts PostgreSQL, PgBouncer, Valkey, and LocalStack. The LocalStack init script (`scripts/init-localstack.sh`) automatically creates:
+
+| Resource | Type | ARN / URL |
+|----------|------|-----------|
+| `iam-user-events` | SNS topic | `arn:aws:sns:us-east-1:000000000000:iam-user-events` |
+| `iam-user-events-dev` | SQS queue | `http://localhost:4566/000000000000/iam-user-events-dev` |
+
+The queue is subscribed to the topic with `RawMessageDelivery=true` — SQS bodies are plain JSON envelopes, not wrapped in an SNS notification object.
+
+#### Step 2 — Verify SNS/SQS exist
+
+Use `awslocal` inside the LocalStack container (no local AWS CLI install needed):
+
+```bash
+# List SNS topics
+docker exec iam-user-profile-localstack-1 \
+  awslocal sns list-topics --region us-east-1
+
+# List SQS queues
+docker exec iam-user-profile-localstack-1 \
+  awslocal sqs list-queues --region us-east-1
+
+# Check queue depth (does not consume messages)
+docker exec iam-user-profile-localstack-1 \
+  awslocal sqs get-queue-attributes \
+    --queue-url http://localhost:4566/000000000000/iam-user-events-dev \
+    --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible \
+    --region us-east-1
+```
+
+If the init script failed (check with `docker logs iam-user-profile-localstack-1 | grep ERROR`), create the resources manually:
+
+```bash
+# Create SNS topic
+docker exec iam-user-profile-localstack-1 \
+  awslocal sns create-topic --name iam-user-events --region us-east-1
+
+# Create SQS queue and subscribe it to the topic
+QUEUE_URL=$(docker exec iam-user-profile-localstack-1 \
+  awslocal sqs create-queue --queue-name iam-user-events-dev \
+    --region us-east-1 --query QueueUrl --output text)
+
+QUEUE_ARN=$(docker exec iam-user-profile-localstack-1 \
+  awslocal sqs get-queue-attributes \
+    --queue-url "$QUEUE_URL" --attribute-names QueueArn \
+    --query 'Attributes.QueueArn' --output text --region us-east-1)
+
+docker exec iam-user-profile-localstack-1 \
+  awslocal sns subscribe \
+    --topic-arn arn:aws:sns:us-east-1:000000000000:iam-user-events \
+    --protocol sqs --notification-endpoint "$QUEUE_ARN" \
+    --attributes '{"RawMessageDelivery":"true"}' --region us-east-1
+```
+
+#### Step 3 — Start the service
+
+```bash
+make run
+```
+
+The server connects to Postgres through PgBouncer (port 5433, transaction pooling). `MIGRATION_DATABASE_URL` points migrations directly at Postgres (port 5432) to bypass PgBouncer's advisory-lock restrictions.
+
+#### Step 4 — Trigger an event
+
+Generate a new UUID pair for user and tenant, then provision a user:
+
+```bash
+USER_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+TENANT_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+
+curl -s -X POST http://localhost:8080/api/v1/internal/users \
+  -H "Content-Type: application/json" \
+  -H "x-user-id:     $USER_ID" \
+  -H "x-tenant-id:   $TENANT_ID" \
+  -H "x-tenant-roles: iam-system" \
+  -d "{\"user_id\":\"$USER_ID\",\"tenant_id\":\"$TENANT_ID\",
+       \"email\":\"alice@acmecorp.com\",\"display_name\":\"Alice Smith\"}" | jq .
+```
+
+A `201` response means the user row and the `UserProvisioned` outbox event were committed atomically. Expect the message in SQS within ~500 ms.
+
+Other events you can trigger:
+
+```bash
+# UserUpdated — change display name or availability
+curl -s -X PATCH http://localhost:8080/api/v1/users/$USER_ID \
+  -H "Content-Type: application/json" \
+  -H "x-user-id: $USER_ID" -H "x-tenant-id: $TENANT_ID" \
+  -d '{"display_name":"Alice B. Smith"}' | jq .
+
+# UserAvailabilityChanged
+curl -s -X PUT http://localhost:8080/api/v1/users/$USER_ID/availability \
+  -H "Content-Type: application/json" \
+  -H "x-user-id: $USER_ID" -H "x-tenant-id: $TENANT_ID" \
+  -d '{"status":"busy"}' | jq .
+
+# UserDeleted
+curl -s -X DELETE http://localhost:8080/api/v1/internal/users/$USER_ID \
+  -H "x-user-id: $USER_ID" -H "x-tenant-id: $TENANT_ID" \
+  -H "x-tenant-roles: iam-system" | jq .
+```
+
+#### Step 5 — Read messages from SQS
+
+```bash
+# Receive up to 10 messages (makes them invisible for 30 s, does NOT delete them)
+docker exec iam-user-profile-localstack-1 \
+  awslocal sqs receive-message \
+    --queue-url http://localhost:4566/000000000000/iam-user-events-dev \
+    --max-number-of-messages 10 \
+    --region us-east-1 | jq '.Messages[].Body | fromjson'
+```
+
+Example output for a `UserProvisioned` event:
+
+```json
+{
+  "id":        "019ee815-610d-73d8-87fa-ad523fe75a33",
+  "type":      "UserProvisioned",
+  "source":    "iam-user-profile",
+  "tenant_id": "f0e1d2c3-b4a5-6789-0fed-cba987654321",
+  "trace_id":  "425f7b61f1af064f3b84e42503a3e4d1",
+  "timestamp": "2026-06-21T02:49:35.757252Z",
+  "payload": {
+    "user_id":    "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+    "email":      "alice@acmecorp.com",
+    "source":     "local",
+    "created_at": "2026-06-21T02:49:35.747656Z"
+  }
+}
+```
+
+> **`tenant_id` is in the envelope, not the payload.** Read it from the top-level `tenant_id` field — it is intentionally absent from `payload`.
+
+To delete a message after inspecting it (so it does not reappear after the visibility timeout):
+
+```bash
+RECEIPT=$(docker exec iam-user-profile-localstack-1 \
+  awslocal sqs receive-message \
+    --queue-url http://localhost:4566/000000000000/iam-user-events-dev \
+    --max-number-of-messages 1 --region us-east-1 \
+    --query 'Messages[0].ReceiptHandle' --output text)
+
+docker exec iam-user-profile-localstack-1 \
+  awslocal sqs delete-message \
+    --queue-url http://localhost:4566/000000000000/iam-user-events-dev \
+    --receipt-handle "$RECEIPT" --region us-east-1
+```
+
+#### Step 6 — Inspect the outbox in Postgres
+
+The outbox table is the ground truth for what was enqueued and whether it was delivered:
+
+```bash
+# All events — published and pending
+docker exec iam-user-profile-postgres-1 \
+  psql -U user_profile_app -d user_profile -c \
+  "SELECT id, event_type, attempts,
+          published_at IS NOT NULL AS published,
+          last_error
+   FROM outbox_events
+   ORDER BY created_at DESC LIMIT 20;"
+
+# Events that failed and were moved to the dead-letter table
+docker exec iam-user-profile-postgres-1 \
+  psql -U user_profile_app -d user_profile -c \
+  "SELECT id, event_type, attempts, last_error, created_at
+   FROM outbox_dead_letters
+   ORDER BY created_at DESC LIMIT 10;"
+```
+
+| Column | Meaning |
+|--------|---------|
+| `published_at IS NOT NULL` | Runner delivered to SNS; row will be pruned later |
+| `attempts > 0`, `published_at IS NULL` | Delivery failed at least once; runner will retry |
+| `last_error` | Last SNS error string (e.g. `404 NotFound` when topic missing) |
+| Row in `outbox_dead_letters` | Exhausted `OUTBOX_MAX_ATTEMPTS` (default 5); requires manual reprocessing |
+
+#### Step 7 — (Optional) LocalStack Desktop / web UI
+
+If you have a LocalStack Pro licence, [LocalStack Desktop](https://app.localstack.cloud) provides a visual resource browser.
+
+1. Set `LOCALSTACK_AUTH_TOKEN=<your-token>` in `.env` (never in `.env-example` — it is committed to git).
+2. Open LocalStack Desktop → **Resource Browser** → set region **`us-east-1`**.
+3. Navigate to **SNS → Topics** or **SQS → Queues → `iam-user-events-dev` → Send/receive messages → Poll for messages**.
+
+Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it works identically.
+
+#### Troubleshooting events
+
+| Symptom | Likely cause | Fix |
+|---------|-------------|-----|
+| SQS queue is empty after a successful write | SNS topic or SQS subscription was not created | Run Step 2 manual setup commands |
+| `outbox_events` row has `last_error` containing `404 NotFound` | Topic ARN in `SNS_TOPIC_ARN` does not match the created topic | Verify topic exists; recreate with Step 2 commands |
+| `outbox_events` is empty after a write | Event was published and the row was pruned, **or** the write did not go through | Re-check the HTTP response code; a `2xx` guarantees the outbox row was committed |
+| Messages keep reappearing after `receive-message` | Normal — `receive-message` only hides messages (visibility timeout). Use `delete-message` to remove them permanently |
+| `GLUE_REGISTRY_NAME` is set and inserts fail with `invalid input syntax for type json` | Glue-encoded bytes are not valid JSONB. **Always leave `GLUE_REGISTRY_NAME` empty in local dev.** Glue encoding happens at the outbox-runner layer, not at enqueue time |
+
+---
+
 ## Testing
 
 - Tests live under **`test/`** (separate package tree from `internal/`).
 - Always use `-coverpkg=./internal/...,./pkg/...` when measuring coverage; `make cover` handles this correctly.
 - **Testcontainers:** PostgreSQL and Valkey integration tests spin up real containers. Docker must be running. Pass `-short` to skip integration tests without Docker.
-- **`test/fixtures/`** provides shared fakes: `FakeAvailabilityRepo`, `MockCache`, `FakeTxRunner`, `MockEventPublisher`, `NewUser`, `NewRequestContext`.
+- **`test/fixtures/`** provides shared fakes: `FakeAvailabilityRepo`, `MockCache`, `FailingMockCache`, `FakeTxRunner`, `MockContextEventPublisher`, `NewUser`, `NewRequestContext`.
 
 ### Coverage targets
 
 | Package | Gate | Notes |
 |---------|------|-------|
 | `internal/core/service/validator.go` | **100%** | All branches tested; run `make cover-func` to verify |
-| `internal/core/service/...` | ≥80% | Service logic; integration tests cover DB paths |
-| `internal/adapter/...` | ≥70% | Handler + adapter coverage |
+| `internal/core/service/...` | **100%** | All service layer branches covered by unit tests |
+| `internal/adapter/...` | ≥70% | Handler + adapter coverage; postgres adapter covered by `test/postgres/` |
 
 ---
 
@@ -607,11 +846,13 @@ curl -i -X POST http://localhost:8080/api/v1/internal/users \
 | `APP_PORT` | `8080` | `8080` | HTTP listen port |
 | `DATABASE_URL` | `postgres://...` | — | Full DSN (overrides individual `PG_*` vars) |
 | `PG_HOST` | `localhost` | — | PostgreSQL host |
-| `PG_PORT` | `5432` | `5432` | PostgreSQL port |
+| `PG_PORT` | `5433` | `5432` | PostgreSQL port; `5433` in local dev (PgBouncer) |
 | `PG_USER` | `user_profile_app` | — | PostgreSQL user |
 | `PG_PASSWORD` | `devpassword` | — | PostgreSQL password |
 | `PG_DBNAME` | `user_profile` | — | Database name |
-| `PG_SSLMODE` | `disable` / `require` | `disable` | TLS mode |
+| `PG_SSLMODE` | `disable` / `require` | `require` | TLS mode; set `disable` for local dev |
+| `PG_BOUNCER_MODE` | `true` / `false` | `false` | Enables simple-query protocol; required when pool routes through PgBouncer transaction pooling |
+| `MIGRATION_DATABASE_URL` | `postgres://...@localhost:5432/...` | — | Direct Postgres DSN for migrations (bypasses PgBouncer — advisory locks are session-scoped). Falls back to `DATABASE_URL`/`PG_*` if unset |
 | `PG_MAX_CONNS` | `10` | `10` | Pool max connections |
 | `PG_MIN_CONNS` | `0` | `0` | Pool min idle connections |
 | `PG_SLOW_QUERY_THRESHOLD` | `200ms` | `200ms` | Log queries slower than this |
@@ -622,6 +863,8 @@ curl -i -X POST http://localhost:8080/api/v1/internal/users \
 | `AWS_ACCESS_KEY_ID` | `localstack` | — | AWS credentials (use IAM role in production) |
 | `AWS_SECRET_ACCESS_KEY` | `localstack` | — | AWS credentials |
 | `AWS_ENDPOINT_URL` | `http://localhost:4566` | — | LocalStack endpoint (leave unset in production) |
+| `GLUE_REGISTRY_NAME` | `iam-user-profile-registry` | — | AWS Glue Schema Registry name; omit in dev (falls back to `NoopCodec`) |
+| `GLUE_REGISTRY_ARN` | `arn:aws:glue:...` | — | Glue registry ARN for IAM policy scoping (required in production) |
 | `S3_BUCKET` | `user-profile-signatures` | — | S3 bucket for signature images |
 | `S3_PRESIGN_EXPIRY_SECONDS` | `300` | `300` | Presigned URL TTL |
 | `OTEL_SERVICE_NAME` | `iam-user-profile` | `APP_NAME` | OTel `service.name` |
@@ -674,9 +917,10 @@ Release (`v*` tags): validate → build → docker image → push to GHCR → Gi
 
 | Container | Image | Port | Purpose |
 |-----------|-------|------|---------|
-| `postgres` | `postgres:17-alpine` | `5432` | Primary store with RLS |
+| `postgres` | `postgres:17-alpine` | `5432` | Primary store with RLS (direct connections for migrations) |
+| `pgbouncer` | `edoburu/pgbouncer` | `5433` | Connection pooler (transaction mode) — app connects here |
 | `redis` | `valkey/valkey:8-alpine` | `6379` | Cache (Valkey is Redis-compatible) |
-| `localstack` | `localstack/localstack:3` | `4566` | Local S3 + KMS (signature bucket) |
+| `localstack` | `localstack/localstack-pro:latest` | `4566` | S3, SNS, SQS, KMS, Glue (Pro licence for Glue) |
 
 ```bash
 # Start all three infrastructure containers
@@ -689,7 +933,7 @@ make docker-down
 docker compose down -v
 ```
 
-The LocalStack init script (`scripts/init-localstack.sh`) automatically creates the `user-profile-signatures` S3 bucket on first start.
+The LocalStack init script (`scripts/init-localstack.sh`) automatically creates the `user-profile-signatures` S3 bucket, the `iam-user-events` SNS topic, and the `iam-user-events-dev` SQS queue (subscribed to the topic) on first start. The Glue registry setup in the same script is best-effort — it is skipped gracefully when the Pro licence does not include Glue, so SNS/SQS are always created regardless.
 
 ---
 
@@ -867,16 +1111,18 @@ When services run in the same Docker Compose file (or the same network), use con
 | What you want to reach | Hostname inside Docker | Port |
 |------------------------|------------------------|------|
 | `iam-user-profile` API | `iam-user-profile` | `8080` |
-| PostgreSQL | `iam-postgres` | `5432` |
+| PostgreSQL (direct) | `iam-postgres` | `5432` |
+| PgBouncer | `iam-pgbouncer` | `5432` |
 | Valkey | `iam-valkey` | `6379` |
-| LocalStack (S3) | `iam-localstack` | `4566` |
+| LocalStack | `iam-localstack` | `4566` |
 
 When calling from the **host machine** (e.g., `curl`, Go tests, your IDE):
 
 | What you want to reach | Hostname | Port |
 |------------------------|----------|------|
 | `iam-user-profile` API | `localhost` | `8080` |
-| PostgreSQL | `localhost` | `5432` |
+| PostgreSQL (direct — migrations only) | `localhost` | `5432` |
+| PgBouncer (app connections) | `localhost` | `5433` |
 | Valkey | `localhost` | `6379` |
 | LocalStack | `localhost` | `4566` |
 
@@ -951,7 +1197,7 @@ Optional but required for event publishing:
 SNS_TOPIC_ARN=arn:aws:sns:us-east-1:000000000000:iam-user-events
 ```
 
-If `SNS_TOPIC_ARN` is empty, the outbox runner is a no-op — events accumulate in `outbox_events` but are not published. This is safe for local development when you don't need downstream consumers.
+If `SNS_TOPIC_ARN` is empty, the outbox runner is a no-op — events accumulate in `outbox_events` but are not published. This is intentional for local development when you don't need downstream consumers.
 
 ---
 

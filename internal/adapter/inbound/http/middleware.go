@@ -1,7 +1,9 @@
 package http
 
 import (
+	"log/slog"
 	"net/http"
+	"os"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
@@ -54,9 +56,14 @@ func handleError(c *gin.Context, err error) {
 		c.JSON(status, ErrorResponse{Code: de.Code, Message: de.Message})
 		return
 	}
+	slog.Error("unhandled error", "error", err.Error(), "path", c.Request.URL.Path)
+	msg := "an unexpected error occurred"
+	if appEnv := os.Getenv("APP_ENV"); appEnv == "dev" || appEnv == "development" || appEnv == "local" {
+		msg = err.Error()
+	}
 	c.JSON(http.StatusInternalServerError, ErrorResponse{
 		Code:    "internal_error",
-		Message: "an unexpected error occurred",
+		Message: msg,
 	})
 }
 

@@ -5,12 +5,13 @@
 **Pool configuration:**
 ```go
 pgcommon.NewPool(ctx, pgcommon.Config{
-    PGBouncerMode: true,          // SimpleProtocol + txn-local GUC injection
+    PGBouncerMode: os.Getenv("PG_BOUNCER_MODE") == "true", // SimpleProtocol + txn-local GUC injection; default false
     GUCProvider: pgcommon.GUCSetFromContext,
     MinConns: 0,                   // required under PgBouncer txn pooling
     MaxConns: 10–20,               // per pod instance (confirmed during load test)
 })
 ```
+`PG_BOUNCER_MODE=true` in `.env` (local dev via docker-compose PgBouncer) and all deployed environments. Leave `false` only for direct-Postgres debugging without PgBouncer.
 
 **PgBouncer simple-protocol JSONB caveat:** `PGBouncerMode: true` sets `pgx.QueryExecModeSimpleProtocol`. In this mode pgx cannot encode Go types (e.g. `map[string]string`) as JSONB using the binary protocol — it falls back to `fmt.Sprintf("%v", ...)` which produces `"map[]"`, causing a PostgreSQL parse error. Any JSONB column must be pre-serialized with `json.Marshal` and passed as `string`. See `user_repository.go` `Upsert`/`Update` for the pattern. **Test pool in `test/fixtures/db.go` uses `PGBouncerMode: false`** (extended protocol), so integration tests will not catch this class of bug.
 

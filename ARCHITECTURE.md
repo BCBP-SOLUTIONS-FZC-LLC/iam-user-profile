@@ -26,8 +26,8 @@ graph TD
 
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
         postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository\nmigrations/ (golang-migrate SQL)"]
-        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · Signature · NotifPrefs keys"]
-        eventbus["eventbus/\nSNSPublisher · OutboxRunner"]
+        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only)"]
+        eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec"]
         s3["s3/\nObjectStore — PresignPut · PresignGet\nComputeHash · Delete"]
     end
 
@@ -201,6 +201,7 @@ sequenceDiagram
     participant SVC as service (e.g. UserService)
     participant TX as pgcommon.RunInTx
     participant DB as PostgreSQL
+    participant PUB as eventbus.Publisher
     participant OB as outbox_events table
     participant Cache as Valkey
     participant Runner as OutboxRunner
@@ -214,8 +215,11 @@ sequenceDiagram
         TX -->> H: 409 version_conflict
     else update succeeds
         DB -->>- TX: 1 row updated
-        TX ->>+ OB: INSERT outbox_events(id UUID-v7, type, payload JSONB)
-        OB -->>- TX: inserted (same transaction)
+        TX ->>+ PUB: Enqueue(ctx, tx, DomainEvent)
+        Note over PUB: json.Marshal(payload)<br/>codec.Encode() — Glue header if GLUE_REGISTRY_NAME set, noop otherwise<br/>events.NewEnvelope(...)
+        PUB ->>+ OB: insertEnvelope — INSERT outbox_events(id UUID-v7, type, payload JSONB)
+        OB -->>- PUB: inserted (same transaction)
+        PUB -->>- TX: nil
         TX ->>+ DB: COMMIT
         DB -->>- TX: both rows durable
     end
@@ -245,7 +249,7 @@ New users are provisioned when Keycloak fires a `user.created` webhook. The flow
 ```mermaid
 sequenceDiagram
     participant KC as Keycloak
-    participant EC as Event Consumer
+    participant EC as Inbound Consumer
     participant API as POST /internal/users
     participant VAL as service/validator.go
     participant PROV as ProvisioningService
@@ -275,7 +279,7 @@ sequenceDiagram
     end
 ```
 
-**Lazy self-provision:** If a user calls `GET /users/:id` (self) before the event consumer has run, the handler creates a minimal provisional row from the trusted identity headers and seeds defaults. The event consumer's later `POST /internal/users` enriches it via `ON CONFLICT DO UPDATE`.
+**Lazy self-provision:** If a user calls `GET /users/:id` (self) before the inbound consumer has run, the handler creates a minimal provisional row from the trusted identity headers and seeds defaults. The inbound consumer's later `POST /internal/users` enriches it via `ON CONFLICT DO UPDATE`.
 
 ---
 
@@ -383,8 +387,9 @@ flowchart TD
     subgraph keys["Cache Key Namespace (Valkey)"]
         k1["up:user:{tenant}:{user}  →  Profile + Availability JSON  TTL: 300s ± 30s"]
         k2["up:llmctx:{tenant}:{user}  →  LLM context projection  TTL: 300s ± 30s"]
-        k3["up:sig:{tenant}:{user}  →  {signature_key, hash}  TTL: 600s"]
+        k3["up:llmprefs:{tenant}:{user}  →  LLMPreferences JSON  TTL: 300s ± 30s"]
         k4["up:notif:{tenant}:{user}  →  NotifPrefs array  TTL: 300s ± 30s"]
+        k5["up:sig:{tenant}:{user}  →  invalidation-only\n(signature in k1; DEL on write to pre-evict if ever cached)"]
     end
 
     subgraph read["Read Path"]
@@ -428,6 +433,7 @@ Events are published via a **transactional outbox** — the event row is written
 sequenceDiagram
     participant SVC as core/service
     participant TX as pgcommon.RunInTx
+    participant Codec as GlueCodec (prod) · NoopCodec (dev)
     participant OB as outbox_events table
     participant Runner as OutboxRunner (goroutine)
     participant SNS as AWS SNS  iam.user.events
@@ -435,7 +441,12 @@ sequenceDiagram
     participant Consumer as Downstream Consumer
 
     SVC ->>+ TX: RunInTx(ctx, func)
-    TX ->>+ OB: INSERT outbox_events(id UUID-v7, type, payload JSONB)\n— same transaction as business UPDATE
+    TX ->>+ OB: UPDATE / INSERT business row — same transaction
+    OB -->>- TX: row affected
+    SVC ->> Codec: Encode(ctx, event.Type, jsonPayload)
+    Note over Codec: GlueCodec: prepend 18-byte Glue header [0x03][0x00][16-byte schema version UUID]<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
+    Codec -->> SVC: (encoded bytes, schemaVersionID)
+    TX ->>+ OB: INSERT outbox_events(id UUID-v7, type, payload JSONB)\n— Glue-encoded, same transaction as business UPDATE
     OB -->>- TX: inserted
     TX ->>+ OB: COMMIT — both rows durable
     OB -->>- TX: committed
@@ -460,12 +471,31 @@ sequenceDiagram
 
 **Published event types:**
 
+`tenant_id` is carried by the envelope, **not** the payload. `payload.tenant_id` never appears — use `envelope.tenant_id` as the authoritative tenant identifier.
+
 | Type | Payload key fields | Key consumers |
 |------|--------------------|---------------|
-| `UserProvisioned` | `user_id, tenant_id, email, username` | Audit, AuthZ cache warmup |
-| `UserUpdated` | `user_id, tenant_id, fields[], email_changed` | Audit, AuthZ enrichment |
-| `UserAvailabilityChanged` | `user_id, tenant_id, status, delegate_id?` | Workflow Service, AuthZ |
-| `UserDeleted` | `user_id, tenant_id` | Audit, AuthZ, Workflow safety-net |
+| `UserProvisioned` | `user_id, email, username` | Audit, AuthZ cache warmup |
+| `UserUpdated` | `user_id, changed_fields[], email?` | Audit, AuthZ enrichment |
+| `UserAvailabilityChanged` | `user_id, status, delegate_user_id?` | Workflow Service, AuthZ |
+| `UserDeleted` | `user_id` | Audit, AuthZ, Workflow safety-net |
+
+**Consumer contract — events are informational, not authorization grants**
+
+Events describe what happened in this service at the time they were published. They are **not** an authorization mechanism and must not be treated as one.
+
+> **Do not make irreversible access-control decisions based solely on an event payload.** Events are delivered at-least-once, may arrive out of order, and reflect a point-in-time snapshot that can be superseded by subsequent writes before the event is consumed. A consumer that revokes a user's access or grants a privilege purely on the basis of an event — without re-reading authoritative state — is vulnerable to race conditions and replay attacks.
+
+Concrete guidance for common event types:
+
+| Event | Safe consumer pattern | Anti-pattern |
+|-------|----------------------|--------------|
+| `UserDeleted` | Flag user as pending-deletion in local cache; re-verify deletion status via `GET /internal/users/:id` before revoking hard access | Hard-delete the user's local record and ACL entries on receipt |
+| `UserAvailabilityChanged` | Update a soft availability hint in local cache; re-read availability for SLA-critical routing decisions | Gate a workflow approval step on `delegate_user_id` from the event without re-verifying the current delegation in User Profile |
+| `UserUpdated` | Invalidate enrichment cache for changed fields; re-fetch from User Profile before using the updated value in a decision | Promote `changed_fields` values directly into an access-control policy without re-reading the authoritative record |
+| `UserProvisioned` | Warm an identity cache entry; do not bootstrap permissions from event data alone | Create role assignments or grants from `email` / `username` in the event payload |
+
+The event outbox guarantees **delivery** (at-least-once). Consumers own the responsibility of **verifying current state** before acting on event data in any decision-critical path.
 
 ---
 
@@ -556,6 +586,21 @@ CREATE POLICY tenant_isolation ON users
 
 No cross-tenant data leakage is possible even if application code omits a `WHERE tenant_id = ?` clause.
 
+**GUC integrity guardrail**
+
+Missing GUC is silent at the database layer — RLS fails closed (empty result, not error). Any code path that bypasses `GUCBridgeMiddleware` (SQS consumer, background jobs, scheduled tasks) must inject the GUC set manually before calling tenant-scoped repository methods:
+
+```go
+// Required before any tenant-scoped repository call outside HTTP middleware
+if _, ok := pgcommon.GUCSetFromContext(ctx); !ok {
+    return domain.NewError(domain.ErrForbidden, "missing security context")
+}
+```
+
+> **Note:** `pgcommon.HasGUC` does not exist. The correct idiom is `pgcommon.GUCSetFromContext(ctx)` which returns `(GUCSet, bool)` — the boolean is `false` when no GUCSet was placed on the context.
+
+Intentional exception: `AvailabilityRepository.ResetExpiredOOO` uses `sysPool` (`*pgxpool.Pool`, not `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — it deliberately bypasses RLS. This is the **only** sanctioned bypass in the codebase. All other repository methods must go through the GUC-injecting `pgcommon.Pool`.
+
 ---
 
 ## Concurrency and optimistic locking
@@ -587,11 +632,22 @@ UPDATE users
 |-----------|-------------|--------|----------|
 | **Valkey cache** | Unreachable | Read latency increases; write DEL skipped | All reads fall through to PostgreSQL; short TTL self-heals |
 | **SNS / outbox runner** | SNS unreachable | Events queued in `outbox_events`, not published | Retry up to `OUTBOX_MAX_ATTEMPTS`; DLQ alert after max |
+| **Outbox runner (in-process)** | API traffic spike starves runner goroutine | Event publishing backlog grows; `outbox_events` rows accumulate but are not lost | `outbox_events` is durable — events publish when CPU recovers; alert on `published_at IS NULL AND created_at < now() - interval '2m'` |
+| **Outbox runner (in-process)** | SNS latency spike starves request handlers | Handler p99 latency increases while outbox goroutine holds CPU during blocking SNS calls | `OUTBOX_BATCH_SIZE` caps per-cycle work; long-term mitigation: extract runner to a separate worker deployment |
 | **S3** | Unreachable on presign | Handler returns 5xx | Client retries; presigned URL generation is stateless |
 | **S3** | Unreachable on hash compute | 500 on confirm | Client retries PUT /signature after S3 recovers |
 | **OTel Collector** | Unreachable | Spans not exported to Tempo | Traces get valid IDs but are not persisted; metrics and logs unaffected |
 | **PostgreSQL** | Unreachable | All handlers return 5xx | HPA + pod readiness probe; `/readyz` returns 503 to shed load |
 | **Panic in handler** | Any panic | `PanicRecovery` returns 500 JSON | Recorded in metrics and log; other in-flight requests unaffected |
+| **Valkey cache (corrupt entry)** | Mismatched schema version or truncated write leaves an undecodable entry | Without defensive eviction: `GetUser` would return 500 instead of falling back to DB | All cache-read paths evict the corrupt key on decode failure and fall through to PostgreSQL; `slog.Warn` emitted for observability |
+
+**Outbox runner deployment options** (in order of operational complexity):
+
+1. **Current — in-process goroutine:** simplest; shares CPU with HTTP handlers. Acceptable at low-to-moderate traffic. Risk: mutual starvation under sustained load or SNS latency spikes.
+2. **Separate worker deployment:** run the outbox runner as a second container (or a dedicated Deployment) pointing at the same PostgreSQL instance. Eliminates CPU contention entirely; preferred for high-throughput tenants or SLA-sensitive event latency.
+3. **Circuit breaker on SNS:** wrap SNS `Publish` calls with a circuit breaker (e.g. `gobreaker`). Opens after N consecutive SNS timeouts, letting the runner back off without blocking on every call. Prevents a slow SNS endpoint from creating a head-of-line block in the runner loop.
+
+The `outbox_events` table is the durability backstop for all three options — events are never lost regardless of runner availability.
 
 ---
 
@@ -609,6 +665,68 @@ UPDATE users
 | OOO delegate ordering | User Profile write succeeds before Org & Membership commits delegation — no orphan `DelegationStarted` |
 | Presigned URL not cached | Approver service must fetch a fresh URL per render — TTL 300 s |
 | Optimistic lock version is monotonic | DB trigger increments `record_version`; application never sets it directly |
+| `payload.tenant_id` never present in events | `domain/events.go` comment + AsyncAPI `components/schemas` note; `envelope.tenant_id` is authoritative — payload structs intentionally omit it to eliminate mismatch risk |
+| GUC context required for tenant-scoped repository calls | All code paths outside `GUCBridgeMiddleware` (SQS consumer, cron) must check `pgcommon.GUCSetFromContext(ctx)` before calling tenant-scoped repos; `ResetExpiredOOO` is the only sanctioned bypass (uses `sysPool`) |
+| Events are informational, not authorization grants | Consumers must re-read authoritative state from User Profile (or their own storage) before making decision-critical access-control changes; event payloads are at-least-once, point-in-time snapshots |
+
+---
+
+## Consumer conformance checklist
+
+Before a downstream service subscribes to `iam.user.events`, verify the following. This checklist is referenced from `api/asyncapi.yaml § Consumer Conformance`.
+
+**Decoding**
+- [ ] Strip the 18-byte Glue header before deserialising the `EventEnvelope` JSON
+- [ ] Use the 16-byte header UUID (bytes 2–17) with `glue:GetSchemaVersion` for schema lookup — `envelope.schema_version` is informational only
+- [ ] Handle unknown `event_type` values gracefully (log + skip, not error) — new types may be added in future releases
+- [ ] Ignore unknown JSON fields in the payload — backward-compatible updates add fields without bumping `event_type`
+
+**Idempotency**
+- [ ] Record `(event_id, consumer_name)` in a unique-constrained table **before** committing any side-effect
+- [ ] Use `ON CONFLICT DO NOTHING` on the idempotency table — do not return an error on duplicate delivery
+
+**Ordering**
+- [ ] Do not assume SNS preserves delivery order — `occurred_at` is an ordering hint, not a guarantee
+- [ ] Handle `UserUpdated` arriving before `UserProvisioned` gracefully (e.g. upsert, not insert-only)
+
+**Authorization safety**
+- [ ] Do not treat event payload fields as authorization grants — re-read authoritative state from User Profile for any decision-critical access-control change
+- [ ] `envelope.tenant_id` is authoritative; `payload.tenant_id` is never present
+
+**Infrastructure**
+- [ ] Configure a DLQ on the SQS subscription queue; set `maxReceiveCount` ≤ 5
+- [ ] Set `visibilityTimeout` ≥ (p99 handler processing time × 2) to prevent duplicate in-flight delivery during slow consumers or retries
+- [ ] Enforce `aws:SourceArn == <SNS_TOPIC_ARN>` in the SQS queue resource policy
+
+**Observability**
+- [ ] Emit a metric or alert on DLQ delivery
+- [ ] Log `event_id` and `event_type` on every processed message for end-to-end traceability
+
+---
+
+## Threat model
+
+STRIDE analysis of `iam-user-profile`. Threats marked **External** are dependencies on platform-level controls outside this service.
+
+| STRIDE | Threat | Component | Mitigation |
+|--------|--------|-----------|------------|
+| **Spoofing** | Forged SQS message bypasses tenant scope | SQS consumer | `aws:SourceArn` condition on SQS resource policy; SNS Signature V1 for HTTP/S endpoints |
+| **Spoofing** | Caller impersonates another tenant via crafted identity header | HTTP inbound | `GUCBridgeMiddleware` extracts identity from Keycloak-validated JWT claims via `gincommon`; raw headers are never used as identity |
+| **Tampering** | Direct PostgreSQL write bypasses RLS and tenant isolation | PostgreSQL | DB access restricted to service VPC; per-role credentials; RLS `FORCE` policies (only `SUPERUSER` can bypass, and the app role is not a superuser) |
+| **Tampering** | Corrupt or type-confused Valkey entry causes wrong data to be served | Valkey cache | Defensive decode: corrupt entries are evicted on unmarshal failure and re-read from DB; `slog.Warn` emitted for observability |
+| **Repudiation** | Write mutation with no auditable actor | All write paths | `actor` field (caller UUID or `"iam-system"` for background workers) in every `DomainEvent` via `platform-events v1.3.0 WithActor`; outbox provides an immutable per-tenant event log |
+| **Information Disclosure** | Cross-tenant row read | PostgreSQL | RLS `tenant_isolation` policy on every table; GUC injection on every pool connection |
+| **Information Disclosure** | PII leaked through validation error logs | HTTP handlers | `respondValidationErrors` logs `field` + `code` only; the submitted value is never logged |
+| **Information Disclosure** | Presigned S3 URL intercepted | Signature workflow | URL TTL 300 s; URL not persisted in DB or cache; HTTPS enforced at the S3 bucket level |
+| **Denial of Service** | Outbox runner goroutine starves API handlers under CPU spike | In-process runner | `OUTBOX_BATCH_SIZE` caps per-cycle work; HPA scales replicas on RPS; escalation: extract runner to a separate worker deployment |
+| **Denial of Service** | Valkey unavailability cascades to DB overload | Cache layer | Cache failure is non-fatal; all reads fall through to PostgreSQL; short TTL self-heals on recovery |
+| **Elevation of Privilege** | Non-HTTP code path (SQS consumer, cron) calls tenant-scoped repo without GUC context | Background workers | `pgcommon.GUCSetFromContext` guardrail check before any tenant-scoped repo call; `ResetExpiredOOO` is the only sanctioned bypass (uses `sysPool`) |
+| **Elevation of Privilege** | Consumer treats event payload as authorization grant | Downstream consumers | Consumer contract (see § above): events are informational; consumers must re-read authoritative state before decision-critical access changes |
+
+**Out of scope (platform controls):**
+- JWT issuance, MFA, Keycloak session management — owned by `iam-keycloakclient`
+- Delegation grants and role assignments — owned by Org & Membership Service
+- AWS account-level IAM, VPC, and SNS topic policies — owned by platform infrastructure
 
 ---
 

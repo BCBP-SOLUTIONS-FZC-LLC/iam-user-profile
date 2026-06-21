@@ -35,7 +35,7 @@
 | 11 | `PUT` | `/users/:id/signature` | Confirm signature upload |
 | 12 | `DELETE` | `/users/:id/signature` | Remove signature |
 | 13 | `GET` | `/internal/users/:id/llm-context` | RAG & Generation Service personalised context |
-| 14 | `GET` | `/internal/users/:id/signature` | Tender Service signature (presigned URL) |
+| 14 | `GET` | `/internal/users/:id/signature` | Approver Service signature (presigned URL) |
 | 15 | `POST` | `/internal/users` | Event Consumer — provision/JIT-create |
 | 16 | `PATCH` | `/internal/users/:id` | Event Consumer — apply Keycloak-derived change |
 | 17 | `DELETE` | `/internal/users/:id` | Event Consumer — soft-delete + PII scrub (GDPR) |
@@ -53,7 +53,8 @@
 |-----|-------|-----|-----------------|
 | `up:user:{tenant}:{user}` | Profile + availability projection | 300 s ± 30 s jitter | Local writes, inbound `UserUpdated` |
 | `up:llmctx:{tenant}:{user}` | LLM context projection | 300 s | Local LLM pref/profile writes |
-| `up:sig:{tenant}:{user}` | Signature {object_key, hash} | 600 s | Signature PUT/DELETE |
+| `up:sig:{tenant}:{user}` | — (invalidation-only) | n/a | DEL on signature PUT/DELETE; never SET by current implementation |
+| `up:llmprefs:{tenant}:{user}` | LLM preferences JSON | 300 s | Local LLM pref writes |
 | `up:notif:{tenant}:{user}` | Notification prefs array | 300 s | Local notif pref writes |
 
 **Batch read algorithm (endpoint 2):**
@@ -96,7 +97,7 @@ Return hits + DB rows in request order
 
 # Glue Schema Registry Wire Format
 
-**Registry:** `iam-user-events` (ap-south-1, JSON data format). One schema per event type, named by PascalCase event type string (e.g. `UserProvisioned`). Schema version 1 (initial).
+**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type, named by PascalCase event type string (e.g. `UserProvisioned`). Schema version 1 (initial). Local dev: `init-localstack.sh` also uses `iam-events` as the registry name, but Glue is only available in LocalStack Pro; the `NoopCodec` path is used when `GLUE_REGISTRY_NAME` is unset.
 
 **Wire format (18-byte header prepended to JSON payload):**
 ```
@@ -105,10 +106,11 @@ byte 1     : 0x00  (no compression)
 bytes 2-17 : schema version UUID (big-endian)
 ```
 
-**Encoding flow (inside `pgcommon.RunInTx`):**
+**Encoding flow (inside `pgcommon.RunInTx`, executed by `eventbus.Publisher.Enqueue`):**
 ```
-json.Marshal(payload) → codec.Encode(ctx, eventType, rawJSON) → events.NewEnvelope(...) → outbox.Enqueue(ctx, tx, env)
+json.Marshal(payload) → codec.Encode(ctx, eventType, rawJSON) → events.NewEnvelope(...) → insertEnvelope(ctx, tx, env)
 ```
+`insertEnvelope` is a PgBouncer-safe private function in `eventbus/publisher.go`. It passes the envelope as `json.RawMessage` (not `[]byte`) to avoid pgx encoding it as bytea hex (`\x…`) in simple-protocol mode, which is invalid JSONB. The upstream `platform-events/outbox.Enqueue` has this bug and is not used.
 
 **Codec selection at startup:**
 - `GLUE_REGISTRY_NAME` set → `GlueCodec` (fetches latest schema version IDs from Glue at startup; fails fast if any lookup fails).
@@ -125,4 +127,4 @@ json.Marshal(payload) → codec.Encode(ctx, eventType, rawJSON) → events.NewEn
 |----------|------------------|-------------|
 | `GLUE_REGISTRY_NAME` | Yes | Registry name (e.g. `iam-user-events`) |
 | `GLUE_REGISTRY_ARN` | Yes | Full ARN for IAM policy scoping |
-| `AWS_REGION` | Yes | Must be `ap-south-1` for the Glue registry |
+| `AWS_REGION` | Yes | `ap-south-1` for the Glue registry (prod); `us-east-1` with LocalStack in dev |

@@ -34,6 +34,10 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 		if err := json.Unmarshal(raw, &lc); err == nil {
 			return &lc, nil
 		}
+		slog.Warn("cache decode failed, evicting key", "op", "get_llm_context", "key", cacheKey)
+		if err := s.cache.Delete(ctx, cacheKey); err != nil {
+			slog.Warn("cache eviction failed", "op", "get_llm_context", "error", err.Error())
+		}
 	}
 
 	user, err := s.users.FindByID(ctx, tenantID, userID)

@@ -15,7 +15,7 @@ import (
 )
 
 func newSvc(availRepo *fixtures.FakeAvailabilityRepo, userRepo *fakeUserRepo) *service.AvailabilityService {
-	return service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	return service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 }
 
 // ── fakeUserRepo (minimal — only FindByID needed) ─────────────────────────────
@@ -207,7 +207,7 @@ func TestSetAvailability_PublishesAvailabilityChangedEvent(t *testing.T) {
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 
 	pub := fixtures.NewMockContextEventPublisher()
-	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub})
 
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
 		Status: domain.AvailabilityBusy,
@@ -259,7 +259,7 @@ func TestSetAvailability_CacheDeleteError_Succeeds(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	cache := fixtures.NewFailingOnDeleteMockCache(errors.New("cache down"))
-	svc := service.NewAvailabilityService(availRepo, userRepo, cache, nil, &fixtures.FakeTxRunner{})
+	svc := service.NewAvailabilityService(availRepo, userRepo, cache, &fixtures.FakeTxRunner{})
 
 	// Cache delete failure must not propagate — service returns the availability.
 	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{

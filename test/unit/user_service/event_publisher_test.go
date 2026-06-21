@@ -24,7 +24,7 @@ func TestUpdateUser_WithEventPublisher_EnqueuesEvent(t *testing.T) {
 	mockPub := &mockContextPublisher{}
 	// TxRunner that injects the publisher into the txCtx
 	txRunner := &publisherInjectingTxRunner{pub: mockPub}
-	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), nil, txRunner)
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), txRunner)
 
 	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
 		DisplayName: strPtr("Updated"),
@@ -47,7 +47,7 @@ func TestBatchGetUsers_CorruptCachePartial(t *testing.T) {
 	// Store bad JSON for id1 — decode will fail, id1 must be re-fetched from DB
 	_ = cache.Set(context.Background(), cache.UserKey(tenantID, id1), []byte("not-json"), time.Minute)
 
-	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, cache, nil, &fixtures.FakeTxRunner{})
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, cache, &fixtures.FakeTxRunner{})
 	users, err := svc.BatchGetUsers(context.Background(), tenantID, []uuid.UUID{id1, id2})
 	require.NoError(t, err)
 	assert.Len(t, users, 2, "both users must be returned even when cache for id1 is corrupt")

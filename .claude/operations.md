@@ -47,8 +47,8 @@
 - RED metrics per route (rate, errors, duration) from `gincommon` middleware.
 - `http_request_timeout_total` counter distinguishes timeout-induced 503s.
 - `pgmetrics` query histograms; slow-query log at 200 ms threshold.
-- `outbox_leased_total`, `outbox_dead_letters_total` from `platform-events` v1.1.0 (alert on DLQ rate > 0).
-- `events_oversized_event_type_label_total` from v1.2.0 (alert on rate > 0 — means event type string is malformed).
+- `outbox_leased_total`, `outbox_dead_letters_total` from `platform-events` (alert on DLQ rate > 0).
+- `events_oversized_event_type_label_total` (alert on rate > 0 — means event type string is malformed).
 - Custom: `up_cache_hits_total`, `up_cache_misses_total`, `up_batch_size`, `up_signature_presign_total`.
 - **RLS violation alerts:** Scheduled job queries `rls_violation_log` every 5 min:
   - `rls_violations_total{type="missing_or_invalid_guc"}` (Warning) → pool misconfiguration.
@@ -77,7 +77,9 @@
 | `APP_PORT` | `8080` | HTTP listen port |
 | `DATABASE_URL` | — | Full DSN; takes precedence over `PG_*` vars |
 | `PG_HOST` | `localhost` | |
-| `PG_PORT` | `5432` | |
+| `PG_PORT` | `5433` | Points to PgBouncer in local dev; set to `5432` for direct Postgres |
+| `PG_BOUNCER_MODE` | `false` | Set `true` when pool routes through PgBouncer (enables simple-query protocol) |
+| `MIGRATION_DATABASE_URL` | — | Direct Postgres DSN for migrations; bypasses PgBouncer (advisory locks are session-scoped). Falls back to `DATABASE_URL`/`PG_*` if unset |
 | `PG_USER` | — | Required if `DATABASE_URL` unset |
 | `PG_PASSWORD` | — | Required if `DATABASE_URL` unset |
 | `PG_DBNAME` | — | Required if `DATABASE_URL` unset |
@@ -98,6 +100,8 @@
 | `OUTBOX_BATCH_SIZE` | `50` | Records per poll cycle |
 | `OUTBOX_MAX_ATTEMPTS` | `5` | Before moving to dead-letter |
 | `OOO_SWEEP_INTERVAL_SECONDS` | `60` | CronJob interval for OOO expiry reset |
+| `RAG_SERVICE_URL` | — | RAG & Generation Service base URL (LLM model allow-list fetch) |
+| `RAG_MODELS_CACHE_TTL` | `5m` | In-process TTL for the allowed model list |
 
 See `.env-example` for full list.
 

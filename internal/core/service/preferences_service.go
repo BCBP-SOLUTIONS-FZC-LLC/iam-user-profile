@@ -34,6 +34,10 @@ func (s *PreferencesService) GetLLMPrefs(ctx context.Context, tenantID, userID u
 		if err := json.Unmarshal(raw, &p); err == nil {
 			return &p, nil
 		}
+		slog.Warn("cache decode failed, evicting key", "op", "get_llm_prefs", "key", cacheKey)
+		if err := s.cache.Delete(ctx, cacheKey); err != nil {
+			slog.Warn("cache eviction failed", "op", "get_llm_prefs", "error", err.Error())
+		}
 	}
 
 	prefs, err := s.prefs.FindLLMPrefs(ctx, tenantID, userID)
@@ -117,6 +121,10 @@ func (s *PreferencesService) GetNotifPrefs(ctx context.Context, tenantID, userID
 		var prefs []*domain.NotificationPreference
 		if err := json.Unmarshal(raw, &prefs); err == nil {
 			return prefs, nil
+		}
+		slog.Warn("cache decode failed, evicting key", "op", "get_notif_prefs", "key", cacheKey)
+		if err := s.cache.Delete(ctx, cacheKey); err != nil {
+			slog.Warn("cache eviction failed", "op", "get_notif_prefs", "error", err.Error())
 		}
 	}
 

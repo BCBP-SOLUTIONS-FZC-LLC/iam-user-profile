@@ -42,7 +42,7 @@ make cover-func      # Coverage summary by function (terminal)
 make ci              # tidy + vet + lint + test-ci + build (full CI pipeline)
 make swag            # Generate Swagger docs from handler annotations → docs/swagger/
 make godoc           # Serve package docs locally via pkgsite (http://localhost:8080)
-make docker-up       # Start PostgreSQL + Valkey + LocalStack (Docker required)
+make docker-up       # Start PostgreSQL + PgBouncer + Valkey + LocalStack (Docker required)
 make docker-down     # Stop containers
 make clean           # Remove bin/ artefacts and coverage files
 ```
@@ -113,7 +113,7 @@ iam-user-profile/
 │       │   └── consumer/              # SQS consumer (wired, empty subscription at MVP)
 │       │       └── user_event_consumer.go
 │       └── outbound/
-│           ├── eventbus/              # event publishing: Glue encode → outbox.Enqueue
+│           ├── eventbus/              # event publishing: Glue encode → insertEnvelope (PgBouncer-safe JSONB)
 │           │   ├── codec.go           # Codec interface, GlueCodec (18-byte header), NoopCodec
 │           │   └── publisher.go       # Publisher (implements port.EventPublisher)
 │           ├── postgres/              # repository impls + migrations/
@@ -160,7 +160,7 @@ iam-user-profile/
 ```go
 require (
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon  v1.2.0
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events     v1.2.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events     v1.3.0
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon   v1.1.1
 )
 ```
@@ -180,7 +180,7 @@ require (
 
 ## Key Files to Know
 
-- **`cmd/server/main.go`** — wiring, pool setup, middleware config, graceful shutdown.
+- **`cmd/server/main.go`** — wiring, pool setup, middleware config, graceful shutdown; `validateRequiredEnv`, `startModelFetcher`, `runOOOSweep`.
 - **`cmd/server/swagger_info.go`** — swaggo `@title`/`@version`/security definition annotations; entry point for `make swag`.
 - **`internal/core/domain/*.go`** — entities, value objects, `DomainError`; no external deps.
 - **`internal/core/service/validator.go`** — all field-level validation functions (`ValidateDisplayName`, `ValidatePhone`, `ValidateTimezone`, `ValidateLocale`, `ValidateLLMTone`, `ValidateCredentials`).
@@ -192,7 +192,7 @@ require (
 - **`internal/adapter/outbound/postgres/user_repository.go`** — `Upsert`/`Update` pre-serialize `Credentials` via `json.Marshal` before passing to pgx (required for PgBouncer simple-protocol mode).
 - **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam.user.events`: channel, all four message types, Glue wire-format trait, per-event payload schemas.
 - **`internal/adapter/outbound/eventbus/codec.go`** — `Codec` interface; `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup); `NoopCodec` (dev/test).
-- **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → Glue-encodes → `outbox.Enqueue`.
+- **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → Glue-encodes → `insertEnvelope` (PgBouncer-safe JSONB insert; bypasses `platform-events/outbox.Enqueue` which passes `[]byte` — invalid JSONB in simple-protocol mode).
 - **`internal/adapter/outbound/postgres/outbox_publisher.go`** — legacy `EventPublisher` impl; superseded by `eventbus/publisher.go` (kept for reference).
 - **`internal/adapter/outbound/valkey/cache.go`** — cache implementation (go-redis/v9).
 - **`pkg/requestctx/context.go`** — typed `RequestContext` (uuid.UUID IDs), `IsAdmin()`.
