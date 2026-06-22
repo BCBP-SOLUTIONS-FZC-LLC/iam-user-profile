@@ -1909,6 +1909,11 @@ const docTemplate = `{
                 "availability": {
                     "$ref": "#/definitions/http.AvailabilityResp"
                 },
+                "created_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-01-01T00:00:00Z"
+                },
                 "display_name": {
                     "type": "string",
                     "example": "Alice Smith"
@@ -1970,7 +1975,7 @@ const docTemplate = `{
                 "updated_at": {
                     "type": "string",
                     "format": "date-time",
-                    "example": "2026-01-01T00:00:00Z"
+                    "example": "2026-06-01T12:00:00Z"
                 },
                 "username": {
                     "type": "string",

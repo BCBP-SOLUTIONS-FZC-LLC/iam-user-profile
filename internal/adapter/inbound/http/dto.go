@@ -25,7 +25,8 @@ type UserResponse struct {
 	Source                string            `json:"source"                  example:"local"`
 	Provisional           bool              `json:"provisional"             example:"false"`
 	RecordVersion         int64             `json:"record_version"          example:"3"`
-	UpdatedAt             time.Time         `json:"updated_at"              format:"date-time" example:"2026-01-01T00:00:00Z"`
+	CreatedAt             time.Time         `json:"created_at"              format:"date-time" example:"2026-01-01T00:00:00Z"`
+	UpdatedAt             time.Time         `json:"updated_at"              format:"date-time" example:"2026-06-01T12:00:00Z"`
 	Availability          *AvailabilityResp `json:"availability,omitempty"`
 }
 
@@ -262,6 +263,7 @@ func toUserResponse(u *domain.User, a *domain.Availability) UserResponse {
 		Source:                string(u.Source),
 		Provisional:           u.Provisional,
 		RecordVersion:         u.RecordVersion,
+		CreatedAt:             u.CreatedAt,
 		UpdatedAt:             u.UpdatedAt,
 	}
 	if a != nil {
