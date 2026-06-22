@@ -88,15 +88,21 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 // BatchGetUsers retrieves multiple user profiles in a single request.
 //
 // @Summary      Batch get user profiles
-// @Description  Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the "missing" array.
+// @Description  Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the "missing" array. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
 // @Tags         Users
 // @Accept       json
 // @Produce      json
 // @Param        request  body      BatchRequest       true  "Array of user UUIDs (max 200)"
 // @Success      200      {object}  BatchUsersResponse
+// @Header       200      {integer} X-RateLimit-Limit     "Maximum requests per burst window"
+// @Header       200      {integer} X-RateLimit-Remaining "Remaining requests in current window"
+// @Header       200      {integer} X-RateLimit-Reset     "Unix timestamp when the limit fully resets"
 // @Failure      400      {object}  ErrorResponse
 // @Failure      422      {object}  ErrorResponse
 // @Failure      429      {object}  ErrorResponse  "rate limited"
+// @Header       429      {integer} X-RateLimit-Limit     "Maximum requests per burst window"
+// @Header       429      {integer} X-RateLimit-Remaining "Remaining requests (0 when rate-limited)"
+// @Header       429      {integer} X-RateLimit-Reset     "Unix timestamp when the limit resets"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID
@@ -108,8 +114,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		return
 	}
 
-	if !h.batchLimiter.Allow() {
-		c.JSON(http.StatusTooManyRequests, ErrorResponse{Code: "rate_limited", Message: "too many batch requests"})
+	if !checkRateLimit(c, h.batchLimiter, batchRateBurst, "too many batch requests") {
 		return
 	}
 

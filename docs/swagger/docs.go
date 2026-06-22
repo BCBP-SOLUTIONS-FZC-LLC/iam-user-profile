@@ -350,7 +350,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the \"missing\" array.",
+                "description": "Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the \"missing\" array. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
                 "consumes": [
                     "application/json"
                 ],
@@ -377,6 +377,20 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/http.BatchUsersResponse"
+                        },
+                        "headers": {
+                            "X-RateLimit-Limit": {
+                                "type": "integer",
+                                "description": "Maximum requests per burst window"
+                            },
+                            "X-RateLimit-Remaining": {
+                                "type": "integer",
+                                "description": "Remaining requests in current window"
+                            },
+                            "X-RateLimit-Reset": {
+                                "type": "integer",
+                                "description": "Unix timestamp when the limit fully resets"
+                            }
                         }
                     },
                     "400": {
@@ -395,6 +409,20 @@ const docTemplate = `{
                         "description": "rate limited",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
+                        },
+                        "headers": {
+                            "X-RateLimit-Limit": {
+                                "type": "integer",
+                                "description": "Maximum requests per burst window"
+                            },
+                            "X-RateLimit-Remaining": {
+                                "type": "integer",
+                                "description": "Remaining requests (0 when rate-limited)"
+                            },
+                            "X-RateLimit-Reset": {
+                                "type": "integer",
+                                "description": "Unix timestamp when the limit resets"
+                            }
                         }
                     },
                     "500": {
@@ -1024,7 +1052,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. Rate-limited to 10 requests per burst per user.",
+                "description": "Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1059,6 +1087,20 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/http.PresignResponse"
+                        },
+                        "headers": {
+                            "X-RateLimit-Limit": {
+                                "type": "integer",
+                                "description": "Maximum requests per burst window"
+                            },
+                            "X-RateLimit-Remaining": {
+                                "type": "integer",
+                                "description": "Remaining requests in current window"
+                            },
+                            "X-RateLimit-Reset": {
+                                "type": "integer",
+                                "description": "Unix timestamp when the limit fully resets"
+                            }
                         }
                     },
                     "400": {
@@ -1083,6 +1125,20 @@ const docTemplate = `{
                         "description": "Too Many Requests",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
+                        },
+                        "headers": {
+                            "X-RateLimit-Limit": {
+                                "type": "integer",
+                                "description": "Maximum requests per burst window"
+                            },
+                            "X-RateLimit-Remaining": {
+                                "type": "integer",
+                                "description": "Remaining requests (0 when rate-limited)"
+                            },
+                            "X-RateLimit-Reset": {
+                                "type": "integer",
+                                "description": "Unix timestamp when the limit resets"
+                            }
                         }
                     },
                     "500": {

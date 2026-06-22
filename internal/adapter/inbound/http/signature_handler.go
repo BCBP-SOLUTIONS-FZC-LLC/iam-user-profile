@@ -37,17 +37,23 @@ func NewSignatureHandler(users *service.UserService, store port.ObjectStore, log
 // PresignSignature requests a presigned S3 URL for uploading a signature image.
 //
 // @Summary      Request signature upload URL
-// @Description  Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. Rate-limited to 10 requests per burst per user.
+// @Description  Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
 // @Tags         Signature
 // @Accept       json
 // @Produce      json
 // @Param        id       path      string          true  "User UUID"  format(uuid)
 // @Param        request  body      PresignRequest   true  "Content type for the upload"
 // @Success      200      {object}  PresignResponse
+// @Header       200      {integer} X-RateLimit-Limit     "Maximum requests per burst window"
+// @Header       200      {integer} X-RateLimit-Remaining "Remaining requests in current window"
+// @Header       200      {integer} X-RateLimit-Reset     "Unix timestamp when the limit fully resets"
 // @Failure      400      {object}  ErrorResponse
 // @Failure      403      {object}  ErrorResponse
 // @Failure      422      {object}  ErrorResponse
 // @Failure      429      {object}  ErrorResponse
+// @Header       429      {integer} X-RateLimit-Limit     "Maximum requests per burst window"
+// @Header       429      {integer} X-RateLimit-Remaining "Remaining requests (0 when rate-limited)"
+// @Header       429      {integer} X-RateLimit-Reset     "Unix timestamp when the limit resets"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID
@@ -70,8 +76,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 		return
 	}
 
-	if !h.limiter.Allow() {
-		c.JSON(http.StatusTooManyRequests, ErrorResponse{Code: "rate_limited", Message: "too many presign requests"})
+	if !checkRateLimit(c, h.limiter, signaturePresignBurst, "too many presign requests") {
 		return
 	}
 

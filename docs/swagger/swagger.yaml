@@ -1130,7 +1130,8 @@ paths:
       consumes:
       - application/json
       description: 'Returns a short-lived presigned S3 PUT URL. Accepted content types:
-        image/png, image/jpeg. Rate-limited to 10 requests per burst per user.'
+        image/png, image/jpeg. Rate-limited to 10 requests per burst. X-RateLimit-Limit,
+        X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.'
       parameters:
       - description: User UUID
         format: uuid
@@ -1149,6 +1150,16 @@ paths:
       responses:
         "200":
           description: OK
+          headers:
+            X-RateLimit-Limit:
+              description: Maximum requests per burst window
+              type: integer
+            X-RateLimit-Remaining:
+              description: Remaining requests in current window
+              type: integer
+            X-RateLimit-Reset:
+              description: Unix timestamp when the limit fully resets
+              type: integer
           schema:
             $ref: '#/definitions/http.PresignResponse'
         "400":
@@ -1165,6 +1176,16 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
         "429":
           description: Too Many Requests
+          headers:
+            X-RateLimit-Limit:
+              description: Maximum requests per burst window
+              type: integer
+            X-RateLimit-Remaining:
+              description: Remaining requests (0 when rate-limited)
+              type: integer
+            X-RateLimit-Reset:
+              description: Unix timestamp when the limit resets
+              type: integer
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "500":
@@ -1233,7 +1254,8 @@ paths:
       description: Returns profiles for up to 200 user IDs. Non-admin callers may
         only retrieve their own profile; any other IDs in the request are silently
         treated as missing. IDs with no matching user are listed in the "missing"
-        array.
+        array. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers
+        are set on every response.
       parameters:
       - description: Array of user UUIDs (max 200)
         in: body
@@ -1246,6 +1268,16 @@ paths:
       responses:
         "200":
           description: OK
+          headers:
+            X-RateLimit-Limit:
+              description: Maximum requests per burst window
+              type: integer
+            X-RateLimit-Remaining:
+              description: Remaining requests in current window
+              type: integer
+            X-RateLimit-Reset:
+              description: Unix timestamp when the limit fully resets
+              type: integer
           schema:
             $ref: '#/definitions/http.BatchUsersResponse'
         "400":
@@ -1258,6 +1290,16 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
         "429":
           description: rate limited
+          headers:
+            X-RateLimit-Limit:
+              description: Maximum requests per burst window
+              type: integer
+            X-RateLimit-Remaining:
+              description: Remaining requests (0 when rate-limited)
+              type: integer
+            X-RateLimit-Reset:
+              description: Unix timestamp when the limit resets
+              type: integer
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "500":

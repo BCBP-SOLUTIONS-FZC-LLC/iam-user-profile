@@ -3,7 +3,9 @@ package http
 import (
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
@@ -11,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin/binding"
 	"github.com/go-playground/validator/v10"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/time/rate"
 )
 
 // HandlerLogger is the structured logging interface required by HTTP handlers.
@@ -103,5 +106,28 @@ func respondValidationErrors(c *gin.Context, log HandlerLogger, errs []service.F
 
 	c.JSON(http.StatusUnprocessableEntity, gin.H{"errors": errs})
 	c.Abort()
+	return true
+}
+
+// checkRateLimit reserves one token from l and writes X-RateLimit-* headers on
+// every response. Returns false (and writes a 429) when the caller is rate-limited.
+// burstLimit is the maximum burst capacity declared at limiter construction time
+// and is echoed back as X-RateLimit-Limit.
+func checkRateLimit(c *gin.Context, l *rate.Limiter, burstLimit int, msg string) bool {
+	r := l.Reserve()
+	if d := r.Delay(); d > 0 {
+		r.Cancel()
+		c.Header("X-RateLimit-Limit", strconv.Itoa(burstLimit))
+		c.Header("X-RateLimit-Remaining", "0")
+		c.Header("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(d).Unix(), 10))
+		c.JSON(http.StatusTooManyRequests, ErrorResponse{Code: "rate_limited", Message: msg})
+		return false
+	}
+	remaining := max(int(l.Tokens()), 0)
+	// Compute when the bucket will be fully replenished from its current level.
+	refill := time.Duration(float64(burstLimit-remaining) / float64(l.Limit()) * float64(time.Second))
+	c.Header("X-RateLimit-Limit", strconv.Itoa(burstLimit))
+	c.Header("X-RateLimit-Remaining", strconv.Itoa(remaining))
+	c.Header("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(refill).Unix(), 10))
 	return true
 }
