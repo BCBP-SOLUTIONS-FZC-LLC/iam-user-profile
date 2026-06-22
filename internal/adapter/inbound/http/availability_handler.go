@@ -84,7 +84,9 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 		return
 	}
 
-	if userID != rc.UserID && !rc.IsAdmin() {
+	// iam-system callers (Org & Membership via internal route) bypass the
+	// self-or-admin check — they are already gated by RequireSystemRole middleware.
+	if userID != rc.UserID && !rc.IsAdmin() && !rc.HasRole("iam-system") {
 		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "write requires admin role"})
 		return
 	}

@@ -45,6 +45,11 @@ func (h *PreferencesHandler) GetLLMPrefs(c *gin.Context) {
 		return
 	}
 
+	if userID != rc.UserID && !rc.IsAdmin() {
+		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "cannot read another user's LLM preferences"})
+		return
+	}
+
 	prefs, err := h.svc.GetLLMPrefs(ctx, rc.TenantID, userID)
 	if err != nil {
 		handleError(c, err, h.log)
@@ -143,6 +148,11 @@ func (h *PreferencesHandler) GetNotifPrefs(c *gin.Context) {
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		return
+	}
+
+	if userID != rc.UserID && !rc.IsAdmin() {
+		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "cannot read another user's notification preferences"})
 		return
 	}
 

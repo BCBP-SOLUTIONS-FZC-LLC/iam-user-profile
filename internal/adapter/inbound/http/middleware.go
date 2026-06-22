@@ -23,8 +23,26 @@ func GUCBridgeMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		userID, _ := uuid.Parse(platformRc.UserID)
-		tenantID, _ := uuid.Parse(platformRc.TenantID)
+		// "iam-system" is the documented system principal used by internal callers
+		// (Event Consumer, Org & Membership). It is intentionally not a UUID; the
+		// typed RequestContext stores uuid.Nil and handlers check HasRole("iam-system").
+		// Any other non-UUID user ID is a misconfigured gateway and gets a 401.
+		userID, err := uuid.Parse(platformRc.UserID)
+		if err != nil && platformRc.UserID != "iam-system" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, ErrorResponse{
+				Code:    "invalid_identity",
+				Message: "x-user-id header is not a valid UUID",
+			})
+			return
+		}
+		tenantID, err := uuid.Parse(platformRc.TenantID)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, ErrorResponse{
+				Code:    "invalid_identity",
+				Message: "x-tenant-id header is not a valid UUID",
+			})
+			return
+		}
 
 		// Typed request context for handlers
 		rc := &requestctx.RequestContext{
@@ -44,6 +62,26 @@ func GUCBridgeMiddleware() gin.HandlerFunc {
 		ctx = pgcommon.WithGUCSet(ctx, g)
 
 		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	}
+}
+
+// RequireSystemRole is a Gin middleware that rejects any caller that does not
+// present the "iam-system" role. Apply to internal route groups as defense-in-depth
+// alongside the Kubernetes NetworkPolicy that prevents external traffic.
+func RequireSystemRole() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		rc, ok := mustRC(c)
+		if !ok {
+			return
+		}
+		if !rc.HasRole("iam-system") {
+			c.AbortWithStatusJSON(http.StatusForbidden, ErrorResponse{
+				Code:    "insufficient_permissions",
+				Message: "internal routes require iam-system role",
+			})
+			return
+		}
 		c.Next()
 	}
 }

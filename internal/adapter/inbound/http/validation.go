@@ -42,22 +42,28 @@ func RegisterValidators() {
 	}
 
 	// username: alphabets and single spaces only (no digits, no special chars)
-	_ = v.RegisterValidation("username", func(fl validator.FieldLevel) bool {
+	if err := v.RegisterValidation("username", func(fl validator.FieldLevel) bool {
 		s := fl.Field().String()
 		return s == "" || usernameRe.MatchString(s)
-	})
+	}); err != nil {
+		panic("failed to register 'username' validator: " + err.Error())
+	}
 
 	// phone: basic international phone format
-	_ = v.RegisterValidation("phone", func(fl validator.FieldLevel) bool {
+	if err := v.RegisterValidation("phone", func(fl validator.FieldLevel) bool {
 		s := strings.ReplaceAll(fl.Field().String(), " ", "")
 		return s == "" || phoneRe.MatchString(s)
-	})
+	}); err != nil {
+		panic("failed to register 'phone' validator: " + err.Error())
+	}
 
 	// event_type: snake_case / dot-separated identifiers
-	_ = v.RegisterValidation("event_type", func(fl validator.FieldLevel) bool {
+	if err := v.RegisterValidation("event_type", func(fl validator.FieldLevel) bool {
 		s := fl.Field().String()
 		return s != "" && eventTypeRe.MatchString(s)
-	})
+	}); err != nil {
+		panic("failed to register 'event_type' validator: " + err.Error())
+	}
 }
 
 // respondValidationErrors logs each field error at WARN level (without PII) and

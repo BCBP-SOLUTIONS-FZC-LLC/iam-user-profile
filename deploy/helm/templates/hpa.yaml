@@ -19,6 +19,9 @@ spec:
         target:
           type: Utilization
           averageUtilization: {{ .Values.autoscaling.targetCPUUtilizationPercentage }}
+    {{- /* RPS-based scaling requires a prometheus-adapter rule that exposes
+         http_requests_per_second as a custom metrics API object. Configure the
+         adapter rule and re-enable this block when the rule is in place.
     {{- if .Values.autoscaling.targetRPSPerReplica }}
     - type: Pods
       pods:
@@ -28,4 +31,5 @@ spec:
           type: AverageValue
           averageValue: {{ .Values.autoscaling.targetRPSPerReplica }}
     {{- end }}
+    */ -}}
 {{- end }}

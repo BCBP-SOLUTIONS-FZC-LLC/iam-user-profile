@@ -26,6 +26,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/consumer"
 	httpadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/http"
 	eventbusadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
 	valkeyAdapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/valkey"
@@ -59,6 +60,9 @@ func main() {
 
 	// Register custom validators (username, phone, event_type) with Gin's engine.
 	httpadapter.RegisterValidators()
+
+	// Register business Prometheus counters before the /metrics route is served.
+	metrics.Register()
 
 	// 2. Tracing — only initialise when an explicit OTLP endpoint is configured.
 	//    The library defaults to localhost:4317 when the env var is empty, which
@@ -300,7 +304,10 @@ func main() {
 		u.DELETE("/:id/signature", sigH.DeleteSignature)
 	}
 	{
-		i := v1.Group("/internal")
+		// Internal routes — additionally gated to iam-system role callers.
+		// Network layer (Kubernetes NetworkPolicy) is the primary enforcement;
+		// RequireSystemRole is defense-in-depth.
+		i := v1.Group("/internal", httpadapter.RequireSystemRole())
 		i.GET("/users/:id/llm-context", llmH.GetLLMContext)
 		i.GET("/users/:id/signature", sigH.GetSignatureURL)
 		i.POST("/users", internalH.ProvisionUser)
@@ -312,10 +319,13 @@ func main() {
 	// 10. Graceful shutdown — README pattern:
 	//     wait for signal → Shutdown HTTP server → stop outbox → flush tracing + logs.
 	srv := &http.Server{
-		Addr:         ":" + envOr("APP_PORT", "8080"),
-		Handler:      r,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
+		Addr:        ":" + envOr("APP_PORT", "8080"),
+		Handler:     r,
+		ReadTimeout: 15 * time.Second,
+		// WriteTimeout must exceed the application-level timeout (30 s) so the
+		// middleware can write the timeout error body before the TCP connection is
+		// killed. 35 s = 30 s app timeout + 5 s buffer.
+		WriteTimeout: 35 * time.Second,
 		IdleTimeout:  60 * time.Second,
 	}
 
@@ -357,7 +367,9 @@ func main() {
 	// Flush OTel spans and buffered Zap logs — called AFTER the server has stopped
 	// accepting requests so all span data from in-flight requests is already queued.
 	shutdownTracing()
-	_ = gincommon.Shutdown(log)
+	if err := gincommon.Shutdown(log); err != nil {
+		log.Error("logger/tracer flush error at shutdown", map[string]interface{}{"error": err.Error()})
+	}
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -402,7 +414,7 @@ func startModelFetcher(ctx context.Context) func() []string {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if fetched, err := fetchModels(ctx, ragURL); err == nil {
+				if fetched, err := fetchModels(ctx, ragURL); err == nil && len(fetched) > 0 {
 					mu.Lock()
 					models = fetched
 					mu.Unlock()
