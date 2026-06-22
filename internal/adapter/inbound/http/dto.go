@@ -25,14 +25,14 @@ type UserResponse struct {
 	Source                string            `json:"source"                  example:"local"`
 	Provisional           bool              `json:"provisional"             example:"false"`
 	RecordVersion         int64             `json:"record_version"          example:"3"`
-	UpdatedAt             time.Time         `json:"updated_at"`
+	UpdatedAt             time.Time         `json:"updated_at"              format:"date-time" example:"2026-01-01T00:00:00Z"`
 	Availability          *AvailabilityResp `json:"availability,omitempty"`
 }
 
 type AvailabilityResp struct {
-	Status     string     `json:"status"               example:"ooo"      enums:"available,busy,ooo"`
-	OOOFrom    *time.Time `json:"ooo_from,omitempty"`
-	OOOUntil   *time.Time `json:"ooo_until,omitempty"`
+	Status     string     `json:"status"               example:"ooo"                    enums:"available,busy,ooo"`
+	OOOFrom    *time.Time `json:"ooo_from,omitempty"   format:"date-time"               example:"2026-07-01T00:00:00Z"`
+	OOOUntil   *time.Time `json:"ooo_until,omitempty"  format:"date-time"               example:"2026-07-14T23:59:59Z"`
 	DelegateID *uuid.UUID `json:"delegate_id,omitempty"`
 	Note       string     `json:"note,omitempty"       example:"Annual leave"`
 }
@@ -66,9 +66,9 @@ type BatchRequest struct {
 // When status is "ooo", ooo_from and ooo_until are required.
 // ooo_until must be after ooo_from; the window must not exceed 180 days.
 type PutAvailabilityRequest struct {
-	Status          string     `json:"status"           binding:"required,oneof=available busy ooo"  example:"ooo"      enums:"available,busy,ooo"`
-	OOOFrom         *time.Time `json:"ooo_from"                                                                         example:"2026-07-01T00:00:00Z"`
-	OOOUntil        *time.Time `json:"ooo_until"                                                                        example:"2026-07-14T23:59:59Z"`
+	Status          string     `json:"status"           binding:"required,oneof=available busy ooo"  example:"ooo"                    enums:"available,busy,ooo"`
+	OOOFrom         *time.Time `json:"ooo_from"                                                      format:"date-time" example:"2026-07-01T00:00:00Z"`
+	OOOUntil        *time.Time `json:"ooo_until"                                                     format:"date-time" example:"2026-07-14T23:59:59Z"`
 	DelegateID      *uuid.UUID `json:"delegate_id"                                                                      example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
 	Note            string     `json:"note"             binding:"omitempty,max=500"                  example:"Annual leave — contact delegate"`
 	ExpectedVersion *int64     `json:"expected_version" binding:"omitempty,min=1"                    example:"1"`
@@ -82,7 +82,7 @@ type LLMPrefsResponse struct {
 	Templates        []string  `json:"templates"`
 	ContextDocuments []string  `json:"context_documents"`
 	RecordVersion    int64     `json:"record_version"   example:"2"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	UpdatedAt        time.Time `json:"updated_at"       format:"date-time" example:"2026-01-01T00:00:00Z"`
 }
 
 // PutLLMPrefsRequest replaces the user's LLM model and writing preferences.
@@ -185,12 +185,12 @@ type ValidationErrorsResponse struct {
 type AvailabilityResponse struct {
 	UserID        uuid.UUID  `json:"user_id"        example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
 	Status        string     `json:"status"         example:"ooo"      enums:"available,busy,ooo"`
-	OOOFrom       *time.Time `json:"ooo_from"       example:"2026-07-01T00:00:00Z"`
-	OOOUntil      *time.Time `json:"ooo_until"      example:"2026-07-14T23:59:59Z"`
+	OOOFrom       *time.Time `json:"ooo_from"       format:"date-time" example:"2026-07-01T00:00:00Z"`
+	OOOUntil      *time.Time `json:"ooo_until"      format:"date-time" example:"2026-07-14T23:59:59Z"`
 	DelegateID    *uuid.UUID `json:"delegate_id"    example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
 	Note          string     `json:"note"           example:"Annual leave"`
 	RecordVersion int64      `json:"record_version" example:"2"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	UpdatedAt     time.Time  `json:"updated_at"     format:"date-time" example:"2026-01-01T00:00:00Z"`
 }
 
 type NotifPrefItemResponse struct {

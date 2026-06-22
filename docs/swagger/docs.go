@@ -1164,10 +1164,14 @@ const docTemplate = `{
                     "example": "Annual leave"
                 },
                 "ooo_from": {
-                    "type": "string"
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-07-01T00:00:00Z"
                 },
                 "ooo_until": {
-                    "type": "string"
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-07-14T23:59:59Z"
                 },
                 "status": {
                     "type": "string",
@@ -1193,10 +1197,12 @@ const docTemplate = `{
                 },
                 "ooo_from": {
                     "type": "string",
+                    "format": "date-time",
                     "example": "2026-07-01T00:00:00Z"
                 },
                 "ooo_until": {
                     "type": "string",
+                    "format": "date-time",
                     "example": "2026-07-14T23:59:59Z"
                 },
                 "record_version": {
@@ -1213,7 +1219,9 @@ const docTemplate = `{
                     "example": "ooo"
                 },
                 "updated_at": {
-                    "type": "string"
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-01-01T00:00:00Z"
                 },
                 "user_id": {
                     "type": "string",
@@ -1368,7 +1376,9 @@ const docTemplate = `{
                     }
                 },
                 "updated_at": {
-                    "type": "string"
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-01-01T00:00:00Z"
                 },
                 "writing_tone": {
                     "type": "string",
@@ -1633,10 +1643,12 @@ const docTemplate = `{
                 },
                 "ooo_from": {
                     "type": "string",
+                    "format": "date-time",
                     "example": "2026-07-01T00:00:00Z"
                 },
                 "ooo_until": {
                     "type": "string",
+                    "format": "date-time",
                     "example": "2026-07-14T23:59:59Z"
                 },
                 "status": {
@@ -1805,7 +1817,9 @@ const docTemplate = `{
                     "example": "America/New_York"
                 },
                 "updated_at": {
-                    "type": "string"
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-01-01T00:00:00Z"
                 },
                 "username": {
                     "type": "string",

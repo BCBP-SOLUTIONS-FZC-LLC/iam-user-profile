@@ -8,8 +8,12 @@ definitions:
         example: Annual leave
         type: string
       ooo_from:
+        example: "2026-07-01T00:00:00Z"
+        format: date-time
         type: string
       ooo_until:
+        example: "2026-07-14T23:59:59Z"
+        format: date-time
         type: string
       status:
         enum:
@@ -29,9 +33,11 @@ definitions:
         type: string
       ooo_from:
         example: "2026-07-01T00:00:00Z"
+        format: date-time
         type: string
       ooo_until:
         example: "2026-07-14T23:59:59Z"
+        format: date-time
         type: string
       record_version:
         example: 2
@@ -44,6 +50,8 @@ definitions:
         example: ooo
         type: string
       updated_at:
+        example: "2026-01-01T00:00:00Z"
+        format: date-time
         type: string
       user_id:
         example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
@@ -153,6 +161,8 @@ definitions:
           type: string
         type: array
       updated_at:
+        example: "2026-01-01T00:00:00Z"
+        format: date-time
         type: string
       writing_tone:
         example: technical
@@ -348,9 +358,11 @@ definitions:
         type: string
       ooo_from:
         example: "2026-07-01T00:00:00Z"
+        format: date-time
         type: string
       ooo_until:
         example: "2026-07-14T23:59:59Z"
+        format: date-time
         type: string
       status:
         enum:
@@ -476,6 +488,8 @@ definitions:
         example: America/New_York
         type: string
       updated_at:
+        example: "2026-01-01T00:00:00Z"
+        format: date-time
         type: string
       username:
         example: Alice Smith
