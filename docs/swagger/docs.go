@@ -350,7 +350,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the \"missing\" array. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
+                "description": "Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the \"missing\" array. The response includes a \"pagination\" envelope (limit = IDs requested, total = profiles found) for consistency with future listing endpoints. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1310,6 +1310,9 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "pagination": {
+                    "$ref": "#/definitions/http.PaginationMeta"
+                },
                 "users": {
                     "type": "array",
                     "items": {
@@ -1514,6 +1517,27 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/http.NotifPrefItemResponse"
                     }
+                }
+            }
+        },
+        "http.PaginationMeta": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "example": 20
+                },
+                "next_cursor": {
+                    "type": "string",
+                    "example": "eyJpZCI6ImFiYzEyMyJ9"
+                },
+                "offset": {
+                    "type": "integer",
+                    "example": 0
+                },
+                "total": {
+                    "type": "integer",
+                    "example": 42
                 }
             }
         },

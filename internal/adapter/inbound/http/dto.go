@@ -60,6 +60,17 @@ type BatchRequest struct {
 	IDs []uuid.UUID `json:"ids" binding:"required,min=1,max=200"`
 }
 
+// PaginationMeta is the standard pagination envelope embedded in all list/batch
+// responses. Future listing endpoints should embed this struct and populate all
+// four fields. For ID-based batch endpoints, limit = len(ids_requested),
+// offset = 0, total = len(results_found), next_cursor = "" (omitted).
+type PaginationMeta struct {
+	Limit      int    `json:"limit"                  example:"20"`
+	Offset     int    `json:"offset"                 example:"0"`
+	Total      int    `json:"total"                  example:"42"`
+	NextCursor string `json:"next_cursor,omitempty"  example:"eyJpZCI6ImFiYzEyMyJ9"`
+}
+
 // ── Availability ──────────────────────────────────────────────────────────────
 
 // PutAvailabilityRequest sets the user's availability status.
@@ -230,8 +241,9 @@ type SignatureURLResponse struct {
 }
 
 type BatchUsersResponse struct {
-	Users   []UserResponse `json:"users"`
-	Missing []uuid.UUID    `json:"missing"`
+	Users      []UserResponse `json:"users"`
+	Missing    []uuid.UUID    `json:"missing"`
+	Pagination PaginationMeta `json:"pagination"`
 }
 
 // ── Converters ────────────────────────────────────────────────────────────────

@@ -74,6 +74,8 @@ definitions:
         items:
           type: string
         type: array
+      pagination:
+        $ref: '#/definitions/http.PaginationMeta'
       users:
         items:
           $ref: '#/definitions/http.UserResponse'
@@ -223,6 +225,21 @@ definitions:
         items:
           $ref: '#/definitions/http.NotifPrefItemResponse'
         type: array
+    type: object
+  http.PaginationMeta:
+    properties:
+      limit:
+        example: 20
+        type: integer
+      next_cursor:
+        example: eyJpZCI6ImFiYzEyMyJ9
+        type: string
+      offset:
+        example: 0
+        type: integer
+      total:
+        example: 42
+        type: integer
     type: object
   http.PatchIdentityRequest:
     properties:
@@ -1254,8 +1271,9 @@ paths:
       description: Returns profiles for up to 200 user IDs. Non-admin callers may
         only retrieve their own profile; any other IDs in the request are silently
         treated as missing. IDs with no matching user are listed in the "missing"
-        array. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers
-        are set on every response.
+        array. The response includes a "pagination" envelope (limit = IDs requested,
+        total = profiles found) for consistency with future listing endpoints. X-RateLimit-Limit,
+        X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
       parameters:
       - description: Array of user UUIDs (max 200)
         in: body
