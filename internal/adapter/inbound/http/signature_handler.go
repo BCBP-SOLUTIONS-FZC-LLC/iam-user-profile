@@ -86,7 +86,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 		return
 	}
 
-	result, err := h.store.PresignPut(ctx, rc.TenantID, userID, req.ContentType)
+	result, err := h.store.PresignPut(ctx, rc.TenantID, userID, string(req.ContentType))
 	if err != nil {
 		handleError(c, err, h.log)
 		return

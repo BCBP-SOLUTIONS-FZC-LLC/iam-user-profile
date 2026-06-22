@@ -1,0 +1,48 @@
+package http
+
+// AvailabilityStatus represents a user's current availability state.
+type AvailabilityStatus string
+
+const (
+	AvailabilityStatusAvailable AvailabilityStatus = "available"
+	AvailabilityStatusBusy      AvailabilityStatus = "busy"
+	AvailabilityStatusOOO       AvailabilityStatus = "ooo"
+)
+
+// WritingTone represents the LLM writing style preference.
+type WritingTone string
+
+const (
+	WritingToneFormal         WritingTone = "formal"
+	WritingToneCasual         WritingTone = "casual"
+	WritingToneTechnical      WritingTone = "technical"
+	WritingToneConversational WritingTone = "conversational"
+)
+
+// NotificationChannel represents a notification delivery channel.
+type NotificationChannel string
+
+const (
+	NotificationChannelEmail NotificationChannel = "email"
+	NotificationChannelSMS   NotificationChannel = "sms"
+	NotificationChannelInApp NotificationChannel = "in_app"
+	NotificationChannelPush  NotificationChannel = "push"
+)
+
+// UrgencyThreshold represents the minimum event urgency level for a notification rule.
+type UrgencyThreshold string
+
+const (
+	UrgencyThresholdAny      UrgencyThreshold = "any"
+	UrgencyThresholdNormal   UrgencyThreshold = "normal"
+	UrgencyThresholdHigh     UrgencyThreshold = "high"
+	UrgencyThresholdCritical UrgencyThreshold = "critical"
+)
+
+// SignatureContentType represents the accepted MIME types for signature images.
+type SignatureContentType string
+
+const (
+	SignatureContentTypePNG  SignatureContentType = "image/png"
+	SignatureContentTypeJPEG SignatureContentType = "image/jpeg"
+)

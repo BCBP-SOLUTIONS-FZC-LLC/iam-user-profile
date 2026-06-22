@@ -30,11 +30,11 @@ type UserResponse struct {
 }
 
 type AvailabilityResp struct {
-	Status     string     `json:"status"               example:"ooo"                    enums:"available,busy,ooo"`
-	OOOFrom    *time.Time `json:"ooo_from,omitempty"   format:"date-time"               example:"2026-07-01T00:00:00Z"`
-	OOOUntil   *time.Time `json:"ooo_until,omitempty"  format:"date-time"               example:"2026-07-14T23:59:59Z"`
-	DelegateID *uuid.UUID `json:"delegate_id,omitempty"`
-	Note       string     `json:"note,omitempty"       example:"Annual leave"`
+	Status     AvailabilityStatus `json:"status"               example:"ooo"`
+	OOOFrom    *time.Time         `json:"ooo_from,omitempty"   format:"date-time" example:"2026-07-01T00:00:00Z"`
+	OOOUntil   *time.Time         `json:"ooo_until,omitempty"  format:"date-time" example:"2026-07-14T23:59:59Z"`
+	DelegateID *uuid.UUID         `json:"delegate_id,omitempty"`
+	Note       string             `json:"note,omitempty"       example:"Annual leave"`
 }
 
 // PatchUserRequest updates mutable user profile fields.
@@ -77,9 +77,9 @@ type PaginationMeta struct {
 // When status is "ooo", ooo_from and ooo_until are required.
 // ooo_until must be after ooo_from; the window must not exceed 180 days.
 type PutAvailabilityRequest struct {
-	Status          string     `json:"status"           binding:"required,oneof=available busy ooo"  example:"ooo"                    enums:"available,busy,ooo"`
-	OOOFrom         *time.Time `json:"ooo_from"                                                      format:"date-time" example:"2026-07-01T00:00:00Z"`
-	OOOUntil        *time.Time `json:"ooo_until"                                                     format:"date-time" example:"2026-07-14T23:59:59Z"`
+	Status          AvailabilityStatus `json:"status"           binding:"required,oneof=available busy ooo"  example:"ooo"`
+	OOOFrom         *time.Time         `json:"ooo_from"                                                      format:"date-time" example:"2026-07-01T00:00:00Z"`
+	OOOUntil        *time.Time         `json:"ooo_until"                                                     format:"date-time" example:"2026-07-14T23:59:59Z"`
 	DelegateID      *uuid.UUID `json:"delegate_id"                                                                      example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
 	Note            string     `json:"note"             binding:"omitempty,max=500"                  example:"Annual leave — contact delegate"`
 	ExpectedVersion *int64     `json:"expected_version" binding:"omitempty,min=1"                    example:"1"`
@@ -88,8 +88,8 @@ type PutAvailabilityRequest struct {
 // ── LLM Preferences ───────────────────────────────────────────────────────────
 
 type LLMPrefsResponse struct {
-	PreferredModel   string    `json:"preferred_model"  example:"claude-opus-4-7"`
-	WritingTone      string    `json:"writing_tone"     example:"technical"`
+	PreferredModel   string      `json:"preferred_model"  example:"claude-opus-4-7"`
+	WritingTone      WritingTone `json:"writing_tone"     example:"technical"`
 	Templates        []string  `json:"templates"`
 	ContextDocuments []string  `json:"context_documents"`
 	RecordVersion    int64     `json:"record_version"   example:"2"`
@@ -99,8 +99,8 @@ type LLMPrefsResponse struct {
 // PutLLMPrefsRequest replaces the user's LLM model and writing preferences.
 // writing_tone must be one of: formal, casual, technical, conversational.
 type PutLLMPrefsRequest struct {
-	PreferredModel   *string  `json:"preferred_model"    binding:"omitempty,min=1,max=128"              example:"claude-opus-4-7"`
-	WritingTone      *string  `json:"writing_tone"       binding:"omitempty,min=1,max=64"               example:"technical"  enums:"formal,casual,technical,conversational"`
+	PreferredModel   *string      `json:"preferred_model"  binding:"omitempty,min=1,max=128"                   example:"claude-opus-4-7"`
+	WritingTone      *WritingTone `json:"writing_tone"     binding:"omitempty,oneof=formal casual technical conversational" example:"technical"`
 	Templates        []string `json:"templates"          binding:"omitempty,max=20,dive,min=1,max=500"`
 	ContextDocuments []string `json:"context_documents"  binding:"omitempty,max=10,dive,min=1,max=1000"`
 	ExpectedVersion  *int64   `json:"expected_version"   binding:"omitempty,min=1"                       example:"1"`
@@ -110,9 +110,9 @@ type PutLLMPrefsRequest struct {
 
 // NotifPrefItem is a single event-type notification routing rule.
 type NotifPrefItem struct {
-	EventType        string `json:"event_type"        binding:"required,event_type,max=100"                          example:"document.approved"`
-	Channel          string `json:"channel"           binding:"required,oneof=email sms in_app push"                example:"email"   enums:"email,sms,in_app,push"`
-	UrgencyThreshold string `json:"urgency_threshold" binding:"required,oneof=any normal high critical"             example:"normal"  enums:"any,normal,high,critical"`
+	EventType        string              `json:"event_type"        binding:"required,event_type,max=100"                             example:"document.approved"`
+	Channel          NotificationChannel `json:"channel"           binding:"required,oneof=email sms in_app push"                   example:"email"`
+	UrgencyThreshold UrgencyThreshold    `json:"urgency_threshold" binding:"required,oneof=any normal high critical"                example:"normal"`
 }
 
 type PutNotifPrefsRequest struct {
@@ -123,7 +123,7 @@ type PutNotifPrefsRequest struct {
 
 // PresignRequest requests a presigned upload URL for a signature image.
 type PresignRequest struct {
-	ContentType string `json:"content_type" binding:"required,oneof=image/png image/jpeg" example:"image/png" enums:"image/png,image/jpeg"`
+	ContentType SignatureContentType `json:"content_type" binding:"required,oneof=image/png image/jpeg" example:"image/png"`
 }
 
 type PresignResponse struct {
@@ -194,20 +194,20 @@ type ValidationErrorsResponse struct {
 // generated spec contains accurate JSON schemas.
 
 type AvailabilityResponse struct {
-	UserID        uuid.UUID  `json:"user_id"        example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
-	Status        string     `json:"status"         example:"ooo"      enums:"available,busy,ooo"`
-	OOOFrom       *time.Time `json:"ooo_from"       format:"date-time" example:"2026-07-01T00:00:00Z"`
-	OOOUntil      *time.Time `json:"ooo_until"      format:"date-time" example:"2026-07-14T23:59:59Z"`
-	DelegateID    *uuid.UUID `json:"delegate_id"    example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
-	Note          string     `json:"note"           example:"Annual leave"`
-	RecordVersion int64      `json:"record_version" example:"2"`
-	UpdatedAt     time.Time  `json:"updated_at"     format:"date-time" example:"2026-01-01T00:00:00Z"`
+	UserID        uuid.UUID          `json:"user_id"        example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	Status        AvailabilityStatus `json:"status"         example:"ooo"`
+	OOOFrom       *time.Time         `json:"ooo_from"       format:"date-time" example:"2026-07-01T00:00:00Z"`
+	OOOUntil      *time.Time         `json:"ooo_until"      format:"date-time" example:"2026-07-14T23:59:59Z"`
+	DelegateID    *uuid.UUID         `json:"delegate_id"    example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	Note          string             `json:"note"           example:"Annual leave"`
+	RecordVersion int64              `json:"record_version" example:"2"`
+	UpdatedAt     time.Time          `json:"updated_at"     format:"date-time" example:"2026-01-01T00:00:00Z"`
 }
 
 type NotifPrefItemResponse struct {
-	EventType        string `json:"event_type"        example:"document.approved"`
-	Channel          string `json:"channel"           example:"email"  enums:"email,sms,in_app,push"`
-	UrgencyThreshold string `json:"urgency_threshold" example:"normal" enums:"any,normal,high,critical"`
+	EventType        string              `json:"event_type"        example:"document.approved"`
+	Channel          NotificationChannel `json:"channel"           example:"email"`
+	UrgencyThreshold UrgencyThreshold    `json:"urgency_threshold" example:"normal"`
 }
 
 type NotifPrefsListResponse struct {
@@ -269,7 +269,7 @@ func toUserResponse(u *domain.User, a *domain.Availability) UserResponse {
 	}
 	if a != nil {
 		ar := &AvailabilityResp{
-			Status:     string(a.Status),
+			Status:     AvailabilityStatus(a.Status),
 			OOOFrom:    a.OOOFrom,
 			OOOUntil:   a.OOOUntil,
 			DelegateID: a.DelegateID,
@@ -291,7 +291,7 @@ func toLLMPrefsResponse(p *domain.LLMPreferences) LLMPrefsResponse {
 	}
 	return LLMPrefsResponse{
 		PreferredModel:   p.PreferredModel,
-		WritingTone:      p.WritingTone,
+		WritingTone:      WritingTone(p.WritingTone),
 		Templates:        templates,
 		ContextDocuments: docs,
 		RecordVersion:    p.RecordVersion,

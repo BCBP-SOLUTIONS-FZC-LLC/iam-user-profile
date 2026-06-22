@@ -101,8 +101,11 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 	}
 
 	var errs []service.FieldError
+	var writingTone *string
 	if req.WritingTone != nil {
-		errs = append(errs, service.ValidateLLMTone("writing_tone", *req.WritingTone)...)
+		wt := string(*req.WritingTone)
+		writingTone = &wt
+		errs = append(errs, service.ValidateLLMTone("writing_tone", wt)...)
 	}
 	if respondValidationErrors(c, h.log, errs, rc) {
 		return
@@ -110,7 +113,7 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 
 	input := service.UpdateLLMPrefsInput{
 		PreferredModel:   req.PreferredModel,
-		WritingTone:      req.WritingTone,
+		WritingTone:      writingTone,
 		Templates:        req.Templates,
 		ContextDocuments: req.ContextDocuments,
 		ExpectedVersion:  req.ExpectedVersion,

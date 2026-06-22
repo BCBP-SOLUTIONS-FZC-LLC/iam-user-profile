@@ -1230,11 +1230,10 @@ const docTemplate = `{
                     "example": "2026-07-14T23:59:59Z"
                 },
                 "status": {
-                    "type": "string",
-                    "enum": [
-                        "available",
-                        "busy",
-                        "ooo"
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.AvailabilityStatus"
+                        }
                     ],
                     "example": "ooo"
                 }
@@ -1266,11 +1265,10 @@ const docTemplate = `{
                     "example": 2
                 },
                 "status": {
-                    "type": "string",
-                    "enum": [
-                        "available",
-                        "busy",
-                        "ooo"
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.AvailabilityStatus"
+                        }
                     ],
                     "example": "ooo"
                 },
@@ -1284,6 +1282,19 @@ const docTemplate = `{
                     "example": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
                 }
             }
+        },
+        "http.AvailabilityStatus": {
+            "type": "string",
+            "enum": [
+                "available",
+                "busy",
+                "ooo"
+            ],
+            "x-enum-varnames": [
+                "AvailabilityStatusAvailable",
+                "AvailabilityStatusBusy",
+                "AvailabilityStatusOOO"
+            ]
         },
         "http.BatchRequest": {
             "type": "object",
@@ -1440,7 +1451,11 @@ const docTemplate = `{
                     "example": "2026-01-01T00:00:00Z"
                 },
                 "writing_tone": {
-                    "type": "string",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.WritingTone"
+                        }
+                    ],
                     "example": "technical"
                 }
             }
@@ -1454,12 +1469,16 @@ const docTemplate = `{
             ],
             "properties": {
                 "channel": {
-                    "type": "string",
                     "enum": [
                         "email",
                         "sms",
                         "in_app",
                         "push"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.NotificationChannel"
+                        }
                     ],
                     "example": "email"
                 },
@@ -1469,12 +1488,16 @@ const docTemplate = `{
                     "example": "document.approved"
                 },
                 "urgency_threshold": {
-                    "type": "string",
                     "enum": [
                         "any",
                         "normal",
                         "high",
                         "critical"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.UrgencyThreshold"
+                        }
                     ],
                     "example": "normal"
                 }
@@ -1484,12 +1507,10 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "channel": {
-                    "type": "string",
-                    "enum": [
-                        "email",
-                        "sms",
-                        "in_app",
-                        "push"
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.NotificationChannel"
+                        }
                     ],
                     "example": "email"
                 },
@@ -1498,12 +1519,10 @@ const docTemplate = `{
                     "example": "document.approved"
                 },
                 "urgency_threshold": {
-                    "type": "string",
-                    "enum": [
-                        "any",
-                        "normal",
-                        "high",
-                        "critical"
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.UrgencyThreshold"
+                        }
                     ],
                     "example": "normal"
                 }
@@ -1519,6 +1538,21 @@ const docTemplate = `{
                     }
                 }
             }
+        },
+        "http.NotificationChannel": {
+            "type": "string",
+            "enum": [
+                "email",
+                "sms",
+                "in_app",
+                "push"
+            ],
+            "x-enum-varnames": [
+                "NotificationChannelEmail",
+                "NotificationChannelSMS",
+                "NotificationChannelInApp",
+                "NotificationChannelPush"
+            ]
         },
         "http.PaginationMeta": {
             "type": "object",
@@ -1630,10 +1664,14 @@ const docTemplate = `{
             ],
             "properties": {
                 "content_type": {
-                    "type": "string",
                     "enum": [
                         "image/png",
                         "image/jpeg"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.SignatureContentType"
+                        }
                     ],
                     "example": "image/png"
                 }
@@ -1732,11 +1770,15 @@ const docTemplate = `{
                     "example": "2026-07-14T23:59:59Z"
                 },
                 "status": {
-                    "type": "string",
                     "enum": [
                         "available",
                         "busy",
                         "ooo"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.AvailabilityStatus"
+                        }
                     ],
                     "example": "ooo"
                 }
@@ -1771,14 +1813,16 @@ const docTemplate = `{
                     }
                 },
                 "writing_tone": {
-                    "type": "string",
-                    "maxLength": 64,
-                    "minLength": 1,
                     "enum": [
                         "formal",
                         "casual",
                         "technical",
                         "conversational"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.WritingTone"
+                        }
                     ],
                     "example": "technical"
                 }
@@ -1817,6 +1861,17 @@ const docTemplate = `{
                 }
             }
         },
+        "http.SignatureContentType": {
+            "type": "string",
+            "enum": [
+                "image/png",
+                "image/jpeg"
+            ],
+            "x-enum-varnames": [
+                "SignatureContentTypePNG",
+                "SignatureContentTypeJPEG"
+            ]
+        },
         "http.SignatureURLResponse": {
             "type": "object",
             "properties": {
@@ -1833,6 +1888,21 @@ const docTemplate = `{
                     "example": "https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."
                 }
             }
+        },
+        "http.UrgencyThreshold": {
+            "type": "string",
+            "enum": [
+                "any",
+                "normal",
+                "high",
+                "critical"
+            ],
+            "x-enum-varnames": [
+                "UrgencyThresholdAny",
+                "UrgencyThresholdNormal",
+                "UrgencyThresholdHigh",
+                "UrgencyThresholdCritical"
+            ]
         },
         "http.UserResponse": {
             "type": "object",
@@ -1934,6 +2004,21 @@ const docTemplate = `{
                     }
                 }
             }
+        },
+        "http.WritingTone": {
+            "type": "string",
+            "enum": [
+                "formal",
+                "casual",
+                "technical",
+                "conversational"
+            ],
+            "x-enum-varnames": [
+                "WritingToneFormal",
+                "WritingToneCasual",
+                "WritingToneTechnical",
+                "WritingToneConversational"
+            ]
         }
     },
     "securityDefinitions": {

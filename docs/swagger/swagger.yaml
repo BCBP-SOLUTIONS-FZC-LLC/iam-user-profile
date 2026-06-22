@@ -16,12 +16,9 @@ definitions:
         format: date-time
         type: string
       status:
-        enum:
-        - available
-        - busy
-        - ooo
+        allOf:
+        - $ref: '#/definitions/http.AvailabilityStatus'
         example: ooo
-        type: string
     type: object
   http.AvailabilityResponse:
     properties:
@@ -43,12 +40,9 @@ definitions:
         example: 2
         type: integer
       status:
-        enum:
-        - available
-        - busy
-        - ooo
+        allOf:
+        - $ref: '#/definitions/http.AvailabilityStatus'
         example: ooo
-        type: string
       updated_at:
         example: "2026-01-01T00:00:00Z"
         format: date-time
@@ -57,6 +51,16 @@ definitions:
         example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
         type: string
     type: object
+  http.AvailabilityStatus:
+    enum:
+    - available
+    - busy
+    - ooo
+    type: string
+    x-enum-varnames:
+    - AvailabilityStatusAvailable
+    - AvailabilityStatusBusy
+    - AvailabilityStatusOOO
   http.BatchRequest:
     properties:
       ids:
@@ -167,31 +171,34 @@ definitions:
         format: date-time
         type: string
       writing_tone:
+        allOf:
+        - $ref: '#/definitions/http.WritingTone'
         example: technical
-        type: string
     type: object
   http.NotifPrefItem:
     properties:
       channel:
+        allOf:
+        - $ref: '#/definitions/http.NotificationChannel'
         enum:
         - email
         - sms
         - in_app
         - push
         example: email
-        type: string
       event_type:
         example: document.approved
         maxLength: 100
         type: string
       urgency_threshold:
+        allOf:
+        - $ref: '#/definitions/http.UrgencyThreshold'
         enum:
         - any
         - normal
         - high
         - critical
         example: normal
-        type: string
     required:
     - channel
     - event_type
@@ -200,24 +207,16 @@ definitions:
   http.NotifPrefItemResponse:
     properties:
       channel:
-        enum:
-        - email
-        - sms
-        - in_app
-        - push
+        allOf:
+        - $ref: '#/definitions/http.NotificationChannel'
         example: email
-        type: string
       event_type:
         example: document.approved
         type: string
       urgency_threshold:
-        enum:
-        - any
-        - normal
-        - high
-        - critical
+        allOf:
+        - $ref: '#/definitions/http.UrgencyThreshold'
         example: normal
-        type: string
     type: object
   http.NotifPrefsListResponse:
     properties:
@@ -226,6 +225,18 @@ definitions:
           $ref: '#/definitions/http.NotifPrefItemResponse'
         type: array
     type: object
+  http.NotificationChannel:
+    enum:
+    - email
+    - sms
+    - in_app
+    - push
+    type: string
+    x-enum-varnames:
+    - NotificationChannelEmail
+    - NotificationChannelSMS
+    - NotificationChannelInApp
+    - NotificationChannelPush
   http.PaginationMeta:
     properties:
       limit:
@@ -306,11 +317,12 @@ definitions:
   http.PresignRequest:
     properties:
       content_type:
+        allOf:
+        - $ref: '#/definitions/http.SignatureContentType'
         enum:
         - image/png
         - image/jpeg
         example: image/png
-        type: string
     required:
     - content_type
     type: object
@@ -382,12 +394,13 @@ definitions:
         format: date-time
         type: string
       status:
+        allOf:
+        - $ref: '#/definitions/http.AvailabilityStatus'
         enum:
         - available
         - busy
         - ooo
         example: ooo
-        type: string
     required:
     - status
     type: object
@@ -413,15 +426,14 @@ definitions:
         maxItems: 20
         type: array
       writing_tone:
+        allOf:
+        - $ref: '#/definitions/http.WritingTone'
         enum:
         - formal
         - casual
         - technical
         - conversational
         example: technical
-        maxLength: 64
-        minLength: 1
-        type: string
     type: object
   http.PutNotifPrefsRequest:
     properties:
@@ -446,6 +458,14 @@ definitions:
         example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
         type: string
     type: object
+  http.SignatureContentType:
+    enum:
+    - image/png
+    - image/jpeg
+    type: string
+    x-enum-varnames:
+    - SignatureContentTypePNG
+    - SignatureContentTypeJPEG
   http.SignatureURLResponse:
     properties:
       expires_in_seconds:
@@ -458,6 +478,18 @@ definitions:
         example: https://s3.amazonaws.com/bucket/key?X-Amz-Signature=...
         type: string
     type: object
+  http.UrgencyThreshold:
+    enum:
+    - any
+    - normal
+    - high
+    - critical
+    type: string
+    x-enum-varnames:
+    - UrgencyThresholdAny
+    - UrgencyThresholdNormal
+    - UrgencyThresholdHigh
+    - UrgencyThresholdCritical
   http.UserResponse:
     properties:
       availability:
@@ -531,6 +563,18 @@ definitions:
           $ref: '#/definitions/http.ValidationError'
         type: array
     type: object
+  http.WritingTone:
+    enum:
+    - formal
+    - casual
+    - technical
+    - conversational
+    type: string
+    x-enum-varnames:
+    - WritingToneFormal
+    - WritingToneCasual
+    - WritingToneTechnical
+    - WritingToneConversational
 host: localhost:8080
 info:
   contact:
