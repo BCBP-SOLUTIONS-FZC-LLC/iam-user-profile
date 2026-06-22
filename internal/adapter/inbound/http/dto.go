@@ -61,13 +61,14 @@ type BatchRequest struct {
 	IDs []uuid.UUID `json:"ids" binding:"required,min=1,max=200" format:"uuid"`
 }
 
-// PaginationMeta is the standard pagination envelope embedded in all list/batch
-// responses. Future listing endpoints should embed this struct and populate all
-// four fields. For ID-based batch endpoints, limit = len(ids_requested),
-// offset = 0, total = len(results_found), next_cursor = "" (omitted).
+// PaginationMeta is the standard pagination envelope embedded in list/batch responses.
+// Pagination is cursor-based: callers advance pages by passing the previous next_cursor
+// value as the cursor query parameter on the next request. offset-based pagination is
+// intentionally omitted — offset queries become increasingly expensive at scale.
+// For ID-based batch endpoints (e.g. BatchGetUsers), limit = len(ids_requested),
+// total = len(results_found), and next_cursor is always omitted.
 type PaginationMeta struct {
 	Limit      int    `json:"limit"                  example:"20"`
-	Offset     int    `json:"offset"                 example:"0"`
 	Total      int    `json:"total"                  example:"42"`
 	NextCursor string `json:"next_cursor,omitempty"  example:"eyJpZCI6ImFiYzEyMyJ9"`
 }
