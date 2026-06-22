@@ -50,7 +50,6 @@ jobs:
         run: |
           go install github.com/fe3dback/go-arch-lint@latest
           go-arch-lint check --project-path .
-        continue-on-error: true
 
       - name: Check Swagger docs are up to date
         run: |

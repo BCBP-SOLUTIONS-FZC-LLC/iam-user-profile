@@ -209,6 +209,12 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 		return
 	}
 
+	// Clear the DB record first; if this fails, the S3 object is still referenced.
+	if err := h.users.ClearSignature(ctx, rc.TenantID, userID); err != nil {
+		handleError(c, err, h.log)
+		return
+	}
+
 	if user.SignatureKey != "" {
 		key := user.SignatureKey
 		// Best-effort async S3 delete — log failures so orphaned objects are visible.
@@ -222,11 +228,6 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 				})
 			}
 		}()
-	}
-
-	if err := h.users.ClearSignature(ctx, rc.TenantID, userID); err != nil {
-		handleError(c, err, h.log)
-		return
 	}
 
 	c.Status(http.StatusNoContent)

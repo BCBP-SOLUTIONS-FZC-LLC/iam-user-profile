@@ -36,6 +36,7 @@ env:
   OUTBOX_MAX_ATTEMPTS: "5"
   OOO_SWEEP_INTERVAL_SECONDS: "60"
   AWS_REGION: "ap-south-1"
+  GLUE_REGISTRY_NAME: ""  # Set to Glue Schema Registry name; empty → NoopCodec (dev/test only)
 
 envFromSecret:
   - DATABASE_URL

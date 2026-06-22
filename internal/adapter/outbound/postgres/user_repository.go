@@ -31,7 +31,7 @@ func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUI
 			       signature_key, signature_image_hash, status, source, provisional,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
-			WHERE id = $1 AND status != 'deleted'`, userID)
+			WHERE id = $1 AND tenant_id = $2 AND status != 'deleted'`, userID, tenantID)
 		return scanUser(row, &u)
 	})
 	if err != nil {
@@ -64,7 +64,7 @@ func (r *UserRepository) FindManyByIDs(ctx context.Context, tenantID uuid.UUID, 
 			       signature_key, signature_image_hash, status, source, provisional,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
-			WHERE id = ANY($1::uuid[]) AND status != 'deleted'`, pgArrayLiteral)
+			WHERE id = ANY($1::uuid[]) AND tenant_id = $2 AND status != 'deleted'`, pgArrayLiteral, tenantID)
 		if err != nil {
 			return err
 		}
@@ -155,11 +155,11 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 
 		var q string
 		if expectedVersion != nil {
-			q = baseSQL + ` WHERE id = $11 AND record_version = $12`
-			args = append(args, user.ID, *expectedVersion)
+			q = baseSQL + ` WHERE id = $11 AND tenant_id = $12 AND record_version = $13`
+			args = append(args, user.ID, user.TenantID, *expectedVersion)
 		} else {
-			q = baseSQL + ` WHERE id = $11`
-			args = append(args, user.ID)
+			q = baseSQL + ` WHERE id = $11 AND tenant_id = $12`
+			args = append(args, user.ID, user.TenantID)
 		}
 
 		result, err := tx.Exec(ctx, q, args...)
@@ -196,8 +196,8 @@ func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.U
 				signature_key           = NULL,
 				signature_image_hash    = NULL,
 				phone                   = NULL
-			WHERE id = $2`,
-			now, userID,
+			WHERE id = $2 AND tenant_id = $3`,
+			now, userID, tenantID,
 		)
 		if err != nil {
 			return err
