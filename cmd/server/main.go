@@ -354,7 +354,7 @@ func main() {
 	prefsH := httpadapter.NewPreferencesHandler(prefsSvc, log)
 	llmH := httpadapter.NewLLMContextHandler(llmCtxSvc, log)
 	sigH := httpadapter.NewSignatureHandler(userSvc, objectStore, log)
-	internalH := httpadapter.NewInternalHandler(provSvc, log)
+	internalH := httpadapter.NewInternalHandler(provSvc, cache, log)
 
 	protected := append(
 		gincommon.ProtectedMiddlewares(cfg),

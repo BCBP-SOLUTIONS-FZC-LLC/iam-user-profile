@@ -35,7 +35,7 @@ const docTemplate = `{
                         "TenantRoles": []
                     }
                 ],
-                "description": "Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional).",
+                "description": "Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 201 response is cached for 24h and returned verbatim on subsequent calls with the same key.",
                 "consumes": [
                     "application/json"
                 ],
@@ -47,6 +47,13 @@ const docTemplate = `{
                 ],
                 "summary": "Provision user (internal)",
                 "parameters": [
+                    {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "Client-generated idempotency key (UUID recommended, max 128 chars). Successful responses are cached for 24h; retries with the same key return the original 201 without re-executing.",
+                        "name": "Idempotency-Key",
+                        "in": "header"
+                    },
                     {
                         "description": "User provisioning payload",
                         "name": "request",

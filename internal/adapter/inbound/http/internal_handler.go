@@ -1,37 +1,44 @@
 package http
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
 
+const idempotencyTTL = 24 * time.Hour
+
 type InternalHandler struct {
-	prov *service.ProvisioningService
-	log  HandlerLogger
+	prov  *service.ProvisioningService
+	cache port.Cache
+	log   HandlerLogger
 }
 
-func NewInternalHandler(prov *service.ProvisioningService, log HandlerLogger) *InternalHandler {
-	return &InternalHandler{prov: prov, log: log}
+func NewInternalHandler(prov *service.ProvisioningService, cache port.Cache, log HandlerLogger) *InternalHandler {
+	return &InternalHandler{prov: prov, cache: cache, log: log}
 }
 
 // ProvisionUser provisions or JIT-creates a user profile record.
 //
 // @Summary      Provision user (internal)
-// @Description  Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional).
+// @Description  Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 201 response is cached for 24h and returned verbatim on subsequent calls with the same key.
 // @Tags         Internal
 // @Accept       json
 // @Produce      json
-// @Param        request  body      ProvisionRequest  true  "User provisioning payload"
-// @Success      201      {object}  UserResponse
-// @Failure      400      {object}  ErrorResponse
-// @Failure      409      {object}  ErrorResponse
-// @Failure      422      {object}  ErrorResponse  "input validation failed (email format or display_name)"
-// @Failure      500      {object}  ErrorResponse
+// @Param        Idempotency-Key  header    string            false  "Client-generated idempotency key (UUID recommended, max 128 chars). Successful responses are cached for 24h; retries with the same key return the original 201 without re-executing."  format(uuid)
+// @Param        request          body      ProvisionRequest  true   "User provisioning payload"
+// @Success      201              {object}  UserResponse
+// @Failure      400              {object}  ErrorResponse
+// @Failure      409              {object}  ErrorResponse
+// @Failure      422              {object}  ErrorResponse  "input validation failed (email format or display_name)"
+// @Failure      500              {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID
 // @Security     TenantRoles
@@ -47,6 +54,21 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	if !callerRC.HasRole("iam-system") {
 		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
 		return
+	}
+
+	// Idempotency: check for a cached response from a previous successful call.
+	idempotencyKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if len(idempotencyKey) > 128 {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_idempotency_key", Message: "Idempotency-Key must be 128 characters or fewer"})
+		return
+	}
+	if idempotencyKey != "" {
+		cacheKey := "provision:idp:" + idempotencyKey
+		if cached, err := h.cache.Get(ctx, cacheKey); err == nil && len(cached) > 0 {
+			c.Header("Idempotency-Key", idempotencyKey)
+			c.Data(http.StatusCreated, "application/json; charset=utf-8", cached)
+			return
+		}
 	}
 
 	var req ProvisionRequest
@@ -95,7 +117,16 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		handleError(c, err, h.log)
 		return
 	}
-	c.JSON(http.StatusCreated, toUserResponse(user, nil))
+
+	resp := toUserResponse(user, nil)
+	if idempotencyKey != "" {
+		if data, err := json.Marshal(resp); err == nil {
+			cacheKey := "provision:idp:" + idempotencyKey
+			_ = h.cache.Set(ctx, cacheKey, data, idempotencyTTL)
+		}
+		c.Header("Idempotency-Key", idempotencyKey)
+	}
+	c.JSON(http.StatusCreated, resp)
 }
 
 // PatchIdentity applies a Keycloak-sourced identity change to a user profile.
