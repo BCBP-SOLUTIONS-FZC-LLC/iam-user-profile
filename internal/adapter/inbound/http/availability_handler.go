@@ -45,6 +45,8 @@ func (h *AvailabilityHandler) GetAvailability(c *gin.Context) {
 		return
 	}
 
+	// Availability is intentionally readable by any authenticated tenant member —
+	// callers need OOO/delegate info to route work. RLS scopes the query to TenantID.
 	avail, err := h.svc.GetAvailability(ctx, rc.TenantID, userID)
 	if err != nil {
 		handleError(c, err, h.log)

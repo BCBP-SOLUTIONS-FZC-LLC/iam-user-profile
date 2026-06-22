@@ -229,6 +229,7 @@ func main() {
 		}
 	}()
 	go runOOOSweep(ctx, availRepo, log)
+	go runMaintenanceSweep(ctx, pgadapter.NewMaintenanceSweeper(pool), log)
 	go consumer.New(sqsClient, os.Getenv("SQS_QUEUE_URL"), log).Run(ctx)
 
 	// 9. Router — follow the middleware order from platform-gincommon README:
@@ -493,6 +494,32 @@ func validateRequiredEnv(appEnv string) {
 			"GlueCodec writes a binary 18-byte Glue header that is not valid JSONB, " +
 			"corrupting outbox_events.payload under PgBouncer simple-protocol mode. " +
 			"Leave GLUE_REGISTRY_NAME empty (NoopCodec) when PG_BOUNCER_MODE=true.")
+	}
+}
+
+func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log consumer.Logger) {
+	const (
+		interval             = 24 * time.Hour
+		processedEventsTTL   = 7 * 24 * time.Hour
+		rlsLogTTL            = 30 * 24 * time.Hour
+	)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			peDel, rlsDel, err := sweeper.CleanOldRows(ctx, processedEventsTTL, rlsLogTTL)
+			if err != nil {
+				log.Error("maintenance sweep error", map[string]any{"error": err.Error()})
+			} else {
+				log.Info("maintenance sweep completed", map[string]any{
+					"processed_events_deleted": peDel,
+					"rls_log_deleted":          rlsDel,
+				})
+			}
+		}
 	}
 }
 

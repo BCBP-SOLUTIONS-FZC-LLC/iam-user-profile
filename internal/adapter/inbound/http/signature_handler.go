@@ -254,6 +254,11 @@ func (h *SignatureHandler) GetSignatureURL(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// Defence-in-depth: all other internal handlers have this explicit guard.
+	if !rc.HasRole("iam-system") {
+		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {

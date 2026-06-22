@@ -202,6 +202,10 @@ func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.U
 		if err != nil {
 			return err
 		}
+		// tenant_id omitted: userID is globally unique (UUID v4), these are
+		// cascaded deletes within the same tx where the user row was already
+		// validated for tenant ownership. RLS on each table provides an
+		// additional layer if the GUC is set.
 		for _, q := range []string{
 			`DELETE FROM user_availability WHERE user_id = $1`,
 			`DELETE FROM user_llm_preferences WHERE user_id = $1`,

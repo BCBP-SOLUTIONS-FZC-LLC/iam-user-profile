@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -26,8 +27,10 @@ func DSNFromEnv() string {
 	pass := os.Getenv("PG_PASSWORD")
 	dbname := envOrDB("PG_DBNAME", "user_profile")
 	sslmode := envOrDB("PG_SSLMODE", "require")
+	// url.PathEscape encodes special chars (@ : / ?) in user/pass so that
+	// passwords containing those chars don't break the URL structure.
 	return fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s",
-		user, pass, host, port, dbname, sslmode)
+		url.PathEscape(user), url.PathEscape(pass), host, port, dbname, sslmode)
 }
 
 // MigrationDSNFromEnv returns the DSN to use for schema migrations.
