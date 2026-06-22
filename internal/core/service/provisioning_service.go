@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -52,6 +53,14 @@ func NewProvisioningService(
 }
 
 func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInput) (*domain.User, error) {
+	existing, err := s.users.FindByID(ctx, input.TenantID, input.UserID)
+	if err != nil && !errors.Is(err, domain.ErrUserNotFound) {
+		return nil, err
+	}
+	if existing != nil {
+		return nil, domain.NewError(domain.ErrUserAlreadyExists, "user "+input.UserID.String()+" already exists")
+	}
+
 	now := time.Now().UTC()
 	user := &domain.User{
 		ID:          input.UserID,
@@ -69,7 +78,7 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 		UpdatedAt:   now,
 	}
 
-	err := s.db.RunInTx(ctx, func(txCtx context.Context) error {
+	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
 		if err := s.users.Upsert(txCtx, user); err != nil {
 			return err
 		}

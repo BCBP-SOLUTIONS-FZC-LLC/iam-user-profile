@@ -19,6 +19,12 @@ spec:
         target:
           type: Utilization
           averageUtilization: {{ .Values.autoscaling.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.autoscaling.targetMemoryUtilizationPercentage }}
     {{- /* RPS-based scaling requires a prometheus-adapter rule that exposes
          http_requests_per_second as a custom metrics API object. Configure the
          adapter rule and re-enable this block when the rule is in place.

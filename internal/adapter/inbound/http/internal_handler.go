@@ -22,7 +22,7 @@ func NewInternalHandler(prov *service.ProvisioningService, log HandlerLogger) *I
 // ProvisionUser provisions or JIT-creates a user profile record.
 //
 // @Summary      Provision user (internal)
-// @Description  Creates or upserts a user profile record triggered by a Keycloak user-created event. Idempotent — safe to call multiple times with the same user_id. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional).
+// @Description  Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional).
 // @Tags         Internal
 // @Accept       json
 // @Produce      json
@@ -40,9 +40,11 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	// Explicit role guard — defence-in-depth on top of middleware network policy.
-	if callerRC, ok := mustRC(c); !ok {
+	callerRC, ok := mustRC(c)
+	if !ok {
 		return
-	} else if !callerRC.HasRole("iam-system") {
+	}
+	if !callerRC.HasRole("iam-system") {
 		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
 		return
 	}
@@ -66,21 +68,21 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	if req.Username != "" {
 		errs = append(errs, service.ValidateUsername("username", req.Username)...)
 	}
-	// Provision runs as system; use a minimal requestctx for WARN logging.
-	rc := &requestctx.RequestContext{UserID: req.UserID, TenantID: req.TenantID}
+	// Provision runs as system; use header-verified tenant, not the body-supplied value.
+	rc := &requestctx.RequestContext{UserID: req.UserID, TenantID: callerRC.TenantID}
 	if respondValidationErrors(c, h.log, errs, rc) {
 		return
 	}
 
 	ctx = requestctx.WithContext(ctx, &requestctx.RequestContext{
 		UserID:   req.UserID,
-		TenantID: req.TenantID,
+		TenantID: callerRC.TenantID,
 		Roles:    []string{"iam-system"},
 	})
 
 	input := service.ProvisionInput{
 		UserID:      req.UserID,
-		TenantID:    req.TenantID,
+		TenantID:    callerRC.TenantID,
 		Email:       req.Email,
 		Username:    req.Username,
 		DisplayName: req.DisplayName,

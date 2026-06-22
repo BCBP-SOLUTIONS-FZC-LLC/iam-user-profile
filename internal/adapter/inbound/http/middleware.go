@@ -112,7 +112,7 @@ func domainErrorStatus(code string) int {
 	switch code {
 	case "user_not_found":
 		return http.StatusNotFound
-	case "version_conflict":
+	case "user_already_exists", "version_conflict":
 		return http.StatusConflict
 	case "insufficient_permissions":
 		return http.StatusForbidden

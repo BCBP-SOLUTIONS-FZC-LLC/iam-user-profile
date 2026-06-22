@@ -35,7 +35,7 @@ const docTemplate = `{
                         "TenantRoles": []
                     }
                 ],
-                "description": "Creates or upserts a user profile record triggered by a Keycloak user-created event. Idempotent — safe to call multiple times with the same user_id. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional).",
+                "description": "Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional).",
                 "consumes": [
                     "application/json"
                 ],
@@ -350,7 +350,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Returns profiles for up to 200 user IDs. IDs with no matching user are listed in the \"missing\" array.",
+                "description": "Returns profiles for up to 200 user IDs. IDs with no matching user are listed in the \"missing\" array. Requires admin role.",
                 "consumes": [
                     "application/json"
                 ],
@@ -385,8 +385,20 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "422": {
                         "description": "Unprocessable Entity",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "rate limited",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -410,7 +422,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Returns the full user profile. If the caller requests their own profile and it does not exist, it is provisioned lazily.",
+                "description": "Returns the full user profile. Users may only retrieve their own profile unless they hold the admin role. If the caller requests their own profile and it does not exist, it is provisioned lazily.",
                 "produces": [
                     "application/json"
                 ],
@@ -437,6 +449,12 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }

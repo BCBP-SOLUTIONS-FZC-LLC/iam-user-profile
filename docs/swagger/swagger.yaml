@@ -516,10 +516,10 @@ paths:
     post:
       consumes:
       - application/json
-      description: Creates or upserts a user profile record triggered by a Keycloak
-        user-created event. Idempotent — safe to call multiple times with the same
-        user_id. email must be a valid lowercase RFC 5322 address. display_name must
-        be 1-255 chars with no control characters (optional).
+      description: Creates a new user profile record triggered by a Keycloak user-created
+        event. Returns 409 if a profile for the given user_id already exists. email
+        must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars
+        with no control characters (optional).
       parameters:
       - description: User provisioning payload
         in: body
@@ -720,7 +720,8 @@ paths:
       - Internal
   /users/{id}:
     get:
-      description: Returns the full user profile. If the caller requests their own
+      description: Returns the full user profile. Users may only retrieve their own
+        profile unless they hold the admin role. If the caller requests their own
         profile and it does not exist, it is provisioned lazily.
       parameters:
       - description: User UUID
@@ -738,6 +739,10 @@ paths:
             $ref: '#/definitions/http.UserResponse'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "404":
@@ -1212,7 +1217,7 @@ paths:
       consumes:
       - application/json
       description: Returns profiles for up to 200 user IDs. IDs with no matching user
-        are listed in the "missing" array.
+        are listed in the "missing" array. Requires admin role.
       parameters:
       - description: Array of user UUIDs (max 200)
         in: body
@@ -1231,8 +1236,16 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "422":
           description: Unprocessable Entity
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: rate limited
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "500":

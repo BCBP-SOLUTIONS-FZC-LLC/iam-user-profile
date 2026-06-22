@@ -101,7 +101,7 @@ func TestProvision_SetsDefaultTimezoneAndLocale(t *testing.T) {
 	assert.Equal(t, "en-US", u.Locale)
 }
 
-func TestProvision_IdempotentUpsert(t *testing.T) {
+func TestProvision_RejectsExistingUser(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	svc := newSvc(repo)
@@ -112,10 +112,10 @@ func TestProvision_IdempotentUpsert(t *testing.T) {
 	_, err := svc.Provision(context.Background(), input)
 	require.NoError(t, err)
 
-	// Second provision — must succeed (upsert)
-	u2, err := svc.Provision(context.Background(), input)
-	require.NoError(t, err)
-	assert.Equal(t, userID, u2.ID)
+	// Second provision with same user_id — must return user_already_exists (409).
+	_, err = svc.Provision(context.Background(), input)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrUserAlreadyExists))
 }
 
 // ── PatchIdentity ─────────────────────────────────────────────────────────────

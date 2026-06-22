@@ -4,6 +4,7 @@ import "errors"
 
 var (
 	ErrUserNotFound       = errors.New("user_not_found")
+	ErrUserAlreadyExists  = errors.New("user_already_exists")
 	ErrVersionConflict    = errors.New("version_conflict")
 	ErrInvalidVersion     = errors.New("invalid_version")
 	ErrInvalidDelegate    = errors.New("invalid_delegate")
