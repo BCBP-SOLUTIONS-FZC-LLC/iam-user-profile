@@ -436,7 +436,7 @@ sequenceDiagram
     participant Codec as GlueCodec (prod) · NoopCodec (dev)
     participant OB as outbox_events table
     participant Runner as OutboxRunner (goroutine)
-    participant SNS as AWS SNS  iam.user.events
+    participant SNS as AWS SNS  iam-user-events
     participant SQS as AWS SQS (subscriber)
     participant Consumer as Downstream Consumer
 
@@ -464,7 +464,7 @@ sequenceDiagram
     SNS ->>+ SQS: fan-out (filtered by event_type)
     SQS -->>- Consumer: SQS message
 
-    Consumer ->>+ OB: INSERT processed_events(event_id, consumer) ON CONFLICT DO NOTHING
+    Consumer ->>+ OB: INSERT processed_events(id, consumer) ON CONFLICT DO NOTHING
     Note over Consumer: idempotency guard — UUID v7 id is the dedup key
     Consumer ->>+ SQS: DeleteMessage (ACK)
 ```
@@ -599,7 +599,7 @@ if _, ok := pgcommon.GUCSetFromContext(ctx); !ok {
 
 > **Note:** `pgcommon.HasGUC` does not exist. The correct idiom is `pgcommon.GUCSetFromContext(ctx)` which returns `(GUCSet, bool)` — the boolean is `false` when no GUCSet was placed on the context.
 
-Intentional exception: `AvailabilityRepository.ResetExpiredOOO` uses `sysPool` (`*pgxpool.Pool`, not `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — it deliberately bypasses RLS. This is the **only** sanctioned bypass in the codebase. All other repository methods must go through the GUC-injecting `pgcommon.Pool`.
+Intentional exception: `AvailabilityRepository.ResetExpiredOOO` uses `sysPool` (`*pgxpool.Pool`, not `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — it deliberately bypasses RLS. This is the **only** sanctioned bypass in the codebase. All other repository methods must go through the GUC-injecting `pgcommon.Pool`. The service-layer method `SweepExpiredOOO` wraps this repo call and emits a `UserAvailabilityChanged` event for each expired row; `runOOOSweep` in `main.go` calls `availSvc.SweepExpiredOOO(ctx)`.
 
 ---
 
@@ -673,20 +673,20 @@ The `outbox_events` table is the durability backstop for all three options — e
 
 ## Consumer conformance checklist
 
-Before a downstream service subscribes to `iam.user.events`, verify the following. This checklist is referenced from `api/asyncapi.yaml § Consumer Conformance`.
+Before a downstream service subscribes to `iam-user-events`, verify the following. This checklist is referenced from `api/asyncapi.yaml § Consumer Conformance`.
 
 **Decoding**
 - [ ] Strip the 18-byte Glue header before deserialising the `EventEnvelope` JSON
-- [ ] Use the 16-byte header UUID (bytes 2–17) with `glue:GetSchemaVersion` for schema lookup — `envelope.schema_version` is informational only
+- [ ] Use the 16-byte header UUID (bytes 2–17) with `glue:GetSchemaVersion` for schema lookup — `envelope.schema_version` is always `"1"` (the message format semantic version); `envelope.schema_id` is the 16-byte Glue schema version UUID (absent in dev/NoopCodec)
 - [ ] Handle unknown `event_type` values gracefully (log + skip, not error) — new types may be added in future releases
 - [ ] Ignore unknown JSON fields in the payload — backward-compatible updates add fields without bumping `event_type`
 
 **Idempotency**
-- [ ] Record `(event_id, consumer_name)` in a unique-constrained table **before** committing any side-effect
+- [ ] Record `(id, consumer_name)` in a unique-constrained table **before** committing any side-effect
 - [ ] Use `ON CONFLICT DO NOTHING` on the idempotency table — do not return an error on duplicate delivery
 
 **Ordering**
-- [ ] Do not assume SNS preserves delivery order — `occurred_at` is an ordering hint, not a guarantee
+- [ ] Do not assume SNS preserves delivery order — `timestamp` is an ordering hint, not a guarantee
 - [ ] Handle `UserUpdated` arriving before `UserProvisioned` gracefully (e.g. upsert, not insert-only)
 
 **Authorization safety**
@@ -700,7 +700,7 @@ Before a downstream service subscribes to `iam.user.events`, verify the followin
 
 **Observability**
 - [ ] Emit a metric or alert on DLQ delivery
-- [ ] Log `event_id` and `event_type` on every processed message for end-to-end traceability
+- [ ] Log `id` and `type` on every processed message for end-to-end traceability
 
 ---
 
@@ -720,7 +720,7 @@ STRIDE analysis of `iam-user-profile`. Threats marked **External** are dependenc
 | **Information Disclosure** | Presigned S3 URL intercepted | Signature workflow | URL TTL 300 s; URL not persisted in DB or cache; HTTPS enforced at the S3 bucket level |
 | **Denial of Service** | Outbox runner goroutine starves API handlers under CPU spike | In-process runner | `OUTBOX_BATCH_SIZE` caps per-cycle work; HPA scales replicas on RPS; escalation: extract runner to a separate worker deployment |
 | **Denial of Service** | Valkey unavailability cascades to DB overload | Cache layer | Cache failure is non-fatal; all reads fall through to PostgreSQL; short TTL self-heals on recovery |
-| **Elevation of Privilege** | Non-HTTP code path (SQS consumer, cron) calls tenant-scoped repo without GUC context | Background workers | `pgcommon.GUCSetFromContext` guardrail check before any tenant-scoped repo call; `ResetExpiredOOO` is the only sanctioned bypass (uses `sysPool`) |
+| **Elevation of Privilege** | Non-HTTP code path (SQS consumer, cron) calls tenant-scoped repo without GUC context | Background workers | `pgcommon.GUCSetFromContext` guardrail check before any tenant-scoped repo call; `ResetExpiredOOO` (repo) is the only sanctioned bypass (uses `sysPool`); service-layer `SweepExpiredOOO` wraps it |
 | **Elevation of Privilege** | Consumer treats event payload as authorization grant | Downstream consumers | Consumer contract (see § above): events are informational; consumers must re-read authoritative state before decision-critical access changes |
 
 **Out of scope (platform controls):**

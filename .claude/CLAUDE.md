@@ -66,7 +66,7 @@ Clean Architecture — dependencies point inward; outer layers never import inne
 ```
 iam-user-profile/
 ├── api/
-│   └── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam.user.events SNS channel + Glue schemas
+│   └── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas
 ├── cmd/
 │   └── server/
 │       ├── main.go                    # composition root (wiring)
@@ -190,7 +190,7 @@ require (
 - **`internal/adapter/inbound/http/validation.go`** — `respondValidationErrors`, `mustRC` (extracts typed `RequestContext` or aborts with 401).
 - **`internal/adapter/inbound/http/internal_handler.go`** — internal-only routes: provision, patch, soft-delete, OOO delegation.
 - **`internal/adapter/outbound/postgres/user_repository.go`** — `Upsert`/`Update` pre-serialize `Credentials` via `json.Marshal` before passing to pgx (required for PgBouncer simple-protocol mode).
-- **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam.user.events`: channel, all four message types, Glue wire-format trait, per-event payload schemas.
+- **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam-user-events`: channel, all four message types, Glue wire-format trait, per-event payload schemas.
 - **`internal/adapter/outbound/eventbus/codec.go`** — `Codec` interface; `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup); `NoopCodec` (dev/test).
 - **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → Glue-encodes → `insertEnvelope` (PgBouncer-safe JSONB insert; bypasses `platform-events/outbox.Enqueue` which passes `[]byte` — invalid JSONB in simple-protocol mode).
 - **`internal/adapter/outbound/postgres/outbox_publisher.go`** — legacy `EventPublisher` impl; superseded by `eventbus/publisher.go` (kept for reference).

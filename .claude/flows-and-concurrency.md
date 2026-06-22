@@ -27,6 +27,16 @@ When user requests `GET /api/v1/users/:id` (self) before Event Consumer has run:
 
 **Order matters:** User Profile is called *before* Org & Membership commits its delegation row. This guarantees no `DelegationStarted` without a matching `user_availability` record.
 
+## OOO expiry sweep (background, runOOOSweep)
+
+`runOOOSweep` runs on `OOO_SWEEP_INTERVAL_SECONDS` (default 60 s) in a background goroutine started by `main.go`.
+
+1. `availSvc.SweepExpiredOOO(ctx)` calls `repo.ResetExpiredOOO(ctx)`, which atomically sets `status='available'` for all rows where `status='ooo' AND ooo_until < now()`, returning the affected `(user_id, tenant_id)` pairs via `RETURNING`.
+2. For each returned row, `SweepExpiredOOO` opens a new transaction and enqueues `UserAvailabilityChanged` (status=available, no delegate).
+3. Each row is processed independently — one failing publish does not block the others.
+
+**Event envelope fields emitted:** `id` (UUID), `type` = `"UserAvailabilityChanged"`, `timestamp`, `schema_version` = `"1"`, `actor` (system), `tenant_id`, `subject` (user_id).
+
 ## GDPR soft-delete (Endpoint 17, 8.7)
 
 Reached only after HLD §8.9 active-workflow reconciliation passes upstream.

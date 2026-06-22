@@ -148,7 +148,7 @@ iam-user-profile/
 │           ├── valkey/                # Cache (go-redis/v9)
 │           ├── eventbus/              # SNS publisher + transactional outbox runner
 │           └── s3/                    # Signature object store (aws-sdk-go-v2)
-├── api/asyncapi.yaml                  # AsyncAPI 3.0 spec — iam.user.events SNS channel + Glue schemas
+├── api/asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas
 ├── docs/swagger/                      # Auto-generated Swaggo output (checked in)
 ├── deploy/helm/                       # Helm chart + environment values
 └── test/
@@ -398,7 +398,7 @@ req.Header.Set("x-tenant-roles","iam-system")
 
 ### 9. Subscribing to SNS events
 
-User Profile publishes to **`iam.user.events`** via a transactional outbox. Subscribe via SQS filter policy on `event_type`.
+User Profile publishes to **`iam-user-events`** via a transactional outbox. Subscribe via SQS filter policy on `event_type`.
 
 `tenant_id` is in the **envelope**, not the payload. Read it from `envelope.tenant_id` — it is never duplicated inside the `payload` object.
 
@@ -414,12 +414,13 @@ User Profile publishes to **`iam.user.events`** via a transactional outbox. Subs
 ```json
 {
   "id":            "01926f3a-...",
-  "event_type":    "UserAvailabilityChanged",
+  "type":           "UserAvailabilityChanged",
   "tenant_id":     "f0e1d2c3-...",
   "subject":       "a1b2c3d4-...",    // duplicates payload.user_id — present for broker-level filtering
   "source":        "iam-user-profile",
-  "occurred_at":   "2026-06-19T10:30:00Z",
-  "schema_version": "018f4c3e-...",
+  "timestamp":      "2026-06-19T10:30:00Z",
+  "schema_version":  "1",
+  "actor":          "a1b2c3d4-...",    // user_id of the actor who triggered the event
   "payload": {
     "user_id":      "a1b2c3d4-...",
     "status":       "ooo",
@@ -607,7 +608,7 @@ service layer  ──(same tx)──▶  outbox_events (Postgres)
                                       ▼
                                SNS topic: iam-user-events        (LocalStack)
                                       │
-                               SQS queue: iam-user-events-dev    (LocalStack)
+                               SNS fan-out to: user-audit-q, user-authz-q, user-wf-q   (LocalStack)
                                       │
                                your consumer / curl / LocalStack Desktop
 ```
@@ -624,8 +625,10 @@ make docker-up
 
 | Resource | Type | ARN / URL |
 |----------|------|-----------|
-| `iam-user-events` | SNS topic | `arn:aws:sns:us-east-1:000000000000:iam-user-events` |
-| `iam-user-events-dev` | SQS queue | `http://localhost:4566/000000000000/iam-user-events-dev` |
+| `iam-user-events` | SNS topic | `arn:aws:sns:ap-south-1:000000000000:iam-user-events` |
+| `user-audit-q` | SQS queue (all events) | `http://localhost:4566/000000000000/user-audit-q` |
+| `user-authz-q` | SQS queue (UserUpdated, UserAvailabilityChanged, UserDeleted) | `http://localhost:4566/000000000000/user-authz-q` |
+| `user-wf-q` | SQS queue (UserAvailabilityChanged, UserDeleted) | `http://localhost:4566/000000000000/user-wf-q` |
 
 The queue is subscribed to the topic with `RawMessageDelivery=true` — SQS bodies are plain JSON envelopes, not wrapped in an SNS notification object.
 
@@ -636,18 +639,18 @@ Use `awslocal` inside the LocalStack container (no local AWS CLI install needed)
 ```bash
 # List SNS topics
 docker exec iam-user-profile-localstack-1 \
-  awslocal sns list-topics --region us-east-1
+  awslocal sns list-topics --region ap-south-1
 
 # List SQS queues
 docker exec iam-user-profile-localstack-1 \
-  awslocal sqs list-queues --region us-east-1
+  awslocal sqs list-queues --region ap-south-1
 
 # Check queue depth (does not consume messages)
 docker exec iam-user-profile-localstack-1 \
   awslocal sqs get-queue-attributes \
-    --queue-url http://localhost:4566/000000000000/iam-user-events-dev \
+    --queue-url http://localhost:4566/000000000000/user-audit-q \
     --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible \
-    --region us-east-1
+    --region ap-south-1
 ```
 
 If the init script failed (check with `docker logs iam-user-profile-localstack-1 | grep ERROR`), create the resources manually:
@@ -655,23 +658,25 @@ If the init script failed (check with `docker logs iam-user-profile-localstack-1
 ```bash
 # Create SNS topic
 docker exec iam-user-profile-localstack-1 \
-  awslocal sns create-topic --name iam-user-events --region us-east-1
+  awslocal sns create-topic --name iam-user-events --region ap-south-1
 
-# Create SQS queue and subscribe it to the topic
+TOPIC_ARN=arn:aws:sns:ap-south-1:000000000000:iam-user-events
+
+# Create user-audit-q (all events) and subscribe it
 QUEUE_URL=$(docker exec iam-user-profile-localstack-1 \
-  awslocal sqs create-queue --queue-name iam-user-events-dev \
-    --region us-east-1 --query QueueUrl --output text)
+  awslocal sqs create-queue --queue-name user-audit-q \
+    --region ap-south-1 --query QueueUrl --output text)
 
 QUEUE_ARN=$(docker exec iam-user-profile-localstack-1 \
   awslocal sqs get-queue-attributes \
     --queue-url "$QUEUE_URL" --attribute-names QueueArn \
-    --query 'Attributes.QueueArn' --output text --region us-east-1)
+    --query 'Attributes.QueueArn' --output text --region ap-south-1)
 
 docker exec iam-user-profile-localstack-1 \
   awslocal sns subscribe \
-    --topic-arn arn:aws:sns:us-east-1:000000000000:iam-user-events \
+    --topic-arn "$TOPIC_ARN" \
     --protocol sqs --notification-endpoint "$QUEUE_ARN" \
-    --attributes '{"RawMessageDelivery":"true"}' --region us-east-1
+    --attributes '{"RawMessageDelivery":"true"}' --region ap-south-1
 ```
 
 #### Step 3 — Start the service
@@ -728,21 +733,24 @@ curl -s -X DELETE http://localhost:8080/api/v1/internal/users/$USER_ID \
 # Receive up to 10 messages (makes them invisible for 30 s, does NOT delete them)
 docker exec iam-user-profile-localstack-1 \
   awslocal sqs receive-message \
-    --queue-url http://localhost:4566/000000000000/iam-user-events-dev \
+    --queue-url http://localhost:4566/000000000000/user-audit-q \
     --max-number-of-messages 10 \
-    --region us-east-1 | jq '.Messages[].Body | fromjson'
+    --region ap-south-1 | jq '.Messages[].Body | fromjson'
 ```
 
 Example output for a `UserProvisioned` event:
 
 ```json
 {
-  "id":        "019ee815-610d-73d8-87fa-ad523fe75a33",
-  "type":      "UserProvisioned",
-  "source":    "iam-user-profile",
-  "tenant_id": "f0e1d2c3-b4a5-6789-0fed-cba987654321",
-  "trace_id":  "425f7b61f1af064f3b84e42503a3e4d1",
-  "timestamp": "2026-06-21T02:49:35.757252Z",
+  "id":             "019ee815-610d-73d8-87fa-ad523fe75a33",
+  "type":           "UserProvisioned",
+  "source":         "iam-user-profile",
+  "tenant_id":      "f0e1d2c3-b4a5-6789-0fed-cba987654321",
+  "subject":        "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "actor":          "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "trace_id":       "425f7b61f1af064f3b84e42503a3e4d1",
+  "timestamp":      "2026-06-21T02:49:35.757252Z",
+  "schema_version": "1",
   "payload": {
     "user_id":    "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
     "email":      "alice@acmecorp.com",
@@ -759,14 +767,14 @@ To delete a message after inspecting it (so it does not reappear after the visib
 ```bash
 RECEIPT=$(docker exec iam-user-profile-localstack-1 \
   awslocal sqs receive-message \
-    --queue-url http://localhost:4566/000000000000/iam-user-events-dev \
-    --max-number-of-messages 1 --region us-east-1 \
+    --queue-url http://localhost:4566/000000000000/user-audit-q \
+    --max-number-of-messages 1 --region ap-south-1 \
     --query 'Messages[0].ReceiptHandle' --output text)
 
 docker exec iam-user-profile-localstack-1 \
   awslocal sqs delete-message \
-    --queue-url http://localhost:4566/000000000000/iam-user-events-dev \
-    --receipt-handle "$RECEIPT" --region us-east-1
+    --queue-url http://localhost:4566/000000000000/user-audit-q \
+    --receipt-handle "$RECEIPT" --region ap-south-1
 ```
 
 #### Step 6 — Inspect the outbox in Postgres
@@ -803,8 +811,8 @@ docker exec iam-user-profile-postgres-1 \
 If you have a LocalStack Pro licence, [LocalStack Desktop](https://app.localstack.cloud) provides a visual resource browser.
 
 1. Set `LOCALSTACK_AUTH_TOKEN=<your-token>` in `.env` (never in `.env-example` — it is committed to git).
-2. Open LocalStack Desktop → **Resource Browser** → set region **`us-east-1`**.
-3. Navigate to **SNS → Topics** or **SQS → Queues → `iam-user-events-dev` → Send/receive messages → Poll for messages**.
+2. Open LocalStack Desktop → **Resource Browser** → set region **`ap-south-1`**.
+3. Navigate to **SNS → Topics** or **SQS → Queues → `user-audit-q` → Send/receive messages → Poll for messages**.
 
 Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it works identically.
 
@@ -851,7 +859,7 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `PG_PASSWORD` | `devpassword` | — | PostgreSQL password |
 | `PG_DBNAME` | `user_profile` | — | Database name |
 | `PG_SSLMODE` | `disable` / `require` | `require` | TLS mode; set `disable` for local dev |
-| `PG_BOUNCER_MODE` | `true` / `false` | `false` | Enables simple-query protocol; required when pool routes through PgBouncer transaction pooling |
+| `PG_BOUNCER_MODE` | `true` / `false` | `false` (prod); `true` (local dev) | Enables simple-query protocol; required when pool routes through PgBouncer transaction pooling |
 | `MIGRATION_DATABASE_URL` | `postgres://...@localhost:5432/...` | — | Direct Postgres DSN for migrations (bypasses PgBouncer — advisory locks are session-scoped). Falls back to `DATABASE_URL`/`PG_*` if unset |
 | `PG_MAX_CONNS` | `10` | `10` | Pool max connections |
 | `PG_MIN_CONNS` | `0` | `0` | Pool min idle connections |
@@ -859,7 +867,7 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `VALKEY_URL` | `localhost:6379` | — | Valkey / Redis connection string |
 | `SNS_TOPIC_ARN` | `arn:aws:sns:...` | — | SNS topic for `iam-user-events` |
 | `SQS_QUEUE_URL` | `https://sqs...` | — | SQS queue URL (empty = consumer idle at MVP) |
-| `AWS_REGION` | `us-east-1` | `us-east-1` | AWS region |
+| `AWS_REGION` | `ap-south-1` | `ap-south-1` | AWS region |
 | `AWS_ACCESS_KEY_ID` | `localstack` | — | AWS credentials (use IAM role in production) |
 | `AWS_SECRET_ACCESS_KEY` | `localstack` | — | AWS credentials |
 | `AWS_ENDPOINT_URL` | `http://localhost:4566` | — | LocalStack endpoint (leave unset in production) |
@@ -933,7 +941,7 @@ make docker-down
 docker compose down -v
 ```
 
-The LocalStack init script (`scripts/init-localstack.sh`) automatically creates the `user-profile-signatures` S3 bucket, the `iam-user-events` SNS topic, and the `iam-user-events-dev` SQS queue (subscribed to the topic) on first start. The Glue registry setup in the same script is best-effort — it is skipped gracefully when the Pro licence does not include Glue, so SNS/SQS are always created regardless.
+The LocalStack init script (`scripts/init-localstack.sh`) automatically creates the `user-profile-signatures` S3 bucket, the `iam-user-events` SNS topic, and three fan-out SQS queues (`user-audit-q`, `user-authz-q`, `user-wf-q`) with DLQs and SNS filter subscriptions on first start. The Glue registry setup in the same script is best-effort — it is skipped gracefully when the Pro licence does not include Glue, so SNS/SQS are always created regardless.
 
 ---
 
@@ -996,7 +1004,7 @@ services:
     image: localstack/localstack:3
     environment:
       SERVICES: s3
-      AWS_DEFAULT_REGION: us-east-1
+      AWS_DEFAULT_REGION: ap-south-1
     healthcheck:
       test: ["CMD", "awslocal", "s3", "ls"]
       interval: 5s
@@ -1010,18 +1018,19 @@ services:
     environment:
       APP_ENV:          dev
       PG_HOST:          iam-postgres
-      PG_PORT:          "5432"
+      PG_PORT:          "5433"
+      PG_BOUNCER_MODE:  "true"
       PG_USER:          user_profile_app
       PG_PASSWORD:      devpassword
       PG_DBNAME:        user_profile
       PG_SSLMODE:       disable
       VALKEY_URL:       iam-valkey:6379
-      AWS_REGION:       us-east-1
+      AWS_REGION:       ap-south-1
       AWS_ACCESS_KEY_ID:     localstack
       AWS_SECRET_ACCESS_KEY: localstack
       AWS_ENDPOINT_URL: http://iam-localstack:4566
       S3_BUCKET:        user-profile-signatures
-      SNS_TOPIC_ARN:    arn:aws:sns:us-east-1:000000000000:iam-user-events
+      SNS_TOPIC_ARN:    arn:aws:sns:ap-south-1:000000000000:iam-user-events
       OTEL_EXPORTER_OTLP_INSECURE: "true"
     depends_on:
       iam-postgres:
@@ -1185,7 +1194,7 @@ PG_PASSWORD=devpassword
 VALKEY_URL=localhost:6379
 
 # AWS (LocalStack for local dev)
-AWS_REGION=us-east-1
+AWS_REGION=ap-south-1
 AWS_ACCESS_KEY_ID=localstack
 AWS_SECRET_ACCESS_KEY=localstack
 AWS_ENDPOINT_URL=http://localhost:4566   # omit in production
@@ -1194,7 +1203,7 @@ S3_BUCKET=user-profile-signatures
 
 Optional but required for event publishing:
 ```bash
-SNS_TOPIC_ARN=arn:aws:sns:us-east-1:000000000000:iam-user-events
+SNS_TOPIC_ARN=arn:aws:sns:ap-south-1:000000000000:iam-user-events
 ```
 
 If `SNS_TOPIC_ARN` is empty, the outbox runner is a no-op — events accumulate in `outbox_events` but are not published. This is intentional for local development when you don't need downstream consumers.

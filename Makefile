@@ -157,8 +157,8 @@ build:
 
 .PHONY: docker-up
 docker-up:
-	@echo "Starting local PostgreSQL + Valkey + LocalStack..."
-	docker compose up -d postgres redis localstack
+	@echo "Starting local PostgreSQL + PgBouncer + Valkey + LocalStack..."
+	docker compose up -d postgres pgbouncer redis localstack
 
 .PHONY: docker-down
 docker-down:

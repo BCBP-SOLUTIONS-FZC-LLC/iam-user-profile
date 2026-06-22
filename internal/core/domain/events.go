@@ -13,6 +13,15 @@ const (
 // provisioning pipelines, or any operation without an authenticated human caller.
 const ActorSystem = "iam-system"
 
+// DownstreamQueue constants document the SQS queue names defined in api/asyncapi.yaml.
+// These queues are owned by their respective consuming services; this service publishes
+// to the SNS topic only. Constants are informational — used in documentation and tests.
+const (
+	QueueAuditLog  = "user-audit-q"   // Audit Log Service — all four event types
+	QueueAuthZ     = "user-authz-q"   // AuthZ Enrichment — UserUpdated, UserDeleted
+	QueueWorkflow  = "user-wf-q"      // Workflow Service — UserAvailabilityChanged, UserDeleted
+)
+
 // ChangedField constants are the canonical values for UserUpdatedPayload.ChangedFields.
 // Using constants instead of raw strings keeps the event contract in one place and
 // avoids typos that silently produce values outside the AsyncAPI enum.

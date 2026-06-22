@@ -127,7 +127,9 @@ func (r *errorAvailUpsertRepo) FindByUserID(_ context.Context, tenantID, userID 
 func (r *errorAvailUpsertRepo) Upsert(_ context.Context, _ *domain.Availability, _ *int64) error {
 	return r.err
 }
-func (r *errorAvailUpsertRepo) ResetExpiredOOO(_ context.Context) (int64, error) { return 0, nil }
+func (r *errorAvailUpsertRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
+	return nil, nil
+}
 
 // ── Provision: prefs.UpsertLLMPrefs error ─────────────────────────────────────
 

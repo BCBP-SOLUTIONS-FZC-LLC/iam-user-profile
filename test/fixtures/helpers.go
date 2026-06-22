@@ -84,7 +84,9 @@ func (r *FakeAvailabilityRepo) Upsert(_ context.Context, a *domain.Availability,
 	return nil
 }
 
-func (r *FakeAvailabilityRepo) ResetExpiredOOO(_ context.Context) (int64, error) { return 0, nil }
+func (r *FakeAvailabilityRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
+	return nil, nil
+}
 
 // ── Fake PreferencesRepository ────────────────────────────────────────────────
 

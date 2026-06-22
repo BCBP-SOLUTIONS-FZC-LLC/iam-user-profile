@@ -9,7 +9,7 @@ sequenceDiagram
     participant Cache as Valkey
 
     KC ->>+ EC: Keycloak user.created webhook (HMAC signed)
-    Note over EC: verify HMAC signature<br/>dedup: check processed_events(event_id, consumer)<br/>extract: user_id, tenant_id, email, username, attributes
+    Note over EC: verify HMAC signature<br/>dedup: check processed_events(id, consumer)<br/>extract: user_id, tenant_id, email, username, attributes
 
     EC ->>+ API: POST /api/v1/internal/users\n{user_id, tenant_id, email, username, display_name, ...}
     Note over API: x-tenant-roles: iam-system\nGUCBridgeMiddleware sets RLS GUC
@@ -45,7 +45,7 @@ sequenceDiagram
 
         API -->>- EC: 201 UserResponse{provisional: false}
 
-        EC ->>+ DB: INSERT processed_events(event_id, consumer, processed_at)
+        EC ->>+ DB: INSERT processed_events(id, consumer, processed_at)
         DB -->>- EC: idempotency record stored
 
         EC -->>- KC: ACK

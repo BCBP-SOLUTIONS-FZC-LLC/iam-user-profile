@@ -70,7 +70,7 @@ Return hits + DB rows in request order
 # Events
 
 **Publishing:**
-- Single topic: `iam.user.events` (SNS).
+- Single topic: `iam-user-events` (SNS).
 - Transactional outbox — event written to `outbox_events` in **same transaction** as business row.
 - Outbox runner polls every 500 ms, publishes with at-least-once delivery.
 - Event ID is UUID v7 (idempotency key for consumers).
@@ -84,16 +84,33 @@ Return hits + DB rows in request order
 | `UserAvailabilityChanged` | Availability/OOO set | Workflow Service (reassignment), AuthZ |
 | `UserDeleted` | Soft-delete + PII scrub (endpoint 17) | Audit, AuthZ, Workflow (safety-net) |
 
+**Fan-out queues (local dev — `scripts/init-localstack.sh`):**
+
+| Queue | DLQ | SNS filter (`event_type`) |
+|-------|-----|--------------------------|
+| `user-audit-q` | `user-audit-q-dlq` | all event types (no filter) |
+| `user-authz-q` | `user-authz-q-dlq` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` |
+| `user-wf-q` | `user-wf-q-dlq` | `UserAvailabilityChanged`, `UserDeleted` |
+
+In production each consuming service owns its queue; `init-localstack.sh` creates them so the full publish → fan-out pipeline works in local dev without running the consuming services.
+
 **Consumption (at MVP):**
 - **Primary provisioning path is HTTP** — Event Consumer calls endpoints 15/16 (not SQS subscription).
 - **SQS consumer** is wired but empty subscription (forward-compatible for future events like `billing.events` locale/currency projections).
-- Idempotency via `processed_events` table keyed on `(event_id, consumer)`.
+- Idempotency via `processed_events` table keyed on `(id, consumer)`.
 
 # AsyncAPI Contract
 
 **Spec:** `api/asyncapi.yaml` (AsyncAPI 3.0). Source of truth for channel binding, message schemas, and schema version metadata. CI gate: `asyncapi validate api/asyncapi.yaml` must pass on every PR.
 
-**Envelope + payload structure:** Each SNS message body carries the platform `EventEnvelope` (event_id, event_type, source, schema_version, tenant_id, occurred_at, payload). The payload field is a typed struct per event type (see schemas below).
+**Envelope + payload structure:** Each SNS message body carries the platform `EventEnvelope` with fields `(id, type, source, schema_version, schema_id, tenant_id, timestamp, actor, payload)`:
+- `id` — UUID v7, use as idempotency key in `processed_events(id, consumer)`
+- `type` — PascalCase event type string (e.g. `UserProvisioned`); also set as SNS `MessageAttribute` `event_type` for filter policies
+- `timestamp` — ISO 8601 UTC, when the event occurred
+- `schema_version` — always `"1"` (semantic version; set by publisher unconditionally)
+- `schema_id` — Glue schema version UUID; **absent in dev** (NoopCodec path, `GLUE_REGISTRY_NAME` unset)
+- `actor` — UUID of the user/system that triggered the event; always present
+- `payload` — typed struct per event type (see schemas below)
 
 # Glue Schema Registry Wire Format
 
@@ -125,6 +142,6 @@ json.Marshal(payload) → codec.Encode(ctx, eventType, rawJSON) → events.NewEn
 **Config vars:**
 | Variable | Required in prod | Description |
 |----------|------------------|-------------|
-| `GLUE_REGISTRY_NAME` | Yes | Registry name (e.g. `iam-user-events`) |
+| `GLUE_REGISTRY_NAME` | Yes | Registry name (e.g. `iam-events`) |
 | `GLUE_REGISTRY_ARN` | Yes | Full ARN for IAM policy scoping |
-| `AWS_REGION` | Yes | `ap-south-1` for the Glue registry (prod); `us-east-1` with LocalStack in dev |
+| `AWS_REGION` | Yes | `ap-south-1` for the Glue registry (prod and local dev) |

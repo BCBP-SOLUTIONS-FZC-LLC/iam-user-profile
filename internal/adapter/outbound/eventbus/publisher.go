@@ -39,12 +39,15 @@ func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.Domain
 		events.WithTenantID(event.TenantID.String()),
 		events.WithSubject(event.Subject),
 		events.WithActor(event.Actor),
+		events.WithSchemaVersion("1"),
 	}
-	// Echo the Glue schema version UUID into the envelope so the JSON body carries
-	// the same version identifier already present in the 18-byte wire-format header.
-	// Empty for NoopCodec (dev/test) — schema_version is omitted from the envelope.
+	// Echo the Glue schema version UUID as SchemaID so the JSON body carries the
+	// same registry pointer already present in the 18-byte Glue wire-format header.
+	// SchemaID is the technical registry pointer (UUID); SchemaVersion ("1") is the
+	// human-readable semantic version consumers use to gate business logic.
+	// Both are omitted for NoopCodec (dev/test) — schemaVersionID is empty.
 	if schemaVersionID != "" {
-		opts = append(opts, events.WithSchemaVersion(schemaVersionID))
+		opts = append(opts, events.WithSchemaID(schemaVersionID))
 	}
 	// Propagate the OTel trace ID from the calling request context so the event
 	// can be correlated with the originating HTTP span in distributed traces.

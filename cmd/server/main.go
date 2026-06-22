@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/glue"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	swaggerFiles "github.com/swaggo/files"
@@ -190,13 +191,39 @@ func main() {
 	if n, err := strconv.Atoi(os.Getenv("OUTBOX_MAX_ATTEMPTS")); err == nil && n > 0 {
 		outboxMaxAttempts = n
 	}
+	var outboxDrainTimeout time.Duration
+	if s := os.Getenv("OUTBOX_DRAIN_TIMEOUT"); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			outboxDrainTimeout = d
+		}
+	}
+	outboxPublishConcurrency := 1
+	if n, err := strconv.Atoi(os.Getenv("OUTBOX_PUBLISH_CONCURRENCY")); err == nil && n > 0 {
+		outboxPublishConcurrency = n
+	}
+	var outboxPublishTimeout time.Duration
+	if s := os.Getenv("OUTBOX_PUBLISH_TIMEOUT"); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			outboxPublishTimeout = d
+		}
+	}
+	var outboxStartupJitter time.Duration
+	if s := os.Getenv("OUTBOX_STARTUP_JITTER"); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			outboxStartupJitter = d
+		}
+	}
 
 	outboxRunner, err := outbox.NewRunner(outbox.Config{
-		Pool:         pool,
-		Publisher:    snsPublisher,
-		PollInterval: outboxPollInterval,
-		BatchSize:    outboxBatchSize,
-		MaxAttempts:  outboxMaxAttempts,
+		Pool:                pool,
+		Publisher:           snsPublisher,
+		PollInterval:        outboxPollInterval,
+		BatchSize:           outboxBatchSize,
+		MaxAttempts:         outboxMaxAttempts,
+		DrainTimeout:        outboxDrainTimeout,
+		PublishConcurrency:  outboxPublishConcurrency,
+		PublishTimeout:      outboxPublishTimeout,
+		StartupJitter:       outboxStartupJitter,
 	})
 	if err != nil {
 		panic(fmt.Sprintf("create outbox runner: %v", err))
@@ -222,15 +249,53 @@ func main() {
 	llmCtxSvc := service.NewLLMContextService(userRepo, availRepo, prefsRepo, cache)
 	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
 
-	// 8. Background workers
+	// 8. Background workers — probe the queue before creating the consumer.
+	// A missing queue (LocalStack not yet initialised, wrong URL) would cause the
+	// consumer to spam error logs in a tight loop; degrade to idle with one warning.
+	sqsQueueURL := os.Getenv("SQS_QUEUE_URL")
+	if sqsQueueURL != "" {
+		probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+		_, probeErr := sqsClient.GetQueueAttributes(probeCtx, &sqs.GetQueueAttributesInput{
+			QueueUrl: &sqsQueueURL,
+		})
+		probeCancel()
+		if probeErr != nil {
+			var qne *sqstypes.QueueDoesNotExist
+			missingQ := errors.As(probeErr, &qne)
+			if !missingQ {
+				// LocalStack surfaces this as a generic smithy error with a legacy code.
+				type coder interface{ ErrorCode() string }
+				var c coder
+				if errors.As(probeErr, &c) {
+					ec := c.ErrorCode()
+					missingQ = ec == "QueueDoesNotExist" || ec == "AWS.SimpleQueueService.NonExistentQueue"
+				}
+			}
+			if missingQ {
+				log.Warn("SQS queue does not exist — consumer idle; restart service to activate", map[string]interface{}{
+					"queue_url": sqsQueueURL,
+				})
+				sqsQueueURL = ""
+			}
+		}
+	}
+	sqsConsumer, err := consumer.New(sqsClient, sqsQueueURL, log)
+	if err != nil {
+		panic(fmt.Sprintf("create SQS consumer: %v", err))
+	}
+
 	go func() {
 		if err := outboxRunner.Start(ctx); err != nil {
 			log.Error("outbox runner stopped", map[string]interface{}{"error": err.Error()})
 		}
 	}()
-	go runOOOSweep(ctx, availRepo, log)
+	go runOOOSweep(ctx, availSvc, log)
 	go runMaintenanceSweep(ctx, pgadapter.NewMaintenanceSweeper(pool), log)
-	go consumer.New(sqsClient, os.Getenv("SQS_QUEUE_URL"), log).Run(ctx)
+	go func() {
+		if err := sqsConsumer.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Error("SQS consumer stopped", map[string]interface{}{"error": err.Error()})
+		}
+	}()
 
 	// 9. Router — follow the middleware order from platform-gincommon README:
 	//    TimeoutMiddleware → ObservabilityMiddlewares → public routes
@@ -268,6 +333,14 @@ func main() {
 		}
 		if err := cache.Health(c.Request.Context()); err != nil {
 			c.JSON(http.StatusOK, gin.H{"status": "degraded", "cache": "down"})
+			return
+		}
+		// Gate readiness on the outbox runner completing its first successful poll
+		// cycle — signals the DB connection and outbox schema are healthy.
+		select {
+		case <-outboxRunner.Ready():
+		default:
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not ready", "outbox": "initialising"})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"status": "ready"})
@@ -360,7 +433,12 @@ func main() {
 	//    Called after HTTP drains so goroutines remain available during request handling.
 	cancelBackgroundWork()
 
-	// 3. Drain outbox runner — publishes any events committed before shutdown.
+	// 3. Drain SQS consumer — waits for any in-flight handlers to finish.
+	if err := sqsConsumer.Stop(); err != nil {
+		log.Error("SQS consumer stop error", map[string]interface{}{"error": err.Error()})
+	}
+
+	// 4. Drain outbox runner — publishes any events committed before shutdown.
 	if err := outboxRunner.Stop(); err != nil {
 		log.Error("outbox runner drain error", map[string]interface{}{"error": err.Error()})
 	}
@@ -523,7 +601,7 @@ func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSwee
 	}
 }
 
-func runOOOSweep(ctx context.Context, availRepo *pgadapter.AvailabilityRepository, log consumer.Logger) {
+func runOOOSweep(ctx context.Context, availSvc *service.AvailabilityService, log consumer.Logger) {
 	interval, _ := strconv.Atoi(envOr("OOO_SWEEP_INTERVAL_SECONDS", "60"))
 	base := time.Duration(interval) * time.Second
 	const maxBackoff = 10 * time.Minute
@@ -537,7 +615,7 @@ func runOOOSweep(ctx context.Context, availRepo *pgadapter.AvailabilityRepositor
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			n, err := availRepo.ResetExpiredOOO(ctx)
+			n, err := availSvc.SweepExpiredOOO(ctx)
 			if err != nil {
 				log.Error("OOO sweep error", map[string]any{"error": err.Error(), "next_retry": backoff.String()})
 				if backoff < maxBackoff {

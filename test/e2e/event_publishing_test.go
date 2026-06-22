@@ -358,7 +358,7 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 	}
 
 	// ── Poll SQS until both events arrive (or 10 s timeout). ─────────────────
-	bodies := ls.PollQueue(ctx, t, 2, 10*time.Second)
+	bodies := ls.PollQueue(ctx, t, ls.AuditQueueURL, 2, 10*time.Second)
 	require.GreaterOrEqual(t, len(bodies), 2,
 		"expected at least 2 SQS messages (UserProvisioned + UserUpdated)")
 
@@ -381,6 +381,118 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 		"SQS must contain a UserUpdated event")
 }
 
+// ── TestE2E_SNSFilterPolicies_QueueRouting ────────────────────────────────────
+//
+// Verifies that SNS filter policies route each event type to only the correct
+// fan-out queues as declared in api/asyncapi.yaml:
+//
+//	user-audit-q   — all four event types (no filter)
+//	user-authz-q   — UserUpdated, UserAvailabilityChanged, UserDeleted  (NOT UserProvisioned)
+//	user-wf-q      — UserAvailabilityChanged, UserDeleted               (NOT UserProvisioned, NOT UserUpdated)
+//
+// All four event types are triggered in a single user lifecycle run so a single
+// outbox runner flush exercises every filter branch in one pass.
+func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
+	ctx := context.Background()
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+
+	pool, _, dbCleanup := fixtures.NewTestDB(ctx, t)
+	defer dbCleanup()
+
+	ls := fixtures.NewLocalStackSNSSQS(ctx, t)
+
+	outboxPublisher := eventbusadapter.New("iam-user-profile", eventbusadapter.NoopCodec{})
+	txRunner := pgadapter.NewTxRunner(pool, outboxPublisher)
+	cache := fixtures.NewMockCache()
+
+	userRepo := pgadapter.NewUserRepository(pool)
+	availRepo := pgadapter.NewAvailabilityRepository(pool)
+	prefsRepo := pgadapter.NewPreferencesRepository(pool)
+
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	userSvc := service.NewUserService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, txRunner)
+
+	tenantID := uuid.New()
+	userID := uuid.New()
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	// Trigger all four event types in lifecycle order.
+	_, err := provSvc.Provision(appCtx, service.ProvisionInput{
+		UserID: userID, TenantID: tenantID,
+		Email: "filter-test@example.com", DisplayName: "Filter User",
+	})
+	require.NoError(t, err)
+
+	_, err = userSvc.UpdateUser(appCtx, tenantID, userID, service.UpdateUserInput{
+		DisplayName: strPtr("Filter Updated"),
+	})
+	require.NoError(t, err)
+
+	_, err = availSvc.SetAvailability(appCtx, tenantID, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityBusy,
+	})
+	require.NoError(t, err)
+
+	err = provSvc.SoftDelete(appCtx, tenantID, userID)
+	require.NoError(t, err)
+
+	// Wire outbox runner → LocalStack SNS.
+	snsPublisher, err := events.NewSNSPublisher(events.SNSConfig{
+		TopicARN:    ls.TopicARN,
+		Region:      "ap-south-1",
+		EndpointURL: ls.EndpointURL,
+	})
+	require.NoError(t, err)
+
+	runner, err := outbox.NewRunner(outbox.Config{
+		Pool:         pool,
+		Publisher:    snsPublisher,
+		PollInterval: 100 * time.Millisecond,
+		BatchSize:    50,
+	})
+	require.NoError(t, err)
+
+	runCtx, cancelRunner := context.WithCancel(ctx)
+	t.Cleanup(func() { cancelRunner(); _ = runner.Stop() })
+	go func() { _ = runner.Start(runCtx) }()
+
+	select {
+	case <-runner.Ready():
+	case <-time.After(15 * time.Second):
+		t.Fatal("outbox runner did not become ready within 15s")
+	}
+
+	// ── user-audit-q: must receive all four event types (no filter). ──────────
+	auditBodies := ls.PollQueue(ctx, t, ls.AuditQueueURL, 4, 15*time.Second)
+	require.GreaterOrEqual(t, len(auditBodies), 4, "user-audit-q must receive all 4 events")
+	auditTypes := extractEventTypes(t, auditBodies)
+	assert.True(t, auditTypes[domain.EventUserProvisioned], "audit queue: UserProvisioned expected")
+	assert.True(t, auditTypes[domain.EventUserUpdated], "audit queue: UserUpdated expected")
+	assert.True(t, auditTypes[domain.EventUserAvailabilityChanged], "audit queue: UserAvailabilityChanged expected")
+	assert.True(t, auditTypes[domain.EventUserDeleted], "audit queue: UserDeleted expected")
+
+	// ── user-authz-q: UserUpdated + UserAvailabilityChanged + UserDeleted only. ─
+	authzBodies := ls.PollQueue(ctx, t, ls.AuthZQueueURL, 3, 10*time.Second)
+	require.GreaterOrEqual(t, len(authzBodies), 3, "user-authz-q must receive 3 events")
+	authzTypes := extractEventTypes(t, authzBodies)
+	assert.True(t, authzTypes[domain.EventUserUpdated], "authz queue: UserUpdated expected")
+	assert.True(t, authzTypes[domain.EventUserAvailabilityChanged], "authz queue: UserAvailabilityChanged expected")
+	assert.True(t, authzTypes[domain.EventUserDeleted], "authz queue: UserDeleted expected")
+	assert.False(t, authzTypes[domain.EventUserProvisioned], "authz queue: UserProvisioned must be filtered out")
+
+	// ── user-wf-q: UserAvailabilityChanged + UserDeleted only. ───────────────
+	wfBodies := ls.PollQueue(ctx, t, ls.WorkflowQueueURL, 2, 10*time.Second)
+	require.GreaterOrEqual(t, len(wfBodies), 2, "user-wf-q must receive 2 events")
+	wfTypes := extractEventTypes(t, wfBodies)
+	assert.True(t, wfTypes[domain.EventUserAvailabilityChanged], "workflow queue: UserAvailabilityChanged expected")
+	assert.True(t, wfTypes[domain.EventUserDeleted], "workflow queue: UserDeleted expected")
+	assert.False(t, wfTypes[domain.EventUserProvisioned], "workflow queue: UserProvisioned must be filtered out")
+	assert.False(t, wfTypes[domain.EventUserUpdated], "workflow queue: UserUpdated must be filtered out")
+}
+
 // decodeEnvelope decodes an outbox_events.payload JSONB value into a generic
 // envelope whose Payload is kept as raw JSON for subsequent type-specific decode.
 func decodeEnvelope(t *testing.T, payload []byte) events.Envelope[json.RawMessage] {
@@ -391,4 +503,17 @@ func decodeEnvelope(t *testing.T, payload []byte) events.Envelope[json.RawMessag
 	require.NotEmpty(t, env.ID)
 	require.NotEmpty(t, env.Type)
 	return env
+}
+
+// extractEventTypes unmarshals a slice of SQS message bodies (envelope JSON) and
+// returns the set of event types present.
+func extractEventTypes(t *testing.T, bodies []string) map[string]bool {
+	t.Helper()
+	types := make(map[string]bool)
+	for _, body := range bodies {
+		var env events.Envelope[json.RawMessage]
+		require.NoError(t, json.Unmarshal([]byte(body), &env))
+		types[env.Type] = true
+	}
+	return types
 }

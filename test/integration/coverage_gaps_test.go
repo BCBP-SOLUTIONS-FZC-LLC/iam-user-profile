@@ -10,6 +10,7 @@ import (
 
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -326,3 +327,91 @@ func TestUserRepository_SoftDelete_UpdateError(t *testing.T) {
 	})
 	require.NoError(t, err)
 }
+
+// ── db.go: TxRunner.RunInTx with non-nil event publisher → txBoundPublisher.EnqueueCtx ──
+
+// TestTxRunner_RunInTx_WithEventsPublisher covers the r.events != nil branch in
+// RunInTx (creates txBoundPublisher) and exercises txBoundPublisher.EnqueueCtx
+// (delegates to EventPublisher.Enqueue which inserts into outbox_events).
+func TestTxRunner_RunInTx_WithEventsPublisher(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "txrunner-events@example.com")
+
+	pub := pgadapter.NewOutboxPublisher("iam-user-profile")
+	txRunner := pgadapter.NewTxRunner(pool, pub)
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	err := txRunner.RunInTx(appCtx, func(txCtx context.Context) error {
+		ctxPub, ok := port.EventPublisherFromContext(txCtx)
+		if !ok {
+			t.Fatal("expected context event publisher from TxRunner")
+		}
+		return ctxPub.EnqueueCtx(txCtx, &domain.DomainEvent{
+			ID:       uuid.New().String(),
+			Type:     domain.EventUserProvisioned,
+			Subject:  userID.String(),
+			Actor:    userID.String(),
+			TenantID: tenantID,
+			UserID:   userID,
+			Payload:  domain.UserProvisionedPayload{UserID: userID, Email: "txrunner-events@example.com"},
+		})
+	})
+	require.NoError(t, err)
+}
+
+// ── maintenance.go: NewMaintenanceSweeper + CleanOldRows ─────────────────────
+
+// TestMaintenanceSweeper_CleanOldRows_NoRows verifies CleanOldRows on empty
+// system tables returns zero deleted counts and no error.
+func TestMaintenanceSweeper_CleanOldRows_NoRows(t *testing.T) {
+	ctx := context.Background()
+	pool, _, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	// Use a dummy GUC context; system tables have no per-tenant RLS.
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(uuid.New(), uuid.New()))
+
+	sweeper := pgadapter.NewMaintenanceSweeper(pool)
+	peDel, rlsDel, err := sweeper.CleanOldRows(appCtx, 1*time.Hour, 1*time.Hour)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), peDel)
+	assert.Equal(t, int64(0), rlsDel)
+}
+
+// TestMaintenanceSweeper_CleanOldRows_DeletesExpiredRows seeds old rows in
+// processed_events and rls_violation_log, then asserts they are removed.
+func TestMaintenanceSweeper_CleanOldRows_DeletesExpiredRows(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	// Seed one old row in processed_events (processed_at 2 hours ago).
+	_, err := rawPool.Exec(ctx,
+		`INSERT INTO processed_events (event_id, consumer, processed_at) VALUES ($1, $2, $3)`,
+		uuid.New().String(), "test-consumer", time.Now().UTC().Add(-2*time.Hour),
+	)
+	require.NoError(t, err)
+
+	// Seed one old row in rls_violation_log (logged_at 2 hours ago).
+	_, err = rawPool.Exec(ctx,
+		`INSERT INTO rls_violation_log (table_name, violation_type, logged_at) VALUES ($1, $2, $3)`,
+		"users", "tenant_mismatch", time.Now().UTC().Add(-2*time.Hour),
+	)
+	require.NoError(t, err)
+
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(uuid.New(), uuid.New()))
+	sweeper := pgadapter.NewMaintenanceSweeper(pool)
+
+	// TTL = 1 hour: rows older than 1h should be deleted.
+	peDel, rlsDel, err := sweeper.CleanOldRows(appCtx, 1*time.Hour, 1*time.Hour)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), peDel)
+	assert.Equal(t, int64(1), rlsDel)
+}
+
+// Ensure errors import is used (suppress unused import if no test above references it).
+var _ = errors.New

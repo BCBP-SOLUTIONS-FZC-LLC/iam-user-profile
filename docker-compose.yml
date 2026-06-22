@@ -58,9 +58,10 @@ services:
     environment:
       SERVICES: s3,kms,glue,sns,sqs
       DEBUG: 0
-      AWS_DEFAULT_REGION: us-east-1
+      AWS_DEFAULT_REGION: ap-south-1
       LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:-}
     volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
       - localstack_data:/var/lib/localstack
       - ./scripts/init-localstack.sh:/etc/localstack/init/ready.d/init-localstack.sh
     healthcheck:

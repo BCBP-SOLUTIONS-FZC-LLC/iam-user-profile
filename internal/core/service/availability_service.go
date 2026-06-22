@@ -84,6 +84,30 @@ func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, use
 // validateOOOWindow enforces that until is after from and the window does not
 // exceed 180 days. Called at the service layer in addition to HTTP handler
 // validation to protect against direct internal callers.
+// SweepExpiredOOO bulk-resets all OOO rows whose window has expired, then emits
+// a UserAvailabilityChanged event for each affected user so Workflow Service and
+// AuthZ Enrichment are notified. Each event is enqueued in its own transaction;
+// a failure on one user does not block the others. Returns the count of reset
+// users and the first event-emission error encountered (if any).
+func (s *AvailabilityService) SweepExpiredOOO(ctx context.Context) (int64, error) {
+	expired, err := s.avail.ResetExpiredOOO(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var firstErr error
+	for _, a := range expired {
+		if emitErr := s.db.RunInTx(ctx, func(txCtx context.Context) error {
+			if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+				return pub.EnqueueCtx(txCtx, buildUserAvailabilityChangedEvent(txCtx, a))
+			}
+			return nil
+		}); emitErr != nil && firstErr == nil {
+			firstErr = emitErr
+		}
+	}
+	return int64(len(expired)), firstErr
+}
+
 func (s *AvailabilityService) validateOOOWindow(from, until *time.Time) error {
 	if from == nil || until == nil {
 		return domain.NewError(domain.ErrOOOWindowInvalid, "ooo_from and ooo_until are required when status is ooo")

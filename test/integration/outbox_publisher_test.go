@@ -104,7 +104,7 @@ func TestAvailabilityRepository_ResetExpiredOOO_FallbackPath_ReturnsZero(t *test
 
 	// No sysPool — fallback to app pool; RLS filters → 0 rows updated.
 	repo := pgadapter.NewAvailabilityRepository(pool)
-	n, err := repo.ResetExpiredOOO(ctx) // ctx has no GUC
+	expired, err := repo.ResetExpiredOOO(ctx) // ctx has no GUC
 	require.NoError(t, err)
-	assert.Equal(t, int64(0), n, "without sysPool RLS filters all rows; 0 rows updated")
+	assert.Empty(t, expired, "without sysPool RLS filters all rows; 0 rows returned")
 }

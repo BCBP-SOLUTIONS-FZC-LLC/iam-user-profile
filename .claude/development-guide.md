@@ -28,7 +28,7 @@
 - **New data field on user:** Add column to `users` table migration → domain entity → DTOs → endpoint response → tests.
 - **New outbound event type:** Add struct to `internal/core/domain/events.go` → build in service → enqueue in transaction → document in §7.3.
 - **Replace logger/tracer:** Implement `port.Logger`/`port.Tracer` in `internal/adapter/outbound/`, inject via `Config`.
-- **Add another queue subscription:** Implement handler in `adapter/inbound/consumer/`, wire in `main.go`, add idempotency via `processed_events`.
+- **Add another queue subscription:** Implement handler in `adapter/inbound/consumer/`, wire in `main.go`, add idempotency via `processed_events (id, consumer)`.
 
 # Development Workflow
 
@@ -46,11 +46,13 @@
 
 **Optimistic lock conflict (409):** Concurrent edit detected; client must re-read current `record_version` and retry.
 
-**OOO not expiring:** Check CronJob is running and `OOO_SWEEP_INTERVAL_SECONDS` is set; check `rls_violation_log` for GUC injection errors.
+**OOO not expiring:** Check `runOOOSweep` background goroutine is running and `OOO_SWEEP_INTERVAL_SECONDS` is set; check `rls_violation_log` for GUC injection errors. `SweepExpiredOOO` calls `ResetExpiredOOO` (RETURNING clause) then enqueues `UserAvailabilityChanged` per expired row.
 
 **Cross-tenant access alert:** Check `rls_violation_log` for the specific `row_tenant_id` and `app_tenant_id` (1% sample, so actual count ≈ 100×). Indicates either a service bug or an attack.
 
 **Signature hash mismatch (422):** Client-supplied SHA-256 does not match server's recompute; client must re-presign, re-upload, and re-confirm with correct hash.
+
+**SQS consumer idle at startup:** If `SQS_QUEUE_URL` points to a queue that does not exist yet, the startup probe catches the `QueueDoesNotExist` error and logs one WARN (`SQS queue does not exist — consumer idle; restart service to activate`), then starts the consumer with an empty URL (effectively idle). This prevents continuous error spam at MVP. To activate, create the queue and restart the service.
 
 ---
 
@@ -76,7 +78,7 @@
 
 ---
 
-**Document version:** 0.4 (aligned with platform-pgcommon v1.1.1 and platform-events v1.3.0)
+**Document version:** 0.5 (aligned with platform-pgcommon v1.1.1 and platform-events v1.3.0)
 
 **Date:** June 2026
 

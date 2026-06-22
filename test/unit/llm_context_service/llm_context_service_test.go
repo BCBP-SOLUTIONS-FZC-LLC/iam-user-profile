@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
@@ -157,7 +158,9 @@ func (r *errorAvailRepo) FindByUserID(_ context.Context, _, _ uuid.UUID) (*domai
 func (r *errorAvailRepo) Upsert(_ context.Context, _ *domain.Availability, _ *int64) error {
 	return nil
 }
-func (r *errorAvailRepo) ResetExpiredOOO(_ context.Context) (int64, error) { return 0, nil }
+func (r *errorAvailRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
+	return nil, nil
+}
 
 type errorPrefsRepo struct{ err error }
 
@@ -207,4 +210,36 @@ func TestGetLLMContext_AvailabilityStatus(t *testing.T) {
 	lc, err := svc.GetLLMContext(context.Background(), tenantID, userID)
 	require.NoError(t, err)
 	assert.Equal(t, domain.AvailabilityOOO, lc.AvailabilityStatus)
+}
+
+// ── GetLLMContext: corrupt cache bytes (decode fails, eviction succeeds) ──────
+
+func TestGetLLMContext_CorruptCacheBytes_FallsThrough(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	cache := fixtures.NewMockCache()
+	_ = cache.Set(context.Background(), cache.LLMContextKey(tenantID, userID), []byte("not-valid-json"), time.Minute)
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {ID: userID, TenantID: tenantID, Status: domain.UserStatusActive, Credentials: map[string]string{}},
+	}}
+	svc := service.NewLLMContextService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(), cache)
+
+	lc, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, userID, lc.UserID)
+}
+
+// ── GetLLMContext: corrupt cache bytes + eviction error ───────────────────────
+
+func TestGetLLMContext_CorruptCacheBytes_EvictionError(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	cache := fixtures.NewFailingOnDeleteMockCache(errors.New("delete failed"))
+	_ = cache.Set(context.Background(), cache.LLMContextKey(tenantID, userID), []byte("not-valid-json"), time.Minute)
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {ID: userID, TenantID: tenantID, Status: domain.UserStatusActive, Credentials: map[string]string{}},
+	}}
+	svc := service.NewLLMContextService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(), cache)
+
+	lc, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, userID, lc.UserID)
 }

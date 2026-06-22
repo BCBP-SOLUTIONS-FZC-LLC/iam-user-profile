@@ -92,30 +92,44 @@ func (r *AvailabilityRepository) Upsert(ctx context.Context, a *domain.Availabil
 	})
 }
 
-func (r *AvailabilityRepository) ResetExpiredOOO(ctx context.Context) (int64, error) {
+func (r *AvailabilityRepository) ResetExpiredOOO(ctx context.Context) ([]*domain.Availability, error) {
 	const q = `
 		UPDATE user_availability
 		SET status = 'available', ooo_from = NULL, ooo_until = NULL, delegate_id = NULL, note = ''
-		WHERE status = 'ooo' AND ooo_until IS NOT NULL AND ooo_until < now()`
+		WHERE status = 'ooo' AND ooo_until IS NOT NULL AND ooo_until < now()
+		RETURNING user_id, tenant_id`
+
+	scanRows := func(rows pgx.Rows) ([]*domain.Availability, error) {
+		defer rows.Close()
+		var result []*domain.Availability
+		for rows.Next() {
+			a := &domain.Availability{Status: domain.AvailabilityAvailable}
+			if err := rows.Scan(&a.UserID, &a.TenantID); err != nil {
+				return nil, err
+			}
+			result = append(result, a)
+		}
+		return result, rows.Err()
+	}
 
 	// Use the privileged system pool when available so the sweep can touch all
 	// tenants' rows without being filtered by the per-tenant RLS policy.
 	if r.sysPool != nil {
-		result, err := r.sysPool.Exec(ctx, q)
+		rows, err := r.sysPool.Query(ctx, q)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		return result.RowsAffected(), nil
+		return scanRows(rows)
 	}
 
-	var affected int64
+	var result []*domain.Availability
 	err := r.pool.WithTx(ctx, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
-		result, err := tx.Exec(ctx, q)
+		rows, err := tx.Query(ctx, q)
 		if err != nil {
 			return err
 		}
-		affected = result.RowsAffected()
-		return nil
+		result, err = scanRows(rows)
+		return err
 	})
-	return affected, err
+	return result, err
 }

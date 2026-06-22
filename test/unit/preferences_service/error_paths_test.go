@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
@@ -128,4 +129,61 @@ type errorOnFindNotifRepo struct {
 
 func (r *errorOnFindNotifRepo) FindNotifPrefs(_ context.Context, _, _ uuid.UUID) ([]*domain.NotificationPreference, error) {
 	return nil, r.err
+}
+
+// ── GetLLMPrefs: corrupt cache bytes (decode fails, eviction succeeds) ─────────
+
+func TestGetLLMPrefs_CorruptCacheBytes_FallsThrough(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	cache := fixtures.NewMockCache()
+	// Plant corrupt bytes — Get returns them, json.Unmarshal fails, Delete succeeds, DB is hit.
+	_ = cache.Set(context.Background(), cache.LLMPrefsKey(tenantID, userID), []byte("not-valid-json"), time.Minute)
+	svc := service.NewPreferencesService(fixtures.NewFakePreferencesRepo(), cache, &fixtures.FakeTxRunner{},
+		func() []string { return allowedModels })
+
+	p, err := svc.GetLLMPrefs(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, userID, p.UserID)
+}
+
+// ── GetLLMPrefs: corrupt cache bytes + eviction error ────────────────────────
+
+func TestGetLLMPrefs_CorruptCacheBytes_EvictionError(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	cache := fixtures.NewFailingOnDeleteMockCache(errors.New("delete failed"))
+	_ = cache.Set(context.Background(), cache.LLMPrefsKey(tenantID, userID), []byte("not-valid-json"), time.Minute)
+	svc := service.NewPreferencesService(fixtures.NewFakePreferencesRepo(), cache, &fixtures.FakeTxRunner{},
+		func() []string { return allowedModels })
+
+	p, err := svc.GetLLMPrefs(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, userID, p.UserID)
+}
+
+// ── GetNotifPrefs: corrupt cache bytes (decode fails, eviction succeeds) ───────
+
+func TestGetNotifPrefs_CorruptCacheBytes_FallsThrough(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	cache := fixtures.NewMockCache()
+	_ = cache.Set(context.Background(), cache.NotifPrefsKey(tenantID, userID), []byte("not-valid-json"), time.Minute)
+	svc := service.NewPreferencesService(fixtures.NewFakePreferencesRepo(), cache, &fixtures.FakeTxRunner{},
+		func() []string { return allowedModels })
+
+	prefs, err := svc.GetNotifPrefs(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Empty(t, prefs)
+}
+
+// ── GetNotifPrefs: corrupt cache bytes + eviction error ──────────────────────
+
+func TestGetNotifPrefs_CorruptCacheBytes_EvictionError(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	cache := fixtures.NewFailingOnDeleteMockCache(errors.New("delete failed"))
+	_ = cache.Set(context.Background(), cache.NotifPrefsKey(tenantID, userID), []byte("not-valid-json"), time.Minute)
+	svc := service.NewPreferencesService(fixtures.NewFakePreferencesRepo(), cache, &fixtures.FakeTxRunner{},
+		func() []string { return allowedModels })
+
+	prefs, err := svc.GetNotifPrefs(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Empty(t, prefs)
 }

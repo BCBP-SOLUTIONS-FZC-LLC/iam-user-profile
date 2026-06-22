@@ -2,6 +2,7 @@ package fixtures
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -16,31 +17,45 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
+// Queue and DLQ names match the fan-out registry in api/asyncapi.yaml.
 const (
-	// SNSTopicName is the SNS topic created in LocalStack for E2E pipeline tests.
-	SNSTopicName = "iam-user-events"
-	// SQSQueueName is the SQS queue subscribed to SNSTopicName.
-	SQSQueueName = "iam-user-events-e2e"
+	SNSTopicName      = "iam-user-events"
+	AuditQueueName    = "user-audit-q"
+	AuditDLQName      = "user-audit-q-dlq"
+	AuthZQueueName    = "user-authz-q"
+	AuthZDLQName      = "user-authz-q-dlq"
+	WorkflowQueueName = "user-wf-q"
+	WorkflowDLQName   = "user-wf-q-dlq"
 )
 
-// LocalStackSNSSQS holds a running LocalStack container pre-configured with an
-// SNS topic and an SQS queue subscribed to it (RawMessageDelivery=true).
+// LocalStackSNSSQS holds a running LocalStack container pre-configured with the
+// iam-user-events SNS topic and the three fan-out SQS queues from the AsyncAPI spec,
+// each with its DLQ and SNS subscription filter policy:
+//
+//	user-audit-q   — all four event types (no filter)
+//	user-authz-q   — UserUpdated, UserDeleted
+//	user-wf-q      — UserAvailabilityChanged, UserDeleted
+//
 // Use NewLocalStackSNSSQS to construct; the container is terminated on t.Cleanup.
 type LocalStackSNSSQS struct {
-	Container   testcontainers.Container
-	EndpointURL string
-	SNSClient   *sns.Client
-	SQSClient   *sqs.Client
+	Container        testcontainers.Container
+	EndpointURL      string
+	SNSClient        *sns.Client
+	SQSClient        *sqs.Client
 	// TopicARN is the ARN of the pre-created iam-user-events SNS topic.
-	TopicARN string
-	// QueueURL is the URL of the pre-created SQS queue subscribed to TopicARN.
-	QueueURL string
+	TopicARN         string
+	// AuditQueueURL is the URL of user-audit-q (subscribed to all event types).
+	AuditQueueURL    string
+	// AuthZQueueURL is the URL of user-authz-q (UserUpdated, UserDeleted).
+	AuthZQueueURL    string
+	// WorkflowQueueURL is the URL of user-wf-q (UserAvailabilityChanged, UserDeleted).
+	WorkflowQueueURL string
 }
 
 // NewLocalStackSNSSQS starts a LocalStack 3 container with SNS+SQS enabled,
-// creates the iam-user-events topic and iam-user-events-e2e queue, and subscribes
-// the queue to the topic with RawMessageDelivery=true so SQS message bodies are
-// the raw envelope JSON (not wrapped in an SNS notification envelope).
+// creates the iam-user-events topic and the three fan-out queues with their DLQs,
+// and subscribes each queue to the topic with RawMessageDelivery=true and the
+// correct SNS filter policy from api/asyncapi.yaml.
 func NewLocalStackSNSSQS(ctx context.Context, t *testing.T) *LocalStackSNSSQS {
 	t.Helper()
 	if testing.Short() {
@@ -75,7 +90,7 @@ func NewLocalStackSNSSQS(ctx context.Context, t *testing.T) *LocalStackSNSSQS {
 	endpointURL := fmt.Sprintf("http://%s:%s", host, mappedPort.Port())
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
-		awsconfig.WithRegion("us-east-1"),
+		awsconfig.WithRegion("ap-south-1"),
 		awsconfig.WithCredentialsProvider(
 			credentials.NewStaticCredentialsProvider("test", "test", ""),
 		),
@@ -100,56 +115,115 @@ func NewLocalStackSNSSQS(ctx context.Context, t *testing.T) *LocalStackSNSSQS {
 	}
 	topicARN := aws.ToString(topicOut.TopicArn)
 
-	// Create SQS queue.
-	queueOut, err := sqsClient.CreateQueue(ctx, &sqs.CreateQueueInput{
-		QueueName: aws.String(SQSQueueName),
-	})
-	if err != nil {
-		t.Fatalf("NewLocalStackSNSSQS: CreateQueue: %v", err)
-	}
-	queueURL := aws.ToString(queueOut.QueueUrl)
-
-	// Resolve queue ARN from its attributes for the SNS subscription endpoint.
-	attrOut, err := sqsClient.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{
-		QueueUrl:       aws.String(queueURL),
-		AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameQueueArn},
-	})
-	if err != nil {
-		t.Fatalf("NewLocalStackSNSSQS: GetQueueAttributes: %v", err)
-	}
-	queueARN := attrOut.Attributes[string(sqstypes.QueueAttributeNameQueueArn)]
-
-	// Subscribe the queue to the topic. RawMessageDelivery=true so SQS message
-	// bodies are the envelope JSON directly, not wrapped in an SNS envelope.
-	_, err = snsClient.Subscribe(ctx, &sns.SubscribeInput{
-		TopicArn:   aws.String(topicARN),
-		Protocol:   aws.String("sqs"),
-		Endpoint:   aws.String(queueARN),
-		Attributes: map[string]string{"RawMessageDelivery": "true"},
-	})
-	if err != nil {
-		t.Fatalf("NewLocalStackSNSSQS: Subscribe: %v", err)
-	}
-
-	return &LocalStackSNSSQS{
+	ls := &LocalStackSNSSQS{
 		Container:   container,
 		EndpointURL: endpointURL,
 		SNSClient:   snsClient,
 		SQSClient:   sqsClient,
 		TopicARN:    topicARN,
-		QueueURL:    queueURL,
 	}
+
+	// Create each queue+DLQ pair and subscribe to the topic.
+	type queueSpec struct {
+		name        string
+		dlqName     string
+		filterTypes []string // nil = no filter (all events)
+		dest        *string
+	}
+	specs := []queueSpec{
+		{AuditQueueName, AuditDLQName, nil, &ls.AuditQueueURL},
+		{AuthZQueueName, AuthZDLQName, []string{"UserUpdated", "UserAvailabilityChanged", "UserDeleted"}, &ls.AuthZQueueURL},
+		{WorkflowQueueName, WorkflowDLQName, []string{"UserAvailabilityChanged", "UserDeleted"}, &ls.WorkflowQueueURL},
+	}
+	for _, spec := range specs {
+		*spec.dest = createQueueWithDLQAndSubscribe(ctx, t, snsClient, sqsClient, topicARN, spec.name, spec.dlqName, spec.filterTypes)
+	}
+
+	return ls
 }
 
-// DrainQueue receives and deletes all currently available messages from the SQS
-// queue, returning each message body. Uses short-poll (WaitTimeSeconds=0) so it
-// returns immediately when no messages are left.
-func (ls *LocalStackSNSSQS) DrainQueue(ctx context.Context, t *testing.T) []string {
+// createQueueWithDLQAndSubscribe creates a DLQ, then the main queue with a redrive
+// policy pointing to it (maxReceiveCount=5), and subscribes the main queue to the
+// SNS topic with RawMessageDelivery=true and the given filter policy.
+// filterTypes nil means no filter (subscribe to all event types).
+func createQueueWithDLQAndSubscribe(
+	ctx context.Context, t *testing.T,
+	snsClient *sns.Client, sqsClient *sqs.Client,
+	topicARN, queueName, dlqName string,
+	filterTypes []string,
+) string {
+	t.Helper()
+
+	// Create DLQ first so we can reference its ARN in the main queue's redrive policy.
+	dlqOut, err := sqsClient.CreateQueue(ctx, &sqs.CreateQueueInput{
+		QueueName: aws.String(dlqName),
+	})
+	if err != nil {
+		t.Fatalf("CreateQueue %s: %v", dlqName, err)
+	}
+	dlqAttr, err := sqsClient.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{
+		QueueUrl:       dlqOut.QueueUrl,
+		AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameQueueArn},
+	})
+	if err != nil {
+		t.Fatalf("GetQueueAttributes %s: %v", dlqName, err)
+	}
+	dlqARN := dlqAttr.Attributes[string(sqstypes.QueueAttributeNameQueueArn)]
+
+	redrivePolicy, _ := json.Marshal(map[string]string{
+		"deadLetterTargetArn": dlqARN,
+		"maxReceiveCount":     "5",
+	})
+
+	// Create main queue with redrive policy.
+	queueOut, err := sqsClient.CreateQueue(ctx, &sqs.CreateQueueInput{
+		QueueName: aws.String(queueName),
+		Attributes: map[string]string{
+			"RedrivePolicy": string(redrivePolicy),
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateQueue %s: %v", queueName, err)
+	}
+	queueURL := aws.ToString(queueOut.QueueUrl)
+
+	queueAttr, err := sqsClient.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{
+		QueueUrl:       aws.String(queueURL),
+		AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameQueueArn},
+	})
+	if err != nil {
+		t.Fatalf("GetQueueAttributes %s: %v", queueName, err)
+	}
+	queueARN := queueAttr.Attributes[string(sqstypes.QueueAttributeNameQueueArn)]
+
+	// Build subscription attributes.
+	subAttrs := map[string]string{"RawMessageDelivery": "true"}
+	if len(filterTypes) > 0 {
+		fp, _ := json.Marshal(map[string][]string{"event_type": filterTypes})
+		subAttrs["FilterPolicy"] = string(fp)
+	}
+
+	_, err = snsClient.Subscribe(ctx, &sns.SubscribeInput{
+		TopicArn:   aws.String(topicARN),
+		Protocol:   aws.String("sqs"),
+		Endpoint:   aws.String(queueARN),
+		Attributes: subAttrs,
+	})
+	if err != nil {
+		t.Fatalf("Subscribe %s → %s: %v", queueName, SNSTopicName, err)
+	}
+
+	return queueURL
+}
+
+// DrainQueue receives and deletes all currently available messages from the given
+// SQS queue URL, returning each message body. Uses short-poll (WaitTimeSeconds=0).
+func (ls *LocalStackSNSSQS) DrainQueue(ctx context.Context, t *testing.T, queueURL string) []string {
 	t.Helper()
 	var bodies []string
 	for {
 		out, err := ls.SQSClient.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
-			QueueUrl:            aws.String(ls.QueueURL),
+			QueueUrl:            aws.String(queueURL),
 			MaxNumberOfMessages: 10,
 			WaitTimeSeconds:     0,
 		})
@@ -162,7 +236,7 @@ func (ls *LocalStackSNSSQS) DrainQueue(ctx context.Context, t *testing.T) []stri
 		for _, m := range out.Messages {
 			bodies = append(bodies, aws.ToString(m.Body))
 			if _, delErr := ls.SQSClient.DeleteMessage(ctx, &sqs.DeleteMessageInput{
-				QueueUrl:      aws.String(ls.QueueURL),
+				QueueUrl:      aws.String(queueURL),
 				ReceiptHandle: m.ReceiptHandle,
 			}); delErr != nil {
 				t.Logf("DrainQueue: DeleteMessage warning: %v", delErr)
@@ -172,14 +246,14 @@ func (ls *LocalStackSNSSQS) DrainQueue(ctx context.Context, t *testing.T) []stri
 	return bodies
 }
 
-// PollQueue polls the SQS queue until at least minCount messages arrive or
-// timeout is reached. Returns the collected message bodies.
-func (ls *LocalStackSNSSQS) PollQueue(ctx context.Context, t *testing.T, minCount int, timeout time.Duration) []string {
+// PollQueue polls the given SQS queue URL until at least minCount messages arrive
+// or timeout is reached. Returns the collected message bodies.
+func (ls *LocalStackSNSSQS) PollQueue(ctx context.Context, t *testing.T, queueURL string, minCount int, timeout time.Duration) []string {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	var bodies []string
 	for time.Now().Before(deadline) {
-		bodies = append(bodies, ls.DrainQueue(ctx, t)...)
+		bodies = append(bodies, ls.DrainQueue(ctx, t, queueURL)...)
 		if len(bodies) >= minCount {
 			return bodies
 		}

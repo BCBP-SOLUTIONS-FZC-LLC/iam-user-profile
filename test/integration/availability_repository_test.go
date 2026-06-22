@@ -145,9 +145,12 @@ func TestAvailabilityRepository_ResetExpiredOOO(t *testing.T) {
 
 	// ResetExpiredOOO must use a privileged (superuser) pool to sweep all tenants.
 	repo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, rawPool)
-	n, err := repo.ResetExpiredOOO(ctx)
+	expired, err := repo.ResetExpiredOOO(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(1), n)
+	assert.Len(t, expired, 1)
+	assert.Equal(t, userID, expired[0].UserID)
+	assert.Equal(t, tenantID, expired[0].TenantID)
+	assert.Equal(t, domain.AvailabilityAvailable, expired[0].Status)
 
 	// After reset the user is available again
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))

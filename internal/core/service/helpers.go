@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/rand"
+	"slices"
 	"time"
 	"unicode"
 
@@ -57,6 +58,13 @@ func actorFromContext(ctx context.Context) string {
 }
 
 func buildUserUpdatedEvent(ctx context.Context, u *domain.User, changedFields []string) *domain.DomainEvent {
+	payload := domain.UserUpdatedPayload{
+		UserID:        u.ID,
+		ChangedFields: changedFields,
+	}
+	if slices.Contains(changedFields, domain.FieldEmail) {
+		payload.Email = &u.Email
+	}
 	return &domain.DomainEvent{
 		ID:         uuid.New().String(),
 		Type:       domain.EventUserUpdated,
@@ -65,10 +73,7 @@ func buildUserUpdatedEvent(ctx context.Context, u *domain.User, changedFields []
 		TenantID:   u.TenantID,
 		UserID:     u.ID,
 		OccurredAt: time.Now().UTC(),
-		Payload: domain.UserUpdatedPayload{
-			UserID:        u.ID,
-			ChangedFields: changedFields,
-		},
+		Payload:    payload,
 	}
 }
 

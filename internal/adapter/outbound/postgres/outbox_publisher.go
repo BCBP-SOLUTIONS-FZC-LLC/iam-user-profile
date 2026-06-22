@@ -32,6 +32,8 @@ func (p *OutboxPublisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.
 		json.RawMessage(payload),
 		events.WithTenantID(event.TenantID.String()),
 		events.WithSchemaVersion("1"),
+		events.WithSubject(event.Subject),
+		events.WithActor(event.Actor),
 	)
 	return outbox.Enqueue(ctx, tx, env)
 }

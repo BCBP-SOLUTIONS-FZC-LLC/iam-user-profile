@@ -78,7 +78,7 @@
 | `DATABASE_URL` | — | Full DSN; takes precedence over `PG_*` vars |
 | `PG_HOST` | `localhost` | |
 | `PG_PORT` | `5433` | Points to PgBouncer in local dev; set to `5432` for direct Postgres |
-| `PG_BOUNCER_MODE` | `false` | Set `true` when pool routes through PgBouncer (enables simple-query protocol) |
+| `PG_BOUNCER_MODE` | `true` | Set `true` when pool routes through PgBouncer (enables simple-query protocol); required in local dev |
 | `MIGRATION_DATABASE_URL` | — | Direct Postgres DSN for migrations; bypasses PgBouncer (advisory locks are session-scoped). Falls back to `DATABASE_URL`/`PG_*` if unset |
 | `PG_USER` | — | Required if `DATABASE_URL` unset |
 | `PG_PASSWORD` | — | Required if `DATABASE_URL` unset |
@@ -88,12 +88,12 @@
 | `PG_MIN_CONNS` | `0` | Required under PgBouncer txn pooling |
 | `PG_SLOW_QUERY_THRESHOLD` | `200ms` | Slow-query log threshold |
 | `VALKEY_URL` | `localhost:6379` | Redis connection string |
-| `SNS_TOPIC_ARN` | — | `iam.user.events` topic ARN |
-| `SQS_QUEUE_URL` | — | Not used at MVP (empty subscription) |
+| `SNS_TOPIC_ARN` | — | `iam-user-events` topic ARN |
+| `SQS_QUEUE_URL` | — | Not used at MVP (leave empty — consumer idles with a single WARN log on startup) |
 | `OTEL_SERVICE_NAME` | — | Service name for OTel |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `localhost:4317` | OTLP gRPC endpoint |
 | `OTEL_EXPORTER_OTLP_INSECURE` | `true` if `APP_ENV=dev`, else `false` | |
-| `AWS_REGION` | `us-east-1` | AWS region |
+| `AWS_REGION` | `ap-south-1` | AWS region |
 | `AWS_ACCESS_KEY_ID` | — | AWS credentials (or use IRSA in prod) |
 | `AWS_SECRET_ACCESS_KEY` | — | |
 | `OUTBOX_POLL_INTERVAL` | `500ms` | Outbox runner poll cycle |

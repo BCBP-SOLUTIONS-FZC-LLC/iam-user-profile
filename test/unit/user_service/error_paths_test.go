@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
@@ -200,7 +201,9 @@ func (r *errorAvailRepo) FindByUserID(_ context.Context, tenantID, userID uuid.U
 func (r *errorAvailRepo) Upsert(_ context.Context, _ *domain.Availability, _ *int64) error {
 	return nil
 }
-func (r *errorAvailRepo) ResetExpiredOOO(_ context.Context) (int64, error) { return 0, nil }
+func (r *errorAvailRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
+	return nil, nil
+}
 
 type errorOnUpdateRepoWithUsers struct {
 	users     map[uuid.UUID]*domain.User
@@ -250,7 +253,9 @@ func (r *errorOnUpsertAvailRepo2) FindByUserID(_ context.Context, tenantID, user
 func (r *errorOnUpsertAvailRepo2) Upsert(_ context.Context, _ *domain.Availability, _ *int64) error {
 	return r.err
 }
-func (r *errorOnUpsertAvailRepo2) ResetExpiredOOO(_ context.Context) (int64, error) { return 0, nil }
+func (r *errorOnUpsertAvailRepo2) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
+	return nil, nil
+}
 
 // errorOnUpsertLLMPrefsRepo: UpsertLLMPrefs always fails; other methods delegate to FakePreferencesRepo.
 type errorOnUpsertLLMPrefsRepo struct {
@@ -260,4 +265,50 @@ type errorOnUpsertLLMPrefsRepo struct {
 
 func (r *errorOnUpsertLLMPrefsRepo) UpsertLLMPrefs(_ context.Context, _ *domain.LLMPreferences, _ *int64) error {
 	return r.upsertErr
+}
+
+// ── GetUser: corrupt cache bytes (decode fails, eviction succeeds) ────────────
+
+func TestGetUser_CorruptCacheBytes_FallsThrough(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	cache := fixtures.NewMockCache()
+	_ = cache.Set(context.Background(), cache.UserKey(tenantID, userID), []byte("not-valid-json"), time.Minute)
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, cache, &fixtures.FakeTxRunner{})
+
+	u, _, err := svc.GetUser(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, userID, u.ID)
+}
+
+// ── GetUser: corrupt cache bytes + eviction error ─────────────────────────────
+
+func TestGetUser_CorruptCacheBytes_EvictionError(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	cache := fixtures.NewFailingOnDeleteMockCache(errors.New("delete failed"))
+	_ = cache.Set(context.Background(), cache.UserKey(tenantID, userID), []byte("not-valid-json"), time.Minute)
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, cache, &fixtures.FakeTxRunner{})
+
+	u, _, err := svc.GetUser(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, userID, u.ID)
+}
+
+// ── BatchGetUsers: corrupt cache bytes + eviction error ───────────────────────
+
+func TestBatchGetUsers_CorruptCacheBytes_EvictionError(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	cache := fixtures.NewFailingOnDeleteMockCache(errors.New("delete failed"))
+	_ = cache.Set(context.Background(), cache.UserKey(tenantID, userID), []byte("not-valid-json"), time.Minute)
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, cache, &fixtures.FakeTxRunner{})
+
+	users, err := svc.BatchGetUsers(context.Background(), tenantID, []uuid.UUID{userID})
+	require.NoError(t, err)
+	require.Len(t, users, 1)
+	assert.Equal(t, userID, users[0].ID)
 }
