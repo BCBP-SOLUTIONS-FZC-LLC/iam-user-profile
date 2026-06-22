@@ -73,9 +73,10 @@ func (s *ObjectStore) Delete(ctx context.Context, objectKey string) error {
 	return err
 }
 
-// maxSignatureSizeBytes is the upper bound for signature images streamed during
-// hash verification. Rejects oversized objects before they can exhaust memory.
-const maxSignatureSizeBytes = 10 * 1024 * 1024 // 10 MB
+// MaxSignatureSizeBytes is the enforced upper bound for signature images.
+// Clients are told this value upfront via PresignResponse.MaxFileSizeBytes.
+// ComputeHash rejects objects that exceed it before they exhaust memory.
+const MaxSignatureSizeBytes = 1 * 1024 * 1024 // 1 MB
 
 // ComputeHash downloads the object (up to 10 MB) and returns its SHA-256 hex digest.
 func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string, error) {
@@ -89,13 +90,13 @@ func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string
 	defer out.Body.Close() //nolint:errcheck
 
 	h := sha256.New()
-	limited := io.LimitReader(out.Body, maxSignatureSizeBytes+1)
+	limited := io.LimitReader(out.Body, MaxSignatureSizeBytes+1)
 	n, err := io.Copy(h, limited)
 	if err != nil {
 		return "", fmt.Errorf("hash object: %w", err)
 	}
-	if n > maxSignatureSizeBytes {
-		return "", domain.NewError(domain.ErrInvalidSize, fmt.Sprintf("signature image exceeds the %d byte limit", maxSignatureSizeBytes))
+	if n > MaxSignatureSizeBytes {
+		return "", domain.NewError(domain.ErrInvalidSize, fmt.Sprintf("signature image exceeds the %d byte limit", MaxSignatureSizeBytes))
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

@@ -329,6 +329,9 @@ definitions:
       expires_in_seconds:
         example: 300
         type: integer
+      max_file_size_bytes:
+        example: 1048576
+        type: integer
       object_key:
         example: f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png
         type: string
@@ -1192,8 +1195,10 @@ paths:
       consumes:
       - application/json
       description: 'Returns a short-lived presigned S3 PUT URL. Accepted content types:
-        image/png, image/jpeg. Rate-limited to 10 requests per burst. X-RateLimit-Limit,
-        X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.'
+        image/png, image/jpeg. Maximum upload size: 1 MB (1,048,576 bytes) — the URL
+        carries this limit, and ConfirmSignature enforces it server-side (413 if exceeded).
+        Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining,
+        and X-RateLimit-Reset headers are set on every response.'
       parameters:
       - description: User UUID
         format: uuid
@@ -1293,6 +1298,10 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
         "403":
           description: Forbidden
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "413":
+          description: uploaded object exceeds 1 MB limit
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "422":

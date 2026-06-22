@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/gin-gonic/gin"
@@ -37,7 +38,7 @@ func NewSignatureHandler(users *service.UserService, store port.ObjectStore, log
 // PresignSignature requests a presigned S3 URL for uploading a signature image.
 //
 // @Summary      Request signature upload URL
-// @Description  Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
+// @Description  Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. Maximum upload size: 1 MB (1,048,576 bytes) — the URL carries this limit, and ConfirmSignature enforces it server-side (413 if exceeded). Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
 // @Tags         Signature
 // @Accept       json
 // @Produce      json
@@ -97,9 +98,10 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, PresignResponse{
-		UploadURL: result.URL,
-		ObjectKey: result.ObjectKey,
-		ExpiresIn: 300,
+		UploadURL:        result.URL,
+		ObjectKey:        result.ObjectKey,
+		ExpiresIn:        300,
+		MaxFileSizeBytes: s3adapter.MaxSignatureSizeBytes,
 	})
 }
 
@@ -115,6 +117,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 // @Success      200      {object}  SignatureConfirmResponse
 // @Failure      400      {object}  ErrorResponse
 // @Failure      403      {object}  ErrorResponse
+// @Failure      413      {object}  ErrorResponse  "uploaded object exceeds 1 MB limit"
 // @Failure      422      {object}  ErrorResponse  "input validation failed (hash format or key prefix)"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID

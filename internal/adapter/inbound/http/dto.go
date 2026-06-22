@@ -129,9 +129,10 @@ type PresignRequest struct {
 }
 
 type PresignResponse struct {
-	UploadURL string `json:"upload_url"        example:"https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."`
-	ObjectKey string `json:"object_key"        example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
-	ExpiresIn int    `json:"expires_in_seconds" example:"300"`
+	UploadURL       string `json:"upload_url"          example:"https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."`
+	ObjectKey       string `json:"object_key"          example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
+	ExpiresIn       int    `json:"expires_in_seconds"  example:"300"`
+	MaxFileSizeBytes int64 `json:"max_file_size_bytes" example:"1048576"`
 }
 
 // ConfirmSignatureRequest confirms a completed signature upload.

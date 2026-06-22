@@ -1036,6 +1036,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "413": {
+                        "description": "uploaded object exceeds 1 MB limit",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "422": {
                         "description": "input validation failed (hash format or key prefix)",
                         "schema": {
@@ -1059,7 +1065,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
+                "description": "Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. Maximum upload size: 1 MB (1,048,576 bytes) — the URL carries this limit, and ConfirmSignature enforces it server-side (413 if exceeded). Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1692,6 +1698,10 @@ const docTemplate = `{
                 "expires_in_seconds": {
                     "type": "integer",
                     "example": 300
+                },
+                "max_file_size_bytes": {
+                    "type": "integer",
+                    "example": 1048576
                 },
                 "object_key": {
                     "type": "string",
