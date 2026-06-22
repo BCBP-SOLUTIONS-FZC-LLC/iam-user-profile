@@ -51,6 +51,7 @@ const (
 // Run polls SQS until ctx is cancelled. At MVP the handler map is empty.
 // On persistent receive errors the loop backs off exponentially (1 s → 30 s)
 // to avoid spinning at full CPU and flooding logs during outages.
+// Panics from registered handlers are recovered so the goroutine never dies silently.
 func (c *UserEventConsumer) Run(ctx context.Context) {
 	if c.queueURL == "" {
 		c.log.Info("SQS queue URL not configured — consumer idle (MVP mode)", nil)
@@ -63,7 +64,7 @@ func (c *UserEventConsumer) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
-			if err := c.receive(ctx); err != nil {
+			if err := c.receiveWithRecovery(ctx); err != nil {
 				c.log.Error("sqs receive error", map[string]interface{}{
 					"error":      err.Error(),
 					"backoff_ms": backoff.Milliseconds(),
@@ -84,6 +85,20 @@ func (c *UserEventConsumer) Run(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// receiveWithRecovery wraps receive with a panic handler so a misbehaving
+// registered handler cannot kill the consumer goroutine.
+func (c *UserEventConsumer) receiveWithRecovery(ctx context.Context) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.log.Error("panic in sqs message handler — recovered", map[string]interface{}{
+				"panic": fmt.Sprintf("%v", r),
+			})
+			err = fmt.Errorf("handler panic: %v", r)
+		}
+	}()
+	return c.receive(ctx)
 }
 
 func (c *UserEventConsumer) receive(ctx context.Context) error {
