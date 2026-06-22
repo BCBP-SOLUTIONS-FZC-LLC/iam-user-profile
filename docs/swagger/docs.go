@@ -1475,12 +1475,6 @@ const docTemplate = `{
             ],
             "properties": {
                 "channel": {
-                    "enum": [
-                        "email",
-                        "sms",
-                        "in_app",
-                        "push"
-                    ],
                     "allOf": [
                         {
                             "$ref": "#/definitions/http.NotificationChannel"
@@ -1494,12 +1488,6 @@ const docTemplate = `{
                     "example": "document.approved"
                 },
                 "urgency_threshold": {
-                    "enum": [
-                        "any",
-                        "normal",
-                        "high",
-                        "critical"
-                    ],
                     "allOf": [
                         {
                             "$ref": "#/definitions/http.UrgencyThreshold"
@@ -1670,10 +1658,6 @@ const docTemplate = `{
             ],
             "properties": {
                 "content_type": {
-                    "enum": [
-                        "image/png",
-                        "image/jpeg"
-                    ],
                     "allOf": [
                         {
                             "$ref": "#/definitions/http.SignatureContentType"
@@ -1776,11 +1760,6 @@ const docTemplate = `{
                     "example": "2026-07-14T23:59:59Z"
                 },
                 "status": {
-                    "enum": [
-                        "available",
-                        "busy",
-                        "ooo"
-                    ],
                     "allOf": [
                         {
                             "$ref": "#/definitions/http.AvailabilityStatus"
@@ -1819,12 +1798,6 @@ const docTemplate = `{
                     }
                 },
                 "writing_tone": {
-                    "enum": [
-                        "formal",
-                        "casual",
-                        "technical",
-                        "conversational"
-                    ],
                     "allOf": [
                         {
                             "$ref": "#/definitions/http.WritingTone"

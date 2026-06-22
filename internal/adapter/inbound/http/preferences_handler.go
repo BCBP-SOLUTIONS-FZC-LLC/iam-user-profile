@@ -1,6 +1,7 @@
 package http
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -205,6 +206,17 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 	var req PutNotifPrefsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		return
+	}
+
+	var errs []service.FieldError
+	for i, p := range req.Preferences {
+		errs = append(errs, service.ValidateNotificationChannel(
+			fmt.Sprintf("preferences[%d].channel", i), string(p.Channel))...)
+		errs = append(errs, service.ValidateUrgencyThreshold(
+			fmt.Sprintf("preferences[%d].urgency_threshold", i), string(p.UrgencyThreshold))...)
+	}
+	if respondValidationErrors(c, h.log, errs, rc) {
 		return
 	}
 

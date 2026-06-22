@@ -184,11 +184,6 @@ definitions:
       channel:
         allOf:
         - $ref: '#/definitions/http.NotificationChannel'
-        enum:
-        - email
-        - sms
-        - in_app
-        - push
         example: email
       event_type:
         example: document.approved
@@ -197,11 +192,6 @@ definitions:
       urgency_threshold:
         allOf:
         - $ref: '#/definitions/http.UrgencyThreshold'
-        enum:
-        - any
-        - normal
-        - high
-        - critical
         example: normal
     required:
     - channel
@@ -323,9 +313,6 @@ definitions:
       content_type:
         allOf:
         - $ref: '#/definitions/http.SignatureContentType'
-        enum:
-        - image/png
-        - image/jpeg
         example: image/png
     required:
     - content_type
@@ -400,10 +387,6 @@ definitions:
       status:
         allOf:
         - $ref: '#/definitions/http.AvailabilityStatus'
-        enum:
-        - available
-        - busy
-        - ooo
         example: ooo
     required:
     - status
@@ -432,11 +415,6 @@ definitions:
       writing_tone:
         allOf:
         - $ref: '#/definitions/http.WritingTone'
-        enum:
-        - formal
-        - casual
-        - technical
-        - conversational
         example: technical
     type: object
   http.PutNotifPrefsRequest:

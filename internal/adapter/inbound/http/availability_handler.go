@@ -100,6 +100,7 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 	}
 
 	var errs []service.FieldError
+	errs = append(errs, service.ValidateAvailabilityStatus("status", string(req.Status))...)
 	if req.Status == AvailabilityStatusOOO {
 		errs = append(errs, service.ValidateOOOWindow("ooo_from", "ooo_until", req.OOOFrom, req.OOOUntil)...)
 	}

@@ -77,7 +77,7 @@ type PaginationMeta struct {
 // When status is "ooo", ooo_from and ooo_until are required.
 // ooo_until must be after ooo_from; the window must not exceed 180 days.
 type PutAvailabilityRequest struct {
-	Status          AvailabilityStatus `json:"status"           binding:"required,oneof=available busy ooo"  example:"ooo"`
+	Status          AvailabilityStatus `json:"status"           binding:"required"                         example:"ooo"`
 	OOOFrom         *time.Time         `json:"ooo_from"                                                      format:"date-time" example:"2026-07-01T00:00:00Z"`
 	OOOUntil        *time.Time         `json:"ooo_until"                                                     format:"date-time" example:"2026-07-14T23:59:59Z"`
 	DelegateID      *uuid.UUID `json:"delegate_id"                                                                      example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
@@ -100,7 +100,7 @@ type LLMPrefsResponse struct {
 // writing_tone must be one of: formal, casual, technical, conversational.
 type PutLLMPrefsRequest struct {
 	PreferredModel   *string      `json:"preferred_model"  binding:"omitempty,min=1,max=128"                   example:"claude-opus-4-7"`
-	WritingTone      *WritingTone `json:"writing_tone"     binding:"omitempty,oneof=formal casual technical conversational" example:"technical"`
+	WritingTone      *WritingTone `json:"writing_tone"     binding:"omitempty"                                            example:"technical"`
 	Templates        []string `json:"templates"          binding:"omitempty,max=20,dive,min=1,max=500"`
 	ContextDocuments []string `json:"context_documents"  binding:"omitempty,max=10,dive,min=1,max=1000"`
 	ExpectedVersion  *int64   `json:"expected_version"   binding:"omitempty,min=1"                       example:"1"`
@@ -111,8 +111,8 @@ type PutLLMPrefsRequest struct {
 // NotifPrefItem is a single event-type notification routing rule.
 type NotifPrefItem struct {
 	EventType        string              `json:"event_type"        binding:"required,event_type,max=100"                             example:"document.approved"`
-	Channel          NotificationChannel `json:"channel"           binding:"required,oneof=email sms in_app push"                   example:"email"`
-	UrgencyThreshold UrgencyThreshold    `json:"urgency_threshold" binding:"required,oneof=any normal high critical"                example:"normal"`
+	Channel          NotificationChannel `json:"channel"           binding:"required" example:"email"`
+	UrgencyThreshold UrgencyThreshold    `json:"urgency_threshold" binding:"required" example:"normal"`
 }
 
 type PutNotifPrefsRequest struct {
@@ -123,7 +123,7 @@ type PutNotifPrefsRequest struct {
 
 // PresignRequest requests a presigned upload URL for a signature image.
 type PresignRequest struct {
-	ContentType SignatureContentType `json:"content_type" binding:"required,oneof=image/png image/jpeg" example:"image/png"`
+	ContentType SignatureContentType `json:"content_type" binding:"required"                           example:"image/png"`
 }
 
 type PresignResponse struct {

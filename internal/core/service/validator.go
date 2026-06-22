@@ -39,6 +39,22 @@ var (
 	validLLMTones = map[string]bool{
 		"formal": true, "casual": true, "technical": true, "conversational": true,
 	}
+
+	validAvailabilityStatuses = map[string]bool{
+		"available": true, "busy": true, "ooo": true,
+	}
+
+	validNotificationChannels = map[string]bool{
+		"email": true, "sms": true, "in_app": true, "push": true,
+	}
+
+	validUrgencyThresholds = map[string]bool{
+		"any": true, "normal": true, "high": true, "critical": true,
+	}
+
+	validSignatureContentTypes = map[string]bool{
+		"image/png": true, "image/jpeg": true,
+	}
 )
 
 const (
@@ -212,6 +228,38 @@ func ValidateLLMTone(field, v string) []FieldError {
 	}
 	if !validLLMTones[v] {
 		return []FieldError{fe(field, "invalid_tone", "must be one of: formal, casual, technical, conversational")}
+	}
+	return nil
+}
+
+// ValidateAvailabilityStatus checks v is one of: available, busy, ooo.
+func ValidateAvailabilityStatus(field, v string) []FieldError {
+	if !validAvailabilityStatuses[v] {
+		return []FieldError{fe(field, "invalid_status", "must be one of: available, busy, ooo")}
+	}
+	return nil
+}
+
+// ValidateNotificationChannel checks v is one of the accepted delivery channels.
+func ValidateNotificationChannel(field, v string) []FieldError {
+	if !validNotificationChannels[v] {
+		return []FieldError{fe(field, "invalid_channel", "must be one of: email, sms, in_app, push")}
+	}
+	return nil
+}
+
+// ValidateUrgencyThreshold checks v is one of the accepted urgency levels.
+func ValidateUrgencyThreshold(field, v string) []FieldError {
+	if !validUrgencyThresholds[v] {
+		return []FieldError{fe(field, "invalid_urgency_threshold", "must be one of: any, normal, high, critical")}
+	}
+	return nil
+}
+
+// ValidateSignatureContentType checks v is an accepted image MIME type.
+func ValidateSignatureContentType(field, v string) []FieldError {
+	if !validSignatureContentTypes[v] {
+		return []FieldError{fe(field, "invalid_content_type", "must be one of: image/png, image/jpeg")}
 	}
 	return nil
 }
