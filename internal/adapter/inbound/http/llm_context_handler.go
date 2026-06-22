@@ -10,10 +10,11 @@ import (
 
 type LLMContextHandler struct {
 	svc *service.LLMContextService
+	log HandlerLogger
 }
 
-func NewLLMContextHandler(svc *service.LLMContextService) *LLMContextHandler {
-	return &LLMContextHandler{svc: svc}
+func NewLLMContextHandler(svc *service.LLMContextService, log HandlerLogger) *LLMContextHandler {
+	return &LLMContextHandler{svc: svc, log: log}
 }
 
 // GetLLMContext returns the composed LLM context snapshot for a user.
@@ -50,7 +51,7 @@ func (h *LLMContextHandler) GetLLMContext(c *gin.Context) {
 
 	lc, err := h.svc.GetLLMContext(ctx, rc.TenantID, userID)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 

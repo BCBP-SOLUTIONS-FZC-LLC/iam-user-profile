@@ -1,7 +1,6 @@
 package http
 
 import (
-	"log/slog"
 	"net/http"
 	"os"
 
@@ -49,14 +48,18 @@ func GUCBridgeMiddleware() gin.HandlerFunc {
 	}
 }
 
-// handleError maps domain errors to HTTP status codes.
-func handleError(c *gin.Context, err error) {
+// handleError maps domain errors to HTTP status codes and logs unhandled errors
+// via the injected Zap-backed logger so they reach the same sink as all other logs.
+func handleError(c *gin.Context, err error, log HandlerLogger) {
 	if de, ok := unwrapDomainError(err); ok {
 		status := domainErrorStatus(de.Code)
 		c.JSON(status, ErrorResponse{Code: de.Code, Message: de.Message})
 		return
 	}
-	slog.Error("unhandled error", "error", err.Error(), "path", c.Request.URL.Path)
+	log.Error("unhandled error", map[string]interface{}{
+		"error": err.Error(),
+		"path":  c.Request.URL.Path,
+	})
 	msg := "an unexpected error occurred"
 	if appEnv := os.Getenv("APP_ENV"); appEnv == "dev" || appEnv == "development" || appEnv == "local" {
 		msg = err.Error()

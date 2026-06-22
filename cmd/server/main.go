@@ -274,7 +274,7 @@ func main() {
 	userH := httpadapter.NewUserHandler(userSvc, availSvc, log)
 	availH := httpadapter.NewAvailabilityHandler(availSvc, log)
 	prefsH := httpadapter.NewPreferencesHandler(prefsSvc, log)
-	llmH := httpadapter.NewLLMContextHandler(llmCtxSvc)
+	llmH := httpadapter.NewLLMContextHandler(llmCtxSvc, log)
 	sigH := httpadapter.NewSignatureHandler(userSvc, objectStore, log)
 	internalH := httpadapter.NewInternalHandler(provSvc, log)
 
@@ -362,6 +362,18 @@ func main() {
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
+// ragHTTPClient is a properly bounded HTTP client for the RAG service model-list
+// endpoint. http.DefaultClient has no IdleConnTimeout, allowing stalled TCP
+// connections from a partitioned RAG service to leak goroutines across requests.
+var ragHTTPClient = &http.Client{
+	Timeout: 10 * time.Second,
+	Transport: &http.Transport{
+		IdleConnTimeout:       30 * time.Second,
+		MaxIdleConnsPerHost:   2,
+		ResponseHeaderTimeout: 5 * time.Second,
+	},
+}
+
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -412,7 +424,7 @@ func fetchModels(ctx context.Context, ragURL string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ragHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -458,6 +470,17 @@ func validateRequiredEnv(appEnv string) {
 			msg += "  • " + m + "\n"
 		}
 		panic(msg)
+	}
+
+	// GlueCodec writes a binary 18-byte header to outbox_events.payload.
+	// PgBouncer simple-protocol mode requires the payload to be valid JSONB text.
+	// These two settings are mutually exclusive — enabling both silently corrupts
+	// the outbox. Glue encoding belongs at the outbox runner level (before SNS publish).
+	if os.Getenv("GLUE_REGISTRY_NAME") != "" && os.Getenv("PG_BOUNCER_MODE") == "true" {
+		panic("startup aborted — GLUE_REGISTRY_NAME and PG_BOUNCER_MODE=true are mutually exclusive: " +
+			"GlueCodec writes a binary 18-byte Glue header that is not valid JSONB, " +
+			"corrupting outbox_events.payload under PgBouncer simple-protocol mode. " +
+			"Leave GLUE_REGISTRY_NAME empty (NoopCodec) when PG_BOUNCER_MODE=true.")
 	}
 }
 

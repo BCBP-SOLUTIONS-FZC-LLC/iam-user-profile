@@ -83,7 +83,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 
 	result, err := h.store.PresignPut(ctx, rc.TenantID, userID, req.ContentType)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 
@@ -145,7 +145,7 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 	// Server-side hash verification
 	serverHash, err := h.store.ComputeHash(ctx, req.ObjectKey)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 	if serverHash != req.SignatureImageHash {
@@ -159,7 +159,7 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 	// Store the signature key directly on the user; pass expected_version for optimistic locking
 	user, err := h.users.GetUserForSignatureUpdate(ctx, rc.TenantID, userID, req.ObjectKey, serverHash, req.ExpectedVersion)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 
@@ -205,7 +205,7 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 
 	user, _, err := h.users.GetUser(ctx, rc.TenantID, userID)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 
@@ -225,7 +225,7 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 	}
 
 	if err := h.users.ClearSignature(ctx, rc.TenantID, userID); err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 
@@ -262,7 +262,7 @@ func (h *SignatureHandler) GetSignatureURL(c *gin.Context) {
 
 	user, _, err := h.users.GetUser(ctx, rc.TenantID, userID)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 
@@ -273,7 +273,7 @@ func (h *SignatureHandler) GetSignatureURL(c *gin.Context) {
 
 	url, err := h.store.PresignGet(ctx, user.SignatureKey)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 

@@ -47,7 +47,7 @@ func (h *AvailabilityHandler) GetAvailability(c *gin.Context) {
 
 	avail, err := h.svc.GetAvailability(ctx, rc.TenantID, userID)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 	c.JSON(http.StatusOK, toAvailabilityResponse(avail))
@@ -114,7 +114,7 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 
 	avail, err := h.svc.SetAvailability(ctx, rc.TenantID, userID, input)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 	c.JSON(http.StatusOK, toAvailabilityResponse(avail))

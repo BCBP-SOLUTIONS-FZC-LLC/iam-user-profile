@@ -17,6 +17,7 @@ import (
 // It matches the platform-gincommon port.Logger signature.
 type HandlerLogger interface {
 	Warn(msg string, fields map[string]any)
+	Error(msg string, fields map[string]any)
 }
 
 // usernameRe accepts alphanumeric, hyphens, and underscores (no spaces, no unicode).

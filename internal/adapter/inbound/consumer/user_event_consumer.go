@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
@@ -42,20 +43,44 @@ func (c *UserEventConsumer) Register(eventType string, fn HandlerFunc) {
 	c.handlers[eventType] = fn
 }
 
+const (
+	sqsBackoffInitial = 1 * time.Second
+	sqsBackoffMax     = 30 * time.Second
+)
+
 // Run polls SQS until ctx is cancelled. At MVP the handler map is empty.
+// On persistent receive errors the loop backs off exponentially (1 s → 30 s)
+// to avoid spinning at full CPU and flooding logs during outages.
 func (c *UserEventConsumer) Run(ctx context.Context) {
 	if c.queueURL == "" {
 		c.log.Info("SQS queue URL not configured — consumer idle (MVP mode)", nil)
 		<-ctx.Done()
 		return
 	}
+	backoff := sqsBackoffInitial
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 			if err := c.receive(ctx); err != nil {
-				c.log.Error("sqs receive error", map[string]interface{}{"error": err.Error()})
+				c.log.Error("sqs receive error", map[string]interface{}{
+					"error":      err.Error(),
+					"backoff_ms": backoff.Milliseconds(),
+				})
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				if backoff < sqsBackoffMax {
+					backoff *= 2
+					if backoff > sqsBackoffMax {
+						backoff = sqsBackoffMax
+					}
+				}
+			} else {
+				backoff = sqsBackoffInitial
 			}
 		}
 	}
@@ -100,6 +125,10 @@ func (c *UserEventConsumer) process(ctx context.Context, msg sqstypes.Message) e
 	}
 	handler, ok := c.handlers[envelope.EventType]
 	if !ok {
+		c.log.Warn("unknown event type — no handler registered, deleting from queue", map[string]interface{}{
+			"event_type": envelope.EventType,
+			"message_id": aws.ToString(msg.MessageId),
+		})
 		return c.delete(ctx, msg)
 	}
 	if err := handler(ctx, envelope.Body); err != nil {

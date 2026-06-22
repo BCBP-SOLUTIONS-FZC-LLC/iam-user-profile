@@ -62,7 +62,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 	if userID == rc.UserID {
 		user, err := h.svc.EnsureSelfProvisioned(ctx, rc)
 		if err != nil {
-			handleError(c, err)
+			handleError(c, err, h.log)
 			return
 		}
 		avail, _, _ := h.getAvailability(c, rc.TenantID, userID)
@@ -73,7 +73,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 
 	user, avail, err := h.svc.GetUser(ctx, rc.TenantID, userID)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 	c.JSON(http.StatusOK, toUserResponse(user, avail))
@@ -123,7 +123,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 
 	users, err := h.svc.BatchGetUsers(ctx, rc.TenantID, req.IDs)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 
@@ -220,7 +220,7 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 
 	user, err := h.svc.UpdateUser(ctx, rc.TenantID, userID, input)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 	c.JSON(http.StatusOK, toUserResponse(user, nil))

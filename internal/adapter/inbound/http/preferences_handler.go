@@ -47,7 +47,7 @@ func (h *PreferencesHandler) GetLLMPrefs(c *gin.Context) {
 
 	prefs, err := h.svc.GetLLMPrefs(ctx, rc.TenantID, userID)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 	c.JSON(http.StatusOK, toLLMPrefsResponse(prefs))
@@ -113,7 +113,7 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 
 	prefs, err := h.svc.UpdateLLMPrefs(ctx, rc.TenantID, userID, input)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 	c.JSON(http.StatusOK, toLLMPrefsResponse(prefs))
@@ -148,7 +148,7 @@ func (h *PreferencesHandler) GetNotifPrefs(c *gin.Context) {
 
 	prefs, err := h.svc.GetNotifPrefs(ctx, rc.TenantID, userID)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"preferences": toNotifPrefsResponse(prefs)})
@@ -206,7 +206,7 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 
 	result, err := h.svc.ReplaceNotifPrefs(ctx, rc.TenantID, userID, prefs)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"preferences": toNotifPrefsResponse(result)})

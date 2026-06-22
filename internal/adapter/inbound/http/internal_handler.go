@@ -90,7 +90,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 
 	user, err := h.prov.Provision(ctx, input)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 	c.JSON(http.StatusCreated, toUserResponse(user, nil))
@@ -169,7 +169,7 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 
 	user, err := h.prov.PatchIdentity(ctx, input)
 	if err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 	c.JSON(http.StatusOK, toUserResponse(user, nil))
@@ -208,7 +208,7 @@ func (h *InternalHandler) DeleteUser(c *gin.Context) {
 	}
 
 	if err := h.prov.SoftDelete(ctx, rc.TenantID, userID); err != nil {
-		handleError(c, err)
+		handleError(c, err, h.log)
 		return
 	}
 	c.Status(http.StatusNoContent)
