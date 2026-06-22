@@ -187,7 +187,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 // @Failure      400      {object}  ErrorResponse
 // @Failure      403      {object}  ErrorResponse
 // @Failure      409      {object}  ErrorResponse
-// @Failure      422      {object}  ValidationErrorsResponse  "input validation failed"
+// @Failure      422      {object}  ErrorResponse  "input validation failed"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID

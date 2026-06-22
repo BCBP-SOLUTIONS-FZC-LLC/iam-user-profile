@@ -104,7 +104,15 @@ func respondValidationErrors(c *gin.Context, log HandlerLogger, errs []service.F
 		log.Warn("input_validation_failed", fields)
 	}
 
-	c.JSON(http.StatusUnprocessableEntity, gin.H{"errors": errs})
+	details := make([]ValidationError, len(errs))
+	for i, e := range errs {
+		details[i] = ValidationError{Field: e.Field, Code: e.Code, Message: e.Message}
+	}
+	c.JSON(http.StatusUnprocessableEntity, ErrorResponse{
+		Code:    "validation_failed",
+		Message: "input validation failed",
+		Details: details,
+	})
 	c.Abort()
 	return true
 }

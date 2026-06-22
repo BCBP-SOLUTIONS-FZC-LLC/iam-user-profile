@@ -79,7 +79,7 @@ const docTemplate = `{
                     "422": {
                         "description": "input validation failed (email format or display_name)",
                         "schema": {
-                            "$ref": "#/definitions/http.ValidationErrorsResponse"
+                            "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
                     "500": {
@@ -210,7 +210,7 @@ const docTemplate = `{
                     "422": {
                         "description": "input validation failed (email or display_name)",
                         "schema": {
-                            "$ref": "#/definitions/http.ValidationErrorsResponse"
+                            "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
                     "500": {
@@ -562,7 +562,7 @@ const docTemplate = `{
                     "422": {
                         "description": "input validation failed",
                         "schema": {
-                            "$ref": "#/definitions/http.ValidationErrorsResponse"
+                            "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
                     "500": {
@@ -696,7 +696,7 @@ const docTemplate = `{
                     "422": {
                         "description": "input validation failed (ooo_window)",
                         "schema": {
-                            "$ref": "#/definitions/http.ValidationErrorsResponse"
+                            "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
                     "500": {
@@ -830,7 +830,7 @@ const docTemplate = `{
                     "422": {
                         "description": "input validation failed (writing_tone)",
                         "schema": {
-                            "$ref": "#/definitions/http.ValidationErrorsResponse"
+                            "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
                     "500": {
@@ -1032,7 +1032,7 @@ const docTemplate = `{
                     "422": {
                         "description": "input validation failed (hash format or key prefix)",
                         "schema": {
-                            "$ref": "#/definitions/http.ValidationErrorsResponse"
+                            "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
                     "500": {
@@ -1362,6 +1362,12 @@ const docTemplate = `{
                 "code": {
                     "type": "string",
                     "example": "user_not_found"
+                },
+                "details": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/http.ValidationError"
+                    }
                 },
                 "message": {
                     "type": "string",
@@ -1991,17 +1997,6 @@ const docTemplate = `{
                 "message": {
                     "type": "string",
                     "example": "must be 255 characters or fewer"
-                }
-            }
-        },
-        "http.ValidationErrorsResponse": {
-            "type": "object",
-            "properties": {
-                "errors": {
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/http.ValidationError"
-                    }
                 }
             }
         },

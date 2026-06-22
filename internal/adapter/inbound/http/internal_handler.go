@@ -30,7 +30,7 @@ func NewInternalHandler(prov *service.ProvisioningService, log HandlerLogger) *I
 // @Success      201      {object}  UserResponse
 // @Failure      400      {object}  ErrorResponse
 // @Failure      409      {object}  ErrorResponse
-// @Failure      422      {object}  ValidationErrorsResponse  "input validation failed (email format or display_name)"
+// @Failure      422      {object}  ErrorResponse  "input validation failed (email format or display_name)"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID
@@ -110,7 +110,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 // @Success      200      {object}  UserResponse
 // @Failure      400      {object}  ErrorResponse
 // @Failure      404      {object}  ErrorResponse
-// @Failure      422      {object}  ValidationErrorsResponse  "input validation failed (email or display_name)"
+// @Failure      422      {object}  ErrorResponse  "input validation failed (email or display_name)"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID

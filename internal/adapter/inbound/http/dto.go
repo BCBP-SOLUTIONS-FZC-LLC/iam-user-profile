@@ -169,23 +169,20 @@ type PatchIdentityRequest struct {
 
 // ── Error responses ───────────────────────────────────────────────────────────
 
-// ErrorResponse is the standard error body for 400, 403, 404, 409, and 500 responses.
+// ErrorResponse is the unified error body for all non-2xx responses.
+// For 422 validation failures, Details is populated with per-field errors;
+// for all other status codes (400, 403, 404, 409, 429, 500) Details is omitted.
 type ErrorResponse struct {
-	Code    string `json:"code"    example:"user_not_found"`
-	Message string `json:"message" example:"user not found"`
+	Code    string            `json:"code"              example:"user_not_found"`
+	Message string            `json:"message"           example:"user not found"`
+	Details []ValidationError `json:"details,omitempty"`
 }
 
-// ValidationError is a single field-level validation failure.
+// ValidationError is a single field-level validation failure, embedded in ErrorResponse.Details.
 type ValidationError struct {
 	Field   string `json:"field"   example:"display_name"`
 	Code    string `json:"code"    example:"too_long"`
 	Message string `json:"message" example:"must be 255 characters or fewer"`
-}
-
-// ValidationErrorsResponse is the HTTP 422 response body for input validation failures.
-// Multiple errors may be returned in a single response (all fields are validated before responding).
-type ValidationErrorsResponse struct {
-	Errors []ValidationError `json:"errors"`
 }
 
 // ── Swagger-only response types ───────────────────────────────────────────────

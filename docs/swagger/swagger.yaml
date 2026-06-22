@@ -108,6 +108,10 @@ definitions:
       code:
         example: user_not_found
         type: string
+      details:
+        items:
+          $ref: '#/definitions/http.ValidationError'
+        type: array
       message:
         example: user not found
         type: string
@@ -556,13 +560,6 @@ definitions:
         example: must be 255 characters or fewer
         type: string
     type: object
-  http.ValidationErrorsResponse:
-    properties:
-      errors:
-        items:
-          $ref: '#/definitions/http.ValidationError'
-        type: array
-    type: object
   http.WritingTone:
     enum:
     - formal
@@ -620,7 +617,7 @@ paths:
         "422":
           description: input validation failed (email format or display_name)
           schema:
-            $ref: '#/definitions/http.ValidationErrorsResponse'
+            $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal Server Error
           schema:
@@ -706,7 +703,7 @@ paths:
         "422":
           description: input validation failed (email or display_name)
           schema:
-            $ref: '#/definitions/http.ValidationErrorsResponse'
+            $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal Server Error
           schema:
@@ -877,7 +874,7 @@ paths:
         "422":
           description: input validation failed
           schema:
-            $ref: '#/definitions/http.ValidationErrorsResponse'
+            $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal Server Error
           schema:
@@ -966,7 +963,7 @@ paths:
         "422":
           description: input validation failed (ooo_window)
           schema:
-            $ref: '#/definitions/http.ValidationErrorsResponse'
+            $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal Server Error
           schema:
@@ -1055,7 +1052,7 @@ paths:
         "422":
           description: input validation failed (writing_tone)
           schema:
-            $ref: '#/definitions/http.ValidationErrorsResponse'
+            $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal Server Error
           schema:
@@ -1297,7 +1294,7 @@ paths:
         "422":
           description: input validation failed (hash format or key prefix)
           schema:
-            $ref: '#/definitions/http.ValidationErrorsResponse'
+            $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal Server Error
           schema:

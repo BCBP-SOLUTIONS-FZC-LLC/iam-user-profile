@@ -111,7 +111,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 // @Success      200      {object}  SignatureConfirmResponse
 // @Failure      400      {object}  ErrorResponse
 // @Failure      403      {object}  ErrorResponse
-// @Failure      422      {object}  ValidationErrorsResponse  "input validation failed (hash format or key prefix)"
+// @Failure      422      {object}  ErrorResponse  "input validation failed (hash format or key prefix)"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID
