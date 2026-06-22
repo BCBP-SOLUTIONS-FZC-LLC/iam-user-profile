@@ -1213,7 +1213,9 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "delegate_id": {
-                    "type": "string"
+                    "type": "string",
+                    "format": "uuid",
+                    "example": "b2c3d4e5-f6a7-8901-bcde-f12345678901"
                 },
                 "note": {
                     "type": "string",
@@ -1244,6 +1246,7 @@ const docTemplate = `{
             "properties": {
                 "delegate_id": {
                     "type": "string",
+                    "format": "uuid",
                     "example": "b2c3d4e5-f6a7-8901-bcde-f12345678901"
                 },
                 "note": {
@@ -1279,6 +1282,7 @@ const docTemplate = `{
                 },
                 "user_id": {
                     "type": "string",
+                    "format": "uuid",
                     "example": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
                 }
             }
@@ -1307,7 +1311,8 @@ const docTemplate = `{
                     "maxItems": 200,
                     "minItems": 1,
                     "items": {
-                        "type": "string"
+                        "type": "string",
+                        "format": "uuid"
                     }
                 }
             }
@@ -1318,7 +1323,8 @@ const docTemplate = `{
                 "missing": {
                     "type": "array",
                     "items": {
-                        "type": "string"
+                        "type": "string",
+                        "format": "uuid"
                     }
                 },
                 "pagination": {
@@ -1412,6 +1418,7 @@ const docTemplate = `{
                 },
                 "tenant_id": {
                     "type": "string",
+                    "format": "uuid",
                     "example": "f0e1d2c3-b4a5-6789-0fed-cba987654321"
                 },
                 "timezone": {
@@ -1420,6 +1427,7 @@ const docTemplate = `{
                 },
                 "user_id": {
                     "type": "string",
+                    "format": "uuid",
                     "example": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
                 },
                 "writing_tone": {
@@ -1715,10 +1723,12 @@ const docTemplate = `{
                 },
                 "tenant_id": {
                     "type": "string",
+                    "format": "uuid",
                     "example": "f0e1d2c3-b4a5-6789-0fed-cba987654321"
                 },
                 "user_id": {
                     "type": "string",
+                    "format": "uuid",
                     "example": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
                 },
                 "username": {
@@ -1737,6 +1747,7 @@ const docTemplate = `{
             "properties": {
                 "delegate_id": {
                     "type": "string",
+                    "format": "uuid",
                     "example": "b2c3d4e5-f6a7-8901-bcde-f12345678901"
                 },
                 "expected_version": {
@@ -1836,6 +1847,7 @@ const docTemplate = `{
                 },
                 "user_id": {
                     "type": "string",
+                    "format": "uuid",
                     "example": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
                 }
             }
@@ -1903,6 +1915,7 @@ const docTemplate = `{
                 },
                 "id": {
                     "type": "string",
+                    "format": "uuid",
                     "example": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
                 },
                 "job_title": {
@@ -1939,6 +1952,7 @@ const docTemplate = `{
                 },
                 "tenant_id": {
                     "type": "string",
+                    "format": "uuid",
                     "example": "f0e1d2c3-b4a5-6789-0fed-cba987654321"
                 },
                 "timezone": {

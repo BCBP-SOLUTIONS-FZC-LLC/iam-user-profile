@@ -10,8 +10,8 @@ import (
 // ── User ──────────────────────────────────────────────────────────────────────
 
 type UserResponse struct {
-	ID                    uuid.UUID         `json:"id"                      example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
-	TenantID              uuid.UUID         `json:"tenant_id"               example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
+	ID                    uuid.UUID         `json:"id"                      format:"uuid" example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	TenantID              uuid.UUID         `json:"tenant_id"               format:"uuid" example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
 	Email                 string            `json:"email"                   example:"alice.smith@acmecorp.com"`
 	Username              string            `json:"username,omitempty"      example:"Alice Smith"`
 	DisplayName           string            `json:"display_name"            example:"Alice Smith"`
@@ -33,8 +33,8 @@ type AvailabilityResp struct {
 	Status     AvailabilityStatus `json:"status"               example:"ooo"`
 	OOOFrom    *time.Time         `json:"ooo_from,omitempty"   format:"date-time" example:"2026-07-01T00:00:00Z"`
 	OOOUntil   *time.Time         `json:"ooo_until,omitempty"  format:"date-time" example:"2026-07-14T23:59:59Z"`
-	DelegateID *uuid.UUID         `json:"delegate_id,omitempty"`
-	Note       string             `json:"note,omitempty"       example:"Annual leave"`
+	DelegateID *uuid.UUID         `json:"delegate_id,omitempty" format:"uuid" example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	Note       string             `json:"note,omitempty"        example:"Annual leave"`
 }
 
 // PatchUserRequest updates mutable user profile fields.
@@ -57,7 +57,7 @@ type PatchUserRequest struct {
 }
 
 type BatchRequest struct {
-	IDs []uuid.UUID `json:"ids" binding:"required,min=1,max=200"`
+	IDs []uuid.UUID `json:"ids" binding:"required,min=1,max=200" format:"uuid"`
 }
 
 // PaginationMeta is the standard pagination envelope embedded in all list/batch
@@ -80,7 +80,7 @@ type PutAvailabilityRequest struct {
 	Status          AvailabilityStatus `json:"status"           binding:"required"                         example:"ooo"`
 	OOOFrom         *time.Time         `json:"ooo_from"                                                      format:"date-time" example:"2026-07-01T00:00:00Z"`
 	OOOUntil        *time.Time         `json:"ooo_until"                                                     format:"date-time" example:"2026-07-14T23:59:59Z"`
-	DelegateID      *uuid.UUID `json:"delegate_id"                                                                      example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	DelegateID      *uuid.UUID `json:"delegate_id"  format:"uuid"                                                       example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
 	Note            string     `json:"note"             binding:"omitempty,max=500"                  example:"Annual leave — contact delegate"`
 	ExpectedVersion *int64     `json:"expected_version" binding:"omitempty,min=1"                    example:"1"`
 }
@@ -147,8 +147,8 @@ type ConfirmSignatureRequest struct {
 // email must be a valid RFC 5322 address in lowercase.
 // display_name must be 1-255 chars with no control characters (optional).
 type ProvisionRequest struct {
-	UserID      uuid.UUID         `json:"user_id"      binding:"required"                             example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
-	TenantID    uuid.UUID         `json:"tenant_id"    binding:"required"                             example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
+	UserID      uuid.UUID         `json:"user_id"      binding:"required" format:"uuid"               example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	TenantID    uuid.UUID         `json:"tenant_id"    binding:"required" format:"uuid"               example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
 	Email       string            `json:"email"        binding:"required,email,max=254"               example:"alice.smith@acmecorp.com"`
 	Username    string            `json:"username"     binding:"omitempty,username,min=3,max=64"      example:"alice_smith"`
 	DisplayName string            `json:"display_name" binding:"omitempty,max=255"                    example:"Alice Smith"`
@@ -191,11 +191,11 @@ type ValidationError struct {
 // generated spec contains accurate JSON schemas.
 
 type AvailabilityResponse struct {
-	UserID        uuid.UUID          `json:"user_id"        example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	UserID        uuid.UUID          `json:"user_id"        format:"uuid"      example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
 	Status        AvailabilityStatus `json:"status"         example:"ooo"`
 	OOOFrom       *time.Time         `json:"ooo_from"       format:"date-time" example:"2026-07-01T00:00:00Z"`
 	OOOUntil      *time.Time         `json:"ooo_until"      format:"date-time" example:"2026-07-14T23:59:59Z"`
-	DelegateID    *uuid.UUID         `json:"delegate_id"    example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	DelegateID    *uuid.UUID         `json:"delegate_id"    format:"uuid"      example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
 	Note          string             `json:"note"           example:"Annual leave"`
 	RecordVersion int64              `json:"record_version" example:"2"`
 	UpdatedAt     time.Time          `json:"updated_at"     format:"date-time" example:"2026-01-01T00:00:00Z"`
@@ -212,8 +212,8 @@ type NotifPrefsListResponse struct {
 }
 
 type LLMContextResponse struct {
-	UserID             uuid.UUID `json:"user_id"             example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
-	TenantID           uuid.UUID `json:"tenant_id"           example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
+	UserID             uuid.UUID `json:"user_id"             format:"uuid" example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	TenantID           uuid.UUID `json:"tenant_id"           format:"uuid" example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
 	DisplayName        string    `json:"display_name"        example:"Alice Smith"`
 	JobTitle           string    `json:"job_title"           example:"Staff Engineer"`
 	Timezone           string    `json:"timezone"            example:"America/New_York"`
@@ -226,7 +226,7 @@ type LLMContextResponse struct {
 }
 
 type SignatureConfirmResponse struct {
-	UserID             uuid.UUID `json:"user_id"              example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	UserID             uuid.UUID `json:"user_id"              format:"uuid" example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
 	SignatureKey       string    `json:"signature_key"        example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
 	SignatureImageHash string    `json:"signature_image_hash" example:"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`
 }
@@ -239,7 +239,7 @@ type SignatureURLResponse struct {
 
 type BatchUsersResponse struct {
 	Users      []UserResponse `json:"users"`
-	Missing    []uuid.UUID    `json:"missing"`
+	Missing    []uuid.UUID    `json:"missing" format:"uuid"`
 	Pagination PaginationMeta `json:"pagination"`
 }
 
