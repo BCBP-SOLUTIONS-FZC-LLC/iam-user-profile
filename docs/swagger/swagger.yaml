@@ -125,8 +125,9 @@ definitions:
   http.LLMContextResponse:
     properties:
       availability_status:
+        allOf:
+        - $ref: '#/definitions/http.AvailabilityStatus'
         example: ooo
-        type: string
       context_documents:
         items:
           type: string
@@ -159,8 +160,9 @@ definitions:
         format: uuid
         type: string
       writing_tone:
+        allOf:
+        - $ref: '#/definitions/http.WritingTone'
         example: technical
-        type: string
     type: object
   http.LLMPrefsResponse:
     properties:

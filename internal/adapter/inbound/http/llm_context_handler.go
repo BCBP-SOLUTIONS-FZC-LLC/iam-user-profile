@@ -55,17 +55,5 @@ func (h *LLMContextHandler) GetLLMContext(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"user_id":             lc.UserID,
-		"tenant_id":           lc.TenantID,
-		"display_name":        lc.DisplayName,
-		"job_title":           lc.JobTitle,
-		"timezone":            lc.Timezone,
-		"locale":              lc.Locale,
-		"preferred_model":     lc.PreferredModel,
-		"writing_tone":        lc.WritingTone,
-		"templates":           lc.Templates,
-		"context_documents":   lc.ContextDocuments,
-		"availability_status": lc.AvailabilityStatus,
-	})
+	c.JSON(http.StatusOK, toLLMContextResponse(lc))
 }

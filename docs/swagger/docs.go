@@ -1385,7 +1385,11 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "availability_status": {
-                    "type": "string",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.AvailabilityStatus"
+                        }
+                    ],
                     "example": "ooo"
                 },
                 "context_documents": {
@@ -1431,7 +1435,11 @@ const docTemplate = `{
                     "example": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
                 },
                 "writing_tone": {
-                    "type": "string",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.WritingTone"
+                        }
+                    ],
                     "example": "technical"
                 }
             }

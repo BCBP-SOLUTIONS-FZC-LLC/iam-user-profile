@@ -212,17 +212,17 @@ type NotifPrefsListResponse struct {
 }
 
 type LLMContextResponse struct {
-	UserID             uuid.UUID `json:"user_id"             format:"uuid" example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
-	TenantID           uuid.UUID `json:"tenant_id"           format:"uuid" example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
-	DisplayName        string    `json:"display_name"        example:"Alice Smith"`
-	JobTitle           string    `json:"job_title"           example:"Staff Engineer"`
-	Timezone           string    `json:"timezone"            example:"America/New_York"`
-	Locale             string    `json:"locale"              example:"en-US"`
-	PreferredModel     string    `json:"preferred_model"     example:"claude-opus-4-7"`
-	WritingTone        string    `json:"writing_tone"        example:"technical"`
-	Templates          []string  `json:"templates"`
-	ContextDocuments   []string  `json:"context_documents"`
-	AvailabilityStatus string    `json:"availability_status" example:"ooo"`
+	UserID             uuid.UUID          `json:"user_id"             format:"uuid"      example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	TenantID           uuid.UUID          `json:"tenant_id"           format:"uuid"      example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
+	DisplayName        string             `json:"display_name"                           example:"Alice Smith"`
+	JobTitle           string             `json:"job_title"                              example:"Staff Engineer"`
+	Timezone           string             `json:"timezone"                               example:"America/New_York"`
+	Locale             string             `json:"locale"                                 example:"en-US"`
+	PreferredModel     string             `json:"preferred_model"                        example:"claude-opus-4-7"`
+	WritingTone        WritingTone        `json:"writing_tone"                           example:"technical"`
+	Templates          []string           `json:"templates"`
+	ContextDocuments   []string           `json:"context_documents"`
+	AvailabilityStatus AvailabilityStatus `json:"availability_status"                    example:"ooo"`
 }
 
 type SignatureConfirmResponse struct {
@@ -293,5 +293,29 @@ func toLLMPrefsResponse(p *domain.LLMPreferences) LLMPrefsResponse {
 		ContextDocuments: docs,
 		RecordVersion:    p.RecordVersion,
 		UpdatedAt:        p.UpdatedAt,
+	}
+}
+
+func toLLMContextResponse(lc *domain.LLMContext) LLMContextResponse {
+	templates := lc.Templates
+	if templates == nil {
+		templates = []string{}
+	}
+	docs := lc.ContextDocuments
+	if docs == nil {
+		docs = []string{}
+	}
+	return LLMContextResponse{
+		UserID:             lc.UserID,
+		TenantID:           lc.TenantID,
+		DisplayName:        lc.DisplayName,
+		JobTitle:           lc.JobTitle,
+		Timezone:           lc.Timezone,
+		Locale:             lc.Locale,
+		PreferredModel:     lc.PreferredModel,
+		WritingTone:        WritingTone(lc.WritingTone),
+		Templates:          templates,
+		ContextDocuments:   docs,
+		AvailabilityStatus: AvailabilityStatus(lc.AvailabilityStatus),
 	}
 }
