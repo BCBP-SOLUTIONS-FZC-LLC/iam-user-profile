@@ -88,14 +88,13 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 // BatchGetUsers retrieves multiple user profiles in a single request.
 //
 // @Summary      Batch get user profiles
-// @Description  Returns profiles for up to 200 user IDs. IDs with no matching user are listed in the "missing" array. Requires admin role.
+// @Description  Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the "missing" array.
 // @Tags         Users
 // @Accept       json
 // @Produce      json
 // @Param        request  body      BatchRequest       true  "Array of user UUIDs (max 200)"
 // @Success      200      {object}  BatchUsersResponse
 // @Failure      400      {object}  ErrorResponse
-// @Failure      403      {object}  ErrorResponse
 // @Failure      422      {object}  ErrorResponse
 // @Failure      429      {object}  ErrorResponse  "rate limited"
 // @Failure      500      {object}  ErrorResponse
@@ -106,11 +105,6 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 	ctx := c.Request.Context()
 	rc, ok := mustRC(c)
 	if !ok {
-		return
-	}
-
-	if !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "batch profile reads require admin role"})
 		return
 	}
 
@@ -133,7 +127,19 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		return
 	}
 
-	users, err := h.svc.BatchGetUsers(ctx, rc.TenantID, req.IDs)
+	// Non-admins may only retrieve their own profile. Filter the ID list to
+	// self; any other IDs are treated as missing in the response.
+	requestedIDs := req.IDs
+	if !rc.IsAdmin() {
+		requestedIDs = make([]uuid.UUID, 0, 1)
+		for _, id := range req.IDs {
+			if id == rc.UserID {
+				requestedIDs = append(requestedIDs, id)
+			}
+		}
+	}
+
+	users, err := h.svc.BatchGetUsers(ctx, rc.TenantID, requestedIDs)
 	if err != nil {
 		handleError(c, err, h.log)
 		return

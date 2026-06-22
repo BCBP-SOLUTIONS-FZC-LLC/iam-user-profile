@@ -350,7 +350,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Returns profiles for up to 200 user IDs. IDs with no matching user are listed in the \"missing\" array. Requires admin role.",
+                "description": "Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the \"missing\" array.",
                 "consumes": [
                     "application/json"
                 ],
@@ -381,12 +381,6 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
-                        "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
-                        }
-                    },
-                    "403": {
-                        "description": "Forbidden",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
