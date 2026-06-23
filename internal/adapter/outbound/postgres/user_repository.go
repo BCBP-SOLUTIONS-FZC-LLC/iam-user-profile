@@ -28,7 +28,7 @@ func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUI
 		row := tx.QueryRow(ctx, `
 			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
 			       job_title, job_title_overridden, timezone, locale, phone,
-			       signature_key, signature_image_hash, status, source, provisional,
+			       signature_key, signature_image_hash, status, source, provisional, credentials,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
 			WHERE id = $1 AND tenant_id = $2 AND status != 'deleted'`, userID, tenantID)
@@ -61,7 +61,7 @@ func (r *UserRepository) FindManyByIDs(ctx context.Context, tenantID uuid.UUID, 
 		rows, err := tx.Query(ctx, `
 			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
 			       job_title, job_title_overridden, timezone, locale, phone,
-			       signature_key, signature_image_hash, status, source, provisional,
+			       signature_key, signature_image_hash, status, source, provisional, credentials,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
 			WHERE id = ANY($1::uuid[]) AND tenant_id = $2 AND status != 'deleted'`, pgArrayLiteral, tenantID)
@@ -260,13 +260,14 @@ func scanUser(row interface {
 }, u *domain.User) error {
 	// Nullable columns use *string so pgx can map SQL NULL → nil without error.
 	var username, phone, signatureKey, signatureImageHash *string
+	var credJSON []byte
 	err := row.Scan(
 		&u.ID, &u.TenantID, &u.Email, &username,
 		&u.DisplayName, &u.DisplayNameOverridden,
 		&u.JobTitle, &u.JobTitleOverridden,
 		&u.Timezone, &u.Locale, &phone,
 		&signatureKey, &signatureImageHash,
-		&u.Status, &u.Source, &u.Provisional,
+		&u.Status, &u.Source, &u.Provisional, &credJSON,
 		&u.RecordVersion, &u.CreatedAt, &u.UpdatedAt, &u.DeletedAt,
 	)
 	if err != nil {
@@ -283,6 +284,13 @@ func scanUser(row interface {
 	}
 	if signatureImageHash != nil {
 		u.SignatureImageHash = *signatureImageHash
+	}
+	if len(credJSON) > 0 {
+		creds := map[string]string{}
+		if err := json.Unmarshal(credJSON, &creds); err != nil {
+			return fmt.Errorf("decoding credentials: %w", err)
+		}
+		u.Credentials = creds
 	}
 	return nil
 }
