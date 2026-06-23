@@ -398,30 +398,30 @@ req.Header.Set("x-tenant-roles","iam-system")
 
 ### 9. Subscribing to SNS events
 
-User Profile publishes to **`iam-user-events`** via a transactional outbox. Subscribe via SQS filter policy on `event_type`.
+User Profile publishes to **`iam-user-events`** via a transactional outbox. Subscribe via SQS filter policy on `EventType` MessageAttribute.
 
-`tenant_id` is in the **envelope**, not the payload. Read it from `envelope.tenant_id` — it is never duplicated inside the `payload` object.
+`tenant_id` is in the **envelope**, not the data. Read it from `envelope.tenant_id` — it is never duplicated inside the `data` object.
 
-| Event type | Payload fields | When to consume |
+| Event type | Data fields | When to consume |
 |------------|---------------|-----------------|
-| `UserProvisioned` | `user_id`, `email`, `username` | Seed user records in other services (Audit, AuthZ cache warmup) |
-| `UserUpdated` | `user_id`, `changed_fields[]`, `email?` | Invalidate downstream caches; re-enrich AuthZ context if `email` is present in the payload |
-| `UserAvailabilityChanged` | `user_id`, `status`, `delegate_user_id?` | Trigger workflow reassignment; update routing tables |
-| `UserDeleted` | `user_id` | Hard-delete or anonymise references in your own tables |
+| `user.provisioned` | `user_id`, `email`, `username` | Seed user records in other services (Audit, AuthZ cache warmup) |
+| `user.updated` | `user_id`, `changed_fields[]`, `email?` | Invalidate downstream caches; re-enrich AuthZ context if `email` is present in the data |
+| `user.availability.changed` | `user_id`, `status`, `delegate_user_id?` | Trigger workflow reassignment; update routing tables |
+| `user.deleted` | `user_id` | Hard-delete or anonymise references in your own tables |
 
 **Envelope shape (SNS → SQS):**
 
 ```json
 {
   "id":            "01926f3a-...",
-  "type":           "UserAvailabilityChanged",
+  "type":           "user.availability.changed",
   "tenant_id":     "f0e1d2c3-...",
-  "subject":       "a1b2c3d4-...",    // duplicates payload.user_id — present for broker-level filtering
+  "subject":       "a1b2c3d4-...",    // duplicates data.user_id — present for broker-level filtering
   "source":        "iam-user-profile",
-  "timestamp":      "2026-06-19T10:30:00Z",
-  "schema_version":  "1",
+  "time":          "2026-06-19T10:30:00Z",
+  "specversion":   "1",
   "actor":          "a1b2c3d4-...",    // user_id of the actor who triggered the event
-  "payload": {
+  "data": {
     "user_id":      "a1b2c3d4-...",
     "status":       "ooo",
     "delegate_user_id": "b2c3d4e5-..."
@@ -429,7 +429,7 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
 }
 ```
 
-`tenant_id` appears only at the top-level envelope — it is intentionally absent from `payload`.
+`tenant_id` appears only at the top-level envelope — it is intentionally absent from `data`.
 
 **Idempotency:** The `id` field is a UUID v7. Record `(id, consumer_name)` in a `processed_events` table and skip duplicates — the outbox uses at-least-once delivery.
 
@@ -627,8 +627,8 @@ make docker-up
 |----------|------|-----------|
 | `iam-user-events` | SNS topic | `arn:aws:sns:ap-south-1:000000000000:iam-user-events` |
 | `user-audit-q` | SQS queue (all events) | `http://localhost:4566/000000000000/user-audit-q` |
-| `user-authz-q` | SQS queue (UserUpdated, UserAvailabilityChanged, UserDeleted) | `http://localhost:4566/000000000000/user-authz-q` |
-| `user-wf-q` | SQS queue (UserAvailabilityChanged, UserDeleted) | `http://localhost:4566/000000000000/user-wf-q` |
+| `user-authz-q` | SQS queue (user.updated, user.availability.changed, user.deleted) | `http://localhost:4566/000000000000/user-authz-q` |
+| `user-wf-q` | SQS queue (user.availability.changed, user.deleted) | `http://localhost:4566/000000000000/user-wf-q` |
 
 The queue is subscribed to the topic with `RawMessageDelivery=true` — SQS bodies are plain JSON envelopes, not wrapped in an SNS notification object.
 
@@ -704,24 +704,24 @@ curl -s -X POST http://localhost:8080/api/v1/internal/users \
        \"email\":\"alice@acmecorp.com\",\"display_name\":\"Alice Smith\"}" | jq .
 ```
 
-A `201` response means the user row and the `UserProvisioned` outbox event were committed atomically. Expect the message in SQS within ~500 ms.
+A `201` response means the user row and the `user.provisioned` outbox event were committed atomically. Expect the message in SQS within ~500 ms.
 
 Other events you can trigger:
 
 ```bash
-# UserUpdated — change display name or availability
+# user.updated — change display name or availability
 curl -s -X PATCH http://localhost:8080/api/v1/users/$USER_ID \
   -H "Content-Type: application/json" \
   -H "x-user-id: $USER_ID" -H "x-tenant-id: $TENANT_ID" \
   -d '{"display_name":"Alice B. Smith"}' | jq .
 
-# UserAvailabilityChanged
+# user.availability.changed
 curl -s -X PUT http://localhost:8080/api/v1/users/$USER_ID/availability \
   -H "Content-Type: application/json" \
   -H "x-user-id: $USER_ID" -H "x-tenant-id: $TENANT_ID" \
   -d '{"status":"busy"}' | jq .
 
-# UserDeleted
+# user.deleted
 curl -s -X DELETE http://localhost:8080/api/v1/internal/users/$USER_ID \
   -H "x-user-id: $USER_ID" -H "x-tenant-id: $TENANT_ID" \
   -H "x-tenant-roles: iam-system" | jq .
@@ -738,20 +738,20 @@ docker exec iam-user-profile-localstack-1 \
     --region ap-south-1 | jq '.Messages[].Body | fromjson'
 ```
 
-Example output for a `UserProvisioned` event:
+Example output for a `user.provisioned` event:
 
 ```json
 {
   "id":             "019ee815-610d-73d8-87fa-ad523fe75a33",
-  "type":           "UserProvisioned",
+  "type":           "user.provisioned",
   "source":         "iam-user-profile",
   "tenant_id":      "f0e1d2c3-b4a5-6789-0fed-cba987654321",
   "subject":        "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
   "actor":          "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
   "trace_id":       "425f7b61f1af064f3b84e42503a3e4d1",
-  "timestamp":      "2026-06-21T02:49:35.757252Z",
-  "schema_version": "1",
-  "payload": {
+  "time":           "2026-06-21T02:49:35.757252Z",
+  "specversion":    "1",
+  "data": {
     "user_id":    "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
     "email":      "alice@acmecorp.com",
     "source":     "local",
@@ -825,6 +825,7 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `outbox_events` is empty after a write | Event was published and the row was pruned, **or** the write did not go through | Re-check the HTTP response code; a `2xx` guarantees the outbox row was committed |
 | Messages keep reappearing after `receive-message` | Normal — `receive-message` only hides messages (visibility timeout). Use `delete-message` to remove them permanently |
 | `GLUE_REGISTRY_NAME` is set and inserts fail with `invalid input syntax for type json` | Glue-encoded bytes are not valid JSONB. **Always leave `GLUE_REGISTRY_NAME` empty in local dev.** Glue encoding happens at the outbox-runner layer, not at enqueue time |
+| LocalStack logs `"Header host contains invalid value"` and SNS→SQS fan-out does not work | LocalStack 3.x defaults to virtual-hosted-style queue URLs (`sqs.ap-south-1.localhost.localstack.cloud:4566`); its own SNS delivery rejects them. Fixed by `LOCALSTACK_HOST=localhost` in `docker-compose.yml` (already set) — recreate containers with `make docker-down && make docker-up` if upgrading from an older compose file |
 
 ---
 

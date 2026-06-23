@@ -357,7 +357,7 @@ func TestTxRunner_RunInTx_WithEventsPublisher(t *testing.T) {
 			Actor:    userID.String(),
 			TenantID: tenantID,
 			UserID:   userID,
-			Payload:  domain.UserProvisionedPayload{UserID: userID, Email: "txrunner-events@example.com"},
+			Data:     domain.UserProvisionedPayload{UserID: userID, Email: "txrunner-events@example.com"},
 		})
 	})
 	require.NoError(t, err)

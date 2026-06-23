@@ -51,7 +51,7 @@
 
 | Key | Value | TTL | Invalidated by |
 |-----|-------|-----|-----------------|
-| `up:user:{tenant}:{user}` | Profile + availability projection | 300 s ± 30 s jitter | Local writes, inbound `UserUpdated` |
+| `up:user:{tenant}:{user}` | Profile + availability projection | 300 s ± 30 s jitter | Local writes, inbound `user.updated` |
 | `up:llmctx:{tenant}:{user}` | LLM context projection | 300 s | Local LLM pref/profile writes |
 | `up:sig:{tenant}:{user}` | — (invalidation-only) | n/a | DEL on signature PUT/DELETE; never SET by current implementation |
 | `up:llmprefs:{tenant}:{user}` | LLM preferences JSON | 300 s | Local LLM pref writes |
@@ -75,22 +75,22 @@ Return hits + DB rows in request order
 - Outbox runner polls every 500 ms, publishes with at-least-once delivery.
 - Event ID is UUID v7 (idempotency key for consumers).
 
-**Event types (PascalCase):**
+**Event types (dot-notation):**
 
 | Type | Emitted when | Key consumers |
 |------|--------------|----------------|
-| `UserProvisioned` | First-time user created (endpoint 15) | Audit |
-| `UserUpdated` | Profile/preferences changed | Audit; AuthZ Enrichment (if email changed) |
-| `UserAvailabilityChanged` | Availability/OOO set | Workflow Service (reassignment), AuthZ |
-| `UserDeleted` | Soft-delete + PII scrub (endpoint 17) | Audit, AuthZ, Workflow (safety-net) |
+| `user.provisioned` | First-time user created (endpoint 15) | Audit |
+| `user.updated` | Profile/preferences changed | Audit; AuthZ Enrichment (if email changed) |
+| `user.availability.changed` | Availability/OOO set | Workflow Service (reassignment), AuthZ |
+| `user.deleted` | Soft-delete + PII scrub (endpoint 17) | Audit, AuthZ, Workflow (safety-net) |
 
 **Fan-out queues (local dev — `scripts/init-localstack.sh`):**
 
-| Queue | DLQ | SNS filter (`event_type`) |
+| Queue | DLQ | SNS filter (`EventType` MessageAttribute) |
 |-------|-----|--------------------------|
 | `user-audit-q` | `user-audit-q-dlq` | all event types (no filter) |
-| `user-authz-q` | `user-authz-q-dlq` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` |
-| `user-wf-q` | `user-wf-q-dlq` | `UserAvailabilityChanged`, `UserDeleted` |
+| `user-authz-q` | `user-authz-q-dlq` | `user.updated`, `user.availability.changed`, `user.deleted` |
+| `user-wf-q` | `user-wf-q-dlq` | `user.availability.changed`, `user.deleted` |
 
 In production each consuming service owns its queue; `init-localstack.sh` creates them so the full publish → fan-out pipeline works in local dev without running the consuming services.
 
@@ -103,18 +103,19 @@ In production each consuming service owns its queue; `init-localstack.sh` create
 
 **Spec:** `api/asyncapi.yaml` (AsyncAPI 3.0). Source of truth for channel binding, message schemas, and schema version metadata. CI gate: `asyncapi validate api/asyncapi.yaml` must pass on every PR.
 
-**Envelope + payload structure:** Each SNS message body carries the platform `EventEnvelope` with fields `(id, type, source, schema_version, schema_id, tenant_id, timestamp, actor, payload)`:
-- `id` — UUID v7, use as idempotency key in `processed_events(id, consumer)`
-- `type` — PascalCase event type string (e.g. `UserProvisioned`); also set as SNS `MessageAttribute` `event_type` for filter policies
-- `timestamp` — ISO 8601 UTC, when the event occurred
-- `schema_version` — always `"1"` (semantic version; set by publisher unconditionally)
-- `schema_id` — Glue schema version UUID; **absent in dev** (NoopCodec path, `GLUE_REGISTRY_NAME` unset)
+**Envelope + data structure (CloudEvents-aligned field names as of platform-events v1.3.0):** Each SNS message body carries the platform `EventEnvelope` with fields `(id, type, source, specversion, dataschema, tenant_id, time, actor, data)`:
+- `id` — RFC 4122 UUID v7, use as idempotency key in `processed_events(id, consumer)`
+- `type` — dot-notation event type string (e.g. `user.provisioned`); also set as SNS `MessageAttribute` `EventType` for filter policies
+- `time` — ISO 8601 UTC, when the event envelope was created (CloudEvents `time` field)
+- `specversion` — always `"1"` (semantic version; CloudEvents `specversion` field; set by publisher unconditionally)
+- `dataschema` — Glue schema version UUID; **absent in dev** (NoopCodec path, `GLUE_REGISTRY_NAME` unset; CloudEvents `dataschema` field)
 - `actor` — UUID of the user/system that triggered the event; always present
-- `payload` — typed struct per event type (see schemas below)
+- `data` — typed struct per event type (CloudEvents `data` field; see schemas below)
+- `ip_address` / `user_agent` — available via platform-events `WithIPAddress`/`WithUserAgent`; **not set by this service** (GDPR)
 
 # Glue Schema Registry Wire Format
 
-**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type, named by PascalCase event type string (e.g. `UserProvisioned`). Schema version 1 (initial). Local dev: `init-localstack.sh` also uses `iam-events` as the registry name, but Glue is only available in LocalStack Pro; the `NoopCodec` path is used when `GLUE_REGISTRY_NAME` is unset.
+**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type, named by dot-notation event type string (e.g. `user.provisioned`). Schema version 1 (initial). Local dev: `init-localstack.sh` also uses `iam-events` as the registry name, but Glue is only available in LocalStack Pro; the `NoopCodec` path is used when `GLUE_REGISTRY_NAME` is unset.
 
 **Wire format (18-byte header prepended to JSON payload):**
 ```

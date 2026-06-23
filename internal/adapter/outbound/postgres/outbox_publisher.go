@@ -21,7 +21,7 @@ func NewOutboxPublisher(source string) *OutboxPublisher {
 }
 
 func (p *OutboxPublisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.DomainEvent) error {
-	payload, err := json.Marshal(event.Payload)
+	payload, err := json.Marshal(event.Data)
 	if err != nil {
 		return err
 	}

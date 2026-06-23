@@ -5,14 +5,14 @@
 1. **Event Consumer** (after HMAC verify + dedupe of Keycloak webhook) calls `POST /internal/users` with Keycloak `sub`, tenant, email, username, SAML attributes.
 2. **User Profile:** `ON CONFLICT (id) DO UPDATE` — enriches lazily-created rows, clears `provisional` flag.
 3. Seeds defaults: `user_llm_preferences`, `user_availability`.
-4. Enqueues `UserProvisioned` in **same transaction**.
+4. Enqueues `user.provisioned` in **same transaction**.
 5. On **subsequent** federated logins, Event Consumer calls `PATCH /internal/users/:id` to refresh SAML attributes (email always follows IdP; `display_name`/`job_title` respect per-field `_overridden` flags).
 
 ## Lazy self-provisioning (Endpoint 1, 9.1a)
 
 When user requests `GET /api/v1/users/:id` (self) before Event Consumer has run:
 1. Handler creates minimal row from trusted identity headers (`id`, `tenant_id`, `email`) with `provisional=true`.
-2. Seeds defaults; enqueues `UserProvisioned`.
+2. Seeds defaults; enqueues `user.provisioned`.
 3. Event Consumer's later `POST /internal/users` enriches the row via `DO UPDATE`.
 4. Request for someone else's not-yet-provisioned id returns `404` (lazy creation is self-only).
 
@@ -22,7 +22,7 @@ When user requests `GET /api/v1/users/:id` (self) before Event Consumer has run:
 2. **Org & Membership (pre-flight):** Validate delegate active + same tenant (fails fast → 422).
 3. **Org & Membership** → User Profile `PUT /internal/users/:id/availability` with OOO details.
 4. **User Profile:** Re-validate delegate (defense-in-depth); fail 422 if race detected.
-5. **User Profile:** `RunInTx{ UPSERT user_availability; Enqueue UserAvailabilityChanged }`.
+5. **User Profile:** `RunInTx{ UPSERT user_availability; Enqueue user.availability.changed }`.
 6. **Org & Membership (only if step 5 succeeded):** `RunInTx{ INSERT delegations; Enqueue DelegationStarted }`.
 
 **Order matters:** User Profile is called *before* Org & Membership commits its delegation row. This guarantees no `DelegationStarted` without a matching `user_availability` record.
@@ -32,10 +32,10 @@ When user requests `GET /api/v1/users/:id` (self) before Event Consumer has run:
 `runOOOSweep` runs on `OOO_SWEEP_INTERVAL_SECONDS` (default 60 s) in a background goroutine started by `main.go`.
 
 1. `availSvc.SweepExpiredOOO(ctx)` calls `repo.ResetExpiredOOO(ctx)`, which atomically sets `status='available'` for all rows where `status='ooo' AND ooo_until < now()`, returning the affected `(user_id, tenant_id)` pairs via `RETURNING`.
-2. For each returned row, `SweepExpiredOOO` opens a new transaction and enqueues `UserAvailabilityChanged` (status=available, no delegate).
+2. For each returned row, `SweepExpiredOOO` opens a new transaction and enqueues `user.availability.changed` (status=available, no delegate).
 3. Each row is processed independently — one failing publish does not block the others.
 
-**Event envelope fields emitted:** `id` (UUID), `type` = `"UserAvailabilityChanged"`, `timestamp`, `schema_version` = `"1"`, `actor` (system), `tenant_id`, `subject` (user_id).
+**Event envelope fields emitted:** `id` (UUID), `type` = `"user.availability.changed"`, `time`, `specversion` = `"1"`, `actor` (system), `tenant_id`, `subject` (user_id).
 
 ## GDPR soft-delete (Endpoint 17, 8.7)
 
@@ -45,7 +45,7 @@ Reached only after HLD §8.9 active-workflow reconciliation passes upstream.
 2. `RunInTx{`
    - `UPDATE users SET status='deleted', deleted_at=now(), email='deleted+{id}@invalid', username=NULL, display_name='Deleted user', credentials='{}', signature_key=NULL, phone=NULL`.
    - `DELETE user_availability, user_llm_preferences, user_notification_preferences, user_emails` (explicit; triggers don't fire on soft-delete).
-   - `Enqueue UserDeleted`.
+   - `Enqueue user.deleted`.
 3. Delete S3 signature object (best-effort, post-commit).
 4. `DEL` all cache keys for the user.
 5. User `id` retained for audit FK; PII scrubbed.

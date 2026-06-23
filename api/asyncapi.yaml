@@ -13,27 +13,56 @@ info:
       bytes 2-17 : schema version UUID (big-endian)
 
     Glue registry : iam-user-events  (ap-south-1, JSON data format)
-    Schemas       : one per event type, named by PascalCase event type string
+    Schemas       : one per event type, named by dot-notation event type string (e.g. user.provisioned)
 
     Schema versioning: the authoritative schema version identifier is the 16-byte
     UUID in the Glue wire-format header (bytes 2–17). The same UUID is echoed into
-    the envelope JSON as schema_id so consumers that work with the decoded body
+    the envelope JSON as dataschema so consumers that work with the decoded body
     can inspect or log it without re-parsing the binary header. The UUID is resolved
     from the Glue registry at startup and cached; it changes automatically whenever
     a new schema version is registered in Glue. In dev/test (NoopCodec) there is no
-    Glue header and schema_id is absent from the envelope.
+    Glue header and dataschema is absent from the envelope.
 
-    Failure mode: the SDK caches schema version IDs at startup. A cold-start failure
-    blocks publishing and dead-letters the event. Alert on outbox_dead_letters_total.
+    Failure mode: GlueCodec fetches each schema version ID from Glue exactly once
+    at startup (no retry). If any lookup fails, main.go panics — the pod crashes and
+    Kubernetes restarts it (CrashLoopBackoff). This is intentional: a pod that cannot
+    reach the Glue registry would silently produce malformed events rather than failing
+    visibly.
+
+    Resolution path:
+      1. Verify GLUE_REGISTRY_NAME is correct and the registry/schemas exist.
+      2. Verify the pod IAM role has glue:GetSchemaVersion on GLUE_REGISTRY_ARN.
+      3. Fix the root cause — the pod will recover automatically on the next restart.
+    Alert on outbox_dead_letters_total for events that fail after a successful startup.
+
+    ── Message Size Limit ───────────────────────────────────────────────────────
+    SNS hard limit: 256 KB per message (total wire size including the 18-byte Glue
+    header and all SNS framing).
+
+    This service enforces a 240 KB soft limit at outbox-enqueue time (inside
+    insertEnvelope in eventbus/publisher.go). The 16 KB headroom covers:
+      • 18-byte Glue wire-format header
+      • SNS base64 encoding overhead (~33 % for binary attributes)
+      • SNS JSON framing for the PublishInput body
+
+    If the envelope exceeds 240 KB, Enqueue returns an error and the business
+    transaction is rolled back — the event is never written to the outbox.
+    Consumers do not need to handle oversized messages; they cannot arrive.
+
+    Payload budget guidance (per event type):
+      • user.provisioned  — fields are small strings; size is not a concern.
+      • user.updated      — changed_fields is a bounded string array; size is not a concern.
+      • user.availability.changed — bounded; size is not a concern.
+      • user.deleted      — two fields (user_id + deleted_at); size is not a concern.
 
     ── Schema Evolution Rules ───────────────────────────────────────────────────
     Backward-compatible changes (NEW Glue schema version UUID, SAME type):
       • Adding optional fields to a payload — consumers ignore unknown fields.
       • Widening an enum (e.g. adding a new changed_fields value).
       • Making a required field optional.
-      Effect: schema_id UUID in the envelope changes; type stays the same.
+      Effect: dataschema UUID in the envelope changes; type stays the same.
 
-    Breaking changes (MUST bump type to EventName.v2, e.g. UserUpdated.v2):
+    Breaking changes (MUST bump type to event.name.v2, e.g. user.updated.v2):
       • Removing or renaming a field.
       • Changing a field's type or format.
       • Narrowing an enum (removing a value).
@@ -84,7 +113,7 @@ servers:
       SQS queue for the AuthZ Enrichment consumer.
       Queue: user-authz-q  |  DLQ: user-authz-q-dlq  (maxReceiveCount=5)
       Owned and managed by: AuthZ Enrichment Service
-      SNS subscription filter: event_type IN [UserUpdated, UserAvailabilityChanged, UserDeleted]
+      SNS subscription filter: event_type IN [user.updated, user.availability.changed, user.deleted]
         (AuthZ reacts to email changes, OOO/delegate changes, and deletions)
     security:
       - $ref: '#/components/securitySchemes/iamRole'
@@ -96,7 +125,7 @@ servers:
       SQS queue for the Workflow Service consumer.
       Queue: user-wf-q  |  DLQ: user-wf-q-dlq  (maxReceiveCount=5)
       Owned and managed by: Workflow Service
-      SNS subscription filter: event_type IN [UserAvailabilityChanged, UserDeleted]
+      SNS subscription filter: event_type IN [user.availability.changed, user.deleted]
         (Workflow reacts to OOO changes for task-reassignment hints and UserDeleted
          as a safety-net guard — see HLD §9.4 and §8.9)
     security:
@@ -113,12 +142,32 @@ channels:
       Ordering: standard SNS does not guarantee delivery order. Messages for the same
       user may arrive out of sequence (e.g. UserUpdated before UserProvisioned). Consumers
       must handle this explicitly:
-        • Use subject (user_id) + id (UUID v7, monotonically ordered by creation time)
+        • Use subject (user_id) + id (RFC 4122 UUID v7, monotonically ordered by creation time)
           to detect and discard stale events: if a stored id > incoming id for
           the same subject, the incoming message is older and should be ignored.
-        • Use timestamp as a secondary tiebreaker when comparing events of different types.
+        • Use the time field as a secondary tiebreaker when comparing events of different types.
         • Provision-on-demand: if UserUpdated arrives for an unknown subject, create a
           minimal record and backfill via the HTTP API rather than dropping the event.
+
+      Throughput and burst behaviour:
+        SNS standard topics deliver messages concurrently without ordering guarantees
+        and without a per-subscription rate cap (subject to per-account SNS TPS limits).
+        During high-traffic bursts (e.g. bulk provisioning, mass OOO updates) a consumer
+        SQS queue may receive many messages simultaneously for the same user_id.
+
+        Consumer scaling requirements:
+          • Scale horizontally: multiple consumer replicas can poll the same SQS queue
+            safely (SQS visibility timeout prevents double-processing). Scale replicas
+            based on queue depth (ApproximateNumberOfMessages) rather than a fixed count.
+          • Avoid per-user locking bottlenecks: do not hold a long-lived row-level lock
+            on a user record while processing. Use optimistic concurrency (version column)
+            or short-lived locks scoped to the critical section only. A long lock on
+            user A blocks other workers from processing other events for user A, reducing
+            effective throughput to 1 concurrent event per user even with many replicas.
+          • Partition-aware processing (advanced): if strict per-user serialisation is
+            required without FIFO topics, shard workers by hash(user_id) % N so all
+            events for a given user are routed to the same worker. This avoids locking
+            at the cost of uneven load distribution when hot users generate many events.
 
       FIFO alternative: migrate to an SNS FIFO topic with MessageGroupId = user_id to get
       strict per-user ordering with exactly-once delivery (10 msg/s per group limit applies).
@@ -145,6 +194,15 @@ channels:
            needed; they will re-enqueue from the outbox. This does NOT result in
            duplicate ids — new outbox rows with new ids are created so
            consumer idempotency keys are not bypassed.
+
+           Retention sizing rule: the outbox retention period MUST be ≥ the maximum
+           expected replay window across all consumers. If any consumer may need to
+           replay up to N days of events (e.g. due to an extended outage, a new
+           deployment, or a data-recovery incident), the outbox retention must cover
+           that window. The default 7 days is appropriate when consumers have a
+           maximum outage window of < 7 days. Increase the retention setting
+           (PrunePublished olderThan in the outbox runner config) before onboarding
+           any consumer with a longer recovery window.
 
       3. State-based backfill (recommended for new consumers or full recovery):
            Bootstrap from the REST API instead of replaying events:
@@ -198,7 +256,7 @@ channels:
       Amazon SNS messages).
 
       Schema note: the Glue schema version UUID in the wire-format header (bytes 2–17)
-      is authoritative for schema resolution; schema_id in the envelope JSON is
+      is authoritative for schema resolution; dataschema in the envelope JSON is
       informational only (echoed for logging — do not use it as a serialisation key).
     messages:
       UserProvisioned:
@@ -255,7 +313,7 @@ channels:
       (UserAvailabilityChanged — delegate pointer affects authorization decisions),
       and evicts the user entry entirely on UserDeleted (HLD §9.4).
       SNS subscription filter policy:
-        { "event_type": ["UserUpdated", "UserAvailabilityChanged", "UserDeleted"] }
+        { "event_type": ["user.updated", "user.availability.changed", "user.deleted"] }
     messages:
       UserUpdated:
         $ref: '#/components/messages/UserUpdated'
@@ -288,7 +346,7 @@ channels:
       flow, Workflow auto-pauses affected workflow instances and pages on-call
       (HLD §8.9 safety-net).
       SNS subscription filter policy:
-        { "event_type": ["UserAvailabilityChanged", "UserDeleted"] }
+        { "event_type": ["user.availability.changed", "user.deleted"] }
     messages:
       UserAvailabilityChanged:
         $ref: '#/components/messages/UserAvailabilityChanged'
@@ -319,15 +377,66 @@ operations:
       500 ms and delivers to SNS with at-least-once semantics — duplicate delivery
       is possible and consumers MUST be idempotent.
 
-      id is a UUID v7 (monotonically ordered at publish time). It is the
+      id is an RFC 4122 UUID v7 (time-ordered, 128-bit; monotonically ordered at publish time). It is the
       canonical idempotency key: consumers should record (id, consumer) in a
       unique index before committing side-effects and discard re-deliveries silently.
       This service's own SQS consumer uses the processed_events table for exactly
       this purpose — the same pattern is recommended for all downstream consumers.
 
+      Partial failure guidance:
+        The hardest failure mode is a crash after side-effects are applied but
+        before the idempotency record is persisted (or before the SQS delete
+        succeeds). On redelivery the consumer sees a message it has already
+        partially processed. Two safe patterns:
+
+        a) Atomic commit (strongly preferred):
+             Wrap side-effects AND the idempotency INSERT in a single database
+             transaction. If either step fails the whole transaction rolls back —
+             the side-effect is never partially applied. On redelivery, the INSERT
+             succeeds and the side-effect is applied exactly once.
+
+             Example (PostgreSQL):
+               BEGIN;
+               INSERT INTO processed_events (id, consumer) VALUES ($1, $2)
+                 ON CONFLICT DO NOTHING RETURNING id;
+               -- if the INSERT returned a row: apply side-effects here
+               -- if it returned nothing: message already processed, skip
+               COMMIT;
+
+        b) Idempotent side-effects (when atomic commit is not possible):
+             Design side-effects so that applying them twice produces the same
+             result as applying them once (e.g. upsert instead of insert, set
+             instead of increment, PUT instead of POST). Persist the idempotency
+             record AFTER committing side-effects. On redelivery, re-applying
+             an idempotent side-effect is safe; the record prevents any further
+             re-processing once it is persisted.
+
+        Anti-pattern to avoid: recording the idempotency key AFTER side-effects
+        in a non-transactional way. A crash between the two steps leaves no record
+        and the message will be re-delivered with the side-effect already applied.
+
       Note: monotonic id reflects publish order within this service but SNS
       does not preserve that order end-to-end — see channel description for the
       consumer-side ordering strategy.
+
+      Clock skew caveat: UUID v7 embeds a millisecond-precision timestamp from
+      the publishing node's system clock. In a multi-replica deployment (3–10 pods),
+      clock skew between nodes can cause slight ordering inversions — two events
+      generated on different pods within the same millisecond window may arrive with
+      ids that do not reflect true causal order.
+
+      Practical guidance:
+        • id ordering is reliable for events on the same subject (user_id) emitted
+          by the same pod in sequence. Use it to detect stale re-deliveries per the
+          ordering strategy in the channel description.
+        • Do NOT use raw id comparison across subjects or across events from different
+          pods as a global causal clock. Use the time field as a secondary sort for
+          cross-subject ordering, accepting that ±1 ms inversions are possible.
+        • For strict causal ordering within a subject, use an SNS FIFO topic with
+          MessageGroupId = user_id (see FIFO alternative note in channel description).
+        • NTP synchronisation on all nodes (standard in Kubernetes managed node groups)
+          keeps clock drift to < 1 ms in practice, making inversions extremely rare
+          but not impossible under node clock drift or NTP resync events.
 
       ── Retry & DLQ behavior ─────────────────────────────────────────────────
       Outbox → SNS:
@@ -346,6 +455,62 @@ operations:
           DLQ alarm         : ApproximateNumberOfMessagesVisible > 0
         Consumers MUST configure a DLQ. Without one, poison-pill messages loop
         indefinitely and block healthy message processing on the same queue.
+
+      Consumer timeout contract:
+        Consumers MUST complete all processing (including side-effects and id
+        persistence) within the configured visibilityTimeout. A message that
+        is not deleted before the timeout expires becomes visible again and will
+        be re-delivered — even if processing was in progress.
+
+        Two strategies for long-running handlers:
+          a) Heartbeat: call SQS ChangeMessageVisibility to extend the timeout
+             while processing is still in progress. Extend by a fixed increment
+             (e.g. 30 s) on a timer shorter than the remaining timeout window.
+             Stop extending once side-effects are committed and the message is
+             about to be deleted.
+          b) Conservative timeout: set visibilityTimeout well above the p99
+             processing time. Simpler, but wastes redelivery capacity if the
+             consumer crashes after partial work.
+
+        Recommended: use the heartbeat approach for any handler that calls
+        external services (databases, HTTP APIs) where latency is unbounded.
+        The platform-events SQS consumer exposes WithVisibilityTimeout to set
+        the initial timeout; call ChangeMessageVisibility from within the handler
+        for heartbeating.
+
+      Poison message SOP (DLQ investigation before redrive):
+        A message in a DLQ has failed maxReceiveCount delivery attempts. It MUST
+        be inspected before redriving — blindly redriving a poison pill causes an
+        infinite failure loop: source queue → DLQ → redrive → source queue → DLQ.
+
+        Investigation checklist:
+          1. Read the message body. Decode the 18-byte Glue header (if present) and
+             unmarshal the envelope JSON. Note the id, type, and trace_id fields.
+          2. Correlate with traces: use trace_id in your distributed tracing system
+             (Jaeger / X-Ray) to find the full request span and all downstream spans.
+             The producing handler span is identified by correlation_id.
+          3. Check consumer logs for the event id. A transient error (network
+             timeout, DB connection refused) is safe to redrive after the root cause
+             is fixed. A deterministic error (schema mismatch, bad payload field,
+             consumer bug) will fail again — fix the consumer first.
+          4. Check the SQS ApproximateReceiveCount attribute. If it equals
+             maxReceiveCount, all retries were exhausted. If it is lower, the
+             message was moved manually before exhausting retries.
+
+        Redrive decision matrix:
+          Transient failure (network, throttle, DB unavailable) → fix root cause,
+            then redrive via SQS StartMessageMoveTask. Safe.
+          Consumer bug (panic, schema error, assertion failure) → deploy the fix
+            first, then redrive. Redriving before the fix wastes an attempt and
+            re-routes to DLQ again.
+          Payload is malformed / schema version unrecognised → do NOT redrive.
+            Discard the message and file a bug. Escalate to the IAM team if the
+            malformed event indicates a publisher defect.
+          Unknown / cannot determine → do NOT redrive. Escalate.
+
+        Fan-out note: SNS delivers a separate copy to each subscription. A message
+        in one consumer's DLQ does not affect other consumers' queues — investigate
+        and redrive per-queue, not globally.
 
       Fan-out note: SNS delivers a separate copy to each subscription. DLQ
       configuration is per SQS queue — each downstream team owns their own DLQ.
@@ -387,7 +552,7 @@ operations:
     description: |
       Consumer: AuthZ Enrichment Service
       Queue   : user-authz-q  |  DLQ: user-authz-q-dlq
-      Filter  : event_type IN [UserUpdated, UserAvailabilityChanged, UserDeleted]
+      Filter  : event_type IN [user.updated, user.availability.changed, user.deleted]
 
       On UserUpdated: inspect changed_fields; if "email" is present, invalidate
         the Valkey decision-cache entry for the user (key pattern authz:{tenant}:{user}).
@@ -413,7 +578,7 @@ operations:
     description: |
       Consumer: Workflow Service
       Queue   : user-wf-q  |  DLQ: user-wf-q-dlq
-      Filter  : event_type IN [UserAvailabilityChanged, UserDeleted]
+      Filter  : event_type IN [user.availability.changed, user.deleted]
 
       On UserAvailabilityChanged: update the OOO warning surface on the task
         override screen — "Bob is OOO, delegate: Carol" (HLD §10.5, §8.6 step 1).
@@ -459,13 +624,13 @@ components:
           messageAttributes:
             event_type:
               dataType: String
-              value: UserProvisioned
+              value: user.provisioned
             tenant_id:
               dataType: String
               description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
-            schema_version:
+            specversion:
               dataType: String
-              description: Always "1" — the message format semantic version. Set from envelope.schema_version at publish time.
+              description: Always "1" — the message format semantic version. Set from envelope.specversion at publish time.
 
     UserUpdated:
       name: UserUpdated
@@ -484,13 +649,13 @@ components:
           messageAttributes:
             event_type:
               dataType: String
-              value: UserUpdated
+              value: user.updated
             tenant_id:
               dataType: String
               description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
-            schema_version:
+            specversion:
               dataType: String
-              description: Always "1" — the message format semantic version. Set from envelope.schema_version at publish time.
+              description: Always "1" — the message format semantic version. Set from envelope.specversion at publish time.
 
     UserAvailabilityChanged:
       name: UserAvailabilityChanged
@@ -508,13 +673,13 @@ components:
           messageAttributes:
             event_type:
               dataType: String
-              value: UserAvailabilityChanged
+              value: user.availability.changed
             tenant_id:
               dataType: String
               description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
-            schema_version:
+            specversion:
               dataType: String
-              description: Always "1" — the message format semantic version. Set from envelope.schema_version at publish time.
+              description: Always "1" — the message format semantic version. Set from envelope.specversion at publish time.
 
     UserDeleted:
       name: UserDeleted
@@ -533,13 +698,13 @@ components:
           messageAttributes:
             event_type:
               dataType: String
-              value: UserDeleted
+              value: user.deleted
             tenant_id:
               dataType: String
               description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
-            schema_version:
+            specversion:
               dataType: String
-              description: Always "1" — the message format semantic version. Set from envelope.schema_version at publish time.
+              description: Always "1" — the message format semantic version. Set from envelope.specversion at publish time.
 
   schemas:
     # ── Shared envelope base ─────────────────────────────────────────────────
@@ -551,15 +716,15 @@ components:
         - subject
         - source
         - tenant_id
-        - timestamp
-        - schema_version
+        - time
+        - specversion
         - actor
       properties:
         id:
           type: string
           format: uuid
           description: |
-            UUID v7 — monotonically ordered at publish time.
+            RFC 4122 UUID v7 (time-ordered, 128-bit) — monotonically ordered at publish time.
             Consumers MUST treat id as an idempotency key and enforce
             exactly-once processing at the application layer. SNS delivers
             with at-least-once semantics; duplicate ids will occur.
@@ -570,10 +735,10 @@ components:
         type:
           type: string
           enum:
-            - UserProvisioned
-            - UserUpdated
-            - UserAvailabilityChanged
-            - UserDeleted
+            - user.provisioned
+            - user.updated
+            - user.availability.changed
+            - user.deleted
         subject:
           type: string
           format: uuid
@@ -587,13 +752,13 @@ components:
           description: |
             Publishing-service identifier — the microservice that produced this event.
             Always "iam-user-profile" for this topic.
-            NOTE: UserProvisionedPayload also has a field named "source" at the payload
+            NOTE: UserProvisionedPayload also has a field named "source" at the data
             level, but that field means the IdP origin of the user account (local |
             federated). The two fields are at different nesting levels and have no
             semantic relationship. Use envelope.source for routing/observability;
-            use payload.source for user provisioning logic.
+            use data.source for user provisioning logic.
           example: "iam-user-profile"
-        schema_version:
+        specversion:
           type: string
           description: |
             Message format semantic version — always "1" for this topic.
@@ -601,7 +766,7 @@ components:
             without inspecting the Glue wire-format header.
             Always present (NoopCodec and GlueCodec both set it).
           example: "1"
-        schema_id:
+        dataschema:
           type: string
           format: uuid
           description: |
@@ -616,7 +781,7 @@ components:
 
             NOTE: The Glue wire-format header UUID (bytes 2–17) is the authoritative
             schema identifier for programmatic resolution — use it with glue:GetSchemaVersion.
-            schema_id in the envelope JSON is informational: it echoes the header
+            dataschema in the envelope JSON is informational: it echoes the header
             value for human readability and structured logging without requiring consumers
             to re-parse the binary prefix. Do not use this field as a
             serialisation key or schema-routing signal in production code.
@@ -625,9 +790,18 @@ components:
           type: string
           format: uuid
           example: "550e8400-e29b-41d4-a716-446655440000"
-        timestamp:
+        time:
           type: string
           format: date-time
+          description: |
+            UTC time at which the event envelope was created and enqueued into the
+            transactional outbox — effectively the event emission time (emitted_at).
+            Set automatically to time.Now().UTC() by platform-events/NewEnvelope;
+            consumers MUST use this field (not a data-level timestamp) for
+            event ordering, replay windowing, and audit trail construction.
+            Monotonic ordering within a single subject is guaranteed only when
+            combined with the RFC 4122 UUID v7 id field — use id as the primary sort key
+            and the time field as a human-readable tiebreaker for cross-subject ordering.
           example: "2026-06-13T10:30:00Z"
         trace_id:
           type: string
@@ -640,10 +814,14 @@ components:
         correlation_id:
           type: string
           description: |
-            Caller-supplied correlation token for end-to-end request tracing
-            across service boundaries. Propagated from the x-correlation-id
-            request header when present; omitted otherwise.
-          example: "req-2026-06-13-abc123"
+            OTel W3C span ID of the HTTP handler span that produced this event.
+            Use together with trace_id to locate the exact span in distributed
+            traces (trace_id identifies the request chain; correlation_id pins the
+            producing span within that chain). Consumers can use this to correlate
+            all events emitted in a single request without parsing full traces.
+            Absent for background-worker events (OOO sweep, GDPR scrub) where
+            no inbound HTTP span context is available.
+          example: "a3ce929d0e0e4736"
         actor:
           type: string
           description: |
@@ -658,16 +836,31 @@ components:
             events.WithActor — the field is present on all events emitted
             by this service.
           example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        ip_address:
+          type: string
+          description: |
+            Client IP address at the time the event was triggered.
+            Available in platform-events via events.WithIPAddress — not set by
+            this service (GDPR: IP is PII that should not fan out to all consumers;
+            access logs at the API gateway layer are the correct audit source).
+            Absent on all events from this service.
+        user_agent:
+          type: string
+          description: |
+            HTTP User-Agent header value from the request that triggered the event.
+            Available in platform-events via events.WithUserAgent — not set by
+            this service (same GDPR rationale as ip_address).
+            Absent on all events from this service.
 
-    # ── Per-event envelopes (base + typed payload) ───────────────────────────
+    # ── Per-event envelopes (base + typed data) ──────────────────────────────
     UserProvisionedEnvelope:
       allOf:
         - $ref: '#/components/schemas/EventEnvelopeBase'
         - type: object
           required:
-            - payload
+            - data
           properties:
-            payload:
+            data:
               $ref: '#/components/schemas/UserProvisionedPayload'
 
     UserUpdatedEnvelope:
@@ -675,9 +868,9 @@ components:
         - $ref: '#/components/schemas/EventEnvelopeBase'
         - type: object
           required:
-            - payload
+            - data
           properties:
-            payload:
+            data:
               $ref: '#/components/schemas/UserUpdatedPayload'
 
     UserAvailabilityChangedEnvelope:
@@ -685,9 +878,9 @@ components:
         - $ref: '#/components/schemas/EventEnvelopeBase'
         - type: object
           required:
-            - payload
+            - data
           properties:
-            payload:
+            data:
               $ref: '#/components/schemas/UserAvailabilityChangedPayload'
 
     UserDeletedEnvelope:
@@ -695,9 +888,9 @@ components:
         - $ref: '#/components/schemas/EventEnvelopeBase'
         - type: object
           required:
-            - payload
+            - data
           properties:
-            payload:
+            data:
               $ref: '#/components/schemas/UserDeletedPayload'
 
     # ── Event payload schemas ────────────────────────────────────────────────

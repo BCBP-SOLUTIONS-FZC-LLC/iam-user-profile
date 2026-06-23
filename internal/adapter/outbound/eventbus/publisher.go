@@ -27,7 +27,7 @@ func New(source string, codec Codec) *Publisher {
 }
 
 func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.DomainEvent) error {
-	raw, err := json.Marshal(event.Payload)
+	raw, err := json.Marshal(event.Data)
 	if err != nil {
 		return fmt.Errorf("marshal event payload: %w", err)
 	}
@@ -49,10 +49,14 @@ func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.Domain
 	if schemaVersionID != "" {
 		opts = append(opts, events.WithSchemaID(schemaVersionID))
 	}
-	// Propagate the OTel trace ID from the calling request context so the event
-	// can be correlated with the originating HTTP span in distributed traces.
+	// Propagate OTel trace and span IDs from the calling request context.
+	// trace_id links this event to the originating request across all services.
+	// correlation_id (= OTel span ID) identifies the specific handler span that
+	// produced the event — consumers can use it to correlate all events emitted
+	// within the same request span without parsing the full trace.
 	if spanCtx := trace.SpanFromContext(ctx).SpanContext(); spanCtx.IsValid() {
 		opts = append(opts, events.WithTraceID(spanCtx.TraceID().String()))
+		opts = append(opts, events.WithCorrelationID(spanCtx.SpanID().String()))
 	}
 	env := events.NewEnvelope(event.Type, p.source, json.RawMessage(encoded), opts...)
 	return insertEnvelope(ctx, tx, env)

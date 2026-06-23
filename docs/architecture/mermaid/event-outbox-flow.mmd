@@ -37,7 +37,7 @@ sequenceDiagram
         else events to publish
 
             loop for each event
-                Runner ->>+ SNS: Publish(\n  TopicArn: iam-user-events,\n  Message: JSON envelope,\n  MessageAttributes: {event_type}\n)
+                Runner ->>+ SNS: Publish(\n  TopicArn: iam-user-events,\n  Message: JSON envelope,\n  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}\n)
                 SNS -->>- Runner: MessageID
 
                 Runner ->>+ OB: UPDATE outbox_events\nSET published_at = now()\nWHERE id = $1
@@ -51,7 +51,7 @@ sequenceDiagram
         end
     end
 
-    SNS ->>+ SQS: fan-out to three queues (filtered by event_type MessageAttribute)\nuser-audit-q: all events\nuser-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted\nuser-wf-q: UserAvailabilityChanged · UserDeleted
+    SNS ->>+ SQS: fan-out to three queues (filtered by EventType MessageAttribute)\nuser-audit-q: all events\nuser-authz-q: user.updated · user.availability.changed · user.deleted\nuser-wf-q: user.availability.changed · user.deleted
     SQS -->>- Consumer: SQS message
 
     Consumer ->>+ DB: INSERT processed_events(id, consumer, processed_at)\nON CONFLICT DO NOTHING

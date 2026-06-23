@@ -38,7 +38,7 @@ func NewSignatureHandler(users *service.UserService, store port.ObjectStore, log
 // PresignSignature requests a presigned S3 URL for uploading a signature image.
 //
 // @Summary      Request signature upload URL
-// @Description  Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. Maximum upload size: 1 MB (1,048,576 bytes) — the URL carries this limit, and ConfirmSignature enforces it server-side (413 if exceeded). Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
+// @Description  Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. The presigned URL is signed for the exact Content-Type supplied — the PUT request to S3 must include that same Content-Type header or S3 will reject the upload with 403 SignatureDoesNotMatch (MIME spoofing is prevented at the S3 layer). Maximum upload size: 1 MB (1,048,576 bytes) — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
 // @Tags         Signature
 // @Accept       json
 // @Produce      json
@@ -108,7 +108,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 // ConfirmSignature confirms a completed signature upload and stores the object key on the user record.
 //
 // @Summary      Confirm signature upload
-// @Description  Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix.
+// @Description  Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix. Content-Type enforcement is handled by S3 at upload time (see PresignSignature); this endpoint re-reads the object to compute the hash, so any content that reached S3 has already passed the MIME check.
 // @Tags         Signature
 // @Accept       json
 // @Produce      json

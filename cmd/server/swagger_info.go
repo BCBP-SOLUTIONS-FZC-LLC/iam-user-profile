@@ -3,6 +3,8 @@
 // @title           IAM User Profile API
 // @version         1.0
 // @description     User profile microservice — owns display identity, availability, LLM preferences, notification preferences, and approver signatures.
+// @description
+// @description     **Tenant isolation:** All resource access is strictly scoped by x-tenant-id. Cross-tenant access is never permitted.
 //
 // @contact.name   BCBP Solutions
 // @contact.email  sharmila.dayalan@bcbpsolutions.com
@@ -44,4 +46,6 @@
 //
 // @tag.name         Internal
 // @tag.description  Internal service-to-service endpoints (restricted — not for external callers)
+//
+// @x-rateLimit {"default":"100 req/min","burst":5,"scope":"per-process (shared across connections on the same replica)","headers":{"X-RateLimit-Limit":"Maximum requests per burst window","X-RateLimit-Remaining":"Remaining requests in the current window","X-RateLimit-Reset":"Unix timestamp when the limit fully resets"},"notes":"POST /users/batch enforces an additional 20 req/s token-bucket limit per process. Rate-limited requests return HTTP 429."}
 package main

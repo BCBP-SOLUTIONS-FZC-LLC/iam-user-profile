@@ -270,7 +270,7 @@ sequenceDiagram
         DB -->>- PROV: upserted
         PROV ->>+ DB: INSERT user_llm_preferences (defaults) ON CONFLICT DO NOTHING
         PROV ->>+ DB: INSERT user_availability (available) ON CONFLICT DO NOTHING
-        PROV ->>+ OB: INSERT outbox_events(UserProvisioned) — same TX
+        PROV ->>+ OB: INSERT outbox_events(user.provisioned) — same TX
         OB -->>- PROV: inserted
         PROV -->>- API: *domain.User
         API -->>- EC: 201 UserResponse{provisional: false}
@@ -312,7 +312,7 @@ sequenceDiagram
             OM -->> User: 422
         else still active
             UserSVC -->>- AvailSVC: *domain.User (active)
-            AvailSVC ->>+ DB: RunInTx{ UPSERT user_availability · INSERT outbox_events(UserAvailabilityChanged) }
+            AvailSVC ->>+ DB: RunInTx{ UPSERT user_availability · INSERT outbox_events(user.availability.changed) }
             DB -->>- AvailSVC: committed
             AvailSVC -->>- UPAvail: *domain.Availability
             UPAvail -->>- OM: 200 AvailabilityResponse
@@ -471,14 +471,14 @@ sequenceDiagram
 
 **Published event types:**
 
-`tenant_id` is carried by the envelope, **not** the payload. `payload.tenant_id` never appears — use `envelope.tenant_id` as the authoritative tenant identifier.
+`tenant_id` is carried by the envelope, **not** the data. `data.tenant_id` never appears — use `envelope.tenant_id` as the authoritative tenant identifier.
 
-| Type | Payload key fields | Key consumers |
+| Type | Data key fields | Key consumers |
 |------|--------------------|---------------|
-| `UserProvisioned` | `user_id, email, username` | Audit, AuthZ cache warmup |
-| `UserUpdated` | `user_id, changed_fields[], email?` | Audit, AuthZ enrichment |
-| `UserAvailabilityChanged` | `user_id, status, delegate_user_id?` | Workflow Service, AuthZ |
-| `UserDeleted` | `user_id` | Audit, AuthZ, Workflow safety-net |
+| `user.provisioned` | `user_id, email, username` | Audit, AuthZ cache warmup |
+| `user.updated` | `user_id, changed_fields[], email?` | Audit, AuthZ enrichment |
+| `user.availability.changed` | `user_id, status, delegate_user_id?` | Workflow Service, AuthZ |
+| `user.deleted` | `user_id` | Audit, AuthZ, Workflow safety-net |
 
 **Consumer contract — events are informational, not authorization grants**
 
@@ -490,10 +490,10 @@ Concrete guidance for common event types:
 
 | Event | Safe consumer pattern | Anti-pattern |
 |-------|----------------------|--------------|
-| `UserDeleted` | Flag user as pending-deletion in local cache; re-verify deletion status via `GET /internal/users/:id` before revoking hard access | Hard-delete the user's local record and ACL entries on receipt |
-| `UserAvailabilityChanged` | Update a soft availability hint in local cache; re-read availability for SLA-critical routing decisions | Gate a workflow approval step on `delegate_user_id` from the event without re-verifying the current delegation in User Profile |
-| `UserUpdated` | Invalidate enrichment cache for changed fields; re-fetch from User Profile before using the updated value in a decision | Promote `changed_fields` values directly into an access-control policy without re-reading the authoritative record |
-| `UserProvisioned` | Warm an identity cache entry; do not bootstrap permissions from event data alone | Create role assignments or grants from `email` / `username` in the event payload |
+| `user.deleted` | Flag user as pending-deletion in local cache; re-verify deletion status via `GET /internal/users/:id` before revoking hard access | Hard-delete the user's local record and ACL entries on receipt |
+| `user.availability.changed` | Update a soft availability hint in local cache; re-read availability for SLA-critical routing decisions | Gate a workflow approval step on `delegate_user_id` from the event without re-verifying the current delegation in User Profile |
+| `user.updated` | Invalidate enrichment cache for changed fields; re-fetch from User Profile before using the updated value in a decision | Promote `changed_fields` values directly into an access-control policy without re-reading the authoritative record |
+| `user.provisioned` | Warm an identity cache entry; do not bootstrap permissions from event data alone | Create role assignments or grants from `email` / `username` in the event data |
 
 The event outbox guarantees **delivery** (at-least-once). Consumers own the responsibility of **verifying current state** before acting on event data in any decision-critical path.
 
@@ -599,7 +599,7 @@ if _, ok := pgcommon.GUCSetFromContext(ctx); !ok {
 
 > **Note:** `pgcommon.HasGUC` does not exist. The correct idiom is `pgcommon.GUCSetFromContext(ctx)` which returns `(GUCSet, bool)` — the boolean is `false` when no GUCSet was placed on the context.
 
-Intentional exception: `AvailabilityRepository.ResetExpiredOOO` uses `sysPool` (`*pgxpool.Pool`, not `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — it deliberately bypasses RLS. This is the **only** sanctioned bypass in the codebase. All other repository methods must go through the GUC-injecting `pgcommon.Pool`. The service-layer method `SweepExpiredOOO` wraps this repo call and emits a `UserAvailabilityChanged` event for each expired row; `runOOOSweep` in `main.go` calls `availSvc.SweepExpiredOOO(ctx)`.
+Intentional exception: `AvailabilityRepository.ResetExpiredOOO` uses `sysPool` (`*pgxpool.Pool`, not `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — it deliberately bypasses RLS. This is the **only** sanctioned bypass in the codebase. All other repository methods must go through the GUC-injecting `pgcommon.Pool`. The service-layer method `SweepExpiredOOO` wraps this repo call and emits a `user.availability.changed` event for each expired row; `runOOOSweep` in `main.go` calls `availSvc.SweepExpiredOOO(ctx)`.
 
 ---
 
@@ -677,7 +677,7 @@ Before a downstream service subscribes to `iam-user-events`, verify the followin
 
 **Decoding**
 - [ ] Strip the 18-byte Glue header before deserialising the `EventEnvelope` JSON
-- [ ] Use the 16-byte header UUID (bytes 2–17) with `glue:GetSchemaVersion` for schema lookup — `envelope.schema_version` is always `"1"` (the message format semantic version); `envelope.schema_id` is the 16-byte Glue schema version UUID (absent in dev/NoopCodec)
+- [ ] Use the 16-byte header UUID (bytes 2–17) with `glue:GetSchemaVersion` for schema lookup — `envelope.specversion` is always `"1"` (the message format semantic version); `envelope.dataschema` is the 16-byte Glue schema version UUID (absent in dev/NoopCodec)
 - [ ] Handle unknown `event_type` values gracefully (log + skip, not error) — new types may be added in future releases
 - [ ] Ignore unknown JSON fields in the payload — backward-compatible updates add fields without bumping `event_type`
 
@@ -686,12 +686,12 @@ Before a downstream service subscribes to `iam-user-events`, verify the followin
 - [ ] Use `ON CONFLICT DO NOTHING` on the idempotency table — do not return an error on duplicate delivery
 
 **Ordering**
-- [ ] Do not assume SNS preserves delivery order — `timestamp` is an ordering hint, not a guarantee
-- [ ] Handle `UserUpdated` arriving before `UserProvisioned` gracefully (e.g. upsert, not insert-only)
+- [ ] Do not assume SNS preserves delivery order — `time` is an ordering hint, not a guarantee
+- [ ] Handle `user.updated` arriving before `user.provisioned` gracefully (e.g. upsert, not insert-only)
 
 **Authorization safety**
 - [ ] Do not treat event payload fields as authorization grants — re-read authoritative state from User Profile for any decision-critical access-control change
-- [ ] `envelope.tenant_id` is authoritative; `payload.tenant_id` is never present
+- [ ] `envelope.tenant_id` is authoritative; `data.tenant_id` is never present
 
 **Infrastructure**
 - [ ] Configure a DLQ on the SQS subscription queue; set `maxReceiveCount` ≤ 5

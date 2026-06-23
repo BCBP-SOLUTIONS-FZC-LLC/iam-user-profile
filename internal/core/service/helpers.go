@@ -73,7 +73,7 @@ func buildUserUpdatedEvent(ctx context.Context, u *domain.User, changedFields []
 		TenantID:   u.TenantID,
 		UserID:     u.ID,
 		OccurredAt: time.Now().UTC(),
-		Payload:    payload,
+		Data:       payload,
 	}
 }
 
@@ -86,7 +86,7 @@ func buildUserProvisionedEvent(ctx context.Context, u *domain.User) *domain.Doma
 		TenantID:   u.TenantID,
 		UserID:     u.ID,
 		OccurredAt: time.Now().UTC(),
-		Payload: domain.UserProvisionedPayload{
+		Data: domain.UserProvisionedPayload{
 			UserID:    u.ID,
 			Email:     u.Email,
 			Username:  u.Username,
@@ -105,7 +105,7 @@ func buildUserAvailabilityChangedEvent(ctx context.Context, a *domain.Availabili
 		TenantID:   a.TenantID,
 		UserID:     a.UserID,
 		OccurredAt: time.Now().UTC(),
-		Payload: domain.UserAvailabilityChangedPayload{
+		Data: domain.UserAvailabilityChangedPayload{
 			UserID:         a.UserID,
 			Status:         a.Status,
 			OooFrom:        a.OOOFrom,
@@ -124,7 +124,7 @@ func buildUserDeletedEvent(ctx context.Context, tenantID, userID uuid.UUID) *dom
 		TenantID:   tenantID,
 		UserID:     userID,
 		OccurredAt: time.Now().UTC(),
-		Payload: domain.UserDeletedPayload{
+		Data: domain.UserDeletedPayload{
 			UserID:    userID,
 			DeletedAt: time.Now().UTC(),
 		},
@@ -142,7 +142,7 @@ func buildUserFieldsUpdatedEvent(ctx context.Context, tenantID, userID uuid.UUID
 		TenantID:   tenantID,
 		UserID:     userID,
 		OccurredAt: time.Now().UTC(),
-		Payload: domain.UserUpdatedPayload{
+		Data: domain.UserUpdatedPayload{
 			UserID:        userID,
 			ChangedFields: fields,
 		},

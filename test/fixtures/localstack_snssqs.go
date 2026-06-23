@@ -33,8 +33,8 @@ const (
 // each with its DLQ and SNS subscription filter policy:
 //
 //	user-audit-q   — all four event types (no filter)
-//	user-authz-q   — UserUpdated, UserDeleted
-//	user-wf-q      — UserAvailabilityChanged, UserDeleted
+//	user-authz-q   — user.updated, user.availability.changed, user.deleted
+//	user-wf-q      — user.availability.changed, user.deleted
 //
 // Use NewLocalStackSNSSQS to construct; the container is terminated on t.Cleanup.
 type LocalStackSNSSQS struct {
@@ -46,9 +46,9 @@ type LocalStackSNSSQS struct {
 	TopicARN         string
 	// AuditQueueURL is the URL of user-audit-q (subscribed to all event types).
 	AuditQueueURL    string
-	// AuthZQueueURL is the URL of user-authz-q (UserUpdated, UserDeleted).
+	// AuthZQueueURL is the URL of user-authz-q (user.updated, user.availability.changed, user.deleted).
 	AuthZQueueURL    string
-	// WorkflowQueueURL is the URL of user-wf-q (UserAvailabilityChanged, UserDeleted).
+	// WorkflowQueueURL is the URL of user-wf-q (user.availability.changed, user.deleted).
 	WorkflowQueueURL string
 }
 
@@ -132,8 +132,8 @@ func NewLocalStackSNSSQS(ctx context.Context, t *testing.T) *LocalStackSNSSQS {
 	}
 	specs := []queueSpec{
 		{AuditQueueName, AuditDLQName, nil, &ls.AuditQueueURL},
-		{AuthZQueueName, AuthZDLQName, []string{"UserUpdated", "UserAvailabilityChanged", "UserDeleted"}, &ls.AuthZQueueURL},
-		{WorkflowQueueName, WorkflowDLQName, []string{"UserAvailabilityChanged", "UserDeleted"}, &ls.WorkflowQueueURL},
+		{AuthZQueueName, AuthZDLQName, []string{"user.updated", "user.availability.changed", "user.deleted"}, &ls.AuthZQueueURL},
+		{WorkflowQueueName, WorkflowDLQName, []string{"user.availability.changed", "user.deleted"}, &ls.WorkflowQueueURL},
 	}
 	for _, spec := range specs {
 		*spec.dest = createQueueWithDLQAndSubscribe(ctx, t, snsClient, sqsClient, topicARN, spec.name, spec.dlqName, spec.filterTypes)
@@ -199,7 +199,7 @@ func createQueueWithDLQAndSubscribe(
 	// Build subscription attributes.
 	subAttrs := map[string]string{"RawMessageDelivery": "true"}
 	if len(filterTypes) > 0 {
-		fp, _ := json.Marshal(map[string][]string{"event_type": filterTypes})
+		fp, _ := json.Marshal(map[string][]string{"EventType": filterTypes})
 		subAttrs["FilterPolicy"] = string(fp)
 	}
 

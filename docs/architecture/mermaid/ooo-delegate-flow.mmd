@@ -32,7 +32,7 @@ sequenceDiagram
 
             UserSVC -->>- AvailSVC: *domain.User (active)
 
-            AvailSVC ->>+ DB: RunInTx{\n  UPSERT user_availability (status=ooo, ...)\n  INSERT outbox_events(UserAvailabilityChanged)\n}
+            AvailSVC ->>+ DB: RunInTx{\n  UPSERT user_availability (status=ooo, ...)\n  INSERT outbox_events(user.availability.changed)\n}
             Note over DB: atomic — if either fails, both roll back
             DB -->>- AvailSVC: committed
 

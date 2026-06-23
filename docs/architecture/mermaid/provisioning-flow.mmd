@@ -34,7 +34,7 @@ sequenceDiagram
         PROV ->>+ DB: INSERT user_availability (available) ON CONFLICT DO NOTHING
         DB -->>- PROV: seeded
 
-        PROV ->>+ OB: INSERT outbox_events(UserProvisioned payload)
+        PROV ->>+ OB: INSERT outbox_events(user.provisioned payload)
         Note over OB: same transaction as user INSERT — atomic
         OB -->>- PROV: inserted
 

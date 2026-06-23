@@ -1,7 +1,155 @@
 {
     "swagger": "2.0",
+    "x-rateLimit": {
+        "default": "100 req/min",
+        "burst": 5,
+        "scope": "per-process (shared across connections on the same replica)",
+        "headers": {
+            "X-RateLimit-Limit": "Maximum requests per burst window",
+            "X-RateLimit-Remaining": "Remaining requests in the current window",
+            "X-RateLimit-Reset": "Unix timestamp when the limit fully resets"
+        },
+        "notes": "POST /users/batch enforces an additional 20 req/s token-bucket limit per process. Rate-limited requests return HTTP 429."
+    },
+    "x-events": {
+        "topic": "iam-user-events",
+        "transport": "AWS SNS → SQS (fan-out via subscription filter on event_type MessageAttribute)",
+        "wireFormat": "18-byte AWS Glue header + JSON payload (see api/asyncapi.yaml for full schema)",
+        "filterAttribute": "event_type",
+        "seeAlso": "api/asyncapi.yaml",
+        "envelope": {
+            "id": "uuid — event_id (RFC 4122 UUID v7, time-ordered, 128-bit, monotonically ordered at publish time; use as idempotency key and primary sort key)",
+            "type": "string (event type — see events[].type)",
+            "subject": "uuid (user_id this event is about)",
+            "source": "string (always 'iam-user-profile')",
+            "tenant_id": "uuid",
+            "time": "date-time (emitted_at — UTC time envelope was created; use for ordering and replay windowing; CloudEvents 'time' field)",
+            "actor": "string (user_id of the authenticated caller, or 'iam-system' for background workers)",
+            "trace_id": "string (OTel W3C trace ID — links event to originating request across all services; omitted for background workers)",
+            "correlation_id": "string (OTel span ID of the producing handler — use with trace_id to pin the exact span; omitted for background workers)",
+            "specversion": "string (always '1' — message format semantic version; CloudEvents 'specversion' field)",
+            "dataschema": "uuid (Glue schema version UUID — omitted when NoopCodec is active; CloudEvents 'dataschema' field)",
+            "ip_address": "string (client IP — available via platform-events WithIPAddress; NOT set by this service — GDPR)",
+            "user_agent": "string (HTTP User-Agent — available via platform-events WithUserAgent; NOT set by this service — GDPR)"
+        },
+        "replayGuidance": {
+            "delivery": "at-least-once — SNS → SQS guarantees at-least-once delivery; duplicate messages will occur",
+            "idempotency": "Consumers MUST use envelope.id (RFC 4122 UUID v7) as an idempotency key — record processed IDs before committing side-effects and discard any message whose id has already been processed",
+            "ordering": "No global ordering guarantee across subjects. Within a subject (user_id): use envelope.id (RFC 4122 UUID v7, time-ordered, 128-bit — monotonically ordered by creation time) as the primary sort key; use envelope.time as a human-readable secondary tiebreaker. If a stored id > incoming id for the same subject, the incoming message is stale — discard it.",
+            "replay": {
+                "1_dlq_redrive": "SQS DLQ redrive (broker-level, recent failures only) — move failed messages back via SQS StartMessageMoveTask API; covers delivery/processing failures within the SQS retention window (default 4 days)",
+                "2_outbox_replay": "Outbox-based replay (within 7-day retention window) — contact the IAM team with scope (id, subject, event_type + time range); they re-enqueue from the outbox with new ids so consumer idempotency keys are not bypassed",
+                "3_rest_backfill": "State-based backfill (recommended for new consumers or full recovery) — bootstrap from GET /internal/users?tenant_id={id} or GET /users/{id} snapshots, then subscribe to future events; no synthetic events are published during backfill",
+                "4_no_event_store": "No event store / time-travel — arbitrary historical replay is not supported; consumers requiring durable event history should archive received events in their own store (e.g. S3 + Athena)"
+            },
+            "seeAlso": "api/asyncapi.yaml — full ordering, idempotency, DLQ, and replay guidance in the iam-user-events channel description"
+        },
+        "events": [
+            {
+                "type": "user.provisioned",
+                "trigger": "POST /internal/users — first-time user row creation",
+                "payload": {
+                    "user_id": "uuid",
+                    "email": "string",
+                    "username": "string (omitempty)",
+                    "source": "string (keycloak | manual)",
+                    "created_at": "date-time"
+                },
+                "consumers": [
+                    {
+                        "queue": "user-audit-q",
+                        "dlq": "user-audit-q-dlq",
+                        "service": "Audit Log Service",
+                        "filter": "all event types"
+                    }
+                ]
+            },
+            {
+                "type": "user.updated",
+                "trigger": "PATCH /users/{id} or PATCH /internal/users/{id} — any profile field changed",
+                "payload": {
+                    "user_id": "uuid",
+                    "changed_fields": "array — values: display_name, job_title, timezone, locale, phone, credentials, email, username, signature_key, signature_image_hash, preferred_model, writing_tone, templates, context_documents, notification_preferences",
+                    "email": "string (omitempty — present only when changed_fields contains email)"
+                },
+                "consumers": [
+                    {
+                        "queue": "user-audit-q",
+                        "dlq": "user-audit-q-dlq",
+                        "service": "Audit Log Service",
+                        "filter": "all event types"
+                    },
+                    {
+                        "queue": "user-authz-q",
+                        "dlq": "user-authz-q-dlq",
+                        "service": "AuthZ Enrichment",
+                        "filter": "event_type IN [user.updated, user.availability.changed, user.deleted]"
+                    }
+                ]
+            },
+            {
+                "type": "user.availability.changed",
+                "trigger": "PUT /users/{id}/availability — availability status or OOO window changed",
+                "payload": {
+                    "user_id": "uuid",
+                    "status": "available | busy | ooo",
+                    "ooo_from": "date-time (omitempty)",
+                    "ooo_until": "date-time (omitempty)",
+                    "delegate_user_id": "uuid (omitempty)"
+                },
+                "consumers": [
+                    {
+                        "queue": "user-audit-q",
+                        "dlq": "user-audit-q-dlq",
+                        "service": "Audit Log Service",
+                        "filter": "all event types"
+                    },
+                    {
+                        "queue": "user-authz-q",
+                        "dlq": "user-authz-q-dlq",
+                        "service": "AuthZ Enrichment",
+                        "filter": "event_type IN [user.updated, user.availability.changed, user.deleted]"
+                    },
+                    {
+                        "queue": "user-wf-q",
+                        "dlq": "user-wf-q-dlq",
+                        "service": "Workflow Service",
+                        "filter": "event_type IN [user.availability.changed, user.deleted]"
+                    }
+                ]
+            },
+            {
+                "type": "user.deleted",
+                "trigger": "DELETE /internal/users/{id} — user soft-deleted",
+                "payload": {
+                    "user_id": "uuid",
+                    "deleted_at": "date-time"
+                },
+                "consumers": [
+                    {
+                        "queue": "user-audit-q",
+                        "dlq": "user-audit-q-dlq",
+                        "service": "Audit Log Service",
+                        "filter": "all event types"
+                    },
+                    {
+                        "queue": "user-authz-q",
+                        "dlq": "user-authz-q-dlq",
+                        "service": "AuthZ Enrichment",
+                        "filter": "event_type IN [user.updated, user.availability.changed, user.deleted]"
+                    },
+                    {
+                        "queue": "user-wf-q",
+                        "dlq": "user-wf-q-dlq",
+                        "service": "Workflow Service",
+                        "filter": "event_type IN [user.availability.changed, user.deleted]"
+                    }
+                ]
+            }
+        ]
+    },
     "info": {
-        "description": "User profile microservice — owns display identity, availability, LLM preferences, notification preferences, and approver signatures.",
+        "description": "User profile microservice — owns display identity, availability, LLM preferences, notification preferences, and approver signatures.\n\n**Tenant isolation:** All resource access is strictly scoped by x-tenant-id. Cross-tenant access is never permitted.",
         "title": "IAM User Profile API",
         "contact": {
             "name": "BCBP Solutions",
@@ -235,7 +383,7 @@
                         "TenantRoles": []
                     }
                 ],
-                "description": "Returns a denormalised snapshot combining identity, availability, and LLM preference fields. Consumed by the RAG \u0026 Generation Service to build personalised system prompts.",
+                "description": "Returns a denormalised snapshot combining identity, availability, and LLM preference fields. Consumed by the RAG & Generation Service to build personalised system prompts.",
                 "produces": [
                     "application/json"
                 ],
@@ -980,7 +1128,7 @@
                         "TenantID": []
                     }
                 ],
-                "description": "Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix.",
+                "description": "Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix. Content-Type enforcement is handled by S3 at upload time (see PresignSignature); this endpoint re-reads the object to compute the hash, so any content that reached S3 has already passed the MIME check.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1058,7 +1206,7 @@
                         "TenantID": []
                     }
                 ],
-                "description": "Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. Maximum upload size: 1 MB (1,048,576 bytes) — the URL carries this limit, and ConfirmSignature enforces it server-side (413 if exceeded). Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
+                "description": "Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. The presigned URL is signed for the exact Content-Type supplied — the PUT request to S3 must include that same Content-Type header or S3 will reject the upload with 403 SignatureDoesNotMatch (MIME spoofing is prevented at the S3 layer). Maximum upload size: 1 MB (1,048,576 bytes) — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
                 "consumes": [
                     "application/json"
                 ],
@@ -2033,7 +2181,8 @@
             "description": "Comma-separated role list injected by the API gateway. Internal endpoints require the \"iam-system\" role.",
             "type": "apiKey",
             "name": "x-tenant-roles",
-            "in": "header"
+            "in": "header",
+            "x-ratelimit": "{\"default\":\"100 req/min\",\"burst\":5,\"scope\":\"per-process (shared across connections on the same replica)\",\"headers\":{\"X-RateLimit-Limit\":\"Maximum requests per burst window\",\"X-RateLimit-Remaining\":\"Remaining requests in the current window\",\"X-RateLimit-Reset\":\"Unix timestamp when the limit fully resets\"},\"notes\":\"POST /users/batch enforces an additional 20 req/s token-bucket limit per process. Rate-limited requests return HTTP 429.\"}"
         },
         "UserID": {
             "description": "Authenticated user UUID injected by the API gateway.",

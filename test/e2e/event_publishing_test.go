@@ -54,7 +54,7 @@ func TestE2E_EventPublishing_OutboxPipeline(t *testing.T) {
 	userID := uuid.New()
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 
-	// ── 1. Provision → UserProvisioned ───────────────────────────────────────
+	// ── 1. Provision → user.provisioned ─────────────────────────────────────
 	_, err := provSvc.Provision(appCtx, service.ProvisionInput{
 		UserID: userID, TenantID: tenantID,
 		Email: "pub-test@example.com", DisplayName: "Pub User",
@@ -62,7 +62,7 @@ func TestE2E_EventPublishing_OutboxPipeline(t *testing.T) {
 	require.NoError(t, err)
 
 	rows := queryOutboxByType(ctx, t, rawPool, domain.EventUserProvisioned)
-	require.Len(t, rows, 1, "Provision must enqueue exactly one UserProvisioned event")
+	require.Len(t, rows, 1, "Provision must enqueue exactly one user.provisioned event")
 
 	env := decodeEnvelope(t, rows[0])
 	assert.Equal(t, domain.EventUserProvisioned, env.Type)
@@ -74,14 +74,14 @@ func TestE2E_EventPublishing_OutboxPipeline(t *testing.T) {
 	assert.Equal(t, userID, provPayload.UserID)
 	assert.Equal(t, "pub-test@example.com", provPayload.Email)
 
-	// ── 2. Update → UserUpdated ───────────────────────────────────────────────
+	// ── 2. Update → user.updated ─────────────────────────────────────────────
 	_, err = userSvc.UpdateUser(appCtx, tenantID, userID, service.UpdateUserInput{
 		DisplayName: strPtr("Pub Updated"),
 	})
 	require.NoError(t, err)
 
 	rows = queryOutboxByType(ctx, t, rawPool, domain.EventUserUpdated)
-	require.Len(t, rows, 1, "UpdateUser must enqueue exactly one UserUpdated event")
+	require.Len(t, rows, 1, "UpdateUser must enqueue exactly one user.updated event")
 
 	env = decodeEnvelope(t, rows[0])
 	assert.Equal(t, domain.EventUserUpdated, env.Type)
@@ -92,14 +92,14 @@ func TestE2E_EventPublishing_OutboxPipeline(t *testing.T) {
 	assert.Equal(t, userID, updPayload.UserID)
 	assert.Contains(t, updPayload.ChangedFields, domain.FieldDisplayName)
 
-	// ── 3. Availability change → UserAvailabilityChanged ─────────────────────
+	// ── 3. Availability change → user.availability.changed ───────────────────
 	_, err = availSvc.SetAvailability(appCtx, tenantID, userID, service.SetAvailabilityInput{
 		Status: domain.AvailabilityBusy,
 	})
 	require.NoError(t, err)
 
 	rows = queryOutboxByType(ctx, t, rawPool, domain.EventUserAvailabilityChanged)
-	require.Len(t, rows, 1, "SetAvailability must enqueue exactly one UserAvailabilityChanged event")
+	require.Len(t, rows, 1, "SetAvailability must enqueue exactly one user.availability.changed event")
 
 	env = decodeEnvelope(t, rows[0])
 	assert.Equal(t, domain.EventUserAvailabilityChanged, env.Type)
@@ -109,12 +109,12 @@ func TestE2E_EventPublishing_OutboxPipeline(t *testing.T) {
 	assert.Equal(t, userID, availPayload.UserID)
 	assert.Equal(t, domain.AvailabilityBusy, availPayload.Status)
 
-	// ── 4. Soft delete → UserDeleted ──────────────────────────────────────────
+	// ── 4. Soft delete → user.deleted ────────────────────────────────────────
 	err = provSvc.SoftDelete(appCtx, tenantID, userID)
 	require.NoError(t, err)
 
 	rows = queryOutboxByType(ctx, t, rawPool, domain.EventUserDeleted)
-	require.Len(t, rows, 1, "SoftDelete must enqueue exactly one UserDeleted event")
+	require.Len(t, rows, 1, "SoftDelete must enqueue exactly one user.deleted event")
 
 	env = decodeEnvelope(t, rows[0])
 	assert.Equal(t, domain.EventUserDeleted, env.Type)
@@ -360,7 +360,7 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 	// ── Poll SQS until both events arrive (or 10 s timeout). ─────────────────
 	bodies := ls.PollQueue(ctx, t, ls.AuditQueueURL, 2, 10*time.Second)
 	require.GreaterOrEqual(t, len(bodies), 2,
-		"expected at least 2 SQS messages (UserProvisioned + UserUpdated)")
+		"expected at least 2 SQS messages (user.provisioned + user.updated)")
 
 	// ── Decode and assert envelope fields. ───────────────────────────────────
 	receivedTypes := make(map[string]bool)
@@ -376,9 +376,9 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 	}
 
 	assert.True(t, receivedTypes[domain.EventUserProvisioned],
-		"SQS must contain a UserProvisioned event")
+		"SQS must contain a user.provisioned event")
 	assert.True(t, receivedTypes[domain.EventUserUpdated],
-		"SQS must contain a UserUpdated event")
+		"SQS must contain a user.updated event")
 }
 
 // ── TestE2E_SNSFilterPolicies_QueueRouting ────────────────────────────────────
@@ -387,8 +387,8 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 // fan-out queues as declared in api/asyncapi.yaml:
 //
 //	user-audit-q   — all four event types (no filter)
-//	user-authz-q   — UserUpdated, UserAvailabilityChanged, UserDeleted  (NOT UserProvisioned)
-//	user-wf-q      — UserAvailabilityChanged, UserDeleted               (NOT UserProvisioned, NOT UserUpdated)
+//	user-authz-q   — user.updated, user.availability.changed, user.deleted  (NOT user.provisioned)
+//	user-wf-q      — user.availability.changed, user.deleted               (NOT user.provisioned, NOT user.updated)
 //
 // All four event types are triggered in a single user lifecycle run so a single
 // outbox runner flush exercises every filter branch in one pass.
@@ -469,28 +469,28 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 	auditBodies := ls.PollQueue(ctx, t, ls.AuditQueueURL, 4, 15*time.Second)
 	require.GreaterOrEqual(t, len(auditBodies), 4, "user-audit-q must receive all 4 events")
 	auditTypes := extractEventTypes(t, auditBodies)
-	assert.True(t, auditTypes[domain.EventUserProvisioned], "audit queue: UserProvisioned expected")
-	assert.True(t, auditTypes[domain.EventUserUpdated], "audit queue: UserUpdated expected")
-	assert.True(t, auditTypes[domain.EventUserAvailabilityChanged], "audit queue: UserAvailabilityChanged expected")
-	assert.True(t, auditTypes[domain.EventUserDeleted], "audit queue: UserDeleted expected")
+	assert.True(t, auditTypes[domain.EventUserProvisioned], "audit queue: user.provisioned expected")
+	assert.True(t, auditTypes[domain.EventUserUpdated], "audit queue: user.updated expected")
+	assert.True(t, auditTypes[domain.EventUserAvailabilityChanged], "audit queue: user.availability.changed expected")
+	assert.True(t, auditTypes[domain.EventUserDeleted], "audit queue: user.deleted expected")
 
-	// ── user-authz-q: UserUpdated + UserAvailabilityChanged + UserDeleted only. ─
+	// ── user-authz-q: user.updated + user.availability.changed + user.deleted only. ─
 	authzBodies := ls.PollQueue(ctx, t, ls.AuthZQueueURL, 3, 10*time.Second)
 	require.GreaterOrEqual(t, len(authzBodies), 3, "user-authz-q must receive 3 events")
 	authzTypes := extractEventTypes(t, authzBodies)
-	assert.True(t, authzTypes[domain.EventUserUpdated], "authz queue: UserUpdated expected")
-	assert.True(t, authzTypes[domain.EventUserAvailabilityChanged], "authz queue: UserAvailabilityChanged expected")
-	assert.True(t, authzTypes[domain.EventUserDeleted], "authz queue: UserDeleted expected")
-	assert.False(t, authzTypes[domain.EventUserProvisioned], "authz queue: UserProvisioned must be filtered out")
+	assert.True(t, authzTypes[domain.EventUserUpdated], "authz queue: user.updated expected")
+	assert.True(t, authzTypes[domain.EventUserAvailabilityChanged], "authz queue: user.availability.changed expected")
+	assert.True(t, authzTypes[domain.EventUserDeleted], "authz queue: user.deleted expected")
+	assert.False(t, authzTypes[domain.EventUserProvisioned], "authz queue: user.provisioned must be filtered out")
 
-	// ── user-wf-q: UserAvailabilityChanged + UserDeleted only. ───────────────
+	// ── user-wf-q: user.availability.changed + user.deleted only. ───────────
 	wfBodies := ls.PollQueue(ctx, t, ls.WorkflowQueueURL, 2, 10*time.Second)
 	require.GreaterOrEqual(t, len(wfBodies), 2, "user-wf-q must receive 2 events")
 	wfTypes := extractEventTypes(t, wfBodies)
-	assert.True(t, wfTypes[domain.EventUserAvailabilityChanged], "workflow queue: UserAvailabilityChanged expected")
-	assert.True(t, wfTypes[domain.EventUserDeleted], "workflow queue: UserDeleted expected")
-	assert.False(t, wfTypes[domain.EventUserProvisioned], "workflow queue: UserProvisioned must be filtered out")
-	assert.False(t, wfTypes[domain.EventUserUpdated], "workflow queue: UserUpdated must be filtered out")
+	assert.True(t, wfTypes[domain.EventUserAvailabilityChanged], "workflow queue: user.availability.changed expected")
+	assert.True(t, wfTypes[domain.EventUserDeleted], "workflow queue: user.deleted expected")
+	assert.False(t, wfTypes[domain.EventUserProvisioned], "workflow queue: user.provisioned must be filtered out")
+	assert.False(t, wfTypes[domain.EventUserUpdated], "workflow queue: user.updated must be filtered out")
 }
 
 // decodeEnvelope decodes an outbox_events.payload JSONB value into a generic

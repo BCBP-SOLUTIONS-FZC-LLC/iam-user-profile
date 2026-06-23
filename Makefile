@@ -223,6 +223,7 @@ swag:
 	  --parseDependency \
 	  --parseInternal
 	@echo "Swagger docs written to docs/swagger/"
+	@python3 scripts/patch-swagger-extensions.py
 
 # -----------------------------
 # GODOC

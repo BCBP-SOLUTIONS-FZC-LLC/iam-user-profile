@@ -11,7 +11,7 @@ echo "Bucket user-profile-signatures created"
 if awslocal glue create-registry --registry-name iam-events 2>/dev/null; then
   echo "Glue registry iam-events created"
   SCHEMA_DEF='{"$schema":"http://json-schema.org/draft-07/schema#","type":"object"}'
-  for SCHEMA in UserProvisioned UserUpdated UserAvailabilityChanged UserDeleted; do
+  for SCHEMA in user.provisioned user.updated user.availability.changed user.deleted; do
     awslocal glue create-schema \
       --registry-id "RegistryName=iam-events" \
       --schema-name "$SCHEMA" \
@@ -91,19 +91,19 @@ subscribe_queue() {
 # Created here so the full publish → fan-out pipeline works in local dev without
 # running the consuming services.
 #
-#  Consumer          Queue           DLQ                   Filter (event_type)
+#  Consumer          Queue           DLQ                   Filter (EventType MessageAttribute)
 #  ─────────────────────────────────────────────────────────────────────────────
 #  Audit Log         user-audit-q    user-audit-q-dlq      (all event types)
-#  AuthZ Enrichment  user-authz-q    user-authz-q-dlq      UserUpdated, UserAvailabilityChanged, UserDeleted
-#  Workflow Service  user-wf-q       user-wf-q-dlq         UserAvailabilityChanged, UserDeleted
+#  AuthZ Enrichment  user-authz-q    user-authz-q-dlq      user.updated, user.availability.changed, user.deleted
+#  Workflow Service  user-wf-q       user-wf-q-dlq         user.availability.changed, user.deleted
 
 echo "Creating fan-out queues..."
 subscribe_queue "user-audit-q" "user-audit-q-dlq" ""
 
 subscribe_queue "user-authz-q" "user-authz-q-dlq" \
-  '{"event_type":["UserUpdated","UserAvailabilityChanged","UserDeleted"]}'
+  '{"EventType":["user.updated","user.availability.changed","user.deleted"]}'
 
 subscribe_queue "user-wf-q" "user-wf-q-dlq" \
-  '{"event_type":["UserAvailabilityChanged","UserDeleted"]}'
+  '{"EventType":["user.availability.changed","user.deleted"]}'
 
 echo "LocalStack initialisation complete."

@@ -46,7 +46,7 @@
 
 **Optimistic lock conflict (409):** Concurrent edit detected; client must re-read current `record_version` and retry.
 
-**OOO not expiring:** Check `runOOOSweep` background goroutine is running and `OOO_SWEEP_INTERVAL_SECONDS` is set; check `rls_violation_log` for GUC injection errors. `SweepExpiredOOO` calls `ResetExpiredOOO` (RETURNING clause) then enqueues `UserAvailabilityChanged` per expired row.
+**OOO not expiring:** Check `runOOOSweep` background goroutine is running and `OOO_SWEEP_INTERVAL_SECONDS` is set; check `rls_violation_log` for GUC injection errors. `SweepExpiredOOO` calls `ResetExpiredOOO` (RETURNING clause) then enqueues `user.availability.changed` per expired row.
 
 **Cross-tenant access alert:** Check `rls_violation_log` for the specific `row_tenant_id` and `app_tenant_id` (1% sample, so actual count ≈ 100×). Indicates either a service bug or an attack.
 

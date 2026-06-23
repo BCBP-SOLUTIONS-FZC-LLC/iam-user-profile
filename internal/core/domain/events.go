@@ -3,10 +3,10 @@ package domain
 import "time"
 
 const (
-	EventUserProvisioned         = "UserProvisioned"
-	EventUserUpdated             = "UserUpdated"
-	EventUserAvailabilityChanged = "UserAvailabilityChanged"
-	EventUserDeleted             = "UserDeleted"
+	EventUserProvisioned         = "user.provisioned"
+	EventUserUpdated             = "user.updated"
+	EventUserAvailabilityChanged = "user.availability.changed"
+	EventUserDeleted             = "user.deleted"
 )
 
 // ActorSystem is the actor value used for events emitted by background workers,
@@ -18,8 +18,8 @@ const ActorSystem = "iam-system"
 // to the SNS topic only. Constants are informational — used in documentation and tests.
 const (
 	QueueAuditLog  = "user-audit-q"   // Audit Log Service — all four event types
-	QueueAuthZ     = "user-authz-q"   // AuthZ Enrichment — UserUpdated, UserDeleted
-	QueueWorkflow  = "user-wf-q"      // Workflow Service — UserAvailabilityChanged, UserDeleted
+	QueueAuthZ     = "user-authz-q"   // AuthZ Enrichment — user.updated, user.availability.changed, user.deleted
+	QueueWorkflow  = "user-wf-q"      // Workflow Service — user.availability.changed, user.deleted
 )
 
 // ChangedField constants are the canonical values for UserUpdatedPayload.ChangedFields.
@@ -51,7 +51,7 @@ type DomainEvent struct {
 	TenantID   TenantID
 	UserID     UserID
 	OccurredAt time.Time
-	Payload    any
+	Data       any
 }
 
 // tenant_id is carried by DomainEvent.TenantID (and the envelope's tenant_id field);
