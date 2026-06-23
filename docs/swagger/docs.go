@@ -1756,6 +1756,16 @@ const docTemplate = `{
                         "org": "BCBP"
                     }
                 },
+                "delete_credentials": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "certifications"
+                    ]
+                },
                 "display_name": {
                     "type": "string",
                     "maxLength": 255,
@@ -1795,6 +1805,16 @@ const docTemplate = `{
                     "example": {
                         "certifications": "AWS-SAA"
                     }
+                },
+                "delete_credentials": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "certifications"
+                    ]
                 },
                 "display_name": {
                     "type": "string",

@@ -263,6 +263,13 @@ definitions:
           employee_id: E-1042
           org: BCBP
         type: object
+      delete_credentials:
+        example:
+        - certifications
+        items:
+          type: string
+        maxItems: 100
+        type: array
       display_name:
         example: Alice Smith
         maxLength: 255
@@ -293,6 +300,13 @@ definitions:
         example:
           certifications: AWS-SAA
         type: object
+      delete_credentials:
+        example:
+        - certifications
+        items:
+          type: string
+        maxItems: 100
+        type: array
       display_name:
         example: Alice Smith
         maxLength: 255
