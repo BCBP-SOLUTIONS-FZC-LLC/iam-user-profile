@@ -307,7 +307,6 @@ func main() {
 	if appEnv != "production" {
 		r.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
 		r.GET("/asyncapi", httpadapter.AsyncAPIHandler)
-		r.Static("/asyncapi-docs", "./api")
 	}
 
 	// Enforce a 1 MB body size limit on all routes to prevent memory exhaustion
