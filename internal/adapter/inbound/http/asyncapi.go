@@ -39,12 +39,12 @@ type asyncComponents struct {
 }
 
 type asyncMessage struct {
-	Name        string      `yaml:"name"`
-	Title       string      `yaml:"title"`
-	Summary     string      `yaml:"summary"`
-	ContentType string      `yaml:"contentType"`
-	Payload     asyncRef    `yaml:"payload"`
-	Bindings    yaml.Node   `yaml:"bindings"`
+	Name        string    `yaml:"name"`
+	Title       string    `yaml:"title"`
+	Summary     string    `yaml:"summary"`
+	ContentType string    `yaml:"contentType"`
+	Payload     asyncRef  `yaml:"payload"`
+	Bindings    yaml.Node `yaml:"bindings"`
 }
 
 type asyncRef struct {
@@ -52,21 +52,43 @@ type asyncRef struct {
 }
 
 type asyncSchema struct {
-	Type       string                 `yaml:"type"`
-	Required   []string               `yaml:"required"`
-	Properties map[string]asyncProp   `yaml:"properties"`
-	AllOf      []asyncSchema          `yaml:"allOf"`
-	Ref        string                 `yaml:"$ref"`
+	Type          string               `yaml:"type"`
+	Required      []string             `yaml:"required"`
+	Properties    map[string]asyncProp `yaml:"properties"`
+	PropertyOrder []string             // YAML insertion order; populated by UnmarshalYAML
+	AllOf         []asyncSchema        `yaml:"allOf"`
+	Ref           string               `yaml:"$ref"`
+}
+
+// UnmarshalYAML captures the YAML-declared property order before the map loses it.
+func (s *asyncSchema) UnmarshalYAML(value *yaml.Node) error {
+	type rawSchema asyncSchema // breaks the method set so Decode doesn't recurse here
+	if err := value.Decode((*rawSchema)(s)); err != nil {
+		return err
+	}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		if value.Content[i].Value == "properties" {
+			propsNode := value.Content[i+1]
+			if propsNode.Kind == yaml.MappingNode {
+				s.PropertyOrder = make([]string, 0, len(propsNode.Content)/2)
+				for j := 0; j+1 < len(propsNode.Content); j += 2 {
+					s.PropertyOrder = append(s.PropertyOrder, propsNode.Content[j].Value)
+				}
+			}
+			break
+		}
+	}
+	return nil
 }
 
 type asyncProp struct {
-	Type        string   `yaml:"type"`
-	Format      string   `yaml:"format"`
-	Desc        string   `yaml:"description"`
-	Example     any      `yaml:"example"`
-	Enum        []string `yaml:"enum"`
-	Ref         string   `yaml:"$ref"`
-	Items       *asyncProp `yaml:"items"`
+	Type    string     `yaml:"type"`
+	Format  string     `yaml:"format"`
+	Desc    string     `yaml:"description"`
+	Example any        `yaml:"example"`
+	Enum    []string   `yaml:"enum"`
+	Ref     string     `yaml:"$ref"`
+	Items   *asyncProp `yaml:"items"`
 }
 
 // ── Handler ───────────────────────────────────────────────────────────────────
@@ -499,7 +521,11 @@ func renderPropsTable(w *bytes.Buffer, sc *asyncSchema, comps *asyncComponents, 
 <th>Field</th><th>Type</th><th>Required</th><th>Description</th>
 </tr></thead><tbody>`)
 
-	for _, k := range sortedKeys(sc.Properties) {
+	keys := sc.PropertyOrder
+	if len(keys) == 0 {
+		keys = sortedKeys(sc.Properties)
+	}
+	for _, k := range keys {
 		v := sc.Properties[k]
 		typeStr := typeHTML(&v)
 		req := ""
@@ -583,12 +609,19 @@ func resolveSchema(sc *asyncSchema, comps *asyncComponents) *asyncSchema {
 		return sc
 	}
 	merged := &asyncSchema{Properties: make(map[string]asyncProp)}
+	seen := make(map[string]bool)
 	for _, sub := range sc.AllOf {
 		resolved := resolveSchema(&sub, comps)
 		if resolved == nil {
 			continue
 		}
 		merged.Required = append(merged.Required, resolved.Required...)
+		for _, k := range resolved.PropertyOrder {
+			if !seen[k] {
+				seen[k] = true
+				merged.PropertyOrder = append(merged.PropertyOrder, k)
+			}
+		}
 		for k, v := range resolved.Properties {
 			merged.Properties[k] = v
 		}
