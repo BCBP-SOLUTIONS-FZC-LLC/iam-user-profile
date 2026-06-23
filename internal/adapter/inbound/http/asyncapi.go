@@ -1,26 +1,45 @@
 package http
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
 
 	"github.com/gin-gonic/gin"
 )
 
-// AsyncAPIHandler serves the AsyncAPI specification viewer with the web component.
+const asyncAPISpecPath = "api/asyncapi.yaml"
+
+// AsyncAPIHandler serves the AsyncAPI specification viewer.
+// The YAML spec is read from disk and JSON-encoded into the page so the web
+// component receives it directly via the `schema` attribute — no secondary
+// fetch that can fail silently.
 func AsyncAPIHandler(c *gin.Context) {
-	html := `<!DOCTYPE html>
+	raw, err := os.ReadFile(asyncAPISpecPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": fmt.Sprintf("could not read AsyncAPI spec: %v", err),
+		})
+		return
+	}
+
+	// json.Marshal produces a valid JS string literal (quoted, all special
+	// characters escaped) that can be assigned directly in a <script> block.
+	specJSON, err := json.Marshal(string(raw))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode spec"})
+		return
+	}
+
+	page := fmt.Sprintf(`<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>IAM User Profile - AsyncAPI Events</title>
-
+    <title>IAM User Profile — AsyncAPI Events</title>
     <style>
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
 
         body {
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
@@ -29,83 +48,84 @@ func AsyncAPIHandler(c *gin.Context) {
         }
 
         header {
-            background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
-            padding: 1.5rem 2rem;
+            background: linear-gradient(135deg, #1e293b 0%%, #0f172a 100%%);
+            padding: 1.25rem 2rem;
             border-bottom: 1px solid rgba(255,255,255,0.08);
+            display: flex;
+            align-items: center;
+            gap: 1.5rem;
         }
 
-        header h1 {
-            font-size: 1.6rem;
-            font-weight: 600;
-            color: #f8fafc;
-        }
-
-        header p {
-            margin-top: 0.25rem;
-            font-size: 0.9rem;
-            color: #94a3b8;
-        }
+        header h1 { font-size: 1.4rem; font-weight: 600; color: #f8fafc; }
+        header p  { margin-top: 0.2rem; font-size: 0.85rem; color: #94a3b8; }
 
         .badge {
-            display: inline-block;
-            margin-top: 0.4rem;
-            padding: 3px 8px;
+            padding: 3px 10px;
             font-size: 0.7rem;
             border-radius: 6px;
             background: #22c55e;
             color: #022c22;
-            font-weight: 600;
+            font-weight: 700;
+            white-space: nowrap;
+        }
+
+        #err {
+            display: none;
+            background: #7f1d1d;
+            color: #fca5a5;
+            padding: 1rem 2rem;
+            font-size: 0.9rem;
         }
 
         async-api {
             display: block;
-            height: calc(100vh - 80px);
-
-            /* THEME OVERRIDES */
+            height: calc(100vh - 72px);
             --sl-color-primary-500: #6366f1;
             --sl-color-primary-600: #4f46e5;
-
-            --asyncapi-background: #0f172a;
-            --asyncapi-color: #e5e7eb;
-            --asyncapi-font-family: "Inter", sans-serif;
-
-            --asyncapi-sidebar-background: #020617;
-            --asyncapi-border-color: rgba(255,255,255,0.06);
-
-            --asyncapi-text-color-primary: #e5e7eb;
-            --asyncapi-text-color-secondary: #94a3b8;
         }
     </style>
 </head>
-
 <body>
     <header>
-        <h1>IAM AsyncAPI</h1>
-        <p>Event contracts published to <strong>iam-user-events</strong> (SNS)</p>
-        <span class="badge">LIVE</span>
+        <div>
+            <h1>IAM AsyncAPI</h1>
+            <p>Events published to <strong>iam-user-events</strong> SNS topic</p>
+        </div>
+        <span class="badge">AsyncAPI 3.0</span>
     </header>
 
-    <async-api
-        schema-url="/asyncapi-docs/asyncapi.yaml"
-        config='{
-          "show": {
-            "sidebar": true,
-            "info": true,
-            "operations": true,
-            "messages": true,
-            "schemas": true,
-            "errors": true
-          },
-          "sidebar": {
-            "showServers": true
-          }
-        }'>
-    </async-api>
+    <div id="err"></div>
+    <async-api id="asyncapi-root"></async-api>
 
-    <script src="https://unpkg.com/@asyncapi/web-component@latest/lib/asyncapi-web-component.js"></script>
+    <script src="https://unpkg.com/@asyncapi/web-component@1.4.3/lib/asyncapi-web-component.js" defer></script>
+    <script>
+        // Spec is embedded server-side as a JSON string — no secondary fetch needed.
+        var spec = %s;
+
+        function mount() {
+            var el = document.getElementById('asyncapi-root');
+            if (!el || !customElements.get('async-api')) {
+                setTimeout(mount, 150);
+                return;
+            }
+            try {
+                el.setAttribute('schema', spec);
+                el.setAttribute('config', JSON.stringify({
+                    show: { sidebar: true, info: true, operations: true, messages: true, schemas: true },
+                    sidebar: { showServers: true }
+                }));
+            } catch (e) {
+                var err = document.getElementById('err');
+                err.style.display = 'block';
+                err.textContent = 'AsyncAPI render error: ' + e.message;
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', function() { setTimeout(mount, 300); });
+    </script>
 </body>
-</html>`
+</html>`, specJSON)
 
 	c.Header("Content-Type", "text/html; charset=utf-8")
-	c.String(http.StatusOK, html)
+	c.String(http.StatusOK, page)
 }
