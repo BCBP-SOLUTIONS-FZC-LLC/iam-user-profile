@@ -1749,6 +1749,11 @@ const docTemplate = `{
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"
+                    },
+                    "example": {
+                        "department": "Engineering",
+                        "employee_id": "E-1042",
+                        "org": "BCBP"
                     }
                 },
                 "display_name": {
@@ -1786,6 +1791,9 @@ const docTemplate = `{
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"
+                    },
+                    "example": {
+                        "certifications": "AWS-SAA"
                     }
                 },
                 "display_name": {
@@ -1878,6 +1886,11 @@ const docTemplate = `{
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"
+                    },
+                    "example": {
+                        "department": "Engineering",
+                        "employee_id": "E-1042",
+                        "org": "BCBP"
                     }
                 },
                 "display_name": {
@@ -2088,6 +2101,11 @@ const docTemplate = `{
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"
+                    },
+                    "example": {
+                        "department": "Engineering",
+                        "employee_id": "E-1042",
+                        "org": "BCBP"
                     }
                 },
                 "display_name": {

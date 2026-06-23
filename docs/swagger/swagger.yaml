@@ -258,6 +258,10 @@ definitions:
       credentials:
         additionalProperties:
           type: string
+        example:
+          department: Engineering
+          employee_id: E-1042
+          org: BCBP
         type: object
       display_name:
         example: Alice Smith
@@ -286,6 +290,8 @@ definitions:
       credentials:
         additionalProperties:
           type: string
+        example:
+          certifications: AWS-SAA
         type: object
       display_name:
         example: Alice Smith
@@ -348,6 +354,10 @@ definitions:
       credentials:
         additionalProperties:
           type: string
+        example:
+          department: Engineering
+          employee_id: E-1042
+          org: BCBP
         type: object
       display_name:
         example: Alice Smith
@@ -504,6 +514,10 @@ definitions:
       credentials:
         additionalProperties:
           type: string
+        example:
+          department: Engineering
+          employee_id: E-1042
+          org: BCBP
         type: object
       display_name:
         example: Alice Smith

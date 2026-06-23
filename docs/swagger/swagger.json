@@ -1742,6 +1742,11 @@
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"
+                    },
+                    "example": {
+                        "department": "Engineering",
+                        "employee_id": "E-1042",
+                        "org": "BCBP"
                     }
                 },
                 "display_name": {
@@ -1779,6 +1784,9 @@
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"
+                    },
+                    "example": {
+                        "certifications": "AWS-SAA"
                     }
                 },
                 "display_name": {
@@ -1871,6 +1879,11 @@
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"
+                    },
+                    "example": {
+                        "department": "Engineering",
+                        "employee_id": "E-1042",
+                        "org": "BCBP"
                     }
                 },
                 "display_name": {
@@ -2081,6 +2094,11 @@
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"
+                    },
+                    "example": {
+                        "department": "Engineering",
+                        "employee_id": "E-1042",
+                        "org": "BCBP"
                     }
                 },
                 "display_name": {

@@ -24,7 +24,7 @@ type UserResponse struct {
 	Status                string            `json:"status"                  example:"active"`
 	Source                string            `json:"source"                  example:"local"`
 	Provisional           bool              `json:"provisional"             example:"false"`
-	Credentials           map[string]string `json:"credentials,omitempty"`
+	Credentials           map[string]string `json:"credentials,omitempty" example:"department:Engineering,employee_id:E-1042,org:BCBP"`
 	RecordVersion         int64             `json:"record_version"          example:"3"`
 	CreatedAt             time.Time         `json:"created_at"              format:"date-time" example:"2026-01-01T00:00:00Z"`
 	UpdatedAt             time.Time         `json:"updated_at"              format:"date-time" example:"2026-06-01T12:00:00Z"`
@@ -54,7 +54,7 @@ type PatchUserRequest struct {
 	Timezone              *string           `json:"timezone"                binding:"omitempty,min=1,max=64"  example:"America/New_York"`
 	Locale                *string           `json:"locale"                  binding:"omitempty,min=2,max=20"  example:"en-US"`
 	Phone                 *string           `json:"phone"                   binding:"omitempty,phone"         example:"+12125551234"`
-	Credentials           map[string]string `json:"credentials"`
+	Credentials           map[string]string `json:"credentials" example:"certifications:AWS-SAA"`
 	ExpectedVersion       *int64            `json:"expected_version"        binding:"omitempty,min=1"         example:"2"`
 }
 
@@ -158,7 +158,7 @@ type ProvisionRequest struct {
 	DisplayName string            `json:"display_name" binding:"omitempty,max=255"                    example:"Alice Smith"`
 	JobTitle    string            `json:"job_title"    binding:"omitempty,max=255"                    example:"Senior Engineer"`
 	Source      string            `json:"source"       binding:"omitempty"                            example:"local"`
-	Credentials map[string]string `json:"credentials"`
+	Credentials map[string]string `json:"credentials" example:"department:Engineering,employee_id:E-1042,org:BCBP"`
 }
 
 // PatchIdentityRequest updates Keycloak-sourced identity fields on an existing profile.
@@ -170,7 +170,7 @@ type PatchIdentityRequest struct {
 	DisplayName *string           `json:"display_name" binding:"omitempty,max=255"               example:"Alice Smith"`
 	JobTitle    *string           `json:"job_title"    binding:"omitempty,max=255"               example:"Staff Engineer"`
 	Status      *string           `json:"status"       binding:"omitempty,max=20"                example:"disabled"`
-	Credentials map[string]string `json:"credentials"`
+	Credentials map[string]string `json:"credentials" example:"department:Engineering,employee_id:E-1042,org:BCBP"`
 }
 
 // ── Error responses ───────────────────────────────────────────────────────────
