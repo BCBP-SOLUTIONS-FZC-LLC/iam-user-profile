@@ -42,7 +42,7 @@ This service **centralises** all mutable user profile data so every platform ser
 ## API overview
 
 All endpoints require `x-user-id` and `x-tenant-id` headers injected by the API gateway.  
-Base path: `/api/v1` · Swagger UI: `GET /swagger/*any` (non-production only)
+Base path: `/api/v1` · Developer tools (non-production only): Swagger UI at `GET /swagger/*any` · AsyncAPI viewer at `GET /asyncapi`
 
 ### User profile
 
@@ -141,7 +141,7 @@ iam-user-profile/
 │   │   └── service/                   # Use cases + pure input validators (ValidateEmail, ValidatePhone, …)
 │   └── adapter/
 │       ├── inbound/
-│       │   ├── http/                  # Gin handlers, DTOs, Gin binding validators, 422 response helpers
+│       │   ├── http/                  # Gin handlers, DTOs, middleware · AsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler
 │       │   └── consumer/              # SQS consumer (wired, empty subscription at MVP)
 │       └── outbound/
 │           ├── postgres/              # Repository implementations + golang-migrate migrations
@@ -591,6 +591,25 @@ curl -i -X POST http://localhost:8080/api/v1/internal/users \
 
 ---
 
+### Developer tools
+
+Two API documentation viewers are available when `APP_ENV` is not `production`. Both use the BCBP Solutions brand theme (gradient, Poppins font, dark/light mode toggle).
+
+| Tool | URL | Description |
+|------|-----|-------------|
+| **Swagger UI** | `http://localhost:8080/swagger/index.html` | Interactive REST API explorer — try-it-out, model schemas, authentication headers |
+| **AsyncAPI viewer** | `http://localhost:8080/asyncapi` | Event contract browser — SNS message types, payload schemas, Glue wire-format docs, deep-linking to individual fields via `#schema-X.fieldName` |
+
+The AsyncAPI viewer shows an environment badge (`DEV` / `STAGING` / `PROD`) driven by the `ENV` environment variable (green / amber / red). Search, expand/collapse per schema, copy field names, and light/dark mode are all built in — no CDN dependencies, rendered server-side.
+
+```bash
+# Open after make run
+open http://localhost:8080/swagger/index.html
+open http://localhost:8080/asyncapi
+```
+
+---
+
 ### Testing domain events locally
 
 Every write that mutates a user (provision, update, availability change, delete) publishes a domain event through a **transactional outbox → SNS → SQS** pipeline. This section shows how to observe that pipeline end-to-end without deploying anything outside your laptop.
@@ -851,7 +870,8 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | Variable | Example | Default | Purpose |
 |----------|---------|---------|---------|
 | `APP_NAME` | `iam-user-profile` | `iam-user-profile` | Prometheus label, OTel service name |
-| `APP_ENV` | `dev` / `prod` | `dev` | Zap log format; OTLP insecure default |
+| `APP_ENV` | `dev` / `prod` | `dev` | Zap log format; OTLP insecure default; controls whether dev tools (`/swagger`, `/asyncapi`) are served |
+| `ENV` | `dev` / `staging` / `prod` | (empty → `DEV`) | AsyncAPI viewer environment badge colour: green (`DEV`) / amber (`STAGING`) / red (`PROD`) |
 | `APP_PORT` | `8080` | `8080` | HTTP listen port |
 | `DATABASE_URL` | `postgres://...` | — | Full DSN (overrides individual `PG_*` vars) |
 | `PG_HOST` | `localhost` | — | PostgreSQL host |

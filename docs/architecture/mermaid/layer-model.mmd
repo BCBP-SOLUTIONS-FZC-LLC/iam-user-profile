@@ -5,7 +5,7 @@ graph TD
     end
 
     subgraph adapters_in["Inbound Adapters  —  internal/adapter/inbound/"]
-        http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nvalidation.go — HandlerLogger · RegisterValidators · respondValidationErrors\ndto.go — request/response DTOs · ValidationErrorsResponse"]
+        http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — HandlerLogger · RegisterValidators · respondValidationErrors\ndto.go — request/response DTOs · ValidationErrorsResponse"]
         consumer["consumer/\nUserEventConsumer\n(wired, empty subscription at MVP)"]
     end
 
