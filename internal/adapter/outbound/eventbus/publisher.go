@@ -49,6 +49,12 @@ func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.Domain
 	if schemaVersionID != "" {
 		opts = append(opts, events.WithSchemaID(schemaVersionID))
 	}
+	if event.IPAddress != "" {
+		opts = append(opts, events.WithIPAddress(event.IPAddress))
+	}
+	if event.UserAgent != "" {
+		opts = append(opts, events.WithUserAgent(event.UserAgent))
+	}
 	// Propagate OTel trace and span IDs from the calling request context.
 	// trace_id links this event to the originating request across all services.
 	// correlation_id (= OTel span ID) identifies the specific handler span that

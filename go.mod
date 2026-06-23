@@ -353,5 +353,3 @@ tool (
 	github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 	github.com/swaggo/swag/cmd/swag
 )
-
-replace github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events v1.3.0 => /Users/vijayaragavan/XPertSharedLib/platform-events

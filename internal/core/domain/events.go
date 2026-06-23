@@ -52,6 +52,8 @@ type DomainEvent struct {
 	UserID     UserID
 	OccurredAt time.Time
 	Data       any
+	IPAddress  string // client IP from the originating HTTP request; empty for background events
+	UserAgent  string // HTTP User-Agent from the originating request; empty for background events
 }
 
 // tenant_id is carried by DomainEvent.TenantID (and the envelope's tenant_id field);

@@ -46,9 +46,11 @@ func GUCBridgeMiddleware() gin.HandlerFunc {
 
 		// Typed request context for handlers
 		rc := &requestctx.RequestContext{
-			UserID:   userID,
-			TenantID: tenantID,
-			Roles:    platformRc.Roles,
+			UserID:    userID,
+			TenantID:  tenantID,
+			Roles:     platformRc.Roles,
+			ClientIP:  platformRc.ClientIP,
+			UserAgent: c.Request.Header.Get("User-Agent"),
 		}
 		ctx := requestctx.WithContext(c.Request.Context(), rc)
 

@@ -57,6 +57,20 @@ func actorFromContext(ctx context.Context) string {
 	return domain.ActorSystem
 }
 
+func ipAddressFromContext(ctx context.Context) string {
+	if rc, ok := requestctx.FromContext(ctx); ok {
+		return rc.ClientIP
+	}
+	return ""
+}
+
+func userAgentFromContext(ctx context.Context) string {
+	if rc, ok := requestctx.FromContext(ctx); ok {
+		return rc.UserAgent
+	}
+	return ""
+}
+
 func buildUserUpdatedEvent(ctx context.Context, u *domain.User, changedFields []string) *domain.DomainEvent {
 	payload := domain.UserUpdatedPayload{
 		UserID:        u.ID,
@@ -74,6 +88,8 @@ func buildUserUpdatedEvent(ctx context.Context, u *domain.User, changedFields []
 		UserID:     u.ID,
 		OccurredAt: time.Now().UTC(),
 		Data:       payload,
+		IPAddress:  ipAddressFromContext(ctx),
+		UserAgent:  userAgentFromContext(ctx),
 	}
 }
 
@@ -93,6 +109,8 @@ func buildUserProvisionedEvent(ctx context.Context, u *domain.User) *domain.Doma
 			Source:    u.Source,
 			CreatedAt: u.CreatedAt,
 		},
+		IPAddress: ipAddressFromContext(ctx),
+		UserAgent: userAgentFromContext(ctx),
 	}
 }
 
@@ -112,6 +130,8 @@ func buildUserAvailabilityChangedEvent(ctx context.Context, a *domain.Availabili
 			OooUntil:       a.OOOUntil,
 			DelegateUserID: a.DelegateID,
 		},
+		IPAddress: ipAddressFromContext(ctx),
+		UserAgent: userAgentFromContext(ctx),
 	}
 }
 
@@ -128,6 +148,8 @@ func buildUserDeletedEvent(ctx context.Context, tenantID, userID uuid.UUID) *dom
 			UserID:    userID,
 			DeletedAt: time.Now().UTC(),
 		},
+		IPAddress: ipAddressFromContext(ctx),
+		UserAgent: userAgentFromContext(ctx),
 	}
 }
 
@@ -146,6 +168,8 @@ func buildUserFieldsUpdatedEvent(ctx context.Context, tenantID, userID uuid.UUID
 			UserID:        userID,
 			ChangedFields: fields,
 		},
+		IPAddress: ipAddressFromContext(ctx),
+		UserAgent: userAgentFromContext(ctx),
 	}
 }
 

@@ -10,9 +10,11 @@ type contextKey struct{}
 
 // RequestContext holds the validated identity extracted from trusted gateway headers.
 type RequestContext struct {
-	UserID   uuid.UUID
-	TenantID uuid.UUID
-	Roles    []string
+	UserID    uuid.UUID
+	TenantID  uuid.UUID
+	Roles     []string
+	ClientIP  string
+	UserAgent string
 }
 
 // WithContext returns a new context carrying rc.
