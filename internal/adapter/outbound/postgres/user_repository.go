@@ -124,7 +124,9 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 }
 
 func (r *UserRepository) Update(ctx context.Context, user *domain.User, expectedVersion *int64) error {
-	// Ensure Credentials is non-nil; the column is NOT NULL with default '{}.'
+	if user.Status == domain.UserStatusDeleted {
+		return fmt.Errorf("use SoftDelete to mark users as deleted")
+	}
 	if user.Credentials == nil {
 		user.Credentials = map[string]string{}
 	}
@@ -135,30 +137,39 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 	credJSON := string(credRaw)
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		const baseSQL = `UPDATE users SET
-			display_name           = $1,
-			display_name_overridden= $2,
-			job_title              = $3,
-			job_title_overridden   = $4,
-			timezone               = $5,
-			locale                 = $6,
-			phone                  = $7,
-			credentials            = $8::jsonb,
-			signature_key          = $9,
-			signature_image_hash   = $10`
+			email                  = $1,
+			username               = $2,
+			display_name           = $3,
+			display_name_overridden= $4,
+			job_title              = $5,
+			job_title_overridden   = $6,
+			timezone               = $7,
+			locale                 = $8,
+			phone                  = $9,
+			credentials            = $10::jsonb,
+			signature_key          = $11,
+			signature_image_hash   = $12,
+			status                 = $13`
 
+		var usernameArg *string
+		if user.Username != "" {
+			usernameArg = &user.Username
+		}
 		args := []any{
+			user.Email, usernameArg,
 			user.DisplayName, user.DisplayNameOverridden,
 			user.JobTitle, user.JobTitleOverridden,
 			user.Timezone, user.Locale, user.Phone,
 			credJSON, user.SignatureKey, user.SignatureImageHash,
+			user.Status,
 		}
 
 		var q string
 		if expectedVersion != nil {
-			q = baseSQL + ` WHERE id = $11 AND tenant_id = $12 AND record_version = $13`
+			q = baseSQL + ` WHERE id = $14 AND tenant_id = $15 AND record_version = $16`
 			args = append(args, user.ID, user.TenantID, *expectedVersion)
 		} else {
-			q = baseSQL + ` WHERE id = $11 AND tenant_id = $12`
+			q = baseSQL + ` WHERE id = $14 AND tenant_id = $15`
 			args = append(args, user.ID, user.TenantID)
 		}
 
@@ -170,6 +181,30 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 			return domain.NewError(domain.ErrVersionConflict, "record_version mismatch")
 		}
 		return nil
+	})
+}
+
+func (r *UserRepository) UpsertPrimaryEmail(ctx context.Context, tenantID, userID uuid.UUID, email string) error {
+	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		// Soft-delete the current primary address — retained as history.
+		if _, err := tx.Exec(ctx, `
+			UPDATE user_emails
+			SET deleted_at = now()
+			WHERE user_id = $1 AND tenant_id = $2 AND is_primary = true AND deleted_at IS NULL`,
+			userID, tenantID,
+		); err != nil {
+			return err
+		}
+		// Insert the new verified primary address. verified_at = now() because
+		// Keycloak completes VERIFY_EMAIL before calling this endpoint.
+		// The sync_primary_email trigger mirrors email → users.email (no-op
+		// when email is unchanged, so record_version is not spuriously bumped).
+		_, err := tx.Exec(ctx, `
+			INSERT INTO user_emails (user_id, tenant_id, email, is_primary, verified_at)
+			VALUES ($1, $2, $3, true, now())`,
+			userID, tenantID, email,
+		)
+		return err
 	})
 }
 

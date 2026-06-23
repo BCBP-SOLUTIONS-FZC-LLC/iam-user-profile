@@ -1738,7 +1738,7 @@
         "http.PatchIdentityRequest": {
             "type": "object",
             "properties": {
-                "attributes": {
+                "credentials": {
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"
@@ -1758,6 +1758,11 @@
                     "type": "string",
                     "maxLength": 255,
                     "example": "Staff Engineer"
+                },
+                "status": {
+                    "type": "string",
+                    "maxLength": 20,
+                    "example": "disabled"
                 },
                 "username": {
                     "type": "string",
@@ -1862,7 +1867,7 @@
                 "user_id"
             ],
             "properties": {
-                "attributes": {
+                "credentials": {
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"
@@ -1882,6 +1887,10 @@
                     "type": "string",
                     "maxLength": 255,
                     "example": "Senior Engineer"
+                },
+                "source": {
+                    "type": "string",
+                    "example": "local"
                 },
                 "tenant_id": {
                     "type": "string",
@@ -2067,6 +2076,12 @@
                     "type": "string",
                     "format": "date-time",
                     "example": "2026-01-01T00:00:00Z"
+                },
+                "credentials": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
                 },
                 "display_name": {
                     "type": "string",

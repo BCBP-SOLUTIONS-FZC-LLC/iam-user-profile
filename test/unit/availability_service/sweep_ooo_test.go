@@ -36,9 +36,10 @@ func (r *sweepUserRepo) FindByID(_ context.Context, _, _ uuid.UUID) (*domain.Use
 func (r *sweepUserRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]*domain.User, error) {
 	return nil, nil
 }
-func (r *sweepUserRepo) Upsert(_ context.Context, u *domain.User) error           { return nil }
-func (r *sweepUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error { return nil }
-func (r *sweepUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error       { return nil }
+func (r *sweepUserRepo) Upsert(_ context.Context, u *domain.User) error                          { return nil }
+func (r *sweepUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error               { return nil }
+func (r *sweepUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error   { return nil }
+func (r *sweepUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error                     { return nil }
 
 // errorTxRunner always returns the given error from RunInTx.
 type errorTxRunner struct{ err error }

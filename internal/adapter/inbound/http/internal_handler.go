@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
@@ -90,6 +91,9 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	if req.Username != "" {
 		errs = append(errs, service.ValidateUsername("username", req.Username)...)
 	}
+	if req.Source != "" {
+		errs = append(errs, service.ValidateUserSource("source", req.Source)...)
+	}
 	// Provision runs as system; use header-verified tenant, not the body-supplied value.
 	rc := &requestctx.RequestContext{UserID: req.UserID, TenantID: callerRC.TenantID}
 	if respondValidationErrors(c, h.log, errs, rc) {
@@ -97,9 +101,11 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	}
 
 	ctx = requestctx.WithContext(ctx, &requestctx.RequestContext{
-		UserID:   req.UserID,
-		TenantID: callerRC.TenantID,
-		Roles:    []string{"iam-system"},
+		UserID:    req.UserID,
+		TenantID:  callerRC.TenantID,
+		Roles:     []string{"iam-system"},
+		ClientIP:  callerRC.ClientIP,
+		UserAgent: callerRC.UserAgent,
 	})
 
 	input := service.ProvisionInput{
@@ -109,7 +115,8 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		Username:    req.Username,
 		DisplayName: req.DisplayName,
 		JobTitle:    req.JobTitle,
-		Attributes:  req.Attributes,
+		Source:      domain.UserSource(req.Source),
+		Credentials: req.Credentials,
 	}
 
 	user, err := h.prov.Provision(ctx, input)
@@ -186,6 +193,9 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 	if req.Username != nil {
 		errs = append(errs, service.ValidateUsername("username", *req.Username)...)
 	}
+	if req.Status != nil {
+		errs = append(errs, service.ValidateUserStatus("status", *req.Status)...)
+	}
 	if respondValidationErrors(c, h.log, errs, rc) {
 		return
 	}
@@ -197,7 +207,8 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 		Username:    req.Username,
 		DisplayName: req.DisplayName,
 		JobTitle:    req.JobTitle,
-		Attributes:  req.Attributes,
+		Status:      (*domain.UserStatus)(req.Status),
+		Credentials: req.Credentials,
 	}
 
 	user, err := h.prov.PatchIdentity(ctx, input)

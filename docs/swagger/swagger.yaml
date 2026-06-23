@@ -255,7 +255,7 @@ definitions:
     type: object
   http.PatchIdentityRequest:
     properties:
-      attributes:
+      credentials:
         additionalProperties:
           type: string
         type: object
@@ -270,6 +270,10 @@ definitions:
       job_title:
         example: Staff Engineer
         maxLength: 255
+        type: string
+      status:
+        example: disabled
+        maxLength: 20
         type: string
       username:
         example: alice_smith
@@ -341,7 +345,7 @@ definitions:
     type: object
   http.ProvisionRequest:
     properties:
-      attributes:
+      credentials:
         additionalProperties:
           type: string
         type: object
@@ -356,6 +360,9 @@ definitions:
       job_title:
         example: Senior Engineer
         maxLength: 255
+        type: string
+      source:
+        example: local
         type: string
       tenant_id:
         example: f0e1d2c3-b4a5-6789-0fed-cba987654321
@@ -494,6 +501,10 @@ definitions:
         example: "2026-01-01T00:00:00Z"
         format: date-time
         type: string
+      credentials:
+        additionalProperties:
+          type: string
+        type: object
       display_name:
         example: Alice Smith
         type: string

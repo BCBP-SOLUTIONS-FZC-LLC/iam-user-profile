@@ -280,3 +280,34 @@ func ValidateSignatureKey(field, v string, tenantID uuid.UUID) []FieldError {
 	}
 	return nil
 }
+
+var (
+	validUserSources = map[string]bool{
+		"local": true, "federated": true,
+	}
+	validUserStatuses = map[string]bool{
+		"active": true, "disabled": true,
+	}
+)
+
+// ValidateUserSource checks v is one of: local, federated. Empty is accepted (defaults to local).
+func ValidateUserSource(field, v string) []FieldError {
+	if v == "" {
+		return nil
+	}
+	if !validUserSources[v] {
+		return []FieldError{fe(field, "invalid_source", "must be one of: local, federated")}
+	}
+	return nil
+}
+
+// ValidateUserStatus checks v is one of: active, disabled. Empty is accepted (no change).
+func ValidateUserStatus(field, v string) []FieldError {
+	if v == "" {
+		return nil
+	}
+	if !validUserStatuses[v] {
+		return []FieldError{fe(field, "invalid_status", "must be one of: active, disabled")}
+	}
+	return nil
+}

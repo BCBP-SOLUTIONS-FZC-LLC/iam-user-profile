@@ -1745,7 +1745,7 @@ const docTemplate = `{
         "http.PatchIdentityRequest": {
             "type": "object",
             "properties": {
-                "attributes": {
+                "credentials": {
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"
@@ -1765,6 +1765,11 @@ const docTemplate = `{
                     "type": "string",
                     "maxLength": 255,
                     "example": "Staff Engineer"
+                },
+                "status": {
+                    "type": "string",
+                    "maxLength": 20,
+                    "example": "disabled"
                 },
                 "username": {
                     "type": "string",
@@ -1869,7 +1874,7 @@ const docTemplate = `{
                 "user_id"
             ],
             "properties": {
-                "attributes": {
+                "credentials": {
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"
@@ -1889,6 +1894,10 @@ const docTemplate = `{
                     "type": "string",
                     "maxLength": 255,
                     "example": "Senior Engineer"
+                },
+                "source": {
+                    "type": "string",
+                    "example": "local"
                 },
                 "tenant_id": {
                     "type": "string",
@@ -2074,6 +2083,12 @@ const docTemplate = `{
                     "type": "string",
                     "format": "date-time",
                     "example": "2026-01-01T00:00:00Z"
+                },
+                "credentials": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
                 },
                 "display_name": {
                     "type": "string",

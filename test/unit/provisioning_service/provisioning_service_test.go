@@ -48,6 +48,9 @@ func (r *fakeUserRepo) Update(_ context.Context, u *domain.User, ev *int64) erro
 	r.users[u.ID] = u
 	return nil
 }
+func (r *fakeUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
+	return nil
+}
 func (r *fakeUserRepo) SoftDelete(_ context.Context, _, userID uuid.UUID) error {
 	u, ok := r.users[userID]
 	if !ok {
@@ -169,7 +172,7 @@ func TestPatchIdentity_UpdatesUsernameAndAttributes(t *testing.T) {
 		TenantID:   tenantID,
 		Username:   &newUsername,
 		JobTitle:   &newJobTitle,
-		Attributes: newAttrs,
+		Credentials: newAttrs,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "newusername", result.Username)

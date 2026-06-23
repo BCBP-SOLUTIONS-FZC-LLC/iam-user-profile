@@ -127,4 +127,7 @@ func (r *minimalUserRepo) Upsert(_ context.Context, _ *domain.User) error { retu
 func (r *minimalUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error {
 	return nil
 }
+func (r *minimalUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
+	return nil
+}
 func (r *minimalUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }

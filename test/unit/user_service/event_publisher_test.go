@@ -27,7 +27,7 @@ func TestUpdateUser_WithEventPublisher_EnqueuesEvent(t *testing.T) {
 	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), txRunner)
 
 	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
-		DisplayName: strPtr("Updated"),
+		DisplayName: ptr("Updated"),
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 1, mockPub.calls, "event must be enqueued via EventPublisher when present in context")

@@ -182,4 +182,7 @@ func (r *alwaysErrorRepo) Upsert(_ context.Context, _ *domain.User) error { retu
 func (r *alwaysErrorRepo) Update(_ context.Context, _ *domain.User, _ *int64) error {
 	return r.err
 }
+func (r *alwaysErrorRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
+	return nil
+}
 func (r *alwaysErrorRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }

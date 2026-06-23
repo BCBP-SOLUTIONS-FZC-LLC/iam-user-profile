@@ -24,6 +24,7 @@ type UserResponse struct {
 	Status                string            `json:"status"                  example:"active"`
 	Source                string            `json:"source"                  example:"local"`
 	Provisional           bool              `json:"provisional"             example:"false"`
+	Credentials           map[string]string `json:"credentials,omitempty"`
 	RecordVersion         int64             `json:"record_version"          example:"3"`
 	CreatedAt             time.Time         `json:"created_at"              format:"date-time" example:"2026-01-01T00:00:00Z"`
 	UpdatedAt             time.Time         `json:"updated_at"              format:"date-time" example:"2026-06-01T12:00:00Z"`
@@ -156,7 +157,8 @@ type ProvisionRequest struct {
 	Username    string            `json:"username"     binding:"omitempty,username,min=3,max=64"      example:"alice_smith"`
 	DisplayName string            `json:"display_name" binding:"omitempty,max=255"                    example:"Alice Smith"`
 	JobTitle    string            `json:"job_title"    binding:"omitempty,max=255"                    example:"Senior Engineer"`
-	Attributes  map[string]string `json:"attributes"`
+	Source      string            `json:"source"       binding:"omitempty"                            example:"local"`
+	Credentials map[string]string `json:"credentials"`
 }
 
 // PatchIdentityRequest updates Keycloak-sourced identity fields on an existing profile.
@@ -167,7 +169,8 @@ type PatchIdentityRequest struct {
 	Username    *string           `json:"username"     binding:"omitempty,username,min=3,max=64" example:"alice_smith"`
 	DisplayName *string           `json:"display_name" binding:"omitempty,max=255"               example:"Alice Smith"`
 	JobTitle    *string           `json:"job_title"    binding:"omitempty,max=255"               example:"Staff Engineer"`
-	Attributes  map[string]string `json:"attributes"`
+	Status      *string           `json:"status"       binding:"omitempty,max=20"                example:"disabled"`
+	Credentials map[string]string `json:"credentials"`
 }
 
 // ── Error responses ───────────────────────────────────────────────────────────
@@ -264,6 +267,7 @@ func toUserResponse(u *domain.User, a *domain.Availability) UserResponse {
 		Status:                string(u.Status),
 		Source:                string(u.Source),
 		Provisional:           u.Provisional,
+		Credentials:           u.Credentials,
 		RecordVersion:         u.RecordVersion,
 		CreatedAt:             u.CreatedAt,
 		UpdatedAt:             u.UpdatedAt,

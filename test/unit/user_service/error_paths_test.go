@@ -68,7 +68,7 @@ func TestUpdateUser_UpdateTxError_Propagated(t *testing.T) {
 	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
 	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
-		DisplayName: strPtr("new"),
+		DisplayName: ptr("new"),
 	})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, updateErr)
@@ -226,6 +226,9 @@ func (r *errorOnUpdateRepoWithUsers) Upsert(_ context.Context, u *domain.User) e
 func (r *errorOnUpdateRepoWithUsers) Update(_ context.Context, _ *domain.User, _ *int64) error {
 	return r.updateErr
 }
+func (r *errorOnUpdateRepoWithUsers) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
+	return nil
+}
 func (r *errorOnUpdateRepoWithUsers) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
 
 type errorOnUpsertRepo struct {
@@ -238,9 +241,10 @@ func (r *errorOnUpsertRepo) FindByID(_ context.Context, _, _ uuid.UUID) (*domain
 func (r *errorOnUpsertRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]*domain.User, error) {
 	return nil, nil
 }
-func (r *errorOnUpsertRepo) Upsert(_ context.Context, _ *domain.User) error           { return r.err }
-func (r *errorOnUpsertRepo) Update(_ context.Context, _ *domain.User, _ *int64) error { return nil }
-func (r *errorOnUpsertRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error       { return nil }
+func (r *errorOnUpsertRepo) Upsert(_ context.Context, _ *domain.User) error                          { return r.err }
+func (r *errorOnUpsertRepo) Update(_ context.Context, _ *domain.User, _ *int64) error               { return nil }
+func (r *errorOnUpsertRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error   { return nil }
+func (r *errorOnUpsertRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error                     { return nil }
 
 // errorOnUpsertAvailRepo2: Upsert always fails; FindByUserID succeeds.
 type errorOnUpsertAvailRepo2 struct {

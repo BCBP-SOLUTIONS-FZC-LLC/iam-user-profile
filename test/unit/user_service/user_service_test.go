@@ -59,6 +59,9 @@ func (r *fakeUserRepo) Update(_ context.Context, u *domain.User, expectedVersion
 	return nil
 }
 
+func (r *fakeUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
+	return nil
+}
 func (r *fakeUserRepo) SoftDelete(_ context.Context, _, userID uuid.UUID) error {
 	u, ok := r.users[userID]
 	if !ok {
@@ -183,7 +186,7 @@ func TestUpdateUser_DisplayName(t *testing.T) {
 	svc := newSvc(repo)
 
 	u, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
-		DisplayName: strPtr("New Name"),
+		DisplayName: ptr("New Name"),
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "New Name", u.DisplayName)
@@ -199,7 +202,7 @@ func TestUpdateUser_VersionConflict(t *testing.T) {
 
 	wrongVersion := int64(3)
 	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
-		DisplayName:     strPtr("New"),
+		DisplayName:     ptr("New"),
 		ExpectedVersion: &wrongVersion,
 	})
 	require.Error(t, err)
@@ -216,7 +219,7 @@ func TestUpdateUser_LastWriterWins_NoVersion(t *testing.T) {
 
 	// No ExpectedVersion → succeeds regardless of current version
 	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
-		DisplayName: strPtr("Overwrite"),
+		DisplayName: ptr("Overwrite"),
 	})
 	require.NoError(t, err)
 }
@@ -228,7 +231,7 @@ func TestUpdateUser_InvalidTimezone(t *testing.T) {
 	svc := newSvc(repo)
 
 	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
-		Timezone: strPtr("Mars/Olympus"),
+		Timezone: ptr("Mars/Olympus"),
 	})
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrInvalidTimezone))
@@ -241,7 +244,7 @@ func TestUpdateUser_ValidTimezone(t *testing.T) {
 	svc := newSvc(repo)
 
 	u, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
-		Timezone: strPtr("America/New_York"),
+		Timezone: ptr("America/New_York"),
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "America/New_York", u.Timezone)
@@ -254,7 +257,7 @@ func TestUpdateUser_InvalidLocale(t *testing.T) {
 	svc := newSvc(repo)
 
 	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
-		Locale: strPtr("not valid locale!@#"),
+		Locale: ptr("not valid locale!@#"),
 	})
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrInvalidLocale))
@@ -267,7 +270,7 @@ func TestUpdateUser_ValidLocale(t *testing.T) {
 	svc := newSvc(repo)
 
 	u, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
-		Locale: strPtr("ar-AE"),
+		Locale: ptr("ar-AE"),
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "ar-AE", u.Locale)
@@ -293,11 +296,11 @@ func TestUpdateUser_AllOptionalFields(t *testing.T) {
 
 	b := true
 	u, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
-		DisplayName:           strPtr("New Name"),
+		DisplayName:           ptr("New Name"),
 		DisplayNameOverridden: &b,
-		JobTitle:              strPtr("New Title"),
+		JobTitle:              ptr("New Title"),
 		JobTitleOverridden:    &b,
-		Phone:                 strPtr("+971501234567"),
+		Phone:                 ptr("+971501234567"),
 		Credentials:           map[string]string{"saml_attr": "value"},
 	})
 	require.NoError(t, err)
@@ -310,7 +313,7 @@ func TestUpdateUser_UserNotFound(t *testing.T) {
 	tenantID := uuid.New()
 	svc := newSvc(newFakeUserRepo())
 	_, err := svc.UpdateUser(context.Background(), tenantID, uuid.New(), service.UpdateUserInput{
-		DisplayName: strPtr("X"),
+		DisplayName: ptr("X"),
 	})
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
@@ -367,7 +370,7 @@ func TestEnsureSelfProvisioned_ReturnsExistingUser(t *testing.T) {
 	assert.False(t, u.Provisional, "existing non-provisional user must be returned as-is")
 }
 
-func strPtr(s string) *string { return &s }
+func ptr[T any](v T) *T { return &v }
 
 // ── BatchGetUsers: exceeds max ID limit ───────────────────────────────────────
 
@@ -397,7 +400,7 @@ func TestUpdateUser_CacheDeleteError_Succeeds(t *testing.T) {
 	)
 
 	u, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
-		DisplayName: strPtr("New Name"),
+		DisplayName: ptr("New Name"),
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "New Name", u.DisplayName)

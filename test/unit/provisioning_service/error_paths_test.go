@@ -89,6 +89,9 @@ func (r *errorOnUpdateUserRepo) Upsert(_ context.Context, u *domain.User) error 
 func (r *errorOnUpdateUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error {
 	return r.updateErr
 }
+func (r *errorOnUpdateUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
+	return nil
+}
 func (r *errorOnUpdateUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
 
 type errorOnSoftDeleteRepo struct {
@@ -111,6 +114,9 @@ func (r *errorOnSoftDeleteRepo) Upsert(_ context.Context, u *domain.User) error 
 }
 func (r *errorOnSoftDeleteRepo) Update(_ context.Context, u *domain.User, _ *int64) error {
 	r.users[u.ID] = u
+	return nil
+}
+func (r *errorOnSoftDeleteRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *errorOnSoftDeleteRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error {

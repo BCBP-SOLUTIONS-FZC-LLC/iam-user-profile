@@ -41,6 +41,8 @@ const (
 	FieldTemplates               = "templates"
 	FieldContextDocuments        = "context_documents"
 	FieldNotificationPreferences = "notification_preferences"
+	FieldSource                  = "source"
+	FieldStatus                  = "status"
 )
 
 type DomainEvent struct {

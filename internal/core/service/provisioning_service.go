@@ -18,7 +18,8 @@ type ProvisionInput struct {
 	Username    string
 	DisplayName string
 	JobTitle    string
-	Attributes  map[string]string
+	Source      domain.UserSource
+	Credentials map[string]string
 }
 
 type PatchIdentityInput struct {
@@ -28,7 +29,8 @@ type PatchIdentityInput struct {
 	Username    *string
 	DisplayName *string
 	JobTitle    *string
-	Attributes  map[string]string
+	Status      *domain.UserStatus
+	Credentials map[string]string
 }
 
 type ProvisioningService struct {
@@ -61,6 +63,10 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 		return nil, domain.NewError(domain.ErrUserAlreadyExists, "user "+input.UserID.String()+" already exists")
 	}
 
+	source := input.Source
+	if source == "" {
+		source = domain.UserSourceLocal
+	}
 	now := time.Now().UTC()
 	user := &domain.User{
 		ID:          input.UserID,
@@ -69,10 +75,11 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 		Username:    input.Username,
 		DisplayName: input.DisplayName,
 		JobTitle:    input.JobTitle,
-		Credentials: input.Attributes,
+		Credentials: input.Credentials,
 		Timezone:    "UTC",
 		Locale:      "en-US",
 		Status:      domain.UserStatusActive,
+		Source:      source,
 		Provisional: false,
 		CreatedAt:   now,
 		UpdatedAt:   now,
@@ -80,6 +87,9 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
 		if err := s.users.Upsert(txCtx, user); err != nil {
+			return err
+		}
+		if err := s.users.UpsertPrimaryEmail(txCtx, input.TenantID, input.UserID, input.Email); err != nil {
 			return err
 		}
 		avail := &domain.Availability{
@@ -138,14 +148,23 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 		user.JobTitle = *input.JobTitle
 		changedFields = append(changedFields, domain.FieldJobTitle)
 	}
-	if input.Attributes != nil {
-		user.Credentials = input.Attributes
+	if input.Credentials != nil {
+		user.Credentials = input.Credentials
 		changedFields = append(changedFields, domain.FieldCredentials)
+	}
+	if input.Status != nil {
+		user.Status = *input.Status
+		changedFields = append(changedFields, domain.FieldStatus)
 	}
 
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
 		if err := s.users.Update(txCtx, user, nil); err != nil {
 			return err
+		}
+		if input.Email != nil {
+			if err := s.users.UpsertPrimaryEmail(txCtx, input.TenantID, input.UserID, *input.Email); err != nil {
+				return err
+			}
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
 			return pub.EnqueueCtx(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields))
