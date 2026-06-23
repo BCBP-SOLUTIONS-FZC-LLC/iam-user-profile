@@ -116,12 +116,9 @@ func AsyncAPIHandler(c *gin.Context) {
 // ── Renderer ──────────────────────────────────────────────────────────────────
 
 func renderPage(w *bytes.Buffer, s *asyncSpec, env string) {
-	w.WriteString(`<!DOCTYPE html>
-<html lang="en" data-theme="dark">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>` + html.EscapeString(s.Info.Title) + ` — AsyncAPI</title>
+	w.WriteString("<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"dark\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>")
+	w.WriteString(html.EscapeString(s.Info.Title))
+	w.WriteString(` — AsyncAPI</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
@@ -532,7 +529,7 @@ func renderMessage(w *bytes.Buffer, name string, msg *asyncMessage, comps *async
 	if payloadRef != "" {
 		if sc, ok := comps.Schemas[payloadRef]; ok {
 			fmt.Fprintf(w, `<div style="font-size:.78rem;color:var(--muted);margin-bottom:.5rem">Payload: <span style="color:var(--code);font-family:monospace">%s</span></div>`, html.EscapeString(payloadRef))
-			renderPropsTable(w, resolveSchema(&sc, comps), comps, payloadRef)
+			renderPropsTable(w, resolveSchema(&sc, comps), payloadRef)
 		}
 	}
 
@@ -543,11 +540,11 @@ func renderSchema(w *bytes.Buffer, name string, sc *asyncSchema, comps *asyncCom
 	fmt.Fprintf(w, `<div class="card" id="schema-%s">
 <div class="card-header"><span class="card-title" style="font-family:monospace">%s</span><button class="toggle-btn" type="button" tabindex="-1" aria-hidden="true">▸</button></div>
 <div class="card-body" style="display:none">`, name, html.EscapeString(name))
-	renderPropsTable(w, resolveSchema(sc, comps), comps, name)
+	renderPropsTable(w, resolveSchema(sc, comps), name)
 	w.WriteString(`</div></div>`)
 }
 
-func renderPropsTable(w *bytes.Buffer, sc *asyncSchema, comps *asyncComponents, schemaID string) {
+func renderPropsTable(w *bytes.Buffer, sc *asyncSchema, schemaID string) {
 	if sc == nil || len(sc.Properties) == 0 {
 		w.WriteString(`<p style="color:var(--muted);font-size:.8rem">No properties.</p>`)
 		return
