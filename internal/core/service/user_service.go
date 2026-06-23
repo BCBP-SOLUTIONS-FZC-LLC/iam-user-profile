@@ -23,6 +23,7 @@ type UpdateUserInput struct {
 	Locale                *string
 	Phone                 *string
 	Credentials           map[string]string
+	DeleteCredentials     []string
 	ExpectedVersion       *int64
 }
 
@@ -177,8 +178,18 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 		changed = true
 		changedFields = append(changedFields, domain.FieldPhone)
 	}
-	if input.Credentials != nil {
-		user.Credentials = input.Credentials
+	if input.Credentials != nil || len(input.DeleteCredentials) > 0 {
+		if user.Credentials == nil {
+			user.Credentials = make(map[string]string)
+		}
+		// Merge new credentials
+		for k, v := range input.Credentials {
+			user.Credentials[k] = v
+		}
+		// Delete specified keys
+		for _, k := range input.DeleteCredentials {
+			delete(user.Credentials, k)
+		}
 		changed = true
 		changedFields = append(changedFields, domain.FieldCredentials)
 	}

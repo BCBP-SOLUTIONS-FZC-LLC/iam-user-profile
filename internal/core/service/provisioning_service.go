@@ -23,14 +23,15 @@ type ProvisionInput struct {
 }
 
 type PatchIdentityInput struct {
-	UserID      uuid.UUID
-	TenantID    uuid.UUID
-	Email       *string
-	Username    *string
-	DisplayName *string
-	JobTitle    *string
-	Status      *domain.UserStatus
-	Credentials map[string]string
+	UserID            uuid.UUID
+	TenantID          uuid.UUID
+	Email             *string
+	Username          *string
+	DisplayName       *string
+	JobTitle          *string
+	Status            *domain.UserStatus
+	Credentials       map[string]string
+	DeleteCredentials []string
 }
 
 type ProvisioningService struct {
@@ -148,8 +149,18 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 		user.JobTitle = *input.JobTitle
 		changedFields = append(changedFields, domain.FieldJobTitle)
 	}
-	if input.Credentials != nil {
-		user.Credentials = input.Credentials
+	if input.Credentials != nil || len(input.DeleteCredentials) > 0 {
+		if user.Credentials == nil {
+			user.Credentials = make(map[string]string)
+		}
+		// Merge new credentials
+		for k, v := range input.Credentials {
+			user.Credentials[k] = v
+		}
+		// Delete specified keys
+		for _, k := range input.DeleteCredentials {
+			delete(user.Credentials, k)
+		}
 		changedFields = append(changedFields, domain.FieldCredentials)
 	}
 	if input.Status != nil {

@@ -46,6 +46,7 @@ type AvailabilityResp struct {
 // locale must be a valid BCP-47 locale tag (e.g. en-US).
 // display_name must be 1-255 chars with no control characters.
 // credentials values may contain alphanumeric, +, -, /, ., (, ), and spaces only.
+// Credentials are merged with existing values (not replaced). To delete a credential key, pass it in delete_credentials.
 type PatchUserRequest struct {
 	DisplayName           *string           `json:"display_name"            binding:"omitempty,max=255"       example:"Alice Smith"`
 	DisplayNameOverridden *bool             `json:"display_name_overridden"                                   example:"true"`
@@ -55,6 +56,7 @@ type PatchUserRequest struct {
 	Locale                *string           `json:"locale"                  binding:"omitempty,min=2,max=20"  example:"en-US"`
 	Phone                 *string           `json:"phone"                   binding:"omitempty,phone"         example:"+12125551234"`
 	Credentials           map[string]string `json:"credentials" example:"certifications:AWS-SAA"`
+	DeleteCredentials     []string          `json:"delete_credentials" binding:"omitempty,max=100,dive,min=1,max=100" example:"certifications"`
 	ExpectedVersion       *int64            `json:"expected_version"        binding:"omitempty,min=1"         example:"2"`
 }
 
@@ -164,13 +166,15 @@ type ProvisionRequest struct {
 // PatchIdentityRequest updates Keycloak-sourced identity fields on an existing profile.
 // email must be a valid RFC 5322 address in lowercase (optional).
 // display_name must be 1-255 chars with no control characters (optional).
+// Credentials are merged with existing values (not replaced). To delete a credential key, pass it in delete_credentials.
 type PatchIdentityRequest struct {
-	Email       *string           `json:"email"        binding:"omitempty,email,max=254"         example:"alice.smith@acmecorp.com"`
-	Username    *string           `json:"username"     binding:"omitempty,username,min=3,max=64" example:"alice_smith"`
-	DisplayName *string           `json:"display_name" binding:"omitempty,max=255"               example:"Alice Smith"`
-	JobTitle    *string           `json:"job_title"    binding:"omitempty,max=255"               example:"Staff Engineer"`
-	Status      *string           `json:"status"       binding:"omitempty,max=20"                example:"disabled"`
-	Credentials map[string]string `json:"credentials" example:"department:Engineering,employee_id:E-1042,org:BCBP"`
+	Email             *string           `json:"email"                binding:"omitempty,email,max=254"         example:"alice.smith@acmecorp.com"`
+	Username          *string           `json:"username"            binding:"omitempty,username,min=3,max=64" example:"alice_smith"`
+	DisplayName       *string           `json:"display_name"        binding:"omitempty,max=255"               example:"Alice Smith"`
+	JobTitle          *string           `json:"job_title"           binding:"omitempty,max=255"               example:"Staff Engineer"`
+	Status            *string           `json:"status"              binding:"omitempty,max=20"                example:"disabled"`
+	Credentials       map[string]string `json:"credentials"         example:"department:Engineering,employee_id:E-1042,org:BCBP"`
+	DeleteCredentials []string          `json:"delete_credentials"  binding:"omitempty,max=100,dive,min=1,max=100" example:"certifications"`
 }
 
 // ── Error responses ───────────────────────────────────────────────────────────

@@ -245,6 +245,7 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 		Locale:                req.Locale,
 		Phone:                 req.Phone,
 		Credentials:           req.Credentials,
+		DeleteCredentials:     req.DeleteCredentials,
 		ExpectedVersion:       req.ExpectedVersion,
 	}
 

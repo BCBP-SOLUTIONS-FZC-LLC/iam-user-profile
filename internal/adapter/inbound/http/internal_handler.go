@@ -201,14 +201,15 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 	}
 
 	input := service.PatchIdentityInput{
-		UserID:      userID,
-		TenantID:    rc.TenantID,
-		Email:       req.Email,
-		Username:    req.Username,
-		DisplayName: req.DisplayName,
-		JobTitle:    req.JobTitle,
-		Status:      (*domain.UserStatus)(req.Status),
-		Credentials: req.Credentials,
+		UserID:            userID,
+		TenantID:          rc.TenantID,
+		Email:             req.Email,
+		Username:          req.Username,
+		DisplayName:       req.DisplayName,
+		JobTitle:          req.JobTitle,
+		Status:            (*domain.UserStatus)(req.Status),
+		Credentials:       req.Credentials,
+		DeleteCredentials: req.DeleteCredentials,
 	}
 
 	user, err := h.prov.PatchIdentity(ctx, input)
