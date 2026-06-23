@@ -206,6 +206,8 @@ html[data-theme="light"] .enum-val{background:#fff;color:#8426b0}
 html[data-theme="light"] .sns-attr{background:#fff;color:#8426b0}
 html[data-theme="light"] .server-host{color:#374151}
 html[data-theme="light"] #search{background:#fff!important;color:#111!important;border-color:rgba(132,38,176,.3)!important}
+mark.search-mark{background:rgba(189,2,131,.3);color:inherit;border-radius:2px;padding:0 1px}
+html[data-theme="light"] mark.search-mark{background:rgba(132,38,176,.2)}
 </style>
 </head>
 <body>
@@ -303,11 +305,42 @@ html[data-theme="light"] #search{background:#fff!important;color:#111!important;
 	w.WriteString(`</main></div>
 <button onclick="window.scrollTo({top:0,behavior:'smooth'})" title="Back to top" style="position:fixed;bottom:24px;right:24px;width:40px;height:40px;background:linear-gradient(135deg,#8426b0,#bd0283);color:#fff;border:none;border-radius:50%;font-size:1.1rem;cursor:pointer;box-shadow:0 4px 12px rgba(132,38,176,.4);z-index:100;display:flex;align-items:center;justify-content:center;transition:transform .15s" onmouseover="this.style.transform='scale(1.1)'" onmouseout="this.style.transform='scale(1)'">↑</button>
 <script>
-document.getElementById('search').addEventListener('input',function(e){
-  var val=e.target.value.toLowerCase();
-  document.querySelectorAll('.card').forEach(function(card){
-    card.style.display=card.innerText.toLowerCase().includes(val)?'':'none';
+document.addEventListener('keydown',function(e){
+  var search=document.getElementById('search');
+  if(e.key==='/'&&document.activeElement!==search){e.preventDefault();search.focus();search.select();}
+  if(e.key==='Escape'&&document.activeElement===search){search.blur();}
+});
+var _HL='.prop-name,.card-title,.card-summary,.prop-desc,.server-name,.server-host,.server-desc,.badge-version';
+(function(){document.querySelectorAll(_HL).forEach(function(el){el.dataset.orig=el.textContent;});})();
+function _highlight(term){
+  document.querySelectorAll(_HL).forEach(function(el){
+    var orig=el.dataset.orig!=null?el.dataset.orig:el.textContent;
+    if(!term){el.textContent=orig;return;}
+    var lower=orig.toLowerCase();
+    if(lower.indexOf(term)===-1){el.textContent=orig;return;}
+    var frag=document.createDocumentFragment(),rem=orig,lrem=lower;
+    while(lrem.indexOf(term)!==-1){
+      var i=lrem.indexOf(term);
+      if(i>0)frag.appendChild(document.createTextNode(rem.slice(0,i)));
+      var m=document.createElement('mark');m.className='search-mark';
+      m.textContent=rem.slice(i,i+term.length);
+      frag.appendChild(m);
+      rem=rem.slice(i+term.length);lrem=rem.toLowerCase();
+    }
+    if(rem)frag.appendChild(document.createTextNode(rem));
+    el.textContent='';el.appendChild(frag);
   });
+}
+var _searchT;
+document.getElementById('search').addEventListener('input',function(e){
+  clearTimeout(_searchT);
+  var val=e.target.value.toLowerCase();
+  _searchT=setTimeout(function(){
+    document.querySelectorAll('.card').forEach(function(card){
+      card.style.display=card.innerText.toLowerCase().includes(val)||!val?'':'none';
+    });
+    _highlight(val);
+  },120);
 });
 function copyText(text){
   navigator.clipboard.writeText(text).then(function(){
@@ -412,6 +445,13 @@ function toggleTheme(){
   }
   window.addEventListener('scroll',activate,{passive:true});
   activate();
+})();
+window.addEventListener('beforeunload',function(){
+  try{localStorage.setItem('asyncapi-scrollY',window.scrollY);}catch(e){}
+});
+(function(){
+  var y;try{y=localStorage.getItem('asyncapi-scrollY');}catch(e){}
+  if(y&&!window.location.hash){window.scrollTo(0,parseInt(y,10));}
 })();
 </script>
 </body></html>`)
@@ -525,6 +565,19 @@ func renderPropsTable(w *bytes.Buffer, sc *asyncSchema, comps *asyncComponents, 
 	if len(keys) == 0 {
 		keys = sortedKeys(sc.Properties)
 	}
+	// Guard: catch any property present in the map but missing from the order slice.
+	seen := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		seen[k] = true
+	}
+	for _, k := range sortedKeys(sc.Properties) {
+		if !seen[k] {
+			keys = append(keys, k)
+		}
+	}
+	sort.SliceStable(keys, func(i, j int) bool {
+		return reqSet[keys[i]] && !reqSet[keys[j]]
+	})
 	for _, k := range keys {
 		v := sc.Properties[k]
 		typeStr := typeHTML(&v)
