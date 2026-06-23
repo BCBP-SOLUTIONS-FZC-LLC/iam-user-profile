@@ -2,10 +2,12 @@ package http
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"html"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -83,7 +85,7 @@ func AsyncAPIHandler(c *gin.Context) {
 	}
 
 	var buf bytes.Buffer
-	renderPage(&buf, &spec)
+	renderPage(&buf, &spec, os.Getenv("ENV"))
 
 	c.Header("Content-Type", "text/html; charset=utf-8")
 	c.String(http.StatusOK, buf.String())
@@ -91,93 +93,139 @@ func AsyncAPIHandler(c *gin.Context) {
 
 // ── Renderer ──────────────────────────────────────────────────────────────────
 
-func renderPage(w *bytes.Buffer, s *asyncSpec) {
+func renderPage(w *bytes.Buffer, s *asyncSpec, env string) {
 	w.WriteString(`<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>` + html.EscapeString(s.Info.Title) + ` — AsyncAPI</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#0f172a;--surface:#1e293b;--border:#334155;--accent:#6366f1;--green:#22c55e;--yellow:#f59e0b;--red:#ef4444;--text:#e2e8f0;--muted:#94a3b8;--code:#0ea5e9}
+:root{--bg:#000;--surface:#0d0d0d;--border:rgba(132,38,176,.25);--accent:#bd0283;--green:#22c55e;--yellow:#f59e0b;--red:#ec4b3c;--text:#fff;--muted:#9ca3af;--code:#e879f9}
+html{scroll-behavior:smooth}
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:var(--bg);color:var(--text);display:flex;flex-direction:column;min-height:100vh;font-size:14px}
+body{font-family:"Poppins",sans-serif;background:var(--bg);color:var(--text);display:flex;flex-direction:column;min-height:100vh;font-size:14px}
 a{color:var(--accent);text-decoration:none}
 /* Header */
-.header{background:var(--surface);border-bottom:1px solid var(--border);padding:1rem 1.5rem;display:flex;align-items:center;gap:1rem;position:sticky;top:0;z-index:10}
-.header h1{font-size:1.15rem;font-weight:700;color:#f8fafc}
+.header{background:#000;border-bottom:2px solid;border-image:linear-gradient(to right,#8426b0 3%,#bd0283 47%,#ec4b3c 98%) 1;padding:1rem 1.5rem;display:flex;align-items:center;gap:1rem;position:sticky;top:0;z-index:10}
+.header h1{font-size:1.15rem;font-weight:700;background:linear-gradient(to right,#8426b0 3%,#bd0283 47%,#ec4b3c 98%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
 .header p{color:var(--muted);font-size:.82rem;margin-top:2px}
 .badge{padding:2px 8px;border-radius:4px;font-size:.7rem;font-weight:700;white-space:nowrap}
-.badge-version{background:#312e81;color:#c7d2fe}
+.badge-version{background:linear-gradient(to right,#8426b0 3%,#bd0283 47%,#ec4b3c 98%);color:#fff}
 /* Layout */
 .layout{display:flex;flex:1}
 /* Sidebar */
-.sidebar{width:220px;min-width:220px;background:#020617;border-right:1px solid var(--border);padding:1rem 0;position:sticky;top:57px;height:calc(100vh - 57px);overflow-y:auto}
+.sidebar{width:220px;min-width:220px;background:#050505;border-right:1px solid var(--border);padding:1rem 0;position:sticky;top:57px;height:calc(100vh - 57px);overflow-y:auto}
 .sidebar-group{margin-bottom:.5rem}
 .sidebar-label{padding:.35rem 1rem;font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
-.sidebar a{display:block;padding:.35rem 1rem .35rem 1.25rem;color:#cbd5e1;font-size:.82rem;border-left:2px solid transparent;transition:all .15s}
-.sidebar a:hover{color:#f8fafc;border-left-color:var(--accent);background:rgba(99,102,241,.08)}
+.sidebar a{display:block;padding:.35rem 1rem .35rem 1.25rem;color:#d1d5db;font-size:.82rem;border-left:2px solid transparent;transition:all .15s}
+.sidebar a:hover{background:linear-gradient(to right,#8426b0 3%,#bd0283 47%,#ec4b3c 98%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;border-left-color:#8426b0}
 /* Content */
 .content{flex:1;padding:2rem;max-width:900px;overflow-x:auto}
-.section{margin-bottom:2.5rem}
-.section-title{font-size:1rem;font-weight:700;color:#f8fafc;margin-bottom:1rem;padding-bottom:.5rem;border-bottom:1px solid var(--border)}
+.section{margin-bottom:2.5rem;scroll-margin-top:72px}
+.section-title{font-size:1rem;font-weight:700;background:linear-gradient(to right,#8426b0 3%,#bd0283 47%,#ec4b3c 98%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;margin-bottom:1rem;padding-bottom:.5rem;border-bottom:1px solid var(--border)}
 /* Cards */
-.card{background:var(--surface);border:1px solid var(--border);border-radius:8px;overflow:hidden;margin-bottom:1rem}
-.card-header{padding:.75rem 1rem;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}
-.card-title{font-weight:600;color:#f8fafc;font-size:.9rem}
+.card{background:var(--surface);border:1px solid rgba(132,38,176,.3);border-radius:8px;overflow:hidden;margin-bottom:1rem;position:relative;scroll-margin-top:72px}
+.card::before{content:'';position:absolute;top:0;left:0;right:0;height:2px;background:linear-gradient(to right,#8426b0 3%,#bd0283 47%,#ec4b3c 98%)}
+.card-header{padding:.75rem 1rem;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;cursor:pointer;user-select:none}
+.card-header:hover{background:rgba(132,38,176,.06)}
+.card-title{font-weight:600;color:#fff;font-size:.9rem}
 .card-summary{color:var(--muted);font-size:.82rem;margin-top:2px}
 .card-body{padding:1rem}
 /* Method badges */
-.m-send{background:#1e3a5f;color:#60a5fa}
-.m-recv{background:#1a3028;color:#4ade80}
+.m-send{background:linear-gradient(to right,#8426b0,#bd0283);color:#fff}
+.m-recv{background:linear-gradient(to right,#bd0283,#ec4b3c);color:#fff}
 /* Info box */
-.info-desc{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:1.25rem;white-space:pre-wrap;font-size:.82rem;line-height:1.7;color:#cbd5e1;max-height:280px;overflow-y:auto}
+.info-desc{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:1.25rem;white-space:pre-wrap;font-size:.82rem;line-height:1.7;color:#d1d5db;max-height:280px;overflow-y:auto}
 /* Property table */
 .prop-table{width:100%;border-collapse:collapse;font-size:.8rem}
-.prop-table th{background:#0f172a;padding:.5rem .75rem;text-align:left;color:var(--muted);font-weight:600;border-bottom:1px solid var(--border)}
-.prop-table td{padding:.5rem .75rem;border-bottom:1px solid rgba(51,65,85,.5);vertical-align:top}
+.prop-table th{background:#0a0a0a;padding:.5rem .75rem;text-align:left;color:var(--muted);font-weight:600;border-bottom:1px solid var(--border)}
+.prop-table td{padding:.5rem .75rem;border-bottom:1px solid rgba(132,38,176,.12);vertical-align:top}
 .prop-table tr:last-child td{border-bottom:none}
+.prop-table tr:has(td:nth-child(3):not(:empty)){background:rgba(236,75,60,.07)}
+.prop-table tr td:nth-child(3):not(:empty){background:rgba(236,75,60,.12)}
 .prop-name{font-family:monospace;color:var(--code);font-size:.8rem}
 .prop-type{color:var(--yellow);font-size:.75rem;font-family:monospace}
 .prop-req{color:var(--red);font-size:.7rem;font-weight:700}
 .prop-desc{color:var(--muted);font-size:.78rem;max-width:400px}
 .enum-list{margin-top:4px;display:flex;flex-wrap:wrap;gap:4px}
-.enum-val{background:#1e293b;border:1px solid var(--border);border-radius:4px;padding:1px 6px;font-family:monospace;font-size:.72rem;color:#a5b4fc}
+.enum-val{background:#0d0d0d;border:1px solid rgba(132,38,176,.4);border-radius:4px;padding:1px 6px;font-family:monospace;font-size:.72rem;color:#e879f9}
 /* Server list */
-.server-item{padding:.6rem .75rem;border-bottom:1px solid rgba(51,65,85,.4);display:grid;grid-template-columns:120px 1fr;gap:.5rem}
+.server-item{padding:.6rem .75rem;border-bottom:1px solid rgba(132,38,176,.12);display:grid;grid-template-columns:120px 1fr;gap:.5rem}
 .server-item:last-child{border-bottom:none}
 .server-name{font-family:monospace;color:var(--code);font-size:.8rem}
-.server-host{font-family:monospace;color:#cbd5e1;font-size:.78rem}
-.server-proto{padding:1px 6px;border-radius:4px;font-size:.68rem;font-weight:700;background:#312e81;color:#c7d2fe;display:inline-block}
+.server-host{font-family:monospace;color:#d1d5db;font-size:.78rem}
+.server-proto{padding:1px 6px;border-radius:4px;font-size:.68rem;font-weight:700;background:linear-gradient(to right,#8426b0,#bd0283);color:#fff;display:inline-block}
 .server-desc{color:var(--muted);font-size:.76rem;grid-column:1/-1;white-space:pre-wrap}
-.sns-attr{padding:.2rem .5rem;border-radius:4px;background:#0c1a2e;border:1px solid #1e3a5f;font-family:monospace;font-size:.75rem;color:#7dd3fc;display:inline-block;margin:2px}
+.sns-attr{padding:.2rem .5rem;border-radius:4px;background:#0d0d0d;border:1px solid rgba(132,38,176,.4);font-family:monospace;font-size:.75rem;color:#e879f9;display:inline-block;margin:2px}
+@keyframes field-flash{0%,100%{background:transparent}30%{background:rgba(189,2,131,.35)}}
+.field-highlight{animation:field-flash 1.6s ease}
+.toggle-btn{margin-left:auto;background:none;border:1px solid rgba(132,38,176,.5);color:#e879f9;border-radius:4px;padding:2px 8px;font-size:.75rem;cursor:pointer;transition:border-color .15s,color .15s;flex-shrink:0;pointer-events:none}
+.toggle-btn:hover{border-color:#8426b0;color:#fff}
+/* Theme toggle button */
+.theme-toggle{background:none;border:1px solid rgba(132,38,176,.5);color:#9ca3af;border-radius:20px;padding:3px 10px;font-size:.78rem;cursor:pointer;transition:border-color .15s,color .15s;white-space:nowrap;font-family:"Poppins",sans-serif}
+.theme-toggle:hover{border-color:#bd0283;color:#fff}
+/* Light mode */
+html[data-theme="light"]{--bg:#f5f5f7;--surface:#fff;--border:rgba(132,38,176,.22);--muted:#6b7280;--code:#8426b0;--text:#111}
+html[data-theme="light"] body{background:#f5f5f7;color:#111}
+html[data-theme="light"] .header{background:#fff}
+html[data-theme="light"] .sidebar{background:#ebebed}
+html[data-theme="light"] .sidebar a{color:#374151}
+html[data-theme="light"] .card{background:#fff}
+html[data-theme="light"] .card-header:hover{background:rgba(132,38,176,.05)}
+html[data-theme="light"] .card-title{color:#111}
+html[data-theme="light"] .prop-table th{background:#f3f4f6}
+html[data-theme="light"] .prop-table td{border-bottom-color:rgba(132,38,176,.08)}
+html[data-theme="light"] .info-desc{background:#fff;color:#374151}
+html[data-theme="light"] .enum-val{background:#fff;color:#8426b0}
+html[data-theme="light"] .sns-attr{background:#fff;color:#8426b0}
+html[data-theme="light"] .server-host{color:#374151}
+html[data-theme="light"] #search{background:#fff!important;color:#111!important;border-color:rgba(132,38,176,.3)!important}
 </style>
 </head>
 <body>
 `)
 
 	// ── Header ────────────────────────────────────────────────────────────────
+	envLabel := strings.ToUpper(env)
+	if envLabel == "" {
+		envLabel = "DEV"
+	}
+	envColor := "#22c55e" // green — dev/unknown
+	switch strings.ToLower(env) {
+	case "prod", "production":
+		envColor = "#ec4b3c"
+	case "staging", "stage":
+		envColor = "#f59e0b"
+	}
 	fmt.Fprintf(w, `<div class="header">
   <div>
     <h1>%s</h1>
     <p>Events published to <strong>iam-user-events</strong> SNS topic</p>
   </div>
   <span class="badge badge-version">v%s</span>
-  <span class="badge" style="background:#064e3b;color:#6ee7b7">AsyncAPI %s</span>
+  <span class="badge" style="background:linear-gradient(to right,#bd0283,#ec4b3c);color:#fff">AsyncAPI %s</span>
+  <span class="badge" style="background:%s;color:#fff;margin-left:auto">%s</span>
+  <button id="theme-btn" class="theme-toggle" onclick="toggleTheme()" title="Toggle light/dark mode">🌙</button>
 </div>
-`, html.EscapeString(s.Info.Title), html.EscapeString(s.Info.Version), html.EscapeString(s.AsyncAPI))
+`, html.EscapeString(s.Info.Title), html.EscapeString(s.Info.Version), html.EscapeString(s.AsyncAPI),
+		envColor, html.EscapeString(envLabel))
 
 	// ── Sidebar ───────────────────────────────────────────────────────────────
 	w.WriteString(`<div class="layout"><nav class="sidebar">`)
+	w.WriteString(`<div style="padding:.75rem 1rem .25rem"><input id="search" placeholder="Search..." autocomplete="off" style="width:100%;padding:6px 10px;background:#0d0d0d;border:1px solid var(--border);color:#fff;border-radius:6px;font-size:.8rem;outline:none"></div>`)
 	w.WriteString(`<div class="sidebar-group"><div class="sidebar-label">Overview</div>`)
 	w.WriteString(`<a href="#info">Info</a><a href="#servers">Servers</a></div>`)
 	w.WriteString(`<div class="sidebar-group"><div class="sidebar-label">Messages</div>`)
-	for name := range s.Comps.Messages {
+	for _, name := range sortedKeys(s.Comps.Messages) {
 		fmt.Fprintf(w, `<a href="#msg-%s">%s</a>`, name, html.EscapeString(name))
 	}
 	w.WriteString(`</div>`)
 	w.WriteString(`<div class="sidebar-group"><div class="sidebar-label">Schemas</div>`)
-	for name := range s.Comps.Schemas {
+	for _, name := range sortedKeys(s.Comps.Schemas) {
 		fmt.Fprintf(w, `<a href="#schema-%s">%s</a>`, name, html.EscapeString(name))
 	}
 	w.WriteString(`</div></nav>`)
@@ -230,7 +278,121 @@ a{color:var(--accent);text-decoration:none}
 	}
 	w.WriteString(`</div>`)
 
-	w.WriteString(`</main></div></body></html>`)
+	w.WriteString(`</main></div>
+<button onclick="window.scrollTo({top:0,behavior:'smooth'})" title="Back to top" style="position:fixed;bottom:24px;right:24px;width:40px;height:40px;background:linear-gradient(135deg,#8426b0,#bd0283);color:#fff;border:none;border-radius:50%;font-size:1.1rem;cursor:pointer;box-shadow:0 4px 12px rgba(132,38,176,.4);z-index:100;display:flex;align-items:center;justify-content:center;transition:transform .15s" onmouseover="this.style.transform='scale(1.1)'" onmouseout="this.style.transform='scale(1)'">↑</button>
+<script>
+document.getElementById('search').addEventListener('input',function(e){
+  var val=e.target.value.toLowerCase();
+  document.querySelectorAll('.card').forEach(function(card){
+    card.style.display=card.innerText.toLowerCase().includes(val)?'':'none';
+  });
+});
+function copyText(text){
+  navigator.clipboard.writeText(text).then(function(){
+    var t=document.createElement('div');
+    t.textContent='Copied!';
+    t.style.cssText='position:fixed;bottom:72px;right:24px;background:linear-gradient(to right,#8426b0,#bd0283);color:#fff;padding:6px 14px;border-radius:6px;font-size:.78rem;font-weight:600;font-family:"Poppins",sans-serif;box-shadow:0 4px 12px rgba(132,38,176,.4);pointer-events:none;z-index:999;opacity:1;transition:opacity .3s';
+    document.body.appendChild(t);
+    setTimeout(function(){t.style.opacity='0';},700);
+    setTimeout(function(){t.remove();},1000);
+  });
+}
+function setCardExpanded(card,expanded){
+  var header=card.querySelector('.card-header');
+  var body=card.querySelector('.card-body');
+  var btn=card.querySelector('.toggle-btn');
+  if(!body)return;
+  body.style.display=expanded?'':'none';
+  if(btn)btn.textContent=expanded?'▾':'▸';
+  if(header)header.setAttribute('aria-expanded',expanded?'true':'false');
+}
+function toggleCard(header){
+  var body=header.closest('.card').querySelector('.card-body');
+  setCardExpanded(header.closest('.card'),body.style.display==='none');
+}
+function expandSchemaCard(schemaId){
+  var card=document.getElementById(schemaId);
+  if(card)setCardExpanded(card,true);
+}
+document.querySelectorAll('.card-header').forEach(function(header){
+  header.addEventListener('click',function(){toggleCard(header);});
+  header.addEventListener('keydown',function(e){
+    if(e.key==='Enter'||e.key===' '){e.preventDefault();toggleCard(header);}
+  });
+  header.setAttribute('role','button');
+  header.setAttribute('tabindex','0');
+  header.setAttribute('aria-expanded','false');
+});
+document.querySelectorAll('a[href^="#schema-"]').forEach(function(a){
+  a.addEventListener('click',function(){
+    var id=a.getAttribute('href').slice(1);
+    setTimeout(function(){expandSchemaCard(id);},0);
+  });
+});
+function deepLinkField(hash){
+  var m=hash.match(/^#schema-([^.]+)\.(.+)$/);
+  if(!m)return;
+  var rowId='field--'+m[1]+'--'+m[2];
+  var row=document.getElementById(rowId);
+  if(!row)return;
+  var card=row.closest('.card');
+  if(card)setCardExpanded(card,true);
+  setTimeout(function(){
+    row.scrollIntoView({behavior:'smooth',block:'center'});
+    row.classList.remove('field-highlight');
+    void row.offsetWidth;
+    row.classList.add('field-highlight');
+  },120);
+}
+window.addEventListener('hashchange',function(){
+  var h=window.location.hash;
+  if(h.indexOf('#schema-')===0){
+    if(h.indexOf('.')!==-1){deepLinkField(h);}
+    else{expandSchemaCard(h.slice(1));}
+  }
+});
+if(window.location.hash){deepLinkField(window.location.hash);}
+function toggleTheme(){
+  var html=document.documentElement;
+  var next=html.getAttribute('data-theme')==='light'?'dark':'light';
+  html.setAttribute('data-theme',next);
+  var btn=document.getElementById('theme-btn');
+  if(btn)btn.textContent=next==='light'?'☀️':'🌙';
+  try{localStorage.setItem('asyncapi-theme',next);}catch(e){}
+}
+(function(){
+  var saved;try{saved=localStorage.getItem('asyncapi-theme');}catch(e){}
+  if(saved==='light'){
+    document.documentElement.setAttribute('data-theme','light');
+    var btn=document.getElementById('theme-btn');
+    if(btn)btn.textContent='☀️';
+  }
+})();
+(function(){
+  var links=document.querySelectorAll('.sidebar a[href^="#"]');
+  function activate(){
+    var fromTop=window.scrollY+80;
+    var active=null;
+    links.forEach(function(link){
+      var section=document.getElementById(link.getAttribute('href').slice(1));
+      if(section&&section.offsetTop<=fromTop&&section.offsetTop+section.offsetHeight>fromTop){
+        active=link;
+      }
+      link.style.cssText='';
+    });
+    if(active){
+      active.style.background='linear-gradient(to right,#8426b0 3%,#bd0283 47%,#ec4b3c 98%)';
+      active.style.webkitBackgroundClip='text';
+      active.style.webkitTextFillColor='transparent';
+      active.style.backgroundClip='text';
+      active.style.borderLeftColor='#8426b0';
+    }
+  }
+  window.addEventListener('scroll',activate,{passive:true});
+  activate();
+})();
+</script>
+</body></html>`)
 }
 
 // ── Section renderers ─────────────────────────────────────────────────────────
@@ -288,8 +450,9 @@ func renderMessage(w *bytes.Buffer, name string, msg *asyncMessage, comps *async
   <span class="badge m-send">SEND</span>
   <span class="card-title">%s</span>
   %s
+  <button class="toggle-btn" type="button" tabindex="-1" aria-hidden="true">▸</button>
 </div>
-<div class="card-body">
+<div class="card-body" style="display:none">
 `, name, html.EscapeString(title),
 		func() string {
 			if eventType != "" {
@@ -307,7 +470,7 @@ func renderMessage(w *bytes.Buffer, name string, msg *asyncMessage, comps *async
 	if payloadRef != "" {
 		if sc, ok := comps.Schemas[payloadRef]; ok {
 			fmt.Fprintf(w, `<div style="font-size:.78rem;color:var(--muted);margin-bottom:.5rem">Payload: <span style="color:var(--code);font-family:monospace">%s</span></div>`, html.EscapeString(payloadRef))
-			renderPropsTable(w, resolveSchema(&sc, comps), comps)
+			renderPropsTable(w, resolveSchema(&sc, comps), comps, payloadRef)
 		}
 	}
 
@@ -316,13 +479,13 @@ func renderMessage(w *bytes.Buffer, name string, msg *asyncMessage, comps *async
 
 func renderSchema(w *bytes.Buffer, name string, sc *asyncSchema, comps *asyncComponents) {
 	fmt.Fprintf(w, `<div class="card" id="schema-%s">
-<div class="card-header"><span class="card-title" style="font-family:monospace">%s</span></div>
-<div class="card-body">`, name, html.EscapeString(name))
-	renderPropsTable(w, resolveSchema(sc, comps), comps)
+<div class="card-header"><span class="card-title" style="font-family:monospace">%s</span><button class="toggle-btn" type="button" tabindex="-1" aria-hidden="true">▸</button></div>
+<div class="card-body" style="display:none">`, name, html.EscapeString(name))
+	renderPropsTable(w, resolveSchema(sc, comps), comps, name)
 	w.WriteString(`</div></div>`)
 }
 
-func renderPropsTable(w *bytes.Buffer, sc *asyncSchema, comps *asyncComponents) {
+func renderPropsTable(w *bytes.Buffer, sc *asyncSchema, comps *asyncComponents, schemaID string) {
 	if sc == nil || len(sc.Properties) == 0 {
 		w.WriteString(`<p style="color:var(--muted);font-size:.8rem">No properties.</p>`)
 		return
@@ -336,16 +499,9 @@ func renderPropsTable(w *bytes.Buffer, sc *asyncSchema, comps *asyncComponents) 
 <th>Field</th><th>Type</th><th>Required</th><th>Description</th>
 </tr></thead><tbody>`)
 
-	// Preserve insertion order by using a slice approach
-	type entry struct{ k string; v asyncProp }
-	props := make([]entry, 0, len(sc.Properties))
-	for k, v := range sc.Properties {
-		props = append(props, entry{k, v})
-	}
-
-	for _, e := range props {
-		k, v := e.k, e.v
-		typeStr := propType(&v)
+	for _, k := range sortedKeys(sc.Properties) {
+		v := sc.Properties[k]
+		typeStr := typeHTML(&v)
 		req := ""
 		if reqSet[k] {
 			req = `<span class="prop-req">required</span>`
@@ -381,18 +537,39 @@ func renderPropsTable(w *bytes.Buffer, sc *asyncSchema, comps *asyncComponents) 
 			itemEnumHTML = eb.String()
 		}
 
-		fmt.Fprintf(w, `<tr>
-<td><span class="prop-name">%s</span></td>
-<td><span class="prop-type">%s</span></td>
+		exampleHTML := ""
+		if v.Example != nil {
+			if b, err := json.MarshalIndent(v.Example, "", "  "); err == nil {
+				exampleHTML = `<pre style="background:#0d0d0d;border:1px solid rgba(132,38,176,.25);padding:6px 8px;border-radius:6px;font-size:.72rem;margin-top:6px;color:#e879f9;overflow-x:auto;white-space:pre-wrap">` +
+					html.EscapeString(string(b)) + `</pre>`
+			}
+		}
+
+		rowID := ""
+		if schemaID != "" {
+			rowID = fmt.Sprintf(` id="field--%s--%s"`, html.EscapeString(schemaID), html.EscapeString(k))
+		}
+		fmt.Fprintf(w, `<tr%s>
+<td onclick="copyText('%s')" title="Click to copy" style="cursor:pointer"><span class="prop-name">%s</span></td>
 <td>%s</td>
-<td><span class="prop-desc">%s</span>%s%s</td>
-</tr>`, html.EscapeString(k), html.EscapeString(typeStr), req, descHTML, enumHTML, itemEnumHTML)
+<td>%s</td>
+<td><span class="prop-desc">%s</span>%s%s%s</td>
+</tr>`, rowID, html.EscapeString(k), html.EscapeString(k), typeStr, req, descHTML, enumHTML, itemEnumHTML, exampleHTML)
 	}
 
 	w.WriteString(`</tbody></table>`)
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+func sortedKeys[T any](m map[string]T) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
 
 // resolveSchema flattens allOf by merging properties from each sub-schema.
 func resolveSchema(sc *asyncSchema, comps *asyncComponents) *asyncSchema {
@@ -435,6 +612,20 @@ func propType(p *asyncProp) string {
 		}
 	}
 	return t
+}
+
+func typeHTML(p *asyncProp) string {
+	if p.Ref != "" {
+		name := strings.TrimPrefix(p.Ref, "#/components/schemas/")
+		return fmt.Sprintf(`<a href="#schema-%s" class="prop-type schema-link">%s</a>`,
+			html.EscapeString(name), html.EscapeString(name))
+	}
+	if p.Type == "array" && p.Items != nil && p.Items.Ref != "" {
+		name := strings.TrimPrefix(p.Items.Ref, "#/components/schemas/")
+		return fmt.Sprintf(`<span class="prop-type">array&lt;<a href="#schema-%s" class="prop-type schema-link">%s</a>&gt;</span>`,
+			html.EscapeString(name), html.EscapeString(name))
+	}
+	return `<span class="prop-type">` + html.EscapeString(propType(p)) + `</span>`
 }
 
 // snsEventType extracts the SNS event_type attribute value from the bindings node.

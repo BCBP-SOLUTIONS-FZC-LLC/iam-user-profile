@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -305,7 +306,17 @@ func main() {
 	// Swagger UI and AsyncAPI are registered BEFORE any middleware so the timeout and
 	// observability wrappers don't interfere with their streaming response writers.
 	if appEnv != "production" {
-		r.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+		stdSwagger := ginSwagger.WrapHandler(swaggerFiles.Handler)
+		r.GET("/swagger/*any", func(c *gin.Context) {
+			switch {
+			case strings.HasSuffix(c.Request.URL.Path, "/index.css"):
+				httpadapter.SwaggerThemeHandler(c)
+			case strings.HasSuffix(c.Request.URL.Path, "/swagger-initializer.js"):
+				httpadapter.SwaggerInitializerHandler(c)
+			default:
+				stdSwagger(c)
+			}
+		})
 		r.GET("/asyncapi", httpadapter.AsyncAPIHandler)
 	}
 
