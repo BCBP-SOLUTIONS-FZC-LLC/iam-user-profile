@@ -1,0 +1,1683 @@
+# Auto-registers iam-user-events JSON schemas in AWS Glue Schema Registry.
+#
+# Source of truth for schemas
+# ────────────────────────────
+# api/asyncapi.yaml  →  make extract-schemas  →  internal/eventschema/*.json
+#
+# The JSON files in internal/eventschema/ are derived from api/asyncapi.yaml via
+# scripts/extract-asyncapi-schemas.py. validate.yml enforces sync between them:
+# if asyncapi.yaml is updated without regenerating the JSON files, CI fails.
+# By the time this workflow runs (push to main), the JSON files are guaranteed
+# to be in sync with asyncapi.yaml.
+#
+# Triggers:
+#   pull_request → main (schema files changed)                 → pr-check (validate + diff; read-only)
+#   push → main  (schema files changed)                        → staging  (validate + diff + register)
+#   release published                                          → production
+#   workflow_dispatch                                          → chosen environment
+#
+# Step order — staging / production jobs (full pipeline):
+#   1. Validate schemas        — Pass 1: JSON syntax; Pass 2: draft-07 meta-schema; Pass 3: enum semantic
+#                                drift; Pass 4: schema lifecycle; Pass 5: consumer open-schema guard;
+#                                Pass 6: consumer strict-mode scan (::warning for DisallowUnknownFields)
+#                                (no AWS needed for any pass)
+#   2. Check schema freeze     — exit 1 when SCHEMA_FREEZE=true; blocks all AWS steps while keeping
+#                                validation green. Overrideable with force=true on workflow_dispatch.
+#   3. Configure credentials   — AWS IAM credentials for Glue API access
+#   4. Detect orphaned         — list Glue schemas; warn on any without a repo file (warn only, never deletes)
+#   5. Assess event usage      — query CloudWatch for per-event publish activity; classify each event as
+#                                ACTIVE / COLD / NEVER_SEEN; warn on unused events (opt-in via
+#                                USAGE_METRIC_NAMESPACE; never blocks CI)
+#   6. Enforce usage→lifecycle — bridge real usage signal to x-lifecycle annotation; Rule 1: NEVER_SEEN
+#                                + active → must mark deprecated; Rule 2: NEVER_SEEN + deprecated → must
+#                                mark retired; exit 1 on violations (opt-in via USAGE_METRIC_NAMESPACE)
+#   7. Diff vs. registry       — fetch current Glue definition per-schema in parallel; fail on breaking changes
+#   8. Ensure registry         — create registry if missing (idempotent)
+#   9. Register schemas        — upload new definitions (idempotent; Glue deduplicates)
+#  10. Update schema changelog — prepend version entry to docs/schema-changelog.md; commit + push
+#  11. Emit metrics            — breaking_count, orphan_count, unused_events, registrations →
+#                                CloudWatch + Prometheus + logs (if: always() — runs even when frozen)
+#
+# Step order — pr-check job (read-only, runs before merge):
+#   1. Validate schemas        — same five passes as above
+#                                (pr-check is never subject to schema freeze — validation must not be blocked)2. Configure credentials   — read-only access to staging registry
+#   3. Diff vs. registry       — same diff as step 4 above; fails PR on breaking changes
+#   4. Emit metrics            — breaking_count → CloudWatch + Prometheus + logs (always runs)
+#
+# The registration script (scripts/register-glue-schemas.sh) is idempotent:
+# Glue deduplicates identical schema definitions, so re-running never creates
+# duplicate versions. The script creates the registry on first run.
+#
+# Required GitHub environment secrets (per environment: staging / production):
+#   AWS_ACCESS_KEY_ID      — IAM key scoped to glue:* on the registry ARN
+#   AWS_SECRET_ACCESS_KEY
+#
+# Optional GitHub environment secrets:
+#   PUSHGATEWAY_URL               — Prometheus Pushgateway endpoint (e.g. http://pushgateway:9091)
+#                                   Leave unset to skip Pushgateway; CloudWatch + logs always emit.
+#   ALARM_SNS_ARN                 — SNS topic ARN for CloudWatch alarm notifications.
+#                                   If set, emit-schema-metrics.sh creates / updates three alarms
+#                                   idempotently each run (requires cloudwatch:PutMetricAlarm):
+#                                     {registry}-{env}-BreakingChangesBlocked  — any blocked breaking change
+#                                     {registry}-{env}-OrphanedSchemas-High    — orphans > ORPHAN_ALERT_THRESHOLD
+#                                     {registry}-{env}-RegistrationsSpike      — registrations > REGISTRATIONS_SPIKE_THRESHOLD
+#                                   Leave unset to skip alarm creation entirely.
+#
+# Required GitHub environment variables:
+#   AWS_REGION             — e.g. ap-south-1
+#   GLUE_REGISTRY_NAME     — e.g. iam-events (staging), iam-events-prod (production)
+#
+# Optional GitHub environment variables:
+#   SCHEMA_FREEZE                 — Set to "true" on an environment to block all schema
+#                                   registrations. Schema validation (Pass 1–6) still runs
+#                                   so PRs and push events still surface syntax/lifecycle
+#                                   errors. All AWS mutation steps are skipped. Intended for
+#                                   peak traffic windows, active migrations, and incident
+#                                   response. Override by triggering a manual workflow_dispatch
+#                                   with the 'force' input checked. Unset or "false" = no freeze.
+#                                   The freeze-watchdog.yml workflow alerts after FREEZE_MAX_HOURS.
+#   METRICS_NAMESPACE             — CloudWatch namespace (default: BCBP/SchemaRegistry)
+#   ORPHAN_ALERT_THRESHOLD        — orphan count that triggers a ::warning:: annotation and
+#                                   sets the OrphanedSchemas-High alarm threshold (default: 5)
+#   REGISTRATIONS_SPIKE_THRESHOLD — registrations per run that triggers a spike warning and
+#                                   sets the RegistrationsSpike alarm threshold (default: 10)
+#   SCHEMA_VERSIONS_ALERT_THRESHOLD — max Glue version number per schema before triggering
+#                                   a version-accumulation warning (default: 10)
+#   MAX_PARALLEL                  — max concurrent diff subprocesses per job (default: 5)
+#                                   each subprocess makes 2 Glue API calls, so in-flight
+#                                   requests = 2 × MAX_PARALLEL; raise if schemas grow and
+#                                   Glue quota is increased; lower if throttling is observed
+#   RETRY_MAX                     — max Glue API attempts per call before giving up (default: 3)
+#   RETRY_BASE_DELAY              — initial retry wait in seconds (default: 1)
+#                                   throttled calls ignore this and jump to ≥10s automatically
+#
+# Optional GitHub environment variables — event usage signals (step 4, opt-in):
+#   USAGE_METRIC_NAMESPACE        — CloudWatch namespace where the service emits per-event
+#                                   publish counts. When set, the "Assess event usage" step
+#                                   queries CloudWatch for each event type and warns on events
+#                                   with no activity in the lookback window.
+#                                   Leave unset to skip the usage check entirely.
+#                                   Requires cloudwatch:GetMetricStatistics on the namespace ARN.
+#                                   Example: BCBP/UserProfile
+#   USAGE_METRIC_NAME             — Metric name for publish counts (default: EventsPublished)
+#   USAGE_METRIC_DIMENSION        — Dimension key for event type (default: EventType)
+#                                   The dimension value is the event type name, e.g. user.updated
+#   USAGE_LOOKBACK_DAYS           — Days to look back for activity (default: 30)
+#   USAGE_COLD_THRESHOLD_DAYS     — Classify event as COLD if not seen in N days (default: 7)
+#   UNUSED_EVENTS_ALERT_THRESHOLD — Unused event count that triggers a ::warning:: annotation
+#                                   and sets the UnusedEvents-High CloudWatch alarm threshold
+#                                   (default: 1 — any unused event is a warning)
+name: Glue Schema Registry
+
+"on":
+  pull_request:
+    branches: [main]
+    paths:
+      - 'internal/eventschema/*.json'
+      - 'api/asyncapi.yaml'
+  push:
+    branches: [main]
+    paths:
+      - 'internal/eventschema/*.json'
+      - 'api/asyncapi.yaml'
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        type: choice
+        options: [staging, production]
+        default: staging
+      force:
+        description: 'Force registration even if SCHEMA_FREEZE is set on the environment'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  # ── Staging ─────────────────────────────────────────────────────────────────
+  # Runs on every push to main that touches a schema file. Keeps the staging
+  # registry in sync with the source of truth in the repo automatically.
+  staging:
+    name: Register schemas → staging
+    runs-on: ubuntu-latest
+    if: |
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.environment == 'staging')
+    environment: staging
+    permissions:
+      contents: write    # needed for the "Update schema changelog" step to push docs/
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2    # depth 2 gives HEAD~1 for enum-semantics Pass 3
+
+      # Pre-upload validation — runs before AWS credentials are configured so
+      # bad schemas are caught before any API call is made. Two passes:
+      #
+      #   Pass 1 — jq empty:         JSON syntax (no AWS, no pip, always available)
+      #   Pass 2 — check-jsonschema: validates each file against its declared
+      #            $schema URI meta-schema (draft-07 is bundled — no network needed).
+      #            Catches wrong keyword types, unknown keywords, malformed enums, etc.
+      #
+      # If either pass fails the job stops here; "Ensure registry exists" and
+      # "Register schemas" never run, so no partial state is created in AWS.
+      - name: Validate schemas
+        run: |
+          echo "── Pass 1: JSON syntax (jq) ─────────────────────────────────"
+          SYNTAX_FAIL=0
+          for f in internal/eventschema/*.json; do
+            if jq empty < "$f" 2>/tmp/jq-err; then
+              echo "  ✔  $f"
+            else
+              echo "  ✘  $f — invalid JSON:" >&2
+              sed 's/^/      /' /tmp/jq-err >&2
+              SYNTAX_FAIL=1
+            fi
+          done
+          [ "$SYNTAX_FAIL" -eq 0 ] || exit 1
+
+          echo ""
+          echo "── Pass 2: JSON Schema meta-schema (check-jsonschema) ───────"
+          pip install check-jsonschema --quiet
+          if check-jsonschema --check-metaschema internal/eventschema/*.json; then
+            echo "  All schemas are structurally valid."
+          else
+            echo "" >&2
+            echo "  One or more schema files failed meta-schema validation." >&2
+            echo "  Fix the schema and re-push — no schemas were uploaded." >&2
+            exit 1
+          fi
+
+          echo ""
+          echo "── Pass 3: Enum semantic drift (check-enum-semantics) ───────"
+          # Structural diff catches field removal / enum narrowing.  This pass
+          # catches a different class: an enum value that still exists but whose
+          # documented meaning (x-enum-descriptions) changed — invisible to JSON
+          # Schema comparison.  Uses HEAD~1 (parent commit) as the base; silently
+          # skips if HEAD~1 is unavailable (first commit, shallow depth < 2).
+          pip install pyyaml --quiet
+          if git show HEAD~1:api/asyncapi.yaml > /tmp/asyncapi-base.yaml 2>/dev/null; then
+            python3 scripts/check-enum-semantics.py /tmp/asyncapi-base.yaml api/asyncapi.yaml || exit 1
+          else
+            echo "  ·  HEAD~1 not available — semantic check skipped (no prior commit)"
+          fi
+
+          echo ""
+          echo "── Pass 4: Schema lifecycle (check-schema-lifecycle) ────────"
+          # Prevents schema explosion: ensures every event type has an x-lifecycle
+          # annotation and that deprecated schemas have a retire-after deadline.
+          # Retired schemas fail CI until deleted from Glue + removed from the repo.
+          # pyyaml is already installed by Pass 3 above.
+          python3 scripts/check-schema-lifecycle.py api/asyncapi.yaml || exit 1
+
+          echo ""
+          echo "── Pass 5: Consumer open-schema guard (no additionalProperties: false) ──"
+          # Event schemas MUST declare additionalProperties: true (or omit the key, which
+          # defaults to true in JSON Schema draft-07).  additionalProperties: false creates
+          # a closed shape: any new field added by the producer in a future Glue schema
+          # version will be rejected by consumers using strict deserializers
+          # (Go: DisallowUnknownFields, Java: FAIL_ON_UNKNOWN_PROPERTIES, Pydantic: extra=forbid).
+          # Open schemas signal to consumers and tooling that new fields may appear at any
+          # time without a version bump.  The per-language required settings are documented
+          # in api/asyncapi.yaml § x-forward-compatibility.
+          STRICT_SCHEMAS=0
+          for f in internal/eventschema/*.json; do
+            if jq -e '."additionalProperties" == false' "$f" > /dev/null 2>&1; then
+              printf '::error file=%s::additionalProperties: false — closed schema breaks forward-compatibility. Change to true or remove the key.\n' "$f"
+              echo "  ✘  $f — additionalProperties: false (closed schema; breaks consumer forward-compatibility)" >&2
+              STRICT_SCHEMAS=$((STRICT_SCHEMAS + 1))
+            else
+              echo "  ✔  $f"
+            fi
+          done
+          if [ "$STRICT_SCHEMAS" -gt 0 ]; then
+            echo "" >&2
+            printf '  %d schema(s) use additionalProperties: false.\n' "$STRICT_SCHEMAS" >&2
+            echo "  Closed schemas prevent forward-compatible evolution: when the producer" >&2
+            echo "  adds a new field in a later Glue schema version, strict-mode consumers" >&2
+            echo "  will reject the envelope entirely.  Fix: set additionalProperties: true" >&2
+            echo "  (or remove the key — draft-07 default is permissive)." >&2
+            echo "  See api/asyncapi.yaml § x-forward-compatibility for required per-language" >&2
+            echo "  consumer settings." >&2
+            exit 1
+          fi
+
+          echo "── Pass 6: Consumer strict-mode scan ───────────────────────────"
+          # Scans this repo's Go source for DisallowUnknownFields / sonic.ConfigStrict.
+          # These settings cause consumers to reject payloads with new fields — an additive
+          # schema change then becomes a runtime crash.  The scan emits ::warning (not
+          # exit 1): each match may be in non-event code and requires human review.
+          # External consumer services are governed by x-consumer-sdk in api/asyncapi.yaml.
+          STRICT_HITS=0
+          while IFS= read -r _hit; do
+            _file=$(printf '%s' "$_hit" | cut -d: -f1)
+            _linenum=$(printf '%s' "$_hit" | cut -d: -f2)
+            printf '::warning file=%s,line=%s::Strict-mode decoder detected — confirm this site does not decode iam-user-events payloads. If it does, remove DisallowUnknownFields / sonic.ConfigStrict. See api/asyncapi.yaml §x-forward-compatibility.\n' \
+              "$_file" "$_linenum"
+            echo "  ⚠  $_hit"
+            STRICT_HITS=$((STRICT_HITS + 1))
+          done < <(grep -rn --include="*.go" \
+              -e "DisallowUnknownFields" \
+              -e "sonic\.ConfigStrict" \
+              . 2>/dev/null | grep -v "_test\.go" | grep -v "vendor/" || true)
+          if [ "$STRICT_HITS" -gt 0 ]; then
+            printf '  %d match(es) found — review each ::warning above.\n' "$STRICT_HITS" >&2
+          else
+            echo "  ✔  no strict-mode decoder patterns found in non-test Go source"
+          fi
+
+      # Block all mutation steps (credentials → detection → registration → changelog)
+      # when SCHEMA_FREEZE=true is set on this GitHub environment. Schema validation
+      # (Pass 1–6 above) already ran and passed — the freeze prevents registration, not
+      # validation, so schema errors are still surfaced on every push and PR.
+      #
+      # The ::error annotation makes the freeze visible in the PR status check without
+      # needing to open the full log. The step exits 1, causing GitHub Actions to skip
+      # all following steps except "Emit metrics" (which has if: always()).
+      #
+      # Override: trigger a manual workflow_dispatch and check the 'force' input.
+      # Use this for emergency schema fixes or rollbacks during an active freeze.
+      - name: Check schema freeze
+        env:
+          SCHEMA_FREEZE: ${{ vars.SCHEMA_FREEZE }}
+          FORCE_REGISTRATION: ${{ inputs.force }}
+          ENVIRONMENT: staging
+        run: |
+          if [ "${SCHEMA_FREEZE:-}" = "true" ] && [ "${FORCE_REGISTRATION}" != "true" ]; then
+            printf '::error title=Schema Registry Frozen::Registration is frozen for %s. Schema validation passed — push will register automatically once the freeze is lifted.\n' \
+              "${ENVIRONMENT}"
+            echo ""
+            echo "  ┌──────────────────────────────────────────────────────────────────┐"
+            printf '  │  SCHEMA FREEZE ACTIVE — registration blocked for %-18s│\n' "${ENVIRONMENT} "
+            echo "  └──────────────────────────────────────────────────────────────────┘"
+            echo ""
+            echo "  Why:"
+            echo "    SCHEMA_FREEZE=true is set on the '${ENVIRONMENT}' GitHub environment."
+            echo "    This is used during peak traffic windows, active migrations, or"
+            echo "    incident response to prevent unintended schema side-effects."
+            echo ""
+            echo "  What already happened:"
+            echo "    ✔  Schema validation passed (Passes 1–5)"
+            echo "    ✘  Registration blocked — Glue registry was NOT updated"
+            echo ""
+            echo "  How to proceed:"
+            echo "    Option A — lift the freeze:"
+            echo "      1. Resolve the freeze condition (incident, migration, etc.)"
+            echo "      2. GitHub → Settings → Environments → ${ENVIRONMENT} → Variables:"
+            echo "         set SCHEMA_FREEZE=false  (or delete the variable)"
+            echo "      3. Re-push any schema file to re-trigger registration"
+            echo ""
+            echo "    Option B — force through (emergency use only):"
+            echo "      GitHub → Actions → Glue Schema Registry → Run workflow"
+            echo "      Select environment '${ENVIRONMENT}' and check:"
+            echo "      ☑  Force registration even if SCHEMA_FREEZE is set"
+            echo ""
+            exit 1
+          fi
+          if [ "${FORCE_REGISTRATION}" = "true" ] && [ "${SCHEMA_FREEZE:-}" = "true" ]; then
+            printf '::warning title=Freeze Override::SCHEMA_FREEZE is set on %s but force=true was passed — proceeding with registration.\n' \
+              "${ENVIRONMENT}"
+            echo "  ⚠  freeze overridden by force=true — registration will proceed"
+          else
+            echo "  ✔  no freeze active — registration may proceed"
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Reverse-direction check: list every schema currently registered in Glue and
+      # warn if any no longer have a corresponding file in internal/eventschema/.
+      # These are orphaned schemas — candidates for retirement.
+      #
+      # This step NEVER deletes schemas from Glue automatically. Deletion is a
+      # deliberate manual action: consumers may still be reading an event type even
+      # after the producer stops publishing it. The remediation command is printed
+      # so an operator can act when they are confident consumers have migrated.
+      #
+      # Exits 0 regardless of orphan count — a warning must not block a legitimate
+      # schema registration from proceeding.
+      - name: Detect orphaned schemas
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ENVIRONMENT: staging
+          METRICS_NAMESPACE: ${{ vars.METRICS_NAMESPACE }}
+        run: |
+          retry() {
+            # Retry a Glue API call up to RETRY_MAX times (default: 3).
+            # ThrottlingException / TooManyRequestsException → jump to a minimum
+            # 10s backoff; all other failures → standard exponential back-off.
+            # Jitter (0–50 % of current delay) spreads concurrent workers to avoid
+            # a thundering-herd when multiple schemas retry simultaneously.
+            # Backoff is capped at 60s. RETRY_MAX and RETRY_BASE_DELAY are
+            # configurable via GitHub environment variables.
+            local n=0 delay="${RETRY_BASE_DELAY:-1}" _err
+            _err=$(mktemp)
+            until "$@" 2>"$_err"; do
+              n=$((n + 1))
+              if [ "$n" -ge "${RETRY_MAX:-3}" ]; then
+                printf '  ✘  Glue API: all %d attempts failed\n' "${RETRY_MAX:-3}" >&2
+                cat "$_err" >&2; rm -f "$_err"; return 1
+              fi
+              if grep -qiE "Throttl|TooManyRequests|Rate exceeded" "$_err" 2>/dev/null; then
+                [ "$delay" -lt 10 ] && delay=10
+                printf '  ⟳  Glue throttled (attempt %d) — retrying in %ds\n' "$n" "$delay" >&2
+              else
+                printf '  ⟳  Glue API: attempt %d failed — retrying in %ds\n' "$n" "$delay" >&2
+              fi
+              sleep $(( delay + RANDOM % (delay / 2 + 1) ))
+              delay=$(( delay * 2 > 60 ? 60 : delay * 2 ))
+            done
+            rm -f "$_err"
+          }
+
+          # list-schemas returns "" (via ||) if the registry does not exist yet.
+          GLUE_SCHEMAS=$(retry aws glue list-schemas \
+            --registry-id "RegistryName=${REGISTRY_NAME}" \
+            --query 'Schemas[].SchemaName' \
+            --output text \
+            --region "${AWS_REGION}" || echo "")
+
+          if [ -z "$GLUE_SCHEMAS" ] || [ "$GLUE_SCHEMAS" = "None" ]; then
+            echo "  ·  Registry '${REGISTRY_NAME}' not found or empty — nothing to check."
+            exit 0
+          fi
+
+          ORPHAN_COUNT=0
+          while IFS= read -r SCHEMA_NAME; do
+            [ -z "$SCHEMA_NAME" ] && continue
+            REPO_FILE="internal/eventschema/${SCHEMA_NAME}.json"
+            if [ ! -f "$REPO_FILE" ]; then
+              echo "  ⚠  ORPHANED: '${SCHEMA_NAME}' is registered in Glue but has no" \
+                   "file in internal/eventschema/"
+              echo "     If this event type is retired, delete it from Glue manually:"
+              echo "       aws glue delete-schema \\"
+              echo "         --schema-id 'RegistryName=${REGISTRY_NAME},SchemaName=${SCHEMA_NAME}' \\"
+              echo "         --region ${AWS_REGION}"
+              ORPHAN_COUNT=$((ORPHAN_COUNT + 1))
+            fi
+          done <<< "$GLUE_SCHEMAS"
+
+          if [ "$ORPHAN_COUNT" -gt 0 ]; then
+            echo ""
+            echo "  ⚠  ${ORPHAN_COUNT} orphaned schema(s) found in '${REGISTRY_NAME}'."
+            echo "  This workflow never deletes schemas automatically."
+            echo "  Review each schema and delete manually once consumers have migrated."
+          else
+            echo "  ✔  No orphaned schemas — all Glue schemas have a repo file."
+          fi
+
+          # Write orphan metrics for the emit step (best-effort).
+          [ -n "${RUNNER_TEMP:-}" ] && \
+            printf '{"orphan_count":%d}\n' "$ORPHAN_COUNT" \
+            > "${RUNNER_TEMP}/schema-orphan-metrics.json" 2>/dev/null || true
+
+          # Push OrphanedSchemas immediately — metric reaches CloudWatch even if the runner
+          # crashes (OOM, preemption) before the Emit metrics step runs. Non-fatal.
+          aws cloudwatch put-metric-data \
+            --namespace "${METRICS_NAMESPACE:-BCBP/SchemaRegistry}" \
+            --metric-name "OrphanedSchemas" \
+            --value "${ORPHAN_COUNT}" \
+            --unit Count \
+            --dimensions "Name=Environment,Value=${ENVIRONMENT}" "Name=RegistryName,Value=${REGISTRY_NAME}" \
+            --region "${AWS_REGION}" 2>/dev/null || true
+
+      # Query CloudWatch for per-event publish activity to identify events that are
+      # NEVER_SEEN (no publishes in the lookback window) or COLD (published but not
+      # recently).  Unused events are candidates for deprecation via x-lifecycle.
+      #
+      # This step is opt-in: it only runs when USAGE_METRIC_NAMESPACE is set.
+      # Configure it to point at the metric your service emits when it publishes an
+      # event (e.g. BCBP/UserProfile / EventsPublished[EventType=user.updated]).
+      #
+      # The step never fails CI — it warns and writes
+      # ${RUNNER_TEMP}/schema-usage-metrics.json for the Emit metrics step.
+      # Requires cloudwatch:GetMetricStatistics on the USAGE_METRIC_NAMESPACE ARN.
+      - name: Assess event usage
+        if: vars.USAGE_METRIC_NAMESPACE != ''
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          USAGE_METRIC_NAMESPACE: ${{ vars.USAGE_METRIC_NAMESPACE }}
+          USAGE_METRIC_NAME: ${{ vars.USAGE_METRIC_NAME }}
+          USAGE_METRIC_DIMENSION: ${{ vars.USAGE_METRIC_DIMENSION }}
+          USAGE_LOOKBACK_DAYS: ${{ vars.USAGE_LOOKBACK_DAYS }}
+          USAGE_COLD_THRESHOLD_DAYS: ${{ vars.USAGE_COLD_THRESHOLD_DAYS }}
+        run: |
+          pip install boto3 --quiet
+          python3 scripts/check-event-usage.py \
+            --schema-dir internal/eventschema \
+            --namespace  "${USAGE_METRIC_NAMESPACE}" \
+            --metric-name "${USAGE_METRIC_NAME:-EventsPublished}" \
+            --dimension   "${USAGE_METRIC_DIMENSION:-EventType}" \
+            --lookback    "${USAGE_LOOKBACK_DAYS:-30}" \
+            --cold        "${USAGE_COLD_THRESHOLD_DAYS:-7}" \
+            --output      "${RUNNER_TEMP}/schema-usage-metrics.json" \
+            --region      "${AWS_REGION}" || true
+
+      # Bridge real usage signals to x-lifecycle annotations in api/asyncapi.yaml.
+      #
+      # check-event-usage.py classifies events but exits 0 regardless.  This step
+      # promotes observations into hard governance rules:
+      #
+      #   Rule 1 — NEVER_SEEN + active   → must mark deprecated
+      #   Rule 2 — NEVER_SEEN + deprecated → must mark retired
+      #
+      # Exits 1 on any violation, blocking diff and registration.
+      # Skipped when USAGE_METRIC_NAMESPACE is unset (no usage data was collected).
+      # pyyaml is already available (installed by Pass 3 in the Validate step).
+      - name: Enforce usage → lifecycle
+        if: vars.USAGE_METRIC_NAMESPACE != ''
+        run: |
+          python3 scripts/check-usage-lifecycle-bridge.py \
+            --usage-file "${RUNNER_TEMP}/schema-usage-metrics.json" \
+            --asyncapi   api/asyncapi.yaml || exit 1
+
+      # Diff each proposed schema against the version currently registered in Glue.
+      # Detects breaking changes BEFORE any upload so the pipeline fails fast with a
+      # clear explanation rather than letting Glue reject the registration after the
+      # fact with an opaque compatibility error.
+      #
+      # For each schema:
+      #   • Not registered yet  → skip (first registration, nothing to compare)
+      #   • Glue unreachable    → skip with warning (network issues must not gate deploys)
+      #   • Identical           → UNCHANGED
+      #   • Non-breaking change → INFO, proceed
+      #   • Breaking change     → FAIL with migration guidance
+      #
+      # Breaking changes MUST use a new event type (e.g. user.updated.v2).
+      # See api/asyncapi.yaml § 'Schema Evolution Rules'.
+      - name: Diff schemas against registry
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ENVIRONMENT: staging
+          METRICS_NAMESPACE: ${{ vars.METRICS_NAMESPACE }}
+        run: |
+          # Retry a Glue API call up to 3 times with exponential back-off.
+          # Stderr from each attempt is suppressed; only the retry notice is emitted.
+          retry() {
+            # Retry a Glue API call up to RETRY_MAX times (default: 3).
+            # ThrottlingException / TooManyRequestsException → jump to a minimum
+            # 10s backoff; all other failures → standard exponential back-off.
+            # Jitter (0–50 % of current delay) spreads concurrent workers to avoid
+            # a thundering-herd when multiple schemas retry simultaneously.
+            # Backoff is capped at 60s. RETRY_MAX and RETRY_BASE_DELAY are
+            # configurable via GitHub environment variables.
+            local n=0 delay="${RETRY_BASE_DELAY:-1}" _err
+            _err=$(mktemp)
+            until "$@" 2>"$_err"; do
+              n=$((n + 1))
+              if [ "$n" -ge "${RETRY_MAX:-3}" ]; then
+                printf '  ✘  Glue API: all %d attempts failed\n' "${RETRY_MAX:-3}" >&2
+                cat "$_err" >&2; rm -f "$_err"; return 1
+              fi
+              if grep -qiE "Throttl|TooManyRequests|Rate exceeded" "$_err" 2>/dev/null; then
+                [ "$delay" -lt 10 ] && delay=10
+                printf '  ⟳  Glue throttled (attempt %d) — retrying in %ds\n' "$n" "$delay" >&2
+              else
+                printf '  ⟳  Glue API: attempt %d failed — retrying in %ds\n' "$n" "$delay" >&2
+              fi
+              sleep $(( delay + RANDOM % (delay / 2 + 1) ))
+              delay=$(( delay * 2 > 60 ? 60 : delay * 2 ))
+            done
+            rm -f "$_err"
+          }
+
+          TEMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TEMP_DIR"' EXIT
+
+          # Runs both Glue API calls (get-schema → get-schema-version) for one
+          # schema. All output is buffered to ${TEMP_DIR}/${SCHEMA_NAME}.out so
+          # concurrent jobs do not interleave in the log.
+          # Result is written to ${TEMP_DIR}/${SCHEMA_NAME}.status: "ok" or "breaking".
+          diff_one_schema() {
+            local SCHEMA_NAME="$1" FILE="$2"
+            local OUT_FILE="${TEMP_DIR}/${SCHEMA_NAME}.out"
+            local STATUS_FILE="${TEMP_DIR}/${SCHEMA_NAME}.status"
+            (
+              CURRENT_VID=$(retry aws glue get-schema \
+                --schema-id "RegistryName=${REGISTRY_NAME},SchemaName=${SCHEMA_NAME}" \
+                --query 'SchemaVersionId' --output text \
+                --region "${AWS_REGION}" || echo "")
+
+              if [ -z "$CURRENT_VID" ] || [ "$CURRENT_VID" = "None" ]; then
+                echo "  ·  ${SCHEMA_NAME}: not registered yet — skipping diff (first registration)"
+                echo "ok" > "$STATUS_FILE"
+                exit 0
+              fi
+
+              CURRENT_DEF=$(retry aws glue get-schema-version \
+                --schema-version-id "$CURRENT_VID" \
+                --query 'SchemaDefinition' --output text \
+                --region "${AWS_REGION}" || echo "")
+
+              if [ -z "$CURRENT_DEF" ]; then
+                echo "  ⚠  ${SCHEMA_NAME}: could not fetch current definition — skipping diff"
+                echo "ok" > "$STATUS_FILE"
+                exit 0
+              fi
+
+              CURRENT_FILE="${TEMP_DIR}/${SCHEMA_NAME}.current.json"
+              printf '%s' "$CURRENT_DEF" > "$CURRENT_FILE"
+
+              if python3 scripts/diff-glue-schemas.py \
+                     "$CURRENT_FILE" "$FILE" \
+                     --schema-name "$SCHEMA_NAME"; then
+                echo "ok" > "$STATUS_FILE"
+              else
+                echo "breaking" > "$STATUS_FILE"
+              fi
+            ) > "$OUT_FILE" 2>&1
+          }
+
+          # Bounded parallelism — at most MAX_PARALLEL diff subprocesses run at once.
+          # Each makes 2 Glue API calls (get-schema + get-schema-version), so
+          # in-flight requests = 2 × MAX_PARALLEL. Default 5 stays within Glue's
+          # 10 req/s burst limit. Sliding window via bash 4.3+ wait -n (ubuntu-latest
+          # ships bash 5.1). ThrottlingException is caught by retry(): it jumps to a
+          # minimum 10s backoff with jitter to spread workers and back off gracefully.
+          # Tune with RETRY_MAX (default: 3) and RETRY_BASE_DELAY (default: 1s).
+          MAX_PARALLEL="${MAX_PARALLEL:-5}"
+          PIDS=()
+          NAMES=()
+          _active=0
+          for FILE in internal/eventschema/*.json; do
+            SCHEMA_NAME=$(basename "$FILE" .json)
+            NAMES+=("$SCHEMA_NAME")
+            if [ "${_active}" -ge "${MAX_PARALLEL}" ]; then
+              wait -n || true
+              _active=$((_active - 1))
+            fi
+            diff_one_schema "$SCHEMA_NAME" "$FILE" &
+            PIDS+=($!)
+            _active=$((_active + 1))
+          done
+
+          for PID in "${PIDS[@]}"; do
+            wait "$PID" || true
+          done
+
+          # Print buffered output in deterministic order, then tally results.
+          BREAKING_COUNT=0
+          BREAKING_SCHEMAS=()
+          for SCHEMA_NAME in "${NAMES[@]}"; do
+            [ -f "${TEMP_DIR}/${SCHEMA_NAME}.out" ] && cat "${TEMP_DIR}/${SCHEMA_NAME}.out"
+            if [ -f "${TEMP_DIR}/${SCHEMA_NAME}.status" ] && \
+               grep -q "^breaking$" "${TEMP_DIR}/${SCHEMA_NAME}.status"; then
+              BREAKING_COUNT=$((BREAKING_COUNT + 1))
+              BREAKING_SCHEMAS+=("$SCHEMA_NAME")
+            fi
+          done
+
+          # Write diff metrics before any exit so the emit step always has a value.
+          [ -n "${RUNNER_TEMP:-}" ] && \
+            printf '{"breaking_count":%d}\n' "$BREAKING_COUNT" \
+            > "${RUNNER_TEMP}/schema-diff-metrics.json" 2>/dev/null || true
+
+          # Push BreakingChangesBlocked immediately — metric reaches CloudWatch even if the
+          # runner crashes (OOM, preemption) before the Emit metrics step runs. Non-fatal.
+          aws cloudwatch put-metric-data \
+            --namespace "${METRICS_NAMESPACE:-BCBP/SchemaRegistry}" \
+            --metric-name "BreakingChangesBlocked" \
+            --value "${BREAKING_COUNT}" \
+            --unit Count \
+            --dimensions "Name=Environment,Value=${ENVIRONMENT}" "Name=RegistryName,Value=${REGISTRY_NAME}" \
+            --region "${AWS_REGION}" 2>/dev/null || true
+
+          if [ "$BREAKING_COUNT" -gt 0 ]; then
+            echo "" >&2
+            echo "  ──────────────────────────────────────────────────────────────────" >&2
+            echo "  BREAKING CHANGES — ${BREAKING_COUNT} schema(s) must be versioned" >&2
+            echo "  ──────────────────────────────────────────────────────────────────" >&2
+            for SCHEMA_NAME in "${BREAKING_SCHEMAS[@]}"; do
+              echo "" >&2
+              echo "  ❌  ${SCHEMA_NAME}" >&2
+              echo "      Suggested fix:" >&2
+              echo "        1. In api/asyncapi.yaml: rename the event to ${SCHEMA_NAME}.v2" >&2
+              echo "        2. Run: make extract-schemas" >&2
+              echo "        3. Publish both ${SCHEMA_NAME} and ${SCHEMA_NAME}.v2 for one release" >&2
+              echo "        4. Retire ${SCHEMA_NAME} once consumers have migrated" >&2
+            done
+            echo "" >&2
+            echo "  See api/asyncapi.yaml § 'Schema Evolution Rules' for the full protocol." >&2
+            exit 1
+          fi
+
+      # Defensive pre-flight: ensure the Glue registry exists before attempting
+      # schema registration. Running this as a separate step means CI failure is
+      # attributed to "Ensure registry exists" (IAM issue, wrong region, etc.)
+      # rather than the ambiguous "Register schemas" step.
+      #
+      # Idempotent: get-registry → already exists → skip.
+      #             get-registry → not found     → create-registry.
+      # Race-safe:  if two runs create simultaneously, AlreadyExistsException
+      #             on the second create is treated as success.
+      - name: Ensure registry exists
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          retry() {
+            # Retry a Glue API call up to RETRY_MAX times (default: 3).
+            # ThrottlingException / TooManyRequestsException → jump to a minimum
+            # 10s backoff; all other failures → standard exponential back-off.
+            # Jitter (0–50 % of current delay) spreads concurrent workers to avoid
+            # a thundering-herd when multiple schemas retry simultaneously.
+            # Backoff is capped at 60s. RETRY_MAX and RETRY_BASE_DELAY are
+            # configurable via GitHub environment variables.
+            local n=0 delay="${RETRY_BASE_DELAY:-1}" _err
+            _err=$(mktemp)
+            until "$@" 2>"$_err"; do
+              n=$((n + 1))
+              if [ "$n" -ge "${RETRY_MAX:-3}" ]; then
+                printf '  ✘  Glue API: all %d attempts failed\n' "${RETRY_MAX:-3}" >&2
+                cat "$_err" >&2; rm -f "$_err"; return 1
+              fi
+              if grep -qiE "Throttl|TooManyRequests|Rate exceeded" "$_err" 2>/dev/null; then
+                [ "$delay" -lt 10 ] && delay=10
+                printf '  ⟳  Glue throttled (attempt %d) — retrying in %ds\n' "$n" "$delay" >&2
+              else
+                printf '  ⟳  Glue API: attempt %d failed — retrying in %ds\n' "$n" "$delay" >&2
+              fi
+              sleep $(( delay + RANDOM % (delay / 2 + 1) ))
+              delay=$(( delay * 2 > 60 ? 60 : delay * 2 ))
+            done
+            rm -f "$_err"
+          }
+
+          if retry aws glue get-registry \
+               --registry-id "RegistryName=${REGISTRY_NAME}" \
+               --region "${AWS_REGION}" \
+               --query 'RegistryArn' --output text; then
+            echo "Registry '${REGISTRY_NAME}' already exists — skipping creation."
+          else
+            echo "Registry '${REGISTRY_NAME}' not found — creating..."
+            STDERR_FILE=$(mktemp)
+            if ! aws glue create-registry \
+                   --registry-name "${REGISTRY_NAME}" \
+                   --region "${AWS_REGION}" \
+                   2>"$STDERR_FILE"; then
+              # AlreadyExistsException = concurrent run created it first — harmless.
+              if grep -q "AlreadyExistsException" "$STDERR_FILE"; then
+                echo "Registry '${REGISTRY_NAME}' already exists (concurrent creation)."
+              else
+                echo "ERROR: failed to create registry '${REGISTRY_NAME}':" >&2
+                cat "$STDERR_FILE" >&2
+                rm -f "$STDERR_FILE"
+                exit 1
+              fi
+            else
+              echo "Registry '${REGISTRY_NAME}' created."
+            fi
+            rm -f "$STDERR_FILE"
+          fi
+
+      - name: Register schemas
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: bash scripts/register-glue-schemas.sh
+
+      # Append a dated entry to docs/schema-changelog.md for each schema that
+      # was just registered as NEW VERSION or CREATED. Diffs against the previous
+      # Glue version so the entry documents exactly what changed. Commits and
+      # pushes the file back to the branch; the push does not re-trigger CI
+      # because docs/ is not in the workflow path filter.
+      #
+      # Concurrency guard — two staging runs triggered in rapid succession (two
+      # commits each touching a schema file) will race on this push. The retry
+      # loop handles both possible outcomes:
+      #   Clean rebase   — the concurrent run modified something unrelated; we
+      #                    rebase and push our entry on top.
+      #   Conflict       — both runs prepended the same idempotency key
+      #                    (## {TODAY} · staging · `{REGISTRY}`); the winner
+      #                    already wrote today's entry. We skip our now-redundant
+      #                    commit and stop — the changelog is already current.
+      # After _MAX failed attempts, the step exits 0 (non-fatal): schema
+      # registration succeeded; only the docs update is deferred.
+      - name: Update schema changelog
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ENVIRONMENT: staging
+        run: |
+          python3 scripts/update-schema-changelog.py
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/schema-changelog.md
+          if git diff --staged --quiet; then
+            echo "  ·  changelog unchanged — nothing to commit"
+          else
+            git commit -m "docs: update schema changelog for $(date -u +%Y-%m-%d)"
+            _MAX=3
+            _i=0
+            while [ "$_i" -lt "$_MAX" ]; do
+              _i=$((_i + 1))
+              if git push origin HEAD; then
+                echo "  ✔  changelog pushed (attempt ${_i})"
+                break
+              fi
+              if [ "$_i" -ge "$_MAX" ]; then
+                echo "  ⚠  changelog push failed after ${_MAX} attempts — entry will appear on next schema change" >&2
+                break
+              fi
+              echo "  ⟳  push rejected (attempt ${_i}) — rebasing on remote and retrying..."
+              git fetch origin main
+              if git rebase origin/main; then
+                continue  # clean rebase — retry push on next iteration
+              fi
+              # Conflict on docs/schema-changelog.md — the concurrent run already
+              # wrote today's entry (same idempotency key). Our commit is redundant.
+              git rebase --skip || git rebase --abort || true
+              echo "  ·  concurrent run wrote today's entry — changelog is current"
+              break
+            done
+          fi
+
+      # Emit operational metrics to CloudWatch, Prometheus text format (stdout),
+      # and structured logs. Runs even when prior steps fail so breaking-change
+      # counts are always recorded. PUSHGATEWAY_URL is optional — skip if unset.
+      - name: Emit metrics
+        if: always()
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ENVIRONMENT: staging
+          JOB_STATUS: ${{ job.status }}
+          PUSHGATEWAY_URL: ${{ secrets.PUSHGATEWAY_URL }}
+          ALARM_SNS_ARN: ${{ secrets.ALARM_SNS_ARN }}
+          ORPHAN_ALERT_THRESHOLD: ${{ vars.ORPHAN_ALERT_THRESHOLD }}
+          REGISTRATIONS_SPIKE_THRESHOLD: ${{ vars.REGISTRATIONS_SPIKE_THRESHOLD }}
+          UNUSED_EVENTS_ALERT_THRESHOLD: ${{ vars.UNUSED_EVENTS_ALERT_THRESHOLD }}
+        run: bash scripts/emit-schema-metrics.sh
+
+  # ── Production ───────────────────────────────────────────────────────────────
+  # Runs on every published GitHub Release. Registration happens after the
+  # Docker image is tagged and pushed, ensuring the schema versions in the
+  # registry correspond to deployed service versions.
+  production:
+    name: Register schemas → production
+    runs-on: ubuntu-latest
+    if: |
+      github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && inputs.environment == 'production')
+    environment: production
+    permissions:
+      contents: write    # needed for the "Update schema changelog" step to push docs/
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          # For releases, check out the tagged commit so schemas match the release.
+          ref: ${{ github.event.release.tag_name || github.ref }}
+          fetch-depth: 2    # depth 2 gives HEAD~1 for enum-semantics Pass 3
+
+      - name: Validate schemas
+        run: |
+          echo "── Pass 1: JSON syntax (jq) ─────────────────────────────────"
+          SYNTAX_FAIL=0
+          for f in internal/eventschema/*.json; do
+            if jq empty < "$f" 2>/tmp/jq-err; then
+              echo "  ✔  $f"
+            else
+              echo "  ✘  $f — invalid JSON:" >&2
+              sed 's/^/      /' /tmp/jq-err >&2
+              SYNTAX_FAIL=1
+            fi
+          done
+          [ "$SYNTAX_FAIL" -eq 0 ] || exit 1
+
+          echo ""
+          echo "── Pass 2: JSON Schema meta-schema (check-jsonschema) ───────"
+          pip install check-jsonschema --quiet
+          if check-jsonschema --check-metaschema internal/eventschema/*.json; then
+            echo "  All schemas are structurally valid."
+          else
+            echo "" >&2
+            echo "  One or more schema files failed meta-schema validation." >&2
+            echo "  Fix the schema and re-push — no schemas were uploaded." >&2
+            exit 1
+          fi
+
+          echo ""
+          echo "── Pass 3: Enum semantic drift (check-enum-semantics) ───────"
+          # Structural diff catches field removal / enum narrowing.  This pass
+          # catches a different class: an enum value that still exists but whose
+          # documented meaning (x-enum-descriptions) changed — invisible to JSON
+          # Schema comparison.  Uses HEAD~1 (parent commit) as the base; silently
+          # skips if HEAD~1 is unavailable (first commit, shallow depth < 2).
+          pip install pyyaml --quiet
+          if git show HEAD~1:api/asyncapi.yaml > /tmp/asyncapi-base.yaml 2>/dev/null; then
+            python3 scripts/check-enum-semantics.py /tmp/asyncapi-base.yaml api/asyncapi.yaml || exit 1
+          else
+            echo "  ·  HEAD~1 not available — semantic check skipped (no prior commit)"
+          fi
+
+          echo ""
+          echo "── Pass 4: Schema lifecycle (check-schema-lifecycle) ────────"
+          # Prevents schema explosion: ensures every event type has an x-lifecycle
+          # annotation and that deprecated schemas have a retire-after deadline.
+          # Retired schemas fail CI until deleted from Glue + removed from the repo.
+          # pyyaml is already installed by Pass 3 above.
+          python3 scripts/check-schema-lifecycle.py api/asyncapi.yaml || exit 1
+
+          echo ""
+          echo "── Pass 5: Consumer open-schema guard (no additionalProperties: false) ──"
+          # Event schemas MUST declare additionalProperties: true (or omit the key, which
+          # defaults to true in JSON Schema draft-07).  additionalProperties: false creates
+          # a closed shape: any new field added by the producer in a future Glue schema
+          # version will be rejected by consumers using strict deserializers
+          # (Go: DisallowUnknownFields, Java: FAIL_ON_UNKNOWN_PROPERTIES, Pydantic: extra=forbid).
+          # Open schemas signal to consumers and tooling that new fields may appear at any
+          # time without a version bump.  The per-language required settings are documented
+          # in api/asyncapi.yaml § x-forward-compatibility.
+          STRICT_SCHEMAS=0
+          for f in internal/eventschema/*.json; do
+            if jq -e '."additionalProperties" == false' "$f" > /dev/null 2>&1; then
+              printf '::error file=%s::additionalProperties: false — closed schema breaks forward-compatibility. Change to true or remove the key.\n' "$f"
+              echo "  ✘  $f — additionalProperties: false (closed schema; breaks consumer forward-compatibility)" >&2
+              STRICT_SCHEMAS=$((STRICT_SCHEMAS + 1))
+            else
+              echo "  ✔  $f"
+            fi
+          done
+          if [ "$STRICT_SCHEMAS" -gt 0 ]; then
+            echo "" >&2
+            printf '  %d schema(s) use additionalProperties: false.\n' "$STRICT_SCHEMAS" >&2
+            echo "  Closed schemas prevent forward-compatible evolution: when the producer" >&2
+            echo "  adds a new field in a later Glue schema version, strict-mode consumers" >&2
+            echo "  will reject the envelope entirely.  Fix: set additionalProperties: true" >&2
+            echo "  (or remove the key — draft-07 default is permissive)." >&2
+            echo "  See api/asyncapi.yaml § x-forward-compatibility for required per-language" >&2
+            echo "  consumer settings." >&2
+            exit 1
+          fi
+
+          echo "── Pass 6: Consumer strict-mode scan ───────────────────────────"
+          # Scans this repo's Go source for DisallowUnknownFields / sonic.ConfigStrict.
+          # These settings cause consumers to reject payloads with new fields — an additive
+          # schema change then becomes a runtime crash.  The scan emits ::warning (not
+          # exit 1): each match may be in non-event code and requires human review.
+          # External consumer services are governed by x-consumer-sdk in api/asyncapi.yaml.
+          STRICT_HITS=0
+          while IFS= read -r _hit; do
+            _file=$(printf '%s' "$_hit" | cut -d: -f1)
+            _linenum=$(printf '%s' "$_hit" | cut -d: -f2)
+            printf '::warning file=%s,line=%s::Strict-mode decoder detected — confirm this site does not decode iam-user-events payloads. If it does, remove DisallowUnknownFields / sonic.ConfigStrict. See api/asyncapi.yaml §x-forward-compatibility.\n' \
+              "$_file" "$_linenum"
+            echo "  ⚠  $_hit"
+            STRICT_HITS=$((STRICT_HITS + 1))
+          done < <(grep -rn --include="*.go" \
+              -e "DisallowUnknownFields" \
+              -e "sonic\.ConfigStrict" \
+              . 2>/dev/null | grep -v "_test\.go" | grep -v "vendor/" || true)
+          if [ "$STRICT_HITS" -gt 0 ]; then
+            printf '  %d match(es) found — review each ::warning above.\n' "$STRICT_HITS" >&2
+          else
+            echo "  ✔  no strict-mode decoder patterns found in non-test Go source"
+          fi
+
+      - name: Check schema freeze
+        env:
+          SCHEMA_FREEZE: ${{ vars.SCHEMA_FREEZE }}
+          FORCE_REGISTRATION: ${{ inputs.force }}
+          ENVIRONMENT: production
+        run: |
+          if [ "${SCHEMA_FREEZE:-}" = "true" ] && [ "${FORCE_REGISTRATION}" != "true" ]; then
+            printf '::error title=Schema Registry Frozen::Registration is frozen for %s. Schema validation passed — push will register automatically once the freeze is lifted.\n' \
+              "${ENVIRONMENT}"
+            echo ""
+            echo "  ┌──────────────────────────────────────────────────────────────────┐"
+            printf '  │  SCHEMA FREEZE ACTIVE — registration blocked for %-18s│\n' "${ENVIRONMENT} "
+            echo "  └──────────────────────────────────────────────────────────────────┘"
+            echo ""
+            echo "  Why:"
+            echo "    SCHEMA_FREEZE=true is set on the '${ENVIRONMENT}' GitHub environment."
+            echo "    This is used during peak traffic windows, active migrations, or"
+            echo "    incident response to prevent unintended schema side-effects."
+            echo ""
+            echo "  What already happened:"
+            echo "    ✔  Schema validation passed (Passes 1–5)"
+            echo "    ✘  Registration blocked — Glue registry was NOT updated"
+            echo ""
+            echo "  How to proceed:"
+            echo "    Option A — lift the freeze:"
+            echo "      1. Resolve the freeze condition (incident, migration, etc.)"
+            echo "      2. GitHub → Settings → Environments → ${ENVIRONMENT} → Variables:"
+            echo "         set SCHEMA_FREEZE=false  (or delete the variable)"
+            echo "      3. Re-push any schema file to re-trigger registration"
+            echo ""
+            echo "    Option B — force through (emergency use only):"
+            echo "      GitHub → Actions → Glue Schema Registry → Run workflow"
+            echo "      Select environment '${ENVIRONMENT}' and check:"
+            echo "      ☑  Force registration even if SCHEMA_FREEZE is set"
+            echo ""
+            exit 1
+          fi
+          if [ "${FORCE_REGISTRATION}" = "true" ] && [ "${SCHEMA_FREEZE:-}" = "true" ]; then
+            printf '::warning title=Freeze Override::SCHEMA_FREEZE is set on %s but force=true was passed — proceeding with registration.\n' \
+              "${ENVIRONMENT}"
+            echo "  ⚠  freeze overridden by force=true — registration will proceed"
+          else
+            echo "  ✔  no freeze active — registration may proceed"
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Detect orphaned schemas
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ENVIRONMENT: production
+          METRICS_NAMESPACE: ${{ vars.METRICS_NAMESPACE }}
+        run: |
+          retry() {
+            # Retry a Glue API call up to RETRY_MAX times (default: 3).
+            # ThrottlingException / TooManyRequestsException → jump to a minimum
+            # 10s backoff; all other failures → standard exponential back-off.
+            # Jitter (0–50 % of current delay) spreads concurrent workers to avoid
+            # a thundering-herd when multiple schemas retry simultaneously.
+            # Backoff is capped at 60s. RETRY_MAX and RETRY_BASE_DELAY are
+            # configurable via GitHub environment variables.
+            local n=0 delay="${RETRY_BASE_DELAY:-1}" _err
+            _err=$(mktemp)
+            until "$@" 2>"$_err"; do
+              n=$((n + 1))
+              if [ "$n" -ge "${RETRY_MAX:-3}" ]; then
+                printf '  ✘  Glue API: all %d attempts failed\n' "${RETRY_MAX:-3}" >&2
+                cat "$_err" >&2; rm -f "$_err"; return 1
+              fi
+              if grep -qiE "Throttl|TooManyRequests|Rate exceeded" "$_err" 2>/dev/null; then
+                [ "$delay" -lt 10 ] && delay=10
+                printf '  ⟳  Glue throttled (attempt %d) — retrying in %ds\n' "$n" "$delay" >&2
+              else
+                printf '  ⟳  Glue API: attempt %d failed — retrying in %ds\n' "$n" "$delay" >&2
+              fi
+              sleep $(( delay + RANDOM % (delay / 2 + 1) ))
+              delay=$(( delay * 2 > 60 ? 60 : delay * 2 ))
+            done
+            rm -f "$_err"
+          }
+
+          GLUE_SCHEMAS=$(retry aws glue list-schemas \
+            --registry-id "RegistryName=${REGISTRY_NAME}" \
+            --query 'Schemas[].SchemaName' \
+            --output text \
+            --region "${AWS_REGION}" || echo "")
+
+          if [ -z "$GLUE_SCHEMAS" ] || [ "$GLUE_SCHEMAS" = "None" ]; then
+            echo "  ·  Registry '${REGISTRY_NAME}' not found or empty — nothing to check."
+            exit 0
+          fi
+
+          ORPHAN_COUNT=0
+          while IFS= read -r SCHEMA_NAME; do
+            [ -z "$SCHEMA_NAME" ] && continue
+            REPO_FILE="internal/eventschema/${SCHEMA_NAME}.json"
+            if [ ! -f "$REPO_FILE" ]; then
+              echo "  ⚠  ORPHANED: '${SCHEMA_NAME}' is registered in Glue but has no" \
+                   "file in internal/eventschema/"
+              echo "     If this event type is retired, delete it from Glue manually:"
+              echo "       aws glue delete-schema \\"
+              echo "         --schema-id 'RegistryName=${REGISTRY_NAME},SchemaName=${SCHEMA_NAME}' \\"
+              echo "         --region ${AWS_REGION}"
+              ORPHAN_COUNT=$((ORPHAN_COUNT + 1))
+            fi
+          done <<< "$GLUE_SCHEMAS"
+
+          if [ "$ORPHAN_COUNT" -gt 0 ]; then
+            echo ""
+            echo "  ⚠  ${ORPHAN_COUNT} orphaned schema(s) found in '${REGISTRY_NAME}'."
+            echo "  This workflow never deletes schemas automatically."
+            echo "  Review each schema and delete manually once consumers have migrated."
+          else
+            echo "  ✔  No orphaned schemas — all Glue schemas have a repo file."
+          fi
+
+          # Write orphan metrics for the emit step (best-effort).
+          [ -n "${RUNNER_TEMP:-}" ] && \
+            printf '{"orphan_count":%d}\n' "$ORPHAN_COUNT" \
+            > "${RUNNER_TEMP}/schema-orphan-metrics.json" 2>/dev/null || true
+
+          # Push OrphanedSchemas immediately — metric reaches CloudWatch even if the runner
+          # crashes (OOM, preemption) before the Emit metrics step runs. Non-fatal.
+          aws cloudwatch put-metric-data \
+            --namespace "${METRICS_NAMESPACE:-BCBP/SchemaRegistry}" \
+            --metric-name "OrphanedSchemas" \
+            --value "${ORPHAN_COUNT}" \
+            --unit Count \
+            --dimensions "Name=Environment,Value=${ENVIRONMENT}" "Name=RegistryName,Value=${REGISTRY_NAME}" \
+            --region "${AWS_REGION}" 2>/dev/null || true
+
+      - name: Assess event usage
+        if: vars.USAGE_METRIC_NAMESPACE != ''
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          USAGE_METRIC_NAMESPACE: ${{ vars.USAGE_METRIC_NAMESPACE }}
+          USAGE_METRIC_NAME: ${{ vars.USAGE_METRIC_NAME }}
+          USAGE_METRIC_DIMENSION: ${{ vars.USAGE_METRIC_DIMENSION }}
+          USAGE_LOOKBACK_DAYS: ${{ vars.USAGE_LOOKBACK_DAYS }}
+          USAGE_COLD_THRESHOLD_DAYS: ${{ vars.USAGE_COLD_THRESHOLD_DAYS }}
+        run: |
+          pip install boto3 --quiet
+          python3 scripts/check-event-usage.py \
+            --schema-dir internal/eventschema \
+            --namespace  "${USAGE_METRIC_NAMESPACE}" \
+            --metric-name "${USAGE_METRIC_NAME:-EventsPublished}" \
+            --dimension   "${USAGE_METRIC_DIMENSION:-EventType}" \
+            --lookback    "${USAGE_LOOKBACK_DAYS:-30}" \
+            --cold        "${USAGE_COLD_THRESHOLD_DAYS:-7}" \
+            --output      "${RUNNER_TEMP}/schema-usage-metrics.json" \
+            --region      "${AWS_REGION}" || true
+
+      - name: Enforce usage → lifecycle
+        if: vars.USAGE_METRIC_NAMESPACE != ''
+        run: |
+          python3 scripts/check-usage-lifecycle-bridge.py \
+            --usage-file "${RUNNER_TEMP}/schema-usage-metrics.json" \
+            --asyncapi   api/asyncapi.yaml || exit 1
+
+      - name: Diff schemas against registry
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ENVIRONMENT: production
+          METRICS_NAMESPACE: ${{ vars.METRICS_NAMESPACE }}
+        run: |
+          # Retry a Glue API call up to 3 times with exponential back-off.
+          # Stderr from each attempt is suppressed; only the retry notice is emitted.
+          retry() {
+            # Retry a Glue API call up to RETRY_MAX times (default: 3).
+            # ThrottlingException / TooManyRequestsException → jump to a minimum
+            # 10s backoff; all other failures → standard exponential back-off.
+            # Jitter (0–50 % of current delay) spreads concurrent workers to avoid
+            # a thundering-herd when multiple schemas retry simultaneously.
+            # Backoff is capped at 60s. RETRY_MAX and RETRY_BASE_DELAY are
+            # configurable via GitHub environment variables.
+            local n=0 delay="${RETRY_BASE_DELAY:-1}" _err
+            _err=$(mktemp)
+            until "$@" 2>"$_err"; do
+              n=$((n + 1))
+              if [ "$n" -ge "${RETRY_MAX:-3}" ]; then
+                printf '  ✘  Glue API: all %d attempts failed\n' "${RETRY_MAX:-3}" >&2
+                cat "$_err" >&2; rm -f "$_err"; return 1
+              fi
+              if grep -qiE "Throttl|TooManyRequests|Rate exceeded" "$_err" 2>/dev/null; then
+                [ "$delay" -lt 10 ] && delay=10
+                printf '  ⟳  Glue throttled (attempt %d) — retrying in %ds\n' "$n" "$delay" >&2
+              else
+                printf '  ⟳  Glue API: attempt %d failed — retrying in %ds\n' "$n" "$delay" >&2
+              fi
+              sleep $(( delay + RANDOM % (delay / 2 + 1) ))
+              delay=$(( delay * 2 > 60 ? 60 : delay * 2 ))
+            done
+            rm -f "$_err"
+          }
+
+          TEMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TEMP_DIR"' EXIT
+
+          diff_one_schema() {
+            local SCHEMA_NAME="$1" FILE="$2"
+            local OUT_FILE="${TEMP_DIR}/${SCHEMA_NAME}.out"
+            local STATUS_FILE="${TEMP_DIR}/${SCHEMA_NAME}.status"
+            (
+              CURRENT_VID=$(retry aws glue get-schema \
+                --schema-id "RegistryName=${REGISTRY_NAME},SchemaName=${SCHEMA_NAME}" \
+                --query 'SchemaVersionId' --output text \
+                --region "${AWS_REGION}" || echo "")
+
+              if [ -z "$CURRENT_VID" ] || [ "$CURRENT_VID" = "None" ]; then
+                echo "  ·  ${SCHEMA_NAME}: not registered yet — skipping diff (first registration)"
+                echo "ok" > "$STATUS_FILE"
+                exit 0
+              fi
+
+              CURRENT_DEF=$(retry aws glue get-schema-version \
+                --schema-version-id "$CURRENT_VID" \
+                --query 'SchemaDefinition' --output text \
+                --region "${AWS_REGION}" || echo "")
+
+              if [ -z "$CURRENT_DEF" ]; then
+                echo "  ⚠  ${SCHEMA_NAME}: could not fetch current definition — skipping diff"
+                echo "ok" > "$STATUS_FILE"
+                exit 0
+              fi
+
+              CURRENT_FILE="${TEMP_DIR}/${SCHEMA_NAME}.current.json"
+              printf '%s' "$CURRENT_DEF" > "$CURRENT_FILE"
+
+              if python3 scripts/diff-glue-schemas.py \
+                     "$CURRENT_FILE" "$FILE" \
+                     --schema-name "$SCHEMA_NAME"; then
+                echo "ok" > "$STATUS_FILE"
+              else
+                echo "breaking" > "$STATUS_FILE"
+              fi
+            ) > "$OUT_FILE" 2>&1
+          }
+
+          # Bounded parallelism — at most MAX_PARALLEL diff subprocesses run at once.
+          # Each makes 2 Glue API calls (get-schema + get-schema-version), so
+          # in-flight requests = 2 × MAX_PARALLEL. Default 5 stays within Glue's
+          # 10 req/s burst limit. Sliding window via bash 4.3+ wait -n (ubuntu-latest
+          # ships bash 5.1). ThrottlingException is caught by retry(): it jumps to a
+          # minimum 10s backoff with jitter to spread workers and back off gracefully.
+          # Tune with RETRY_MAX (default: 3) and RETRY_BASE_DELAY (default: 1s).
+          MAX_PARALLEL="${MAX_PARALLEL:-5}"
+          PIDS=()
+          NAMES=()
+          _active=0
+          for FILE in internal/eventschema/*.json; do
+            SCHEMA_NAME=$(basename "$FILE" .json)
+            NAMES+=("$SCHEMA_NAME")
+            if [ "${_active}" -ge "${MAX_PARALLEL}" ]; then
+              wait -n || true
+              _active=$((_active - 1))
+            fi
+            diff_one_schema "$SCHEMA_NAME" "$FILE" &
+            PIDS+=($!)
+            _active=$((_active + 1))
+          done
+
+          for PID in "${PIDS[@]}"; do
+            wait "$PID" || true
+          done
+
+          BREAKING_COUNT=0
+          BREAKING_SCHEMAS=()
+          for SCHEMA_NAME in "${NAMES[@]}"; do
+            [ -f "${TEMP_DIR}/${SCHEMA_NAME}.out" ] && cat "${TEMP_DIR}/${SCHEMA_NAME}.out"
+            if [ -f "${TEMP_DIR}/${SCHEMA_NAME}.status" ] && \
+               grep -q "^breaking$" "${TEMP_DIR}/${SCHEMA_NAME}.status"; then
+              BREAKING_COUNT=$((BREAKING_COUNT + 1))
+              BREAKING_SCHEMAS+=("$SCHEMA_NAME")
+            fi
+          done
+
+          # Write diff metrics before any exit so the emit step always has a value.
+          [ -n "${RUNNER_TEMP:-}" ] && \
+            printf '{"breaking_count":%d}\n' "$BREAKING_COUNT" \
+            > "${RUNNER_TEMP}/schema-diff-metrics.json" 2>/dev/null || true
+
+          # Push BreakingChangesBlocked immediately — metric reaches CloudWatch even if the
+          # runner crashes (OOM, preemption) before the Emit metrics step runs. Non-fatal.
+          aws cloudwatch put-metric-data \
+            --namespace "${METRICS_NAMESPACE:-BCBP/SchemaRegistry}" \
+            --metric-name "BreakingChangesBlocked" \
+            --value "${BREAKING_COUNT}" \
+            --unit Count \
+            --dimensions "Name=Environment,Value=${ENVIRONMENT}" "Name=RegistryName,Value=${REGISTRY_NAME}" \
+            --region "${AWS_REGION}" 2>/dev/null || true
+
+          if [ "$BREAKING_COUNT" -gt 0 ]; then
+            echo "" >&2
+            echo "  ──────────────────────────────────────────────────────────────────" >&2
+            echo "  BREAKING CHANGES — ${BREAKING_COUNT} schema(s) must be versioned" >&2
+            echo "  ──────────────────────────────────────────────────────────────────" >&2
+            for SCHEMA_NAME in "${BREAKING_SCHEMAS[@]}"; do
+              echo "" >&2
+              echo "  ❌  ${SCHEMA_NAME}" >&2
+              echo "      Suggested fix:" >&2
+              echo "        1. In api/asyncapi.yaml: rename the event to ${SCHEMA_NAME}.v2" >&2
+              echo "        2. Run: make extract-schemas" >&2
+              echo "        3. Publish both ${SCHEMA_NAME} and ${SCHEMA_NAME}.v2 for one release" >&2
+              echo "        4. Retire ${SCHEMA_NAME} once consumers have migrated" >&2
+            done
+            echo "" >&2
+            echo "  See api/asyncapi.yaml § 'Schema Evolution Rules' for the full protocol." >&2
+            exit 1
+          fi
+
+      - name: Ensure registry exists
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          retry() {
+            # Retry a Glue API call up to RETRY_MAX times (default: 3).
+            # ThrottlingException / TooManyRequestsException → jump to a minimum
+            # 10s backoff; all other failures → standard exponential back-off.
+            # Jitter (0–50 % of current delay) spreads concurrent workers to avoid
+            # a thundering-herd when multiple schemas retry simultaneously.
+            # Backoff is capped at 60s. RETRY_MAX and RETRY_BASE_DELAY are
+            # configurable via GitHub environment variables.
+            local n=0 delay="${RETRY_BASE_DELAY:-1}" _err
+            _err=$(mktemp)
+            until "$@" 2>"$_err"; do
+              n=$((n + 1))
+              if [ "$n" -ge "${RETRY_MAX:-3}" ]; then
+                printf '  ✘  Glue API: all %d attempts failed\n' "${RETRY_MAX:-3}" >&2
+                cat "$_err" >&2; rm -f "$_err"; return 1
+              fi
+              if grep -qiE "Throttl|TooManyRequests|Rate exceeded" "$_err" 2>/dev/null; then
+                [ "$delay" -lt 10 ] && delay=10
+                printf '  ⟳  Glue throttled (attempt %d) — retrying in %ds\n' "$n" "$delay" >&2
+              else
+                printf '  ⟳  Glue API: attempt %d failed — retrying in %ds\n' "$n" "$delay" >&2
+              fi
+              sleep $(( delay + RANDOM % (delay / 2 + 1) ))
+              delay=$(( delay * 2 > 60 ? 60 : delay * 2 ))
+            done
+            rm -f "$_err"
+          }
+
+          if retry aws glue get-registry \
+               --registry-id "RegistryName=${REGISTRY_NAME}" \
+               --region "${AWS_REGION}" \
+               --query 'RegistryArn' --output text; then
+            echo "Registry '${REGISTRY_NAME}' already exists — skipping creation."
+          else
+            echo "Registry '${REGISTRY_NAME}' not found — creating..."
+            STDERR_FILE=$(mktemp)
+            if ! aws glue create-registry \
+                   --registry-name "${REGISTRY_NAME}" \
+                   --region "${AWS_REGION}" \
+                   2>"$STDERR_FILE"; then
+              if grep -q "AlreadyExistsException" "$STDERR_FILE"; then
+                echo "Registry '${REGISTRY_NAME}' already exists (concurrent creation)."
+              else
+                echo "ERROR: failed to create registry '${REGISTRY_NAME}':" >&2
+                cat "$STDERR_FILE" >&2
+                rm -f "$STDERR_FILE"
+                exit 1
+              fi
+            else
+              echo "Registry '${REGISTRY_NAME}' created."
+            fi
+            rm -f "$STDERR_FILE"
+          fi
+
+      - name: Register schemas
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: bash scripts/register-glue-schemas.sh
+
+      # Same changelog update as staging, but the production job checks out the
+      # release tag (detached HEAD), so we push explicitly to refs/heads/main.
+      # Same concurrency guard as the staging step: on push rejection, fetch +
+      # rebase origin/main; if the rebase conflicts (concurrent run already wrote
+      # today's key), skip the redundant commit and stop. Non-fatal throughout.
+      - name: Update schema changelog
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ENVIRONMENT: production
+        run: |
+          python3 scripts/update-schema-changelog.py
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/schema-changelog.md
+          if git diff --staged --quiet; then
+            echo "  ·  changelog unchanged — nothing to commit"
+          else
+            git commit -m "docs: update schema changelog for $(date -u +%Y-%m-%d) (production)"
+            _MAX=3
+            _i=0
+            while [ "$_i" -lt "$_MAX" ]; do
+              _i=$((_i + 1))
+              if git push origin HEAD:refs/heads/main; then
+                echo "  ✔  changelog pushed (attempt ${_i})"
+                break
+              fi
+              if [ "$_i" -ge "$_MAX" ]; then
+                echo "  ⚠  changelog push failed after ${_MAX} attempts — entry will appear on next schema change" >&2
+                break
+              fi
+              echo "  ⟳  push rejected (attempt ${_i}) — rebasing on remote and retrying..."
+              git fetch origin main
+              if git rebase origin/main; then
+                continue  # clean rebase — retry push on next iteration
+              fi
+              # Conflict on docs/schema-changelog.md — concurrent run already wrote
+              # today's entry (same idempotency key). Skip the redundant commit.
+              git rebase --skip || git rebase --abort || true
+              echo "  ·  concurrent run wrote today's entry — changelog is current"
+              break
+            done
+          fi
+
+      - name: Emit metrics
+        if: always()
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ENVIRONMENT: production
+          JOB_STATUS: ${{ job.status }}
+          PUSHGATEWAY_URL: ${{ secrets.PUSHGATEWAY_URL }}
+          ALARM_SNS_ARN: ${{ secrets.ALARM_SNS_ARN }}
+          ORPHAN_ALERT_THRESHOLD: ${{ vars.ORPHAN_ALERT_THRESHOLD }}
+          REGISTRATIONS_SPIKE_THRESHOLD: ${{ vars.REGISTRATIONS_SPIKE_THRESHOLD }}
+          UNUSED_EVENTS_ALERT_THRESHOLD: ${{ vars.UNUSED_EVENTS_ALERT_THRESHOLD }}
+        run: bash scripts/emit-schema-metrics.sh
+
+  # ── PR check ─────────────────────────────────────────────────────────────────
+  # Runs on pull requests targeting main when schema files change.
+  # Validates schemas and diffs against the staging registry to detect breaking
+  # changes before merge — the same checks the staging job runs after merge,
+  # so developers see the result without waiting for a push to main.
+  #
+  # This job is READ-ONLY: it never writes to the registry.
+  # It uses the staging environment so it reads from the same registry that the
+  # post-merge staging job would write to.
+  #
+  # Note on environment protection rules: if the staging environment requires
+  # manual approval, this PR check will pause waiting for a reviewer. To avoid
+  # that, configure the staging environment's deployment policy to allow
+  # automatic execution for pull_request events, or create a separate
+  # "staging-readonly" environment with no approval requirement that uses the
+  # same AWS credentials (scoped to glue:Get* and glue:List* only for PRs).
+  pr-check:
+    name: Schema diff check (PR → staging)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    environment: staging
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2    # depth 2 gives HEAD~1 for enum-semantics Pass 3
+
+      # Pre-upload validation — no AWS credentials needed.
+      - name: Validate schemas
+        run: |
+          echo "── Pass 1: JSON syntax (jq) ─────────────────────────────────"
+          SYNTAX_FAIL=0
+          for f in internal/eventschema/*.json; do
+            if jq empty < "$f" 2>/tmp/jq-err; then
+              echo "  ✔  $f"
+            else
+              echo "  ✘  $f — invalid JSON:" >&2
+              sed 's/^/      /' /tmp/jq-err >&2
+              SYNTAX_FAIL=1
+            fi
+          done
+          [ "$SYNTAX_FAIL" -eq 0 ] || exit 1
+
+          echo ""
+          echo "── Pass 2: JSON Schema meta-schema (check-jsonschema) ───────"
+          pip install check-jsonschema --quiet
+          if check-jsonschema --check-metaschema internal/eventschema/*.json; then
+            echo "  All schemas are structurally valid."
+          else
+            echo "" >&2
+            echo "  One or more schema files failed meta-schema validation." >&2
+            echo "  Fix the schema and re-push — no schemas were uploaded." >&2
+            exit 1
+          fi
+
+          echo ""
+          echo "── Pass 3: Enum semantic drift (check-enum-semantics) ───────"
+          # Structural diff catches field removal / enum narrowing.  This pass
+          # catches a different class: an enum value that still exists but whose
+          # documented meaning (x-enum-descriptions) changed — invisible to JSON
+          # Schema comparison.  Uses HEAD~1 (parent commit) as the base; silently
+          # skips if HEAD~1 is unavailable (first commit, shallow depth < 2).
+          pip install pyyaml --quiet
+          if git show HEAD~1:api/asyncapi.yaml > /tmp/asyncapi-base.yaml 2>/dev/null; then
+            python3 scripts/check-enum-semantics.py /tmp/asyncapi-base.yaml api/asyncapi.yaml || exit 1
+          else
+            echo "  ·  HEAD~1 not available — semantic check skipped (no prior commit)"
+          fi
+
+          echo ""
+          echo "── Pass 4: Schema lifecycle (check-schema-lifecycle) ────────"
+          # Prevents schema explosion: ensures every event type has an x-lifecycle
+          # annotation and that deprecated schemas have a retire-after deadline.
+          # Retired schemas fail CI until deleted from Glue + removed from the repo.
+          # pyyaml is already installed by Pass 3 above.
+          python3 scripts/check-schema-lifecycle.py api/asyncapi.yaml || exit 1
+
+          echo ""
+          echo "── Pass 5: Consumer open-schema guard (no additionalProperties: false) ──"
+          # Event schemas MUST declare additionalProperties: true (or omit the key, which
+          # defaults to true in JSON Schema draft-07).  additionalProperties: false creates
+          # a closed shape: any new field added by the producer in a future Glue schema
+          # version will be rejected by consumers using strict deserializers
+          # (Go: DisallowUnknownFields, Java: FAIL_ON_UNKNOWN_PROPERTIES, Pydantic: extra=forbid).
+          # Open schemas signal to consumers and tooling that new fields may appear at any
+          # time without a version bump.  The per-language required settings are documented
+          # in api/asyncapi.yaml § x-forward-compatibility.
+          STRICT_SCHEMAS=0
+          for f in internal/eventschema/*.json; do
+            if jq -e '."additionalProperties" == false' "$f" > /dev/null 2>&1; then
+              printf '::error file=%s::additionalProperties: false — closed schema breaks forward-compatibility. Change to true or remove the key.\n' "$f"
+              echo "  ✘  $f — additionalProperties: false (closed schema; breaks consumer forward-compatibility)" >&2
+              STRICT_SCHEMAS=$((STRICT_SCHEMAS + 1))
+            else
+              echo "  ✔  $f"
+            fi
+          done
+          if [ "$STRICT_SCHEMAS" -gt 0 ]; then
+            echo "" >&2
+            printf '  %d schema(s) use additionalProperties: false.\n' "$STRICT_SCHEMAS" >&2
+            echo "  Closed schemas prevent forward-compatible evolution: when the producer" >&2
+            echo "  adds a new field in a later Glue schema version, strict-mode consumers" >&2
+            echo "  will reject the envelope entirely.  Fix: set additionalProperties: true" >&2
+            echo "  (or remove the key — draft-07 default is permissive)." >&2
+            echo "  See api/asyncapi.yaml § x-forward-compatibility for required per-language" >&2
+            echo "  consumer settings." >&2
+            exit 1
+          fi
+
+          echo "── Pass 6: Consumer strict-mode scan ───────────────────────────"
+          # Scans this repo's Go source for DisallowUnknownFields / sonic.ConfigStrict.
+          # These settings cause consumers to reject payloads with new fields — an additive
+          # schema change then becomes a runtime crash.  The scan emits ::warning (not
+          # exit 1): each match may be in non-event code and requires human review.
+          # External consumer services are governed by x-consumer-sdk in api/asyncapi.yaml.
+          STRICT_HITS=0
+          while IFS= read -r _hit; do
+            _file=$(printf '%s' "$_hit" | cut -d: -f1)
+            _linenum=$(printf '%s' "$_hit" | cut -d: -f2)
+            printf '::warning file=%s,line=%s::Strict-mode decoder detected — confirm this site does not decode iam-user-events payloads. If it does, remove DisallowUnknownFields / sonic.ConfigStrict. See api/asyncapi.yaml §x-forward-compatibility.\n' \
+              "$_file" "$_linenum"
+            echo "  ⚠  $_hit"
+            STRICT_HITS=$((STRICT_HITS + 1))
+          done < <(grep -rn --include="*.go" \
+              -e "DisallowUnknownFields" \
+              -e "sonic\.ConfigStrict" \
+              . 2>/dev/null | grep -v "_test\.go" | grep -v "vendor/" || true)
+          if [ "$STRICT_HITS" -gt 0 ]; then
+            printf '  %d match(es) found — review each ::warning above.\n' "$STRICT_HITS" >&2
+          else
+            echo "  ✔  no strict-mode decoder patterns found in non-test Go source"
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Read-only diff: fetch each schema from the staging registry and run
+      # diff-glue-schemas.py. Fails the PR if any breaking change is detected.
+      # Schema fetches run in parallel — see the staging job for design notes.
+      - name: Diff schemas against staging registry
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ENVIRONMENT: staging
+          METRICS_NAMESPACE: ${{ vars.METRICS_NAMESPACE }}
+        run: |
+          # Retry a Glue API call up to 3 times with exponential back-off.
+          # Stderr from each attempt is suppressed; only the retry notice is emitted.
+          retry() {
+            # Retry a Glue API call up to RETRY_MAX times (default: 3).
+            # ThrottlingException / TooManyRequestsException → jump to a minimum
+            # 10s backoff; all other failures → standard exponential back-off.
+            # Jitter (0–50 % of current delay) spreads concurrent workers to avoid
+            # a thundering-herd when multiple schemas retry simultaneously.
+            # Backoff is capped at 60s. RETRY_MAX and RETRY_BASE_DELAY are
+            # configurable via GitHub environment variables.
+            local n=0 delay="${RETRY_BASE_DELAY:-1}" _err
+            _err=$(mktemp)
+            until "$@" 2>"$_err"; do
+              n=$((n + 1))
+              if [ "$n" -ge "${RETRY_MAX:-3}" ]; then
+                printf '  ✘  Glue API: all %d attempts failed\n' "${RETRY_MAX:-3}" >&2
+                cat "$_err" >&2; rm -f "$_err"; return 1
+              fi
+              if grep -qiE "Throttl|TooManyRequests|Rate exceeded" "$_err" 2>/dev/null; then
+                [ "$delay" -lt 10 ] && delay=10
+                printf '  ⟳  Glue throttled (attempt %d) — retrying in %ds\n' "$n" "$delay" >&2
+              else
+                printf '  ⟳  Glue API: attempt %d failed — retrying in %ds\n' "$n" "$delay" >&2
+              fi
+              sleep $(( delay + RANDOM % (delay / 2 + 1) ))
+              delay=$(( delay * 2 > 60 ? 60 : delay * 2 ))
+            done
+            rm -f "$_err"
+          }
+
+          TEMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TEMP_DIR"' EXIT
+
+          diff_one_schema() {
+            local SCHEMA_NAME="$1" FILE="$2"
+            local OUT_FILE="${TEMP_DIR}/${SCHEMA_NAME}.out"
+            local STATUS_FILE="${TEMP_DIR}/${SCHEMA_NAME}.status"
+            (
+              CURRENT_VID=$(retry aws glue get-schema \
+                --schema-id "RegistryName=${REGISTRY_NAME},SchemaName=${SCHEMA_NAME}" \
+                --query 'SchemaVersionId' --output text \
+                --region "${AWS_REGION}" || echo "")
+
+              if [ -z "$CURRENT_VID" ] || [ "$CURRENT_VID" = "None" ]; then
+                echo "  ·  ${SCHEMA_NAME}: not registered yet — skipping diff (first registration)"
+                echo "ok" > "$STATUS_FILE"
+                exit 0
+              fi
+
+              CURRENT_DEF=$(retry aws glue get-schema-version \
+                --schema-version-id "$CURRENT_VID" \
+                --query 'SchemaDefinition' --output text \
+                --region "${AWS_REGION}" || echo "")
+
+              if [ -z "$CURRENT_DEF" ]; then
+                echo "  ⚠  ${SCHEMA_NAME}: could not fetch current definition — skipping diff"
+                echo "ok" > "$STATUS_FILE"
+                exit 0
+              fi
+
+              CURRENT_FILE="${TEMP_DIR}/${SCHEMA_NAME}.current.json"
+              printf '%s' "$CURRENT_DEF" > "$CURRENT_FILE"
+
+              if python3 scripts/diff-glue-schemas.py \
+                     "$CURRENT_FILE" "$FILE" \
+                     --schema-name "$SCHEMA_NAME"; then
+                echo "ok" > "$STATUS_FILE"
+              else
+                echo "breaking" > "$STATUS_FILE"
+              fi
+            ) > "$OUT_FILE" 2>&1
+          }
+
+          # Bounded parallelism — at most MAX_PARALLEL diff subprocesses run at once.
+          # Each makes 2 Glue API calls (get-schema + get-schema-version), so
+          # in-flight requests = 2 × MAX_PARALLEL. Default 5 stays within Glue's
+          # 10 req/s burst limit. Sliding window via bash 4.3+ wait -n (ubuntu-latest
+          # ships bash 5.1). ThrottlingException is caught by retry(): it jumps to a
+          # minimum 10s backoff with jitter to spread workers and back off gracefully.
+          # Tune with RETRY_MAX (default: 3) and RETRY_BASE_DELAY (default: 1s).
+          MAX_PARALLEL="${MAX_PARALLEL:-5}"
+          PIDS=()
+          NAMES=()
+          _active=0
+          for FILE in internal/eventschema/*.json; do
+            SCHEMA_NAME=$(basename "$FILE" .json)
+            NAMES+=("$SCHEMA_NAME")
+            if [ "${_active}" -ge "${MAX_PARALLEL}" ]; then
+              wait -n || true
+              _active=$((_active - 1))
+            fi
+            diff_one_schema "$SCHEMA_NAME" "$FILE" &
+            PIDS+=($!)
+            _active=$((_active + 1))
+          done
+
+          for PID in "${PIDS[@]}"; do
+            wait "$PID" || true
+          done
+
+          BREAKING_COUNT=0
+          BREAKING_SCHEMAS=()
+          for SCHEMA_NAME in "${NAMES[@]}"; do
+            [ -f "${TEMP_DIR}/${SCHEMA_NAME}.out" ] && cat "${TEMP_DIR}/${SCHEMA_NAME}.out"
+            if [ -f "${TEMP_DIR}/${SCHEMA_NAME}.status" ] && \
+               grep -q "^breaking$" "${TEMP_DIR}/${SCHEMA_NAME}.status"; then
+              BREAKING_COUNT=$((BREAKING_COUNT + 1))
+              BREAKING_SCHEMAS+=("$SCHEMA_NAME")
+            fi
+          done
+
+          # Write diff metrics before any exit so the emit step always has a value.
+          [ -n "${RUNNER_TEMP:-}" ] && \
+            printf '{"breaking_count":%d}\n' "$BREAKING_COUNT" \
+            > "${RUNNER_TEMP}/schema-diff-metrics.json" 2>/dev/null || true
+
+          # Push BreakingChangesBlocked immediately — metric reaches CloudWatch even if the
+          # runner crashes (OOM, preemption) before the Emit metrics step runs. Non-fatal.
+          aws cloudwatch put-metric-data \
+            --namespace "${METRICS_NAMESPACE:-BCBP/SchemaRegistry}" \
+            --metric-name "BreakingChangesBlocked" \
+            --value "${BREAKING_COUNT}" \
+            --unit Count \
+            --dimensions "Name=Environment,Value=${ENVIRONMENT}" "Name=RegistryName,Value=${REGISTRY_NAME}" \
+            --region "${AWS_REGION}" 2>/dev/null || true
+
+          if [ "$BREAKING_COUNT" -gt 0 ]; then
+            echo "" >&2
+            echo "  ──────────────────────────────────────────────────────────────────" >&2
+            echo "  BREAKING CHANGES — ${BREAKING_COUNT} schema(s) must be versioned" >&2
+            echo "  ──────────────────────────────────────────────────────────────────" >&2
+            for SCHEMA_NAME in "${BREAKING_SCHEMAS[@]}"; do
+              echo "" >&2
+              echo "  ❌  ${SCHEMA_NAME}" >&2
+              echo "      Suggested fix:" >&2
+              echo "        1. In api/asyncapi.yaml: rename the event to ${SCHEMA_NAME}.v2" >&2
+              echo "        2. Run: make extract-schemas" >&2
+              echo "        3. Publish both ${SCHEMA_NAME} and ${SCHEMA_NAME}.v2 for one release" >&2
+              echo "        4. Retire ${SCHEMA_NAME} once consumers have migrated" >&2
+            done
+            echo "" >&2
+            echo "  See api/asyncapi.yaml § 'Schema Evolution Rules' for the full protocol." >&2
+            exit 1
+          fi
+
+      # Emit diff metrics only (no register or usage metrics in this read-only job).
+      # Still pushes to CloudWatch so blocking attempts are visible in dashboards.
+      - name: Emit metrics
+        if: always()
+        env:
+          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ENVIRONMENT: staging
+          JOB_STATUS: ${{ job.status }}
+          PUSHGATEWAY_URL: ${{ secrets.PUSHGATEWAY_URL }}
+          ALARM_SNS_ARN: ${{ secrets.ALARM_SNS_ARN }}
+          ORPHAN_ALERT_THRESHOLD: ${{ vars.ORPHAN_ALERT_THRESHOLD }}
+          REGISTRATIONS_SPIKE_THRESHOLD: ${{ vars.REGISTRATIONS_SPIKE_THRESHOLD }}
+          UNUSED_EVENTS_ALERT_THRESHOLD: ${{ vars.UNUSED_EVENTS_ALERT_THRESHOLD }}
+        run: bash scripts/emit-schema-metrics.sh

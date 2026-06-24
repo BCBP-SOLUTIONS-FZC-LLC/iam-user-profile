@@ -2,6 +2,8 @@ package http
 
 import (
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
@@ -11,15 +13,59 @@ import (
 )
 
 const (
-	batchRateLimit = 20 // max batch requests per second per process
-	batchRateBurst = 5  // burst allowance
+	batchRateLimit      = 20        // max batch requests per second per user
+	batchRateBurst      = 5         // burst allowance per user
+	batchLimiterIdleTTL = time.Hour // evict per-user entries idle longer than this
+	batchLimiterMaxSize = 10_000    // trigger a sweep when the map exceeds this count
 )
+
+type limiterEntry struct {
+	lim      *rate.Limiter
+	lastSeen time.Time
+}
+
+// perUserLimiter maintains one token-bucket per user ID. Idle entries are
+// evicted lazily when the map grows past batchLimiterMaxSize.
+type perUserLimiter struct {
+	mu      sync.Mutex
+	entries map[uuid.UUID]*limiterEntry
+}
+
+func newPerUserLimiter() *perUserLimiter {
+	return &perUserLimiter{entries: make(map[uuid.UUID]*limiterEntry)}
+}
+
+// get returns the rate.Limiter for userID, creating one on first access.
+func (p *perUserLimiter) get(userID uuid.UUID) *rate.Limiter {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.entries[userID]
+	if !ok {
+		e = &limiterEntry{lim: rate.NewLimiter(rate.Limit(batchRateLimit), batchRateBurst)}
+		p.entries[userID] = e
+	}
+	e.lastSeen = time.Now()
+	if len(p.entries) > batchLimiterMaxSize {
+		p.sweep()
+	}
+	return e.lim
+}
+
+// sweep removes entries idle longer than batchLimiterIdleTTL. Must be called with p.mu held.
+func (p *perUserLimiter) sweep() {
+	cutoff := time.Now().Add(-batchLimiterIdleTTL)
+	for id, e := range p.entries {
+		if e.lastSeen.Before(cutoff) {
+			delete(p.entries, id)
+		}
+	}
+}
 
 type UserHandler struct {
 	svc          *service.UserService
 	avail        *service.AvailabilityService
 	log          HandlerLogger
-	batchLimiter *rate.Limiter
+	batchLimiter *perUserLimiter
 }
 
 func NewUserHandler(svc *service.UserService, avail *service.AvailabilityService, log HandlerLogger) *UserHandler {
@@ -27,7 +73,7 @@ func NewUserHandler(svc *service.UserService, avail *service.AvailabilityService
 		svc:          svc,
 		avail:        avail,
 		log:          log,
-		batchLimiter: rate.NewLimiter(rate.Limit(batchRateLimit), batchRateBurst),
+		batchLimiter: newPerUserLimiter(),
 	}
 }
 
@@ -88,7 +134,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 // BatchGetUsers retrieves multiple user profiles in a single request.
 //
 // @Summary      Batch get user profiles
-// @Description  Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the "missing" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Future sequential listing endpoints will populate next_cursor for forward iteration. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
+// @Description  Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the "missing" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Future sequential listing endpoints will populate next_cursor for forward iteration. Rate limiting is enforced per caller: X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
 // @Tags         Users
 // @Accept       json
 // @Produce      json
@@ -114,7 +160,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		return
 	}
 
-	if !checkRateLimit(c, h.batchLimiter, batchRateBurst, "too many batch requests") {
+	if !checkRateLimit(c, h.batchLimiter.get(rc.UserID), batchRateBurst, "too many batch requests") {
 		return
 	}
 

@@ -47,5 +47,5 @@
 // @tag.name         Internal
 // @tag.description  Internal service-to-service endpoints (restricted — not for external callers)
 //
-// @x-rateLimit {"default":"100 req/min","burst":5,"scope":"per-process (shared across connections on the same replica)","headers":{"X-RateLimit-Limit":"Maximum requests per burst window","X-RateLimit-Remaining":"Remaining requests in the current window","X-RateLimit-Reset":"Unix timestamp when the limit fully resets"},"notes":"POST /users/batch enforces an additional 20 req/s token-bucket limit per process. Rate-limited requests return HTTP 429."}
+// @x-rateLimit {"default":"100 req/min","burst":5,"scope":"per-user (keyed by x-user-id; each caller gets an independent token bucket)","headers":{"X-RateLimit-Limit":"Maximum requests per burst window","X-RateLimit-Remaining":"Remaining requests in the current window","X-RateLimit-Reset":"Unix timestamp when the limit fully resets"},"notes":"POST /users/batch enforces 20 req/s with burst=5 per caller (x-user-id). Idle per-user buckets are evicted after 1 hour. Rate-limited requests return HTTP 429."}
 package main

@@ -59,6 +59,7 @@ help:
 	@echo "  make fmt-check       - verify gofmt formatting (no changes applied)"
 	@echo "  make mod-verify      - go mod verify (check module download integrity)"
 	@echo "  make vuln-check      - govulncheck on internal and pkg packages"
+	@echo "  make extract-schemas - derive internal/eventschema/*.json from api/asyncapi.yaml"
 	@echo "  make swag            - generate Swagger docs from annotations (output: docs/swagger/)"
 	@echo "  make godoc           - serve docs locally via pkgsite (http://localhost:8080)"
 	@echo "  make clean           - remove build artefacts"
@@ -210,6 +211,17 @@ race:
 # -----------------------------
 # SWAGGER
 # -----------------------------
+
+# extract-schemas: derive internal/eventschema/*.json from api/asyncapi.yaml.
+# api/asyncapi.yaml is the single source of truth for event payload schemas.
+# Re-run whenever asyncapi.yaml changes; commit the updated JSON files alongside.
+# The JSON files are embedded into the binary via //go:embed and uploaded to
+# the AWS Glue Schema Registry in CI.
+.PHONY: extract-schemas
+extract-schemas:
+	@echo "Extracting event schemas from api/asyncapi.yaml..."
+	@python3 scripts/extract-asyncapi-schemas.py
+	@echo "Done. Run 'git add internal/eventschema/' to stage the changes."
 
 # swag: generate Swagger JSON/YAML from handler annotations into docs/swagger/.
 # Re-run whenever annotations change. The output is checked in to the repo.

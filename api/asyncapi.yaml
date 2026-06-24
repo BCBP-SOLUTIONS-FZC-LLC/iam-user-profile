@@ -74,6 +74,169 @@ info:
     ── Consumer Conformance ─────────────────────────────────────────────────────
     See ARCHITECTURE.md § "Consumer conformance checklist" for the full checklist
     that downstream services must satisfy before subscribing to this channel.
+    See x-forward-compatibility below for per-language deserialization settings.
+
+  x-forward-compatibility:
+    summary: >-
+      Non-breaking schema updates (added fields, widened enums) are registered in
+      Glue and deployed to the producer WITHOUT requiring a consumer migration cycle.
+      Consumers MUST be forward-compatible or they will silently drop or crash on
+      new fields. The CI diff step emits ⚠ warnings when such changes are detected.
+    rollout-sequence:
+      - "1. Register new schema (Glue UUID rotates; envelope.dataschema changes)"
+      - "2. Deploy all consumers (forward-compatible deserialization settings below)"
+      - "3. Deploy producer (starts emitting new fields / wider enums)"
+    required-settings:
+      go-encoding-json: "Do NOT call json.Decoder.DisallowUnknownFields(). Unknown fields are silently ignored by default."
+      go-sonic: "Do NOT use sonic.ConfigStrict. Use sonic.ConfigDefault or sonic.ConfigFastest."
+      java-jackson: "mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false) OR @JsonIgnoreProperties(ignoreUnknown=true) on every payload class."
+      python-pydantic-v2: "model_config = ConfigDict(extra='ignore') on every payload model."
+      kotlin-serialization: "Json { ignoreUnknownKeys = true } on the Json instance used to decode payloads."
+    enum-safety: >-
+      All switch/match/when on enum values MUST include a default/else branch.
+      Enum widening is a backward-compatible change; new values appear in production
+      without a consumer migration. An unhandled enum value crashes exhaustive matchers.
+    open-schema-contract: >-
+      All payload schemas in internal/eventschema/ declare "additionalProperties": true.
+      This is an explicit contract signal: the shape is OPEN — new fields may appear in
+      any Glue schema version without a version bump. CI Pass 5 (consumer open-schema
+      guard) enforces this by rejecting any schema that re-introduces
+      "additionalProperties": false. Do not add that keyword — not in the JSON files,
+      not in generated schemas, not in x-schema-extension blocks in asyncapi.yaml.
+      On the consumer side the required-settings above (DisallowUnknownFields=false,
+      FAIL_ON_UNKNOWN_PROPERTIES=false, extra='ignore', ignoreUnknownKeys=true) must be
+      in place BEFORE the producer is deployed, or new fields will crash those consumers.
+    ci-integration: >-
+      scripts/diff-glue-schemas.py emits ⚠ consumer-impact lines and a deploy-order
+      note when a non-breaking change affects forward-compatibility. CI blocks
+      breaking changes entirely; non-breaking changes pass but surface the warnings.
+      Pass 5 of the Validate schemas step additionally blocks any schema that declares
+      additionalProperties: false, preventing the closed-schema anti-pattern from being
+      re-introduced via future schema regeneration or manual edits.
+      Pass 6 scans Go source for DisallowUnknownFields / sonic.ConfigStrict and emits
+      ::warning annotations when found so reviewers can confirm those sites do not decode
+      iam-user-events payloads.
+
+  x-semantic-contract:
+    summary: >-
+      JSON Schema structural diff (diff-glue-schemas.py) cannot detect semantic drift:
+      a field's units, scale, or business meaning can change without any structural
+      difference. Example: "price": 100 was USD cents, now is USD dollars — type stays
+      integer, constraints unchanged, but every consumer's interpretation is wrong.
+    detection: >-
+      If field descriptions or titles change between Glue versions, diff-glue-schemas.py
+      emits a score-2 "Pass B: semantic drift signal" consumer_note in the changelog.
+      This is the only automated signal available — semantic intent lives in
+      human-readable documentation, not in the JSON Schema type system.
+    required-action: >-
+      When a "Pass B" annotation appears in CI output or the changelog, the PR author
+      MUST confirm in the "Event Schema Semantic Evolution" checklist that the change is
+      wording-only. If the field's observable meaning changed (units, scale, encoding,
+      nullability), create a versioned type (e.g. user.updated.v2) and mark the old type
+      deprecated. Do not reuse an existing field name for a semantically different value.
+    field-annotation-guidance: >-
+      Annotate fields with semantic intent in their description or a companion x-unit
+      extension so drift is detectable during review. Examples:
+        amount:
+          type: integer
+          description: "Transaction amount in minor units (e.g. cents for USD, paise for INR).
+                        Never dollars. Divide by 100 to get display value."
+        score:
+          type: number
+          description: "Normalised relevance score in the range [0.0, 1.0].
+                        Not a percentage. Not an integer rank."
+
+  x-consumer-sdk:
+    summary: >-
+      Consumer SDKs MUST be configured for lenient decoding before subscribing to
+      this channel. The required settings are listed under x-forward-compatibility.
+      This section documents enforcement mechanisms.
+    in-repo-enforcement: >-
+      CI Pass 6 (consumer strict-mode scan) greps this repository's Go source for
+      DisallowUnknownFields and sonic.ConfigStrict. Matches emit ::warning annotations
+      so reviewers can verify each site does not decode iam-user-events payloads.
+      Test files (*.go with _test suffix) and vendor/ are excluded.
+    out-of-repo-guidance: >-
+      External consumer services must enforce lenient decoding in their own codebase.
+      The recommended approach for platform-managed services is to use the shared
+      platform-events SQS consumer, which is configured to use encoding/json defaults
+      (lenient). Services that wrap the raw message bytes must opt in to lenient mode
+      explicitly — see x-forward-compatibility.required-settings for the per-language
+      settings. The platform team reviews new SQS subscriptions for strict-mode usage
+      as part of the onboarding checklist.
+
+  x-version-governance:
+    summary: >-
+      Glue schema version numbers are not API versions — they are internal counters
+      that increment on every backward-compatible structural change. High version numbers
+      (beyond SCHEMA_VERSIONS_ALERT_THRESHOLD, default 10) signal that a schema has been
+      evolving in-place rather than being compacted into a clean .v2 event type.
+    compaction-protocol: |
+      When a schema exceeds the version threshold, introduce a clean-slate replacement:
+        1. Create  internal/eventschema/{name}.v2.json  (new field layout from scratch)
+        2. Register {name}.v2 as a new AsyncAPI message in this file with x-lifecycle:
+           {status: active}
+        3. Mark the old message: x-lifecycle: {status: deprecated, deprecated-by: {name}.v2,
+           retire-after: YYYY-MM-DD}
+        4. Dual-publish from the producer for one release cycle
+        5. Migrate all consumers to the .v2 type (notify owners via x-owner.slack)
+        6. Retire the old type — check-schema-lifecycle.py prints the exact cleanup commands
+    why-not-always-v2: >-
+      Backward-compatible changes (new optional fields, widened enums) do NOT require
+      a .v2 event type — they register a new Glue version UUID that consumers handle
+      transparently. A .v2 is warranted when cumulative evolution has made the schema
+      complex enough that a clean redesign improves clarity, or when a semantic breaking
+      change forces it.
+    cleanup-cadence: |
+      Cleanup actions are manual and deliberate — never automated without operator approval.
+
+      Monthly  (schema-prune.yml, schedule):
+        • Dry-run listing of orphaned schemas (in Glue, no repo file).
+        • Operator reviews output → re-triggers with dry_run=false when ready.
+
+      Quarterly  (schema-health-quarterly.yml, schedule):
+        • Runs check-schema-lifecycle.py — surfaces overdue deprecations, stale
+          x-usage-override entries, and missing lifecycle annotations.
+        • Reports any schema whose Glue version exceeds SCHEMA_VERSIONS_ALERT_THRESHOLD
+          (default 10) as a compaction candidate.
+        • No mutations — purely a review prompt for the owning team.
+
+      Ad-hoc  (schema-prune.yml, workflow_dispatch):
+        • Operator-triggered execute mode deletes retired schemas and archives
+          all version definitions to docs/schema-archive/.
+        • Production pruning is always manual; the schedule only targets staging.
+
+      Version accumulation trigger:
+        • SCHEMA_VERSIONS_ALERT_THRESHOLD exceeded  → SchemaVersionAccumulation CW alarm
+        • Three consecutive quarterly reviews with a schema above threshold → initiate
+          compaction-protocol above for that schema before the next review
+
+  x-usage-override:
+    summary: >-
+      Escape hatch for CloudWatch usage false negatives. When check-event-usage.py
+      reports NEVER_SEEN but the team knows the event IS active (CW metric delay,
+      namespace migration, missing dimension), add this annotation to suppress
+      NEVER_SEEN enforcement in check-usage-lifecycle-bridge.py for a bounded window.
+    format: |
+      # In a components/messages entry:
+      x-usage-override:
+        status: active-override   # the only accepted value
+        reason: "CloudWatch namespace migration in progress — metrics will appear once
+                 the USAGE_METRIC_NAMESPACE env var is updated in the staging environment"
+        until:  YYYY-MM-DD        # remove the annotation on or after this date
+    lifecycle: >-
+      check-schema-lifecycle.py warns when x-usage-override.until is in the past so
+      stale overrides are noticed and cleaned up. The override MUST be removed once
+      CloudWatch data normalises — leaving it in place would permanently suppress
+      lifecycle enforcement for that event type.
+    when-to-use:
+      - CloudWatch namespace or dimension name changed and the old lookback window covers the gap
+      - Metrics are delayed due to a CloudWatch service event (check AWS Service Health)
+      - A new event type was just registered and has not yet accumulated lookback-window data
+    when-not-to-use:
+      - As a permanent workaround for missing metrics — fix the metric emission instead
+      - To defer a legitimate deprecation decision — the event should be marked deprecated
+
   license:
     name: Proprietary
 
@@ -614,6 +777,11 @@ components:
       name: UserProvisioned
       title: User Provisioned
       summary: Emitted when a new user row is created for the first time (HTTP endpoint 15).
+      x-lifecycle:
+        status: active    # active | deprecated | retired — see ARCHITECTURE.md § Schema Lifecycle
+      x-owner:
+        team: team-user-platform
+        slack: "#user-events"
       contentType: application/json
       traits:
         - $ref: '#/components/messageTraits/glueWireFormat'
@@ -639,6 +807,11 @@ components:
         Emitted when a user's display identity (name, job title, timezone, locale,
         credentials) or preferences (signature, LLM prefs, notification prefs) change.
         AuthZ Enrichment Service subscribes to receive the email field when it changes.
+      x-lifecycle:
+        status: active    # active | deprecated | retired — see ARCHITECTURE.md § Schema Lifecycle
+      x-owner:
+        team: team-user-platform
+        slack: "#user-events"
       contentType: application/json
       traits:
         - $ref: '#/components/messageTraits/glueWireFormat'
@@ -663,6 +836,11 @@ components:
       summary: |
         Emitted when a user's availability status, OOO window, or delegate pointer
         is updated. Consumed by Workflow Service (task reassignment) and AuthZ.
+      x-lifecycle:
+        status: active    # active | deprecated | retired — see ARCHITECTURE.md § Schema Lifecycle
+      x-owner:
+        team: team-user-platform
+        slack: "#user-events"
       contentType: application/json
       traits:
         - $ref: '#/components/messageTraits/glueWireFormat'
@@ -688,6 +866,11 @@ components:
         Emitted after soft-delete and PII scrub (GDPR Art. 17, HTTP endpoint 17).
         The user row still exists with status=deleted and all PII fields zeroed.
         Consumed by Audit, AuthZ, and Workflow Service (safety-net reassignment).
+      x-lifecycle:
+        status: active    # active | deprecated | retired — see ARCHITECTURE.md § Schema Lifecycle
+      x-owner:
+        team: team-user-platform
+        slack: "#user-events"
       contentType: application/json
       traits:
         - $ref: '#/components/messageTraits/glueWireFormat'
@@ -739,6 +922,22 @@ components:
             - user.updated
             - user.availability.changed
             - user.deleted
+          x-enum-descriptions:
+            user.provisioned: >-
+              A new user record was created via the internal provisioning endpoint.
+              Emitted exactly once per user; never re-emitted on re-provision.
+            user.updated: >-
+              One or more user profile fields were updated. The changed_fields array
+              in the payload lists exactly which fields changed. Consumers should
+              branch on changed_fields values, not assume a full-record update.
+            user.availability.changed: >-
+              The user's availability status, OOO window, or delegate pointer was
+              updated. ooo_from / ooo_until / delegate_user_id presence depends on
+              whether status == ooo.
+            user.deleted: >-
+              The user record was soft-deleted (GDPR erasure or account termination).
+              PII fields are zeroed in the payload. The record is retained in the DB
+              with status=deleted; hard-delete is a separate manual operation.
         subject:
           type: string
           format: uuid
@@ -921,6 +1120,16 @@ components:
           enum:
             - local
             - federated
+          x-enum-descriptions:
+            local: >-
+              Account was created with Keycloak-managed credentials (username + password).
+              The tenant chose self-hosted authentication; Keycloak owns the credential
+              lifecycle. Changing to federated later is a breaking provisioning workflow
+              change and requires a new schema version.
+            federated: >-
+              Account was created via an external IdP (OIDC or SAML federation). Keycloak
+              acts as a broker; the remote IdP owns password resets, MFA, and session
+              policy. The sub / preferred_username originates from the upstream IdP.
           description: |
             IdP origin of the user account — whether the account was created locally
             (Keycloak-managed credentials) or via an external IdP (OIDC/SAML federation).
@@ -963,6 +1172,22 @@ components:
               - templates
               - context_documents
               - notification_preferences
+            x-enum-descriptions:
+              display_name: "User's full display name as shown in the UI."
+              job_title: "User's job title or professional role description."
+              timezone: "IANA timezone identifier (e.g. Asia/Dubai). Affects OOO scheduling and notification delivery windows."
+              locale: "BCP 47 locale tag (e.g. en-US). Affects UI language, date formatting, and number formatting."
+              phone: "User's primary phone number in E.164 format."
+              credentials: "Professional credential abbreviations displayed next to the user's name (e.g. MD, CPA, CISA)."
+              email: "User's primary email address. Used for notifications and account recovery."
+              username: "User's login username within the tenant. Changing this is a breaking change for any consumer that stores it."
+              signature_key: "S3 object key for the user's approval signature image. Used by the Approver workflow to embed signatures in documents."
+              signature_image_hash: "SHA-256 hash of the signature image binary. Consumers should verify this hash before embedding the image."
+              preferred_model: "User's preferred LLM model identifier. Consumed by the RAG and Generation Service when building personalised prompts."
+              writing_tone: "User's preferred LLM writing tone (e.g. formal, concise, empathetic). Consumed by the Generation Service."
+              templates: "User's saved LLM prompt template set. Consumed by the Generation Service for quick-prompt selection."
+              context_documents: "S3 keys or metadata for documents uploaded as personal LLM context. Consumed by the RAG Service."
+              notification_preferences: "User's per-event-type notification channel and urgency threshold map. Consumed by the Notification Service."
           description: |
             Names of the user fields that changed. Each value is one of the
             well-known field constants defined above; consumers can switch on
@@ -994,6 +1219,20 @@ components:
             - available
             - busy
             - ooo
+          x-enum-descriptions:
+            available: >-
+              User is reachable and can receive work assignments. Default state after
+              provisioning and after an OOO window expires. ooo_from, ooo_until, and
+              delegate_user_id will be absent.
+            busy: >-
+              User is engaged and not immediately reachable but has not set an OOO
+              window. No delegation is implied. ooo_from, ooo_until, and
+              delegate_user_id will be absent.
+            ooo: >-
+              User is out of office. ooo_from and ooo_until define the window;
+              delegate_user_id identifies the acting delegate. All three fields will
+              be populated. Consumers that route approvals MUST redirect to delegate
+              while this status is active.
         ooo_from:
           type: string
           format: date-time

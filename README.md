@@ -289,6 +289,8 @@ x-tenant-id: <tenant>
 
 `missing` contains IDs that have no profile yet — handle them gracefully (default display name, assume available).
 
+This endpoint is rate-limited **per caller**: 20 req/s with a burst of 5 (keyed by `x-user-id`). Check `X-RateLimit-Remaining` on each response; back off and retry after `X-RateLimit-Reset` on a `429`.
+
 ### 5. RAG & Generation Service — LLM context
 
 Call this once per generation request to build the personalised system prompt. Response is a denormalised snapshot — no N+1 joins needed.
@@ -496,10 +498,11 @@ Omit `expected_version` for last-writer-wins semantics (acceptable for low-conte
 
 | Endpoint | Limit | Scope |
 |----------|-------|-------|
-| `POST /users/:id/signature` | 10 req / burst | Per process (Valkey token bucket in production) — acceptable behind the API gateway; 429s are cheap to retry |
+| `POST /users/batch` | 20 req/s · burst 5 | Per caller (keyed by `x-user-id`) — each user gets an independent in-process token bucket; idle buckets are evicted after 1 hour |
+| `POST /users/:id/signature` | 10 req / burst | Per process (in-memory token bucket) — acceptable behind the API gateway; 429s are cheap to retry |
 | All other endpoints | No hard limit | Subject to API gateway throttling |
 
-A `429 Too Many Requests` response on the signature endpoint means the caller should back off and retry after a short delay.
+A `429 Too Many Requests` response includes `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers. The caller should back off until the reset timestamp.
 
 ---
 
@@ -915,7 +918,7 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | **Trust boundary** | `x-user-id`, `x-tenant-id`, and `x-tenant-roles` must be injected by a **trusted API gateway** after authentication. Never allow clients to set these headers directly. |
 | **Row-Level Security** | Every PostgreSQL query runs with `app.user_id` and `app.tenant_id` GUCs set. RLS policies enforce tenant isolation at the database layer. A missing or mismatched GUC fails closed. |
 | **Signature tenant scope** | `object_key` is validated to start with `<tenant_id>/` before any S3 operation. Server-side SHA-256 verification prevents object substitution attacks. |
-| **Rate limiting** | Signature presign endpoint is rate-limited (10 req/burst) to prevent S3 cost abuse. Production rate limiting uses Valkey token buckets. |
+| **Rate limiting** | `POST /users/batch` is rate-limited per caller (20 req/s, burst 5) — each unique `x-user-id` gets an independent in-process token bucket; idle buckets are evicted after 1 hour. Signature presign endpoint is rate-limited (10 req/burst) to prevent S3 cost abuse. All rate-limited endpoints return `X-RateLimit-*` headers on every response. |
 | **Input validation** | All write endpoints return all validation errors (not fail-fast) as structured 422 responses. Validation logs emit field and code only — no PII values are logged. |
 | **PII / GDPR** | `DELETE /internal/users/:id` scrubs all PII fields (email, name, phone, credentials) with anonymous placeholders before soft-deleting. Signature keys are queued for async S3 deletion. |
 | **Username normalisation** | Usernames are normalised to lowercase on ingest from the IdP. The service validator (`ValidateUsername`) enforces `[a-z0-9_-]{3,64}` after normalisation. |

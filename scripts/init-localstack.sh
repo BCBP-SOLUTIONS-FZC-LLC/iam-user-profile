@@ -6,19 +6,27 @@ awslocal s3 mb s3://user-profile-signatures
 echo "Bucket user-profile-signatures created"
 
 # ── Glue Schema Registry ──────────────────────────────────────────────────────
-# Best-effort: Glue requires a LocalStack Pro license tier that includes it.
-# If unavailable the script continues so SNS/SQS are always created.
+# Best-effort: Glue requires LocalStack Pro. If unavailable the script continues
+# so SNS/SQS are always created.
+# Schema definitions are read from /etc/localstack/init/schemas/ (mounted from
+# internal/eventschema/ in docker-compose.yml) so local dev stays in sync with
+# the source-of-truth JSON files automatically.
+SCHEMA_DIR="/etc/localstack/init/schemas"
 if awslocal glue create-registry --registry-name iam-events 2>/dev/null; then
   echo "Glue registry iam-events created"
-  SCHEMA_DEF='{"$schema":"http://json-schema.org/draft-07/schema#","type":"object"}'
-  for SCHEMA in user.provisioned user.updated user.availability.changed user.deleted; do
+  for SCHEMA_FILE in "${SCHEMA_DIR}"/user.provisioned.json \
+                     "${SCHEMA_DIR}"/user.updated.json \
+                     "${SCHEMA_DIR}"/user.availability.changed.json \
+                     "${SCHEMA_DIR}"/user.deleted.json; do
+    SCHEMA_NAME=$(basename "$SCHEMA_FILE" .json)
+    SCHEMA_DEF=$(cat "$SCHEMA_FILE")
     awslocal glue create-schema \
       --registry-id "RegistryName=iam-events" \
-      --schema-name "$SCHEMA" \
+      --schema-name "$SCHEMA_NAME" \
       --data-format JSON \
-      --compatibility NONE \
+      --compatibility BACKWARD \
       --schema-definition "$SCHEMA_DEF"
-    echo "Glue schema $SCHEMA created"
+    echo "Glue schema $SCHEMA_NAME created"
   done
 else
   echo "Glue not available — skipping registry setup (GLUE_REGISTRY_NAME must remain empty)"
