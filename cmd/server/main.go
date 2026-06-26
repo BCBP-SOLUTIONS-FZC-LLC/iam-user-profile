@@ -34,7 +34,6 @@ import (
 	valkeyAdapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/valkey"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/eventschema"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
@@ -149,19 +148,10 @@ func main() {
 	sqsClient := sqs.NewFromConfig(awsCfg, sqsOpts...)
 	glueClient := glue.NewFromConfig(awsCfg, glueOpts...)
 
-	// Compile event schemas once at startup — validation is cheap, compilation is not.
-	// Panics on malformed embedded schemas (a programming error caught in CI).
-	compiledSchemas, err := eventschema.Compile()
-	if err != nil {
-		panic(fmt.Sprintf("compile event schemas: %v", err))
-	}
-
 	// Build the event codec. When GLUE_REGISTRY_NAME is set, use the Glue Schema
 	// Registry wire format (production). Fall back to a noop codec in dev/test
 	// environments where no registry is configured.
-	// In both cases, wrap with ValidatingCodec so payloads are validated against
-	// the embedded JSON Schemas before being written to the outbox.
-	var innerCodec eventbusadapter.Codec = eventbusadapter.NoopCodec{}
+	var codec eventbusadapter.Codec = eventbusadapter.NoopCodec{}
 	if registryName := os.Getenv("GLUE_REGISTRY_NAME"); registryName != "" {
 		glueSchemas := []string{
 			domain.EventUserProvisioned,
@@ -173,9 +163,8 @@ func main() {
 		if err != nil {
 			panic(fmt.Sprintf("init glue codec: %v", err))
 		}
-		innerCodec = gc
+		codec = gc
 	}
-	codec := eventbusadapter.NewValidatingCodec(innerCodec, compiledSchemas)
 	outboxPublisher := eventbusadapter.New("iam-user-profile", codec)
 	txRunner := pgadapter.NewTxRunner(pool, outboxPublisher)
 
