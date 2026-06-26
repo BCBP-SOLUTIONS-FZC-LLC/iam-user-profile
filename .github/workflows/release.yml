@@ -1,5 +1,5 @@
 # Triggered by version tags (e.g. v1.0.0 or v1.1.0-rc.1).
-# Pipeline: validate → build → docker push + CVE scan → GitHub release
+# Pipeline: validate → build (CHANGELOG gate) → docker (CVE scan + SBOM) → publish
 name: Release
 
 "on":
@@ -14,8 +14,11 @@ name: Release
         required: true
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
@@ -36,7 +39,7 @@ jobs:
     needs: validate
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
@@ -48,7 +51,18 @@ jobs:
             go.sum
             go.mod
 
-      - name: Build
+      # Block the release if CHANGELOG.md has no entry for this tag.
+      # Developers must update CHANGELOG.md before tagging.
+      - name: Verify CHANGELOG entry exists
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          if ! grep -q "## \[${VERSION}\]" CHANGELOG.md 2>/dev/null; then
+            echo "::error title=Missing changelog entry::No CHANGELOG.md entry found for [${VERSION}]. Update CHANGELOG.md before tagging."
+            exit 1
+          fi
+          echo "  ✔  changelog entry found for ${VERSION}"
+
+      - name: Build binary
         run: make build
 
       - name: Verify binary
@@ -58,13 +72,17 @@ jobs:
     name: Docker image → GHCR
     runs-on: ubuntu-latest
     needs: build
+    outputs:
+      digest: ${{ steps.pushed.outputs.digest }}
+      version: ${{ steps.meta.outputs.version }}
     permissions:
       contents: read
       packages: write
       security-events: write
+      actions: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_TAG }}
 
@@ -80,16 +98,19 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE_NAME }}
-          # Produces: vMAJOR.MINOR.PATCH, vMAJOR.MINOR, vMAJOR, latest (non-pre-releases)
+          # Produces: vMAJOR.MINOR.PATCH, vMAJOR.MINOR, vMAJOR (non-pre-releases).
+          # Also tags 'latest' for stable releases (no pre-release suffix).
           tags: |
             type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }}
             type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }}
             type=semver,pattern={{major}},value=${{ env.RELEASE_TAG }}
+            type=raw,value=latest,enable=${{ !contains(env.RELEASE_TAG, '-') }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
       - name: Build and push
+        id: pushed
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -100,10 +121,17 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # Scan the released image for OS and library CVEs. Critical/High findings
-      # fail the release — a known-vulnerable image must not be tagged as a release.
+      - name: Cache Trivy DB
+        uses: actions/cache@v6
+        with:
+          path: /tmp/trivy-cache
+          key: trivy-db-${{ runner.os }}
+
+      # Scan the released image for OS and library CVEs.
+      # Critical/High findings fail the release — a known-vulnerable image
+      # must not be tagged as a release that consuming services will pin.
       - name: Scan image for CVEs
-        uses: aquasecurity/trivy-action@0.29.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}
           format: sarif
@@ -112,20 +140,41 @@ jobs:
           vuln-type: os,library
           severity: CRITICAL,HIGH
           exit-code: '1'
+          cache-dir: /tmp/trivy-cache
 
       - name: Upload Trivy results to GitHub Security
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         if: always()
+        continue-on-error: true
         with:
           sarif_file: trivy-results.sarif
+
+      # CycloneDX SBOM — full component inventory for compliance / audit.
+      - name: Generate SBOM
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}
+          format: cyclonedx
+          output: sbom.cyclonedx.json
+          exit-code: '0'
+          cache-dir: /tmp/trivy-cache
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom-${{ env.RELEASE_TAG }}
+          path: sbom.cyclonedx.json
+          retention-days: 90
 
   publish:
     name: GitHub Release
     runs-on: ubuntu-latest
     needs: docker
+    permissions:
+      contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
@@ -140,6 +189,18 @@ jobs:
             echo "No changelog entry found for ${VERSION}. Update CHANGELOG.md before tagging." >&2
             exit 1
           fi
+          # Append image digest for traceability
+          {
+            echo ""
+            echo "---"
+            echo "**Docker image:** \`${{ env.IMAGE_NAME }}:${{ needs.docker.outputs.version }}\`"
+            echo "**Digest:** \`${{ needs.docker.outputs.digest }}\`"
+          } >> release-notes.md
+
+      - name: Download SBOM
+        uses: actions/download-artifact@v8
+        with:
+          name: sbom-${{ env.RELEASE_TAG }}
 
       - name: Create GitHub Release
         env:
@@ -152,4 +213,5 @@ jobs:
           gh release create "$RELEASE_TAG" \
             --title "$RELEASE_TAG" \
             --notes-file release-notes.md \
+            sbom.cyclonedx.json \
             $PRERELEASE_FLAG

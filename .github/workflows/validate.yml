@@ -1,12 +1,8 @@
 # Reusable validation workflow — called by ci.yml and release.yml.
-# Runs: checkout → Go setup → mod verify → fmt → tidy drift → vet → lint →
-#        vuln → race detector → go-arch-lint → swagger staleness check →
-#        event schema sync check (asyncapi.yaml → internal/eventschema/*.json)
-#
-# The "Race Detector" step is a mandatory blocking gate: it runs the full test
-# suite (unit + postgres + integration) with Go's -race flag. Any data race
-# detected fails this job, which blocks all downstream jobs (coverage, build,
-# docker, release). Do NOT remove -race or skip this step for a "faster" CI run.
+# Two parallel jobs:
+#   test    — race detector (unit · postgres · integration) + arch lint +
+#             swagger staleness + event schema sync
+#   quality — fmt · tidy · vet · lint (golangci-lint) · vuln-check
 name: Validate
 
 "on":
@@ -25,12 +21,13 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
 jobs:
-  validate:
-    name: Validate
+  test:
+    name: test
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}
 
@@ -48,6 +45,67 @@ jobs:
       - name: Verify modules
         run: go mod verify
 
+      # Mandatory blocking gate: runs the full test suite with -race.
+      # Any data race detected here blocks all downstream jobs (coverage,
+      # trivy, smoke, push, release). Do NOT remove or skip.
+      - name: Race Detector — unit · postgres · integration
+        env:
+          TESTCONTAINERS_RYUK_DISABLED: 'true'
+        run: make race
+
+      # Enforces Clean Architecture dependency rules defined in .go-arch-lint.yml.
+      # Prevents adapter code from being imported by core/domain or core/service.
+      - name: Architecture lint
+        run: |
+          go install github.com/fe3dback/go-arch-lint@latest
+          go-arch-lint check --project-path .
+
+      # Regenerates Swagger docs from handler annotations and fails if the
+      # committed artefacts (docs/swagger/) are stale.
+      - name: Swagger staleness check
+        run: |
+          make swag
+          if ! git diff --exit-code docs/swagger/; then
+            echo "Swagger docs are stale — run 'make swag' and commit docs/swagger/."
+            exit 1
+          fi
+
+      # api/asyncapi.yaml is the single source of truth for event payload schemas.
+      # internal/eventschema/*.json are derived from it and read by the
+      # schema-gov governance tool (schema-gov validate --schema-dir internal/eventschema).
+      - name: Install Python deps for schema sync check
+        run: pip install pyyaml --quiet
+      - name: Event schema sync check (AsyncAPI → JSON)
+        run: |
+          if ! python3 scripts/extract-asyncapi-schemas.py --check; then
+            echo ""
+            echo "internal/eventschema/*.json are out of sync with api/asyncapi.yaml."
+            echo "Run:  make extract-schemas"
+            echo "Then: git add internal/eventschema/ && git commit"
+            exit 1
+          fi
+
+  quality:
+    name: quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            go.mod
+
+      - name: Download modules
+        run: go mod download
+
       - name: Format check
         run: make fmt-check
 
@@ -64,51 +122,3 @@ jobs:
 
       - name: Vulnerability check
         run: make vuln-check
-
-      # ── Mandatory gate ────────────────────────────────────────────────────────
-      # This step MUST pass before any downstream job (coverage, build, docker,
-      # release) can run. A data race detected here is a blocking failure.
-      # Do NOT remove -race or skip this step for a "faster" CI run.
-      - name: Race Detector — unit · postgres · integration
-        env:
-          TESTCONTAINERS_RYUK_DISABLED: 'true'
-        run: make race
-
-      # Enforces the Clean Architecture dependency rules defined in .go-arch-lint.yml.
-      # Prevents adapter code from being imported by core/domain or core/service.
-      - name: Architecture lint
-        run: |
-          go install github.com/fe3dback/go-arch-lint@latest
-          go-arch-lint check --project-path .
-
-      # Regenerates Swagger docs from handler annotations and fails if the committed
-      # artefacts (docs/swagger/{docs.go,swagger.json,swagger.yaml}) are stale.
-      # Consumers rely on the checked-in spec; it must always match the source.
-      - name: Swagger staleness check
-        run: |
-          make swag
-          if ! git diff --exit-code docs/swagger/; then
-            echo "Swagger docs are stale — run 'make swag' and commit docs/swagger/."
-            exit 1
-          fi
-
-      # api/asyncapi.yaml is the single source of truth for event payload schemas.
-      # internal/eventschema/*.json are derived from it via scripts/extract-asyncapi-schemas.py.
-      # This step re-derives the JSON files and fails if they do not match what is
-      # committed — meaning asyncapi.yaml was edited without regenerating the JSON files.
-      # Developers must run 'make extract-schemas' and commit the updated JSON files
-      # alongside any asyncapi.yaml change.
-      #
-      # The JSON files serve one purpose: schema definitions read by the
-      # schema-gov governance tool (schema-gov validate --schema-dir internal/eventschema).
-      - name: Install Python deps for schema sync check
-        run: pip install pyyaml --quiet
-      - name: Event schema sync check (AsyncAPI → JSON)
-        run: |
-          if ! python3 scripts/extract-asyncapi-schemas.py --check; then
-            echo ""
-            echo "internal/eventschema/*.json are out of sync with api/asyncapi.yaml."
-            echo "Run:  make extract-schemas"
-            echo "Then: git add internal/eventschema/ && git commit"
-            exit 1
-          fi

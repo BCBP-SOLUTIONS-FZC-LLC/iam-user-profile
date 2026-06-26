@@ -1,4 +1,13 @@
 # CI for https://github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile
+#
+# Parallel flow:
+#
+#   validate/test ──────┐
+#   validate/quality ───┤
+#   lint-dockerfile ────┤──► coverage ──┐
+#   build-image ────────┤   trivy ──────┤──► push (push events only)
+#                       └── smoke ──────┘
+#
 name: CI
 
 "on":
@@ -11,18 +20,69 @@ name: CI
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  IMAGE_NAME: ghcr.io/bcbp-solutions-fzc-llc/iam-user-profile
+  BUILDKIT_PROGRESS: plain
 
 jobs:
+  # ── runs in parallel with lint-dockerfile + build-image ──────────────────
   validate:
     name: Validate
     uses: ./.github/workflows/validate.yml
 
+  # ── runs in parallel with validate + build-image ─────────────────────────
+  lint-dockerfile:
+    name: Lint Dockerfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.3.0
+        with:
+          dockerfile: Dockerfile
+          ignore: DL3008
+
+  # ── runs in parallel with validate + lint-dockerfile ─────────────────────
+  build-image:
+    name: Build image (cache)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # Build and write all layers to GHA cache (no local load needed here).
+      - name: Build image → GHA cache
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: false
+          # Pull fresh base image on push/manual runs; skip on PRs for speed.
+          pull: ${{ github.event_name != 'pull_request' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: BUILD_VERSION=ci-${{ github.sha }}
+
+  # ── gates on validate + lint-dockerfile + build-image ────────────────────
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
-    needs: validate
+    needs: [validate, lint-dockerfile, build-image]
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:17-alpine
@@ -48,7 +108,7 @@ jobs:
           --health-retries 5
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -59,9 +119,8 @@ jobs:
             go.mod
 
       # -race is intentionally omitted here. Race detection is enforced by the
-      # mandatory "Race Detector" step in the validate job, which must pass
-      # before this job can start (needs: validate). Removing -race makes the
-      # coverage pass ~30% faster without weakening the safety guarantee.
+      # mandatory "Race Detector" step in the validate/test job, which must pass
+      # before this job starts. Removing -race makes the coverage pass ~30% faster.
       - name: Run tests with coverage
         env:
           PG_HOST: localhost
@@ -83,53 +142,165 @@ jobs:
           awk -v p="$pct" 'BEGIN { if (p+0 < 95) { print "FAIL: " p "% is below the 95% threshold"; exit 1 } }'
 
       - name: Upload coverage report
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: coverage-report
+          name: coverage-report-${{ github.sha }}
           path: coverage.out
           if-no-files-found: ignore
 
-  build:
-    name: Build
+  # ── gates on build-image, runs in parallel with coverage + smoke ─────────
+  trivy:
+    name: Trivy CVE scan
     runs-on: ubuntu-latest
-    needs: coverage
+    needs: [validate, lint-dockerfile, build-image]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # Restore from GHA cache (all layers cached → near-instant rebuild).
+      - name: Load image from cache
+        uses: docker/build-push-action@v7
         with:
-          go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            go.mod
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: iam-user-profile-ci-test
+          cache-from: type=gha
+          build-args: BUILD_VERSION=ci-${{ github.sha }}
 
-      - name: Build binary
-        run: make build
-
-      - name: Verify binary
-        run: test -x bin/iam-user-profile
-
-      - name: Upload binary
-        uses: actions/upload-artifact@v5
+      - name: Cache Trivy DB
+        uses: actions/cache@v6
         with:
-          name: iam-user-profile-linux-amd64
-          path: bin/iam-user-profile
-          if-no-files-found: error
+          path: /tmp/trivy-cache
+          key: trivy-db-${{ runner.os }}
 
-  docker:
-    name: Docker image
+      # Table format: human-readable in CI logs; fails on CRITICAL/HIGH/UNKNOWN.
+      - name: Trivy scan — CRITICAL / HIGH / UNKNOWN
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: iam-user-profile-ci-test
+          format: table
+          exit-code: '1'
+          severity: CRITICAL,HIGH,UNKNOWN
+          ignore-unfixed: true
+          cache-dir: /tmp/trivy-cache
+
+      # SARIF format: uploads to GitHub Security tab.
+      - name: Trivy scan — SARIF upload
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: iam-user-profile-ci-test
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: '0'
+          ignore-unfixed: true
+          cache-dir: /tmp/trivy-cache
+
+      - name: Upload SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v4
+        continue-on-error: true
+        with:
+          sarif_file: trivy-results.sarif
+
+      # CycloneDX SBOM — full component inventory for compliance / audit.
+      - name: Trivy SBOM — CycloneDX
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: iam-user-profile-ci-test
+          format: cyclonedx
+          output: sbom.cyclonedx.json
+          exit-code: '0'
+          cache-dir: /tmp/trivy-cache
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom-${{ github.sha }}
+          path: sbom.cyclonedx.json
+          retention-days: 90
+
+  # ── gates on validate + build-image, runs in parallel with coverage + trivy
+  smoke:
+    name: Smoke tests
     runs-on: ubuntu-latest
-    needs: build
+    needs: [validate, lint-dockerfile, build-image]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # Restore from GHA cache (all layers cached → near-instant rebuild).
+      - name: Load image from cache
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: iam-user-profile-ci-test
+          cache-from: type=gha
+          build-args: BUILD_VERSION=ci-${{ github.sha }}
+
+      # Both size and startup checks run in parallel; PIDs are tracked so a
+      # failure in either surfaces immediately with a non-zero exit.
+      - name: Smoke tests
+        run: |
+          set -e
+
+          # Image size check — distroless static Go binary should stay well under 200 MB.
+          MAX_MB=200
+          size=$(docker image inspect iam-user-profile-ci-test --format='{{.Size}}')
+          mb=$((size / 1024 / 1024))
+          echo "Image size: ${mb} MB (limit: ${MAX_MB} MB)"
+          [ "${mb}" -le "${MAX_MB}" ] &
+          P1=$!
+
+          # Startup gate — server must exit non-zero on missing required env vars,
+          # proving the binary runs and validateRequiredEnv fires correctly.
+          # A zero exit or a hang here would indicate a broken startup path.
+          exit_code=0
+          docker run --rm iam-user-profile-ci-test 2>/dev/null || exit_code=$?
+          [ "${exit_code}" -ne 0 ] &
+          P2=$!
+
+          wait $P1 || { echo "::error title=Image size::Image is ${mb} MB, exceeds ${MAX_MB} MB limit"; exit 1; }
+          wait $P2 || { echo "::error title=Startup gate::Server must exit non-zero on missing env vars (got exit 0)"; exit 1; }
+
+          {
+            echo "### Smoke test results"
+            echo "- ✅ Startup gate: server exits ${exit_code} on missing env vars (validateRequiredEnv fires)"
+            echo "- 📦 Image size: **${mb} MB** (limit: ${MAX_MB} MB)"
+            echo "- 🔍 [Security (Trivy SARIF results)](https://github.com/${{ github.repository }}/security/code-scanning)"
+          } >> $GITHUB_STEP_SUMMARY
+
+  # ── push to GHCR on merge to main ────────────────────────────────────────
+  push:
+    name: Push image → GHCR
+    runs-on: ubuntu-latest
+    needs: [coverage, trivy, smoke]
     if: github.event_name == 'push'
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Log in to GHCR
         uses: docker/login-action@v4
@@ -142,7 +313,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/bcbp-solutions-fzc-llc/iam-user-profile
+          images: ${{ env.IMAGE_NAME }}
           tags: |
             type=ref,event=branch
             type=sha,prefix=sha-,format=short
@@ -150,14 +321,23 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Build and push image
+      - name: Build and push
+        id: pushed
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: BUILD_VERSION=dev-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Log image digest
+        run: |
+          echo "### Published image" >> $GITHUB_STEP_SUMMARY
+          echo "**Digest:** \`${{ steps.pushed.outputs.digest }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Tags:**" >> $GITHUB_STEP_SUMMARY
+          echo '${{ steps.meta.outputs.tags }}' | tr ',' '\n' | sed 's/^/- `/' | sed 's/$/ `/' >> $GITHUB_STEP_SUMMARY
