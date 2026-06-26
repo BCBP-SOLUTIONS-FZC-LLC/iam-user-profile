@@ -99,12 +99,12 @@ jobs:
       # Developers must run 'make extract-schemas' and commit the updated JSON files
       # alongside any asyncapi.yaml change.
       #
-      # The JSON files serve two purposes:
-      #   1. Embedded into the binary (//go:embed) for producer-side validation at runtime
-      #   2. Uploaded to the AWS Glue Schema Registry by the schema-registry workflow
+      # The JSON files serve one purpose: schema definitions read by the
+      # schema-gov governance tool (schema-gov validate --schema-dir internal/eventschema).
+      - name: Install Python deps for schema sync check
+        run: pip install pyyaml --quiet
       - name: Event schema sync check (AsyncAPI → JSON)
         run: |
-          pip install pyyaml --quiet
           if ! python3 scripts/extract-asyncapi-schemas.py --check; then
             echo ""
             echo "internal/eventschema/*.json are out of sync with api/asyncapi.yaml."
