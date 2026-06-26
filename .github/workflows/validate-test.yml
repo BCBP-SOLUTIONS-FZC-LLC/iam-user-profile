@@ -1,9 +1,8 @@
-# Reusable validation workflow — called by ci.yml and release.yml.
-# Two parallel jobs:
-#   test    — race detector (unit · postgres · integration) + arch lint +
-#             swagger staleness + event schema sync
-#   quality — fmt · tidy · vet · lint (golangci-lint) · vuln-check
-name: Validate
+# Reusable workflow — test gate.
+# Race detector (unit · postgres · integration) + arch lint +
+# Swagger staleness + event schema sync.
+# Called by ci.yml and release.yml. Gates coverage, trivy, and smoke.
+name: Validate / Test
 
 "on":
   workflow_call:
@@ -27,12 +26,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.0
         with:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache-dependency-path: |
@@ -55,70 +54,39 @@ jobs:
 
       # Enforces Clean Architecture dependency rules defined in .go-arch-lint.yml.
       # Prevents adapter code from being imported by core/domain or core/service.
+      - name: Cache go-arch-lint binary
+        uses: actions/cache@v6.0.0
+        with:
+          path: ~/go/bin
+          key: go-arch-lint-${{ runner.os }}-v1.15.0
+
       - name: Architecture lint
-        run: |
-          go install github.com/fe3dback/go-arch-lint@latest
-          go-arch-lint check --project-path .
+        run: bash .github/scripts/arch-lint.sh
 
       # Regenerates Swagger docs from handler annotations and fails if the
       # committed artefacts (docs/swagger/) are stale.
       - name: Swagger staleness check
         run: |
+          echo "::group::Regenerate Swagger docs"
           make swag
+          echo "::endgroup::"
           if ! git diff --exit-code docs/swagger/; then
-            echo "Swagger docs are stale — run 'make swag' and commit docs/swagger/."
+            echo "::error file=docs/swagger/swagger.yaml,title=Swagger stale::Swagger docs are out of date — run 'make swag' and commit docs/swagger/."
             exit 1
           fi
 
       # api/asyncapi.yaml is the single source of truth for event payload schemas.
       # internal/eventschema/*.json are derived from it and read by the
       # schema-gov governance tool (schema-gov validate --schema-dir internal/eventschema).
-      - name: Install Python deps for schema sync check
-        run: pip install pyyaml --quiet
+      # --check mode exits 1 if any file would change without writing.
       - name: Event schema sync check (AsyncAPI → JSON)
+        env:
+          SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.3.0
         run: |
-          if ! python3 scripts/extract-asyncapi-schemas.py --check; then
-            echo ""
-            echo "internal/eventschema/*.json are out of sync with api/asyncapi.yaml."
-            echo "Run:  make extract-schemas"
-            echo "Then: git add internal/eventschema/ && git commit"
-            exit 1
-          fi
-
-  quality:
-    name: quality
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            go.mod
-
-      - name: Download modules
-        run: go mod download
-
-      - name: Format check
-        run: make fmt-check
-
-      - name: Tidy check
-        run: |
-          make tidy
-          git diff --exit-code go.mod go.sum
-
-      - name: Vet
-        run: make vet
-
-      - name: Lint
-        run: make lint
-
-      - name: Vulnerability check
-        run: make vuln-check
+          docker run --rm \
+            -v "${{ github.workspace }}":/workspace \
+            -e GITHUB_ACTIONS \
+            "${SCHEMA_GOV_IMAGE}" extract \
+            --asyncapi   api/asyncapi.yaml \
+            --schema-dir internal/eventschema \
+            --check

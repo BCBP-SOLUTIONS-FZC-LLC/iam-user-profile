@@ -64,11 +64,12 @@ help:
 	@echo "  make godoc            - serve docs locally via pkgsite (http://localhost:8080)"
 	@echo "  make clean            - remove build artefacts"
 	@echo ""
-	@echo "Schema governance (platform-schemagov):"
+	@echo "Schema governance (platform-schemagov v0.3.0):"
 	@echo "  make schema-pull      - pull the schema-gov Docker image"
-	@echo "  make schema-validate  - validate AsyncAPI + event schemas (no AWS required)"
+	@echo "  make schema-validate  - validate AsyncAPI + event schemas — 8 passes (no AWS required)"
 	@echo "  make schema-diff      - diff two schema files: CURRENT=<path> PROPOSED=<path>"
 	@echo "  make schema-register  - register event schemas to Glue (requires AWS/LocalStack)"
+	@echo "  make schema-prune     - dry-run: list orphaned Glue schemas (requires AWS)"
 
 # -----------------------------
 # GO BASICS
@@ -221,12 +222,15 @@ race:
 # extract-schemas: derive internal/eventschema/*.json from api/asyncapi.yaml.
 # api/asyncapi.yaml is the single source of truth for event payload schemas.
 # Re-run whenever asyncapi.yaml changes; commit the updated JSON files alongside.
-# The JSON files are embedded into the binary via //go:embed and uploaded to
-# the AWS Glue Schema Registry in CI.
+# The JSON files are read by schema-gov validate --schema-dir internal/eventschema.
 .PHONY: extract-schemas
 extract-schemas:
 	@echo "Extracting event schemas from api/asyncapi.yaml..."
-	@python3 scripts/extract-asyncapi-schemas.py
+	docker run --rm \
+	  -v "$(CURDIR)":/workspace \
+	  "$(SCHEMA_GOV_IMAGE)" extract \
+	  --asyncapi   api/asyncapi.yaml \
+	  --schema-dir internal/eventschema
 	@echo "Done. Run 'git add internal/eventschema/' to stage the changes."
 
 # swag: generate Swagger JSON/YAML from handler annotations into docs/swagger/.
@@ -257,15 +261,17 @@ godoc:
 # -----------------------------
 # SCHEMA GOVERNANCE
 # -----------------------------
-SCHEMA_GOV_IMAGE ?= ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.1.0
+SCHEMA_GOV_IMAGE ?= ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.3.0
 
 # schema-pull: pull the platform-schemagov Docker image.
 .PHONY: schema-pull
 schema-pull:
 	docker pull "$(SCHEMA_GOV_IMAGE)"
 
-# schema-validate: validate AsyncAPI spec + event schemas against JSON Schema draft-07,
-# enum drift, lifecycle annotations, and open-schema guards. No AWS credentials needed.
+# schema-validate: validate AsyncAPI spec + event schemas — 8 passes:
+# (1) structure, (2) draft-07, (3) enum drift, (4) lifecycle annotations,
+# (5) open-schema guard, (6) consumer strict-mode, (7) coverage, (8) AsyncAPI structure.
+# No AWS credentials needed.
 .PHONY: schema-validate
 schema-validate: extract-schemas
 	docker run --rm \
@@ -289,6 +295,25 @@ schema-diff:
 	  --current     "$(CURRENT)" \
 	  --proposed    "$(PROPOSED)" \
 	  --schema-name "$(or $(SCHEMA_NAME),$(notdir $(basename $(PROPOSED))))"
+
+# schema-prune: dry-run scan for orphaned Glue schemas (exist in Glue, not in repo).
+# Pass EXECUTE=true to archive and delete: make schema-prune EXECUTE=true
+# Requires GLUE_REGISTRY_NAME and AWS credentials.
+.PHONY: schema-prune
+schema-prune:
+	@test -n "$(GLUE_REGISTRY_NAME)" || { \
+	  echo "GLUE_REGISTRY_NAME is not set — add it to .env or pass on the command line"; \
+	  exit 1; \
+	}
+	docker run --rm \
+	  -v "$(CURDIR)":/workspace \
+	  -e AWS_ACCESS_KEY_ID \
+	  -e AWS_SECRET_ACCESS_KEY \
+	  -e AWS_SESSION_TOKEN \
+	  -e AWS_REGION="$(AWS_REGION)" \
+	  "$(SCHEMA_GOV_IMAGE)" prune \
+	  --registry   "$(GLUE_REGISTRY_NAME)" \
+	  $(if $(filter true,$(EXECUTE)),--execute,)
 
 # schema-register: register event schemas to Glue (requires AWS credentials or LocalStack).
 # Set AWS_ENDPOINT_URL=http://localhost:4566 in .env for LocalStack.

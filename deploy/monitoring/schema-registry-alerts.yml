@@ -1,8 +1,8 @@
 # Prometheus alerting rules for the Glue Schema Registry CI pipeline.
 #
-# Metrics are emitted by scripts/emit-schema-metrics.sh on every workflow run.
-# For continuous time-series, configure a Prometheus Pushgateway and set the
-# PUSHGATEWAY_URL secret in your GitHub environment.
+# Metrics are emitted by `schema-gov metrics` (platform-schemagov v0.3.0+) on every
+# workflow run. For continuous time-series, configure a Prometheus Pushgateway and set
+# the PUSHGATEWAY_URL secret in your GitHub environment.
 #
 # Deploy via PrometheusRule CRD (kube-prometheus-stack) or include in a
 # Prometheus --rule-files directory.
@@ -61,9 +61,9 @@ groups:
             {{ $value | humanize }} schemas are registered in Glue registry
             {{ $labels.registry }} ({{ $labels.environment }}) but have no
             corresponding file in internal/eventschema/.
-            Run the schema-registry workflow to see the detect-orphaned step output.
-            Retire schemas that consumers have fully migrated away from by deleting
-            them from the Glue registry (manual step — the workflow never auto-deletes).
+            Run `schema-gov prune --registry <name> --env {{ $labels.environment }}` for
+            a dry-run list, or trigger the schema-prune workflow with dry_run=false to
+            archive and remove them (archives to docs/schema-archive/ before deleting).
 
       # ── Registration spike ───────────────────────────────────────────────────
       # A normal run registers 1–4 schemas. A spike suggests a bulk import,

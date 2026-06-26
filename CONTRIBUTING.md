@@ -89,7 +89,7 @@ For full layout details see [CLAUDE.md](.claude/CLAUDE.md) and [ARCHITECTURE.md]
 1. Add the payload struct to `internal/core/domain/events.go`.
 2. Build the event in the relevant service method and pass it to `port.EventPublisher.Publish`.
 3. Register the new Glue schema name in `internal/adapter/outbound/eventbus/codec.go` (`knownTypes`).
-4. Add the message and payload schema to `api/asyncapi.yaml` and run `make run` locally to confirm the AsyncAPI viewer renders it correctly.
+4. Add the message and payload schema to `api/asyncapi.yaml`. Run `make extract-schemas` to derive the JSON Schema file in `internal/eventschema/` and commit it alongside. Confirm the AsyncAPI viewer renders it correctly: `make run` then open `http://localhost:8080/asyncapi`.
 5. Update the event table in `README.md § Subscribing to SNS events`.
 
 ### Adding a new environment variable
@@ -158,7 +158,7 @@ When your change touches a public contract or internal data flow, update the fol
 | What changed | Documents to update |
 |---|---|
 | New HTTP endpoint | README.md API overview table · `cmd/server/swagger_info.go` tag · run `make swag` |
-| New domain event type | `api/asyncapi.yaml` · README.md event table · ARCHITECTURE.md if the flow diagram changes |
+| New domain event type | `api/asyncapi.yaml` · run `make extract-schemas` and commit `internal/eventschema/` · README.md event table · ARCHITECTURE.md if the flow diagram changes |
 | New environment variable | `.env-example` (inline comment) · README.md Environment variables table · `.claude/CLAUDE.md` |
 | New repository migration | `CHANGELOG.md` `[Unreleased]` with short schema change description |
 | Changed request/write flow | `ARCHITECTURE.md` sequence diagram + `docs/architecture/mermaid/` source `.mmd` file |
@@ -191,10 +191,15 @@ fix(eventbus): pre-serialise JSONB payload for PgBouncer simple protocol
 
 ## Deployment
 
-This service is deployed as a containerised microservice (3–10 replicas, HPA on RPS). Releases are handled via the CI/CD pipeline on merge to `main`:
+This service is deployed as a containerised microservice (3–10 replicas, HPA on RPS). Releases are handled via the CI/CD pipeline:
 
-1. CI runs `make ci` (validate → test → build).
-2. On success a Docker image is built and pushed to GHCR.
-3. The Helm chart in `deploy/helm/` is applied by the platform CD pipeline.
+**On push to `main`:**
+1. `validate-test` and `validate-quality` jobs run in parallel.
+2. Docker image is built (multi-platform, `linux/amd64` + `linux/arm64`) with layers cached in GHA + GHCR registry cache.
+3. Coverage gate (≥ 95%) and Trivy CVE scan run in parallel.
+4. On success the image is pushed to GHCR and signed with Cosign keyless signing.
+5. The Helm chart in `deploy/helm/` is applied by the platform CD pipeline.
 
-There is no manual version tag process — the image tag is the Git SHA. Notify the platform team on Slack if a migration or breaking env-var change requires coordinated rollout.
+**On `v*` tag (release):** validate → build binary (`iam-user-profile_{version}_{os}_{arch}`) → docker (CVE scan + SBOM + Cosign sign) → GitHub Release with `checksums.txt`, CycloneDX SBOM, and SLSA provenance. Schema registry jobs register event schemas to AWS Glue via `schema-gov register`.
+
+The image tag for push events is the Git SHA; release images are also tagged with semver (`vMAJOR.MINOR.PATCH`, `vMAJOR.MINOR`, `vMAJOR`, and `latest` for stable releases). Notify the platform team on Slack if a migration or breaking env-var change requires coordinated rollout.

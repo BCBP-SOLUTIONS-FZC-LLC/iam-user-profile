@@ -64,6 +64,7 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.3.0
 
 jobs:
   # ── Staging ─────────────────────────────────────────────────────────────────
@@ -80,10 +81,10 @@ jobs:
       contents: write    # required by "Commit archived schemas" step (execute mode only)
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.0
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v4.3.1
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -93,9 +94,6 @@ jobs:
       # workflow_dispatch respects the dry_run input; un-check to execute.
       - name: Prune orphaned schemas
         env:
-          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          ENVIRONMENT: staging
           # Treat any non-false value (including schedule's empty string) as dry-run.
           IS_SCHEDULE: ${{ github.event_name == 'schedule' }}
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
@@ -104,15 +102,22 @@ jobs:
           if [ "${IS_SCHEDULE}" != "true" ] && [ "${DRY_RUN_INPUT}" = "false" ]; then
             EXECUTE_FLAG="--execute"
           fi
-          bash scripts/prune-glue-schemas.sh \
-            --registry "${REGISTRY_NAME}" \
-            --region   "${AWS_REGION}"   \
+          docker run --rm \
+            -v "${{ github.workspace }}":/workspace \
+            -v "${{ runner.temp }}":/tmp \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
+            -e AWS_REGION="${{ vars.AWS_REGION }}" \
+            -e GITHUB_ACTIONS \
+            "${{ env.SCHEMA_GOV_IMAGE }}" prune \
+            --registry "${{ vars.GLUE_REGISTRY_NAME }}" \
+            --env      staging \
+            --output   /tmp/schema-prune-metrics.json \
             ${EXECUTE_FLAG}
 
       # Commit the archive files produced by execute mode.
       # Skip in dry-run and on schedule (both are read-only).
       - name: Commit archived schemas
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == false }}
+        if: ${{ github.event_name == 'workflow_dispatch' ? inputs.dry_run == false : false }}
         env:
           REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
         run: |
@@ -149,16 +154,16 @@ jobs:
   prune-production:
     name: Prune schemas → production
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && inputs.environment == 'production'
+    if: ${{ github.event_name == 'workflow_dispatch' ? inputs.environment == 'production' : false }}
     environment: production
     permissions:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.0
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v4.3.1
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -166,16 +171,20 @@ jobs:
 
       - name: Prune orphaned schemas
         env:
-          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          ENVIRONMENT: production
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
         run: |
           EXECUTE_FLAG=""
           [ "${DRY_RUN_INPUT}" = "false" ] && EXECUTE_FLAG="--execute"
-          bash scripts/prune-glue-schemas.sh \
-            --registry "${REGISTRY_NAME}" \
-            --region   "${AWS_REGION}"   \
+          docker run --rm \
+            -v "${{ github.workspace }}":/workspace \
+            -v "${{ runner.temp }}":/tmp \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
+            -e AWS_REGION="${{ vars.AWS_REGION }}" \
+            -e GITHUB_ACTIONS \
+            "${{ env.SCHEMA_GOV_IMAGE }}" prune \
+            --registry "${{ vars.GLUE_REGISTRY_NAME }}" \
+            --env      production \
+            --output   /tmp/schema-prune-metrics.json \
             ${EXECUTE_FLAG}
 
       - name: Commit archived schemas

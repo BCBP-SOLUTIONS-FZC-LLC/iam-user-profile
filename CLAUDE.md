@@ -39,22 +39,18 @@ via `docker run schema-gov <command>`.
 | `scripts/check-usage-lifecycle-bridge.py` | `schema-gov enforce-lifecycle` |
 | `scripts/register-glue-schemas.sh` | `schema-gov register` |
 | `scripts/emit-schema-metrics.sh` | `schema-gov metrics` |
+| `scripts/extract-asyncapi-schemas.py` | `schema-gov extract` |
+| `scripts/update-schema-changelog.py` | `schema-gov changelog` |
 
 These scripts must not be modified. If a bug is found in one of them, fix it in the
 corresponding `platform-schemagov` module and update the CLI command — do not patch
 the script.
 
-### Partially migrated
-
-| Script | Gap |
-|---|---|
-| `scripts/update-schema-changelog.py` | Core logic extracted to `schemagov/core/changelog_builder.py`; CLI command `schema-gov changelog` not yet written. Until it exists, the script call in the workflow is acceptable. |
-
 ### Service tooling — not schema governance, keep as-is
 
-`scripts/extract-asyncapi-schemas.py`, `scripts/init-localstack.sh`,
-`scripts/init-db.sql`, `scripts/patch-swagger-extensions.py` are local dev and
-build tooling, not governance logic. They are not subject to this migration.
+`scripts/init-localstack.sh`, `scripts/init-db.sql`,
+`scripts/patch-swagger-extensions.py` are local dev and build tooling,
+not governance logic. They are not subject to this migration.
 
 ---
 
@@ -215,7 +211,7 @@ automatically from the runner environment after `configure-aws-credentials` runs
 
 ```yaml
 env:
-  SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.1.0
+  SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.2.0
 ```
 
 ```bash

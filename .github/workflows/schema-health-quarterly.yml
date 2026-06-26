@@ -6,9 +6,11 @@ name: Schema Health Quarterly Review
 # Summary that an operator reads and acts on manually.  Subsequent cleanup
 # actions go through the appropriate dedicated workflows:
 #
-#   schema-prune.yml         — retire orphaned schemas (monthly dry-run + manual execute)
-#   schema-registry.yml      — re-register / validate schemas
-#   check-schema-lifecycle.py — authoritative lifecycle linter (also run in CI Pass 4)
+#   schema-prune.yml      — retire orphaned schemas (monthly dry-run + manual execute)
+#   schema-registry.yml   — re-register / validate schemas
+#
+# Lifecycle lint runs schema-gov validate (Pass 4) via the platform-schemagov
+# Docker image — the same check enforced in CI on every push.
 #
 # Thresholds (repository variables — override via vars.*):
 #   SCHEMA_VERSIONS_ALERT_THRESHOLD  — Glue version count that flags a schema for
@@ -37,6 +39,7 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.3.0
 
 jobs:
   health-review:
@@ -45,34 +48,42 @@ jobs:
     environment: staging
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.0
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v4.3.1
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ vars.AWS_REGION }}
 
+      - name: Pull schema-gov image
+        run: docker pull "${{ env.SCHEMA_GOV_IMAGE }}"
+
       # ── 1. Lifecycle lint ────────────────────────────────────────────────────
-      # Runs check-schema-lifecycle.py against the committed asyncapi.yaml.
-      # Surfaces:  overdue retire-after dates, stale x-usage-override, missing
-      # annotations, deprecated schemas without a replacement pointer.
-      # This check is also run in CI (Pass 4) — here it runs unconditionally on
-      # a quarterly schedule so the team sees the full picture even if no schema
-      # changes were pushed this quarter.
+      # Runs schema-gov validate (all 8 passes, including Pass 4 lifecycle) via
+      # the platform-schemagov Docker image — the same check enforced in CI on
+      # every push.  Surfaces: overdue retire-after dates, missing annotations,
+      # deprecated schemas without a replacement pointer, enum drift, Draft-07
+      # violations, and AsyncAPI coverage gaps.
+      # Runs unconditionally on a quarterly schedule so the team sees the full
+      # picture even when no schema changes were pushed this quarter.
       - name: Lifecycle lint
         id: lifecycle
         run: |
-          pip install pyyaml --quiet
           LIFECYCLE_EXIT=0
-          python3 scripts/check-schema-lifecycle.py api/asyncapi.yaml \
-            --warn-days 30 --max-window 180 \
+          docker run --rm \
+            -v "${{ github.workspace }}":/workspace \
+            -e GITHUB_ACTIONS \
+            "${{ env.SCHEMA_GOV_IMAGE }}" validate \
+            --asyncapi   api/asyncapi.yaml \
+            --schema-dir internal/eventschema \
+            --warn-days  30 \
+            --max-window 180 \
             2>&1 | tee /tmp/lifecycle-output.txt || LIFECYCLE_EXIT=$?
           echo "lifecycle_exit=${LIFECYCLE_EXIT}" >> "${GITHUB_OUTPUT}"
-          # Emit annotation if violations found so the run is flagged in the UI.
           if [ "${LIFECYCLE_EXIT}" -ne 0 ]; then
-            printf '::warning title=Lifecycle Violations::check-schema-lifecycle.py reported %d violation(s). Review the Step Summary.\n' \
+            printf '::warning title=Lifecycle Violations::schema-gov validate reported %d violation(s). Review the Step Summary.\n' \
               "$(grep -c '✘' /tmp/lifecycle-output.txt 2>/dev/null || echo '?')"
           fi
 
@@ -168,7 +179,7 @@ jobs:
               printf '| 🟡 Medium | Compaction review for version-accumulated schemas | Follow `x-version-governance.compaction-protocol` |\n'
             fi
             printf '| 🟢 Low | Orphan cleanup (schemas in Glue with no repo file) | Trigger `schema-prune.yml` (dry-run first) |\n'
-            printf '| 🟢 Low | Review COLD events — consider deprecating low-activity schemas | `check-event-usage.py` output in `schema-registry.yml` |\n'
+            printf '| 🟢 Low | Review COLD events — consider deprecating low-activity schemas | `schema-gov usage-check` output in `schema-registry.yml` |\n'
 
             printf '\n---\n'
             printf '_Quarterly watchdog · Run [%s](%s/%s/actions/runs/%s)_\n' \

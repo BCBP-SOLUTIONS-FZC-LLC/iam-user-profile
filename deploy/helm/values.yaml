@@ -40,8 +40,15 @@ env:
   OUTBOX_PUBLISH_TIMEOUT: "10s"
   OUTBOX_STARTUP_JITTER: "2s"
   OOO_SWEEP_INTERVAL_SECONDS: "60"
+  PG_SLOW_QUERY_THRESHOLD: "200ms"
   AWS_REGION: "ap-south-1"
   GLUE_REGISTRY_NAME: ""  # Set to Glue Schema Registry name; empty → NoopCodec (dev/test only)
+  S3_PRESIGN_EXPIRY_SECONDS: "300"
+  OTEL_SERVICE_NAME: "iam-user-profile"
+  OTEL_EXPORTER_OTLP_ENDPOINT: ""     # gRPC OTel collector endpoint (e.g. otelcollector:4317)
+  OTEL_EXPORTER_OTLP_INSECURE: "false"
+  RAG_SERVICE_URL: ""                  # Required — LLM model allow-list (RAG & Generation Service)
+  RAG_MODELS_CACHE_TTL: "5m"
 
 envFromSecret:
   - DATABASE_URL

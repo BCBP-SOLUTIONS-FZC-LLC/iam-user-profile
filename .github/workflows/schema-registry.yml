@@ -11,8 +11,9 @@
 #   workflow_dispatch                             → chosen environment
 #
 # Step order — staging / production jobs (full pipeline):
-#   1. Validate schemas        — 6 passes: JSON syntax, draft-07 meta-schema, enum semantic
-#                                drift, lifecycle annotations, open-schema guard, strict-mode scan
+#   1. Validate schemas        — 8 passes: JSON syntax, draft-07 meta-schema, enum semantic
+#                                drift, lifecycle annotations, open-schema guard, strict-mode scan,
+#                                AsyncAPI↔schema coverage, AsyncAPI structure
 #   2. Check schema freeze     — blocks AWS steps when SCHEMA_FREEZE=true
 #   3. Configure credentials   — AWS IAM credentials for Glue / CloudWatch
 #   4. Detect orphaned schemas — warn on Glue schemas without a repo file (never deletes)
@@ -77,7 +78,7 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
-  SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.1.0
+  SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.3.0
 
 jobs:
   # ── Staging ─────────────────────────────────────────────────────────────────
@@ -92,7 +93,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.0
         with:
           fetch-depth: 2    # HEAD~1 needed for Pass 3 enum semantic drift check
 
@@ -124,48 +125,26 @@ jobs:
             echo "::warning title=Freeze Override::SCHEMA_FREEZE set on ${ENVIRONMENT} but force=true — proceeding."
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v4.3.1
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ vars.AWS_REGION }}
 
-      # Lists Glue schemas; warns on any without a local repo file.
-      # Never blocks CI — orphan remediation is a manual operator action.
+      # Dry-run prune: lists Glue schemas without a local repo file.
+      # Never blocks CI — orphan remediation is a manual operator action via schema-prune.yml.
       - name: Detect orphaned schemas
-        env:
-          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          ENVIRONMENT: staging
-          METRICS_NAMESPACE: ${{ vars.METRICS_NAMESPACE }}
         run: |
-          GLUE_SCHEMAS=$(aws glue list-schemas \
-            --registry-id "RegistryName=${REGISTRY_NAME}" \
-            --query 'Schemas[].SchemaName' --output text \
-            --region "${AWS_REGION}" 2>/dev/null || echo "")
-
-          ORPHAN_COUNT=0
-          if [ -n "$GLUE_SCHEMAS" ] && [ "$GLUE_SCHEMAS" != "None" ]; then
-            while IFS= read -r SCHEMA_NAME; do
-              [ -z "$SCHEMA_NAME" ] && continue
-              if [ ! -f "internal/eventschema/${SCHEMA_NAME}.json" ]; then
-                echo "::warning title=Orphaned schema::${SCHEMA_NAME} exists in Glue but not in internal/eventschema/ — delete manually once consumers migrate"
-                ORPHAN_COUNT=$((ORPHAN_COUNT + 1))
-              fi
-            done <<< "$GLUE_SCHEMAS"
-          fi
-          [ "$ORPHAN_COUNT" -eq 0 ] && echo "  ✔  no orphaned schemas"
-
-          printf '{"orphan_count":%d}\n' "$ORPHAN_COUNT" \
-            > "${{ runner.temp }}/schema-orphan-metrics.json"
-
-          # Push immediately in case the runner is preempted before Emit metrics.
-          aws cloudwatch put-metric-data \
-            --namespace "${METRICS_NAMESPACE:-BCBP/SchemaRegistry}" \
-            --metric-name OrphanedSchemas --value "${ORPHAN_COUNT}" --unit Count \
-            --dimensions "Name=Environment,Value=${ENVIRONMENT}" \
-                         "Name=RegistryName,Value=${REGISTRY_NAME}" \
-            --region "${AWS_REGION}" 2>/dev/null || true
+          docker run --rm \
+            -v "${{ github.workspace }}":/workspace \
+            -v "${{ runner.temp }}":/tmp \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
+            -e AWS_REGION="${{ vars.AWS_REGION }}" \
+            -e GITHUB_ACTIONS \
+            "${{ env.SCHEMA_GOV_IMAGE }}" prune \
+            --registry "${{ vars.GLUE_REGISTRY_NAME }}" \
+            --env      staging \
+            --output   /tmp/schema-prune-metrics.json
 
       - name: Assess event usage
         if: vars.USAGE_METRIC_NAMESPACE != ''
@@ -288,6 +267,7 @@ jobs:
       - name: Register schemas
         env:
           SCHEMA_FREEZE: ${{ vars.SCHEMA_FREEZE }}
+          SCHEMA_FREEZE_EXPIRES_AT: ${{ vars.SCHEMA_FREEZE_EXPIRES_AT }}
         run: |
           FORCE_FLAG=""
           [ "${{ inputs.force }}" = "true" ] && FORCE_FLAG="--force"
@@ -297,6 +277,7 @@ jobs:
             -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
             -e AWS_REGION="${{ vars.AWS_REGION }}" \
             -e SCHEMA_FREEZE \
+            -e SCHEMA_FREEZE_EXPIRES_AT \
             -e GITHUB_ACTIONS \
             "${{ env.SCHEMA_GOV_IMAGE }}" register \
             --registry    "${{ vars.GLUE_REGISTRY_NAME }}" \
@@ -306,11 +287,19 @@ jobs:
 
       - name: Update schema changelog
         env:
-          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          ENVIRONMENT: staging
+          SCHEMA_GOV_IMAGE: ${{ env.SCHEMA_GOV_IMAGE }}
         run: |
-          python3 scripts/update-schema-changelog.py
+          docker run --rm \
+            -v "${{ github.workspace }}":/workspace \
+            -v "${{ runner.temp }}":/tmp \
+            -e GITHUB_ACTIONS \
+            "${SCHEMA_GOV_IMAGE}" changelog \
+            --versions-file /tmp/schema-versions.json \
+            --output        docs/schema-changelog.md \
+            --asyncapi      api/asyncapi.yaml \
+            --registry      "${{ vars.GLUE_REGISTRY_NAME }}" \
+            --env           staging \
+            --metrics-dir   /tmp
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/schema-changelog.md
@@ -362,7 +351,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.0
         with:
           ref: ${{ github.event.release.tag_name || github.ref }}
           fetch-depth: 2
@@ -393,45 +382,24 @@ jobs:
             echo "::warning title=Freeze Override::SCHEMA_FREEZE set on ${ENVIRONMENT} but force=true — proceeding."
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v4.3.1
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ vars.AWS_REGION }}
 
       - name: Detect orphaned schemas
-        env:
-          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          ENVIRONMENT: production
-          METRICS_NAMESPACE: ${{ vars.METRICS_NAMESPACE }}
         run: |
-          GLUE_SCHEMAS=$(aws glue list-schemas \
-            --registry-id "RegistryName=${REGISTRY_NAME}" \
-            --query 'Schemas[].SchemaName' --output text \
-            --region "${AWS_REGION}" 2>/dev/null || echo "")
-
-          ORPHAN_COUNT=0
-          if [ -n "$GLUE_SCHEMAS" ] && [ "$GLUE_SCHEMAS" != "None" ]; then
-            while IFS= read -r SCHEMA_NAME; do
-              [ -z "$SCHEMA_NAME" ] && continue
-              if [ ! -f "internal/eventschema/${SCHEMA_NAME}.json" ]; then
-                echo "::warning title=Orphaned schema::${SCHEMA_NAME} exists in Glue but not in internal/eventschema/ — delete manually once consumers migrate"
-                ORPHAN_COUNT=$((ORPHAN_COUNT + 1))
-              fi
-            done <<< "$GLUE_SCHEMAS"
-          fi
-          [ "$ORPHAN_COUNT" -eq 0 ] && echo "  ✔  no orphaned schemas"
-
-          printf '{"orphan_count":%d}\n' "$ORPHAN_COUNT" \
-            > "${{ runner.temp }}/schema-orphan-metrics.json"
-
-          aws cloudwatch put-metric-data \
-            --namespace "${METRICS_NAMESPACE:-BCBP/SchemaRegistry}" \
-            --metric-name OrphanedSchemas --value "${ORPHAN_COUNT}" --unit Count \
-            --dimensions "Name=Environment,Value=${ENVIRONMENT}" \
-                         "Name=RegistryName,Value=${REGISTRY_NAME}" \
-            --region "${AWS_REGION}" 2>/dev/null || true
+          docker run --rm \
+            -v "${{ github.workspace }}":/workspace \
+            -v "${{ runner.temp }}":/tmp \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
+            -e AWS_REGION="${{ vars.AWS_REGION }}" \
+            -e GITHUB_ACTIONS \
+            "${{ env.SCHEMA_GOV_IMAGE }}" prune \
+            --registry "${{ vars.GLUE_REGISTRY_NAME }}" \
+            --env      production \
+            --output   /tmp/schema-prune-metrics.json
 
       - name: Assess event usage
         if: vars.USAGE_METRIC_NAMESPACE != ''
@@ -550,6 +518,7 @@ jobs:
       - name: Register schemas
         env:
           SCHEMA_FREEZE: ${{ vars.SCHEMA_FREEZE }}
+          SCHEMA_FREEZE_EXPIRES_AT: ${{ vars.SCHEMA_FREEZE_EXPIRES_AT }}
         run: |
           FORCE_FLAG=""
           [ "${{ inputs.force }}" = "true" ] && FORCE_FLAG="--force"
@@ -559,6 +528,7 @@ jobs:
             -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
             -e AWS_REGION="${{ vars.AWS_REGION }}" \
             -e SCHEMA_FREEZE \
+            -e SCHEMA_FREEZE_EXPIRES_AT \
             -e GITHUB_ACTIONS \
             "${{ env.SCHEMA_GOV_IMAGE }}" register \
             --registry    "${{ vars.GLUE_REGISTRY_NAME }}" \
@@ -570,11 +540,19 @@ jobs:
       # refs/heads/main explicitly. Same concurrency guard as staging.
       - name: Update schema changelog
         env:
-          REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          ENVIRONMENT: production
+          SCHEMA_GOV_IMAGE: ${{ env.SCHEMA_GOV_IMAGE }}
         run: |
-          python3 scripts/update-schema-changelog.py
+          docker run --rm \
+            -v "${{ github.workspace }}":/workspace \
+            -v "${{ runner.temp }}":/tmp \
+            -e GITHUB_ACTIONS \
+            "${SCHEMA_GOV_IMAGE}" changelog \
+            --versions-file /tmp/schema-versions.json \
+            --output        docs/schema-changelog.md \
+            --asyncapi      api/asyncapi.yaml \
+            --registry      "${{ vars.GLUE_REGISTRY_NAME }}" \
+            --env           production \
+            --metrics-dir   /tmp
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/schema-changelog.md
@@ -624,7 +602,7 @@ jobs:
     environment: staging
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.0
         with:
           fetch-depth: 2
 
@@ -641,7 +619,7 @@ jobs:
             --schema-dir internal/eventschema
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v4.3.1
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

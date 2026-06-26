@@ -705,7 +705,7 @@ or they will fail when the producer starts emitting the new fields.
 
 **Rollout sequence for non-breaking schema changes**
 
-When `diff-glue-schemas.py` emits `⚠` consumer-impact warnings, the deploy order matters:
+When `schema-gov diff` emits `⚠` consumer-impact warnings, the deploy order matters:
 
 ```
 1. Merge the schema PR  →  Glue schema registered with new UUID
@@ -747,8 +747,8 @@ producer deploys. Monitor DLQ depth in the 30 minutes following a producer rollo
 Every breaking schema change requires a new versioned event type (e.g. `user.updated.v2`). Without
 explicit lifecycle tracking these old versions accumulate in the Glue Schema Registry indefinitely —
 **schema explosion**. The `x-lifecycle` annotation in `api/asyncapi.yaml` and the
-`scripts/check-schema-lifecycle.py` CI check (Validate schemas, Pass 4) enforce a four-state
-lifecycle machine for every registered event type.
+`schema-gov validate` CI check (Pass 4) enforce a four-state lifecycle machine for every
+registered event type.
 
 ### States
 
@@ -788,7 +788,7 @@ x-lifecycle:
 
 When a breaking change is required:
 
-1. **Create** `user.updated.v2` in `api/asyncapi.yaml` and `internal/eventschema/`
+1. **Create** `user.updated.v2` in `api/asyncapi.yaml`; run `make extract-schemas` to derive `internal/eventschema/user.updated.v2.json` and commit it
 2. **Mark** the old message `status: deprecated`, add `deprecated-by: user.updated.v2`, and set a
    `retire-after` date (minimum 90 days to allow all consumer teams to migrate)
 3. **Notify** consumers; link to the `x-forward-compatibility` block in asyncapi.yaml for per-language
@@ -805,13 +805,16 @@ When a breaking change is required:
 
 | Layer | What it catches |
 |-------|----------------|
-| Validate schemas Pass 4 (`check-schema-lifecycle.py`) | Missing annotation, deprecated without pointer, overdue deadline, `retired` not yet cleaned up |
-| Validate schemas Pass 3 (`check-enum-semantics.py`) | Enum description changes that indicate a semantic break requiring a version bump |
-| Diff vs. registry (`diff-glue-schemas.py`) | Structural breaking changes (field removal, type change, enum narrowing) that require a `.v2` |
-| Detect orphaned schemas | Glue schema still registered after repo file is removed (post-cleanup verification) |
+| `schema-gov validate` Pass 4 | Missing annotation, deprecated without pointer, overdue deadline, `retired` not yet cleaned up |
+| `schema-gov validate` Pass 3 | Enum description changes that indicate a semantic break requiring a version bump |
+| `schema-gov validate` Pass 7 | AsyncAPI message without a matching `*.json` schema file (coverage gap) |
+| `schema-gov diff` | Structural breaking changes (field removal, type change, enum narrowing) that require a `.v2` |
+| `schema-gov prune` (dry-run) | Glue schema still registered after repo file is removed (post-cleanup verification) — warns, never deletes in CI |
 
-The first three checks are pre-upload and run before AWS credentials are configured, so violations
-fail the PR before any Glue state is modified.
+The first four checks are pre-upload and run via `docker run schema-gov` before AWS credentials
+are configured, so violations fail the PR before any Glue state is modified.
+`schema-gov prune` dry-run runs after credentials are configured (reads Glue registry state)
+but never deletes — deletions require an explicit `schema-gov prune --execute` via `schema-prune.yml`.
 
 ---
 

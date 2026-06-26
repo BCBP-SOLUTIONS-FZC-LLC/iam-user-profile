@@ -549,6 +549,12 @@ make docker-up  # start PostgreSQL + Valkey via docker-compose
 | `make docker-up` | Start PostgreSQL + Valkey + LocalStack |
 | `make docker-down` | Stop containers |
 | `make clean` | Remove `bin/` artefacts |
+| `make extract-schemas` | Derive `internal/eventschema/*.json` from `api/asyncapi.yaml` (runs Docker) |
+| `make schema-pull` | Pull the `platform-schemagov` Docker image (`v0.3.0`) |
+| `make schema-validate` | Validate AsyncAPI + event schemas — 8 passes, no AWS credentials needed |
+| `make schema-diff CURRENT=… PROPOSED=…` | Show compatibility diff between two schema files |
+| `make schema-register` | Register event schemas to Glue (requires `GLUE_REGISTRY_NAME`) |
+| `make schema-prune` | Dry-run: list orphaned Glue schemas; add `EXECUTE=true` to delete |
 
 ### Running a single test
 
@@ -929,15 +935,32 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 
 ## CI
 
-GitHub Actions runs on push/PR to `main`:
+GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 
-1. **validate** — `gofmt`, `go mod tidy` drift check, `go vet`, `golangci-lint`, `govulncheck`, `go-arch-lint`
-2. **test** — unit + postgres integration (testcontainers) with `-race` detector
-3. **coverage** — `make cover` with the configured gates
-4. **build** — compile binary; verify clean output
-5. **swagger** — `make swag` and assert `docs/swagger/` is up to date
+**`validate-test` job:**
+1. Race detector — unit + postgres + integration with `-race`
+2. Architecture lint — `go-arch-lint` (binary cached) enforces Clean Architecture dependency rules
+3. Swagger staleness check — `make swag` + assert `docs/swagger/` is up to date
+4. Event schema sync — `schema-gov extract --check` verifies `internal/eventschema/*.json` matches `api/asyncapi.yaml`
 
-Release (`v*` tags): validate → build → docker image → push to GHCR → GitHub Release.
+**`validate-quality` job:**
+5. Format — `gofmt`
+6. Tidy drift — `go mod tidy` + diff check
+7. Vet — `go vet ./...`
+8. Lint — `golangci-lint` (with inline GHA annotations)
+9. Vulnerability scan — `govulncheck`
+
+**Additional CI jobs:**
+- `lint-dockerfile` — Hadolint best-practice check
+- `build-image` — Docker Buildx multi-platform build cached to GHA + GHCR registry cache (fork-safe)
+- `coverage` — full test suite with coverage gate (≥ 95%); emits `pct` output consumed by PR summary
+- `trivy` — CVE scan (CRITICAL/HIGH/UNKNOWN); SARIF uploaded to Security tab; CycloneDX SBOM artifact retained 90 days
+- `smoke` — smoke tests against the cached image
+- `pr-summary` — posts or updates a single Markdown status table on every PR push, including live coverage %
+
+**Push to `main`** — `push` job: builds and pushes a multi-platform image (`linux/amd64` + `linux/arm64`) to GHCR, signs it with Cosign keyless signing (Sigstore OIDC), and self-verifies the signature.
+
+**Release** (`v*` tags): validate → build → docker (CVE scan + SBOM + Cosign sign+verify) → GitHub Release with semver tags, `checksums.txt`, CycloneDX SBOM, and SLSA provenance. Schema registry jobs (`schema-registry.yml`) register event schemas to AWS Glue via `schema-gov register` and commit `docs/schema-changelog.md`.
 
 ---
 
