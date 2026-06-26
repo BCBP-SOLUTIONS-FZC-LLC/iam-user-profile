@@ -59,10 +59,16 @@ help:
 	@echo "  make fmt-check       - verify gofmt formatting (no changes applied)"
 	@echo "  make mod-verify      - go mod verify (check module download integrity)"
 	@echo "  make vuln-check      - govulncheck on internal and pkg packages"
-	@echo "  make extract-schemas - derive internal/eventschema/*.json from api/asyncapi.yaml"
-	@echo "  make swag            - generate Swagger docs from annotations (output: docs/swagger/)"
-	@echo "  make godoc           - serve docs locally via pkgsite (http://localhost:8080)"
-	@echo "  make clean           - remove build artefacts"
+	@echo "  make extract-schemas  - derive internal/eventschema/*.json from api/asyncapi.yaml"
+	@echo "  make swag             - generate Swagger docs from annotations (output: docs/swagger/)"
+	@echo "  make godoc            - serve docs locally via pkgsite (http://localhost:8080)"
+	@echo "  make clean            - remove build artefacts"
+	@echo ""
+	@echo "Schema governance (platform-schemagov):"
+	@echo "  make schema-pull      - pull the schema-gov Docker image"
+	@echo "  make schema-validate  - validate AsyncAPI + event schemas (no AWS required)"
+	@echo "  make schema-diff      - diff two schema files: CURRENT=<path> PROPOSED=<path>"
+	@echo "  make schema-register  - register event schemas to Glue (requires AWS/LocalStack)"
 
 # -----------------------------
 # GO BASICS
@@ -247,6 +253,61 @@ swag:
 godoc:
 	@echo "Starting pkgsite at http://localhost:8080 — press Ctrl-C to stop"
 	$(GO) run golang.org/x/pkgsite/cmd/pkgsite@latest -open .
+
+# -----------------------------
+# SCHEMA GOVERNANCE
+# -----------------------------
+SCHEMA_GOV_IMAGE ?= ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.1.0
+
+# schema-pull: pull the platform-schemagov Docker image.
+.PHONY: schema-pull
+schema-pull:
+	docker pull "$(SCHEMA_GOV_IMAGE)"
+
+# schema-validate: validate AsyncAPI spec + event schemas against JSON Schema draft-07,
+# enum drift, lifecycle annotations, and open-schema guards. No AWS credentials needed.
+.PHONY: schema-validate
+schema-validate: extract-schemas
+	docker run --rm \
+	  -v "$(CURDIR)":/workspace \
+	  "$(SCHEMA_GOV_IMAGE)" validate \
+	  --asyncapi   api/asyncapi.yaml \
+	  --schema-dir internal/eventschema
+
+# schema-diff: show compatibility diff between two schema files.
+# Usage: make schema-diff CURRENT=<path-to-current.json> PROPOSED=<path-to-proposed.json>
+#        Optionally: SCHEMA_NAME=<name> (defaults to the PROPOSED filename stem)
+.PHONY: schema-diff
+schema-diff:
+	@test -n "$(CURRENT)" && test -n "$(PROPOSED)" || { \
+	  echo "Usage: make schema-diff CURRENT=<current.json> PROPOSED=<proposed.json> [SCHEMA_NAME=<name>]"; \
+	  exit 1; \
+	}
+	docker run --rm \
+	  -v "$(CURDIR)":/workspace \
+	  "$(SCHEMA_GOV_IMAGE)" diff \
+	  --current     "$(CURRENT)" \
+	  --proposed    "$(PROPOSED)" \
+	  --schema-name "$(or $(SCHEMA_NAME),$(notdir $(basename $(PROPOSED))))"
+
+# schema-register: register event schemas to Glue (requires AWS credentials or LocalStack).
+# Set AWS_ENDPOINT_URL=http://localhost:4566 in .env for LocalStack.
+.PHONY: schema-register
+schema-register:
+	@test -n "$(GLUE_REGISTRY_NAME)" || { \
+	  echo "GLUE_REGISTRY_NAME is not set — add it to .env or pass on the command line"; \
+	  exit 1; \
+	}
+	docker run --rm \
+	  -v "$(CURDIR)":/workspace \
+	  -e AWS_ACCESS_KEY_ID \
+	  -e AWS_SECRET_ACCESS_KEY \
+	  -e AWS_SESSION_TOKEN \
+	  -e AWS_REGION="$(AWS_REGION)" \
+	  -e AWS_ENDPOINT_URL="$(AWS_ENDPOINT_URL)" \
+	  "$(SCHEMA_GOV_IMAGE)" register \
+	  --registry   "$(GLUE_REGISTRY_NAME)" \
+	  --schema-dir internal/eventschema
 
 # -----------------------------
 # CHECKS (mirror what CI runs; safe to call locally before pushing)
