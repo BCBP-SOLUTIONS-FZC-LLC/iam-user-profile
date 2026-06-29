@@ -231,6 +231,56 @@ func TestGetLLMContext_CorruptCacheBytes_FallsThrough(t *testing.T) {
 	assert.Equal(t, userID, lc.UserID)
 }
 
+// ── GetLLMContext: nil templates/context_documents safe ──────────────────────
+
+// TC LC-02: When no prefs row exists the defaults (nil slices) are returned safely
+func TestGetLLMContext_DefaultsWhenNoPrefsRow(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {ID: userID, TenantID: tenantID, Status: domain.UserStatusActive,
+			DisplayName: "Bob", Locale: "en-GB", Timezone: "UTC",
+			Credentials: map[string]string{}},
+	}}
+	svc := newSvc(repo) // FakePreferencesRepo returns zero-value prefs when not seeded
+
+	lc, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, userID, lc.UserID)
+	assert.Equal(t, "Bob", lc.DisplayName)
+	// Service must not panic or return nil — empty slices are acceptable
+	assert.NotNil(t, lc)
+}
+
+// TC LC-05: Soft-deleted user is not found (fake repo simulates the real DB behaviour)
+func TestGetLLMContext_SoftDeletedUser_NotFound(t *testing.T) {
+	tenantID := uuid.New()
+	// Simulate the real DB behaviour: FindByID filters WHERE status != 'deleted',
+	// so a deleted user is indistinguishable from a non-existent user.
+	svc := newSvc(&fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+
+	_, err := svc.GetLLMContext(context.Background(), tenantID, uuid.New())
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
+}
+
+// TC: locale and timezone are included in the LLM context response
+func TestGetLLMContext_LocaleAndTimezoneIncluded(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {
+			ID: userID, TenantID: tenantID, Status: domain.UserStatusActive,
+			Credentials: map[string]string{},
+			Timezone:    "Asia/Kolkata", Locale: "hi-IN",
+		},
+	}}
+	svc := newSvc(repo)
+
+	lc, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "Asia/Kolkata", lc.Timezone)
+	assert.Equal(t, "hi-IN", lc.Locale)
+}
+
 // ── GetLLMContext: corrupt cache bytes + eviction error ───────────────────────
 
 func TestGetLLMContext_CorruptCacheBytes_EvictionError(t *testing.T) {

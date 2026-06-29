@@ -443,6 +443,132 @@ func TestProvision_SeedsAllChildTablesAtomically(t *testing.T) {
 	assert.True(t, ok, "user_llm_preferences row must be seeded by Provision")
 }
 
+// ── Provision: source = federated (TC H-03) ─────────────────────────────────
+
+func TestProvision_WithSourceFederated(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(newFakeUserRepo())
+
+	u, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID:      userID,
+		TenantID:    tenantID,
+		Email:       "asha@company.example",
+		DisplayName: "Asha Menon",
+		Source:      domain.UserSourceFederated,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.UserSourceFederated, u.Source)
+	assert.False(t, u.Provisional)
+}
+
+// ── Provision: default source is local when omitted (TC V-S-01) ──────────────
+
+func TestProvision_DefaultsSourceToLocal(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(newFakeUserRepo())
+
+	u, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID: userID, TenantID: tenantID, Email: "local@example.com",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.UserSourceLocal, u.Source, "source must default to local when omitted")
+}
+
+// ── PatchIdentity: set status to disabled (TC: internal PATCH status) ────────
+
+func TestPatchIdentity_SetStatusDisabled(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	svc := newSvc(repo)
+
+	status := domain.UserStatusDisabled
+	u, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, Status: &status,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.UserStatusDisabled, u.Status)
+}
+
+// ── PatchIdentity: set status back to active ──────────────────────────────────
+
+func TestPatchIdentity_SetStatusActive(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.Status = domain.UserStatusDisabled
+	repo.users[userID] = u
+	svc := newSvc(repo)
+
+	status := domain.UserStatusActive
+	result, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, Status: &status,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.UserStatusActive, result.Status)
+}
+
+// ── PatchIdentity: delete credentials ────────────────────────────────────────
+
+func TestPatchIdentity_DeleteCredentials(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.Credentials = map[string]string{"keep": "a", "remove": "b"}
+	repo.users[userID] = u
+	svc := newSvc(repo)
+
+	result, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID:            userID,
+		TenantID:          tenantID,
+		DeleteCredentials: []string{"remove"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "a", result.Credentials["keep"])
+	_, hasRemoved := result.Credentials["remove"]
+	assert.False(t, hasRemoved, "deleted credential key must be gone")
+}
+
+// ── PatchIdentity: merge credentials ─────────────────────────────────────────
+
+func TestPatchIdentity_MergeCredentials(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.Credentials = map[string]string{"existing": "value"}
+	repo.users[userID] = u
+	svc := newSvc(repo)
+
+	result, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID:      userID,
+		TenantID:    tenantID,
+		Credentials: map[string]string{"new_key": "new_value"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "value", result.Credentials["existing"])
+	assert.Equal(t, "new_value", result.Credentials["new_key"])
+}
+
+// ── SoftDelete: already deleted user — no second UserDeleted event ────────────
+
+func TestSoftDelete_AlreadyDeleted_NoSecondEvent(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.Status = domain.UserStatusDeleted
+	repo.users[userID] = u
+
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewProvisioningService(
+		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	err := svc.SoftDelete(context.Background(), tenantID, userID)
+	require.NoError(t, err, "second delete must be a no-op")
+	assert.Empty(t, pub.Events(), "no UserDeleted event must be emitted on second delete")
+}
+
 // ── Override flags: reset to false re-enables IdP sync (TC-NEW-02) ──────────
 
 // LLD §8.2, §16 B5: "A tenant_admin/owner can reset a flag to false by sending

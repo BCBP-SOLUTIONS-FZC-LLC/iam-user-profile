@@ -318,3 +318,103 @@ func TestBatchGetUsers_CorruptCacheBytes_EvictionError(t *testing.T) {
 	require.Len(t, users, 1)
 	assert.Equal(t, userID, users[0].ID)
 }
+
+// ── UpdateUser: user with nil Credentials (line 182-184) ─────────────────────
+
+func TestUpdateUser_NilCredentials_InitializesMap(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.Credentials = nil // triggers the nil-map initialization branch
+	repo.users[userID] = u
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+
+	updated, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
+		Credentials: map[string]string{"cert": "AWS-SAA"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "AWS-SAA", updated.Credentials["cert"])
+}
+
+// ── EnsureSelfProvisioned: SetNX error (cache unavailable) (line 290-295) ────
+
+// When SetNX returns an error (cache down), EnsureSelfProvisioned proceeds without
+// the distributed lock. This covers the `lockErr != nil` branch.
+func TestEnsureSelfProvisioned_SetNXError_ProceedsWithoutLock(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	// Cache that fails on SetNX (simulates Valkey unavailable)
+	cache := fixtures.NewFailingOnSetMockCache(errors.New("valkey down"))
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(), cache, &fixtures.FakeTxRunner{})
+
+	rc := fixtures.NewRC(tenantID, userID)
+	u, err := svc.EnsureSelfProvisioned(context.Background(), rc)
+	require.NoError(t, err, "cache failure must not block provisioning")
+	assert.Equal(t, userID, u.ID)
+	assert.True(t, u.Provisional)
+}
+
+// ── EnsureSelfProvisioned: SetNX returns false (lock not acquired) (line 295-299) ─
+
+// When another goroutine holds the lock (SetNX = false, no error), the loser re-reads
+// the DB row the winner created. This covers the `!acquired` branch.
+// The user must NOT exist on the first FindByID call but MUST appear on the second call
+// (simulating the winner having provisioned between the two reads).
+func TestEnsureSelfProvisioned_LockNotAcquired_ReadsExistingRow(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+
+	// Repo that returns ErrUserNotFound on the first FindByID call, then
+	// returns the user on the second call (simulates winner creating the row).
+	existing := fixtures.NewUser(tenantID, userID)
+	existing.Provisional = false
+	repo := &firstCallNotFoundRepo{
+		user:      existing,
+		callCount: 0,
+	}
+
+	// Cache that returns false for SetNX (lock already held by winner)
+	cache := &lockNotAcquiredCache{MockCache: fixtures.NewMockCache()}
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, cache, &fixtures.FakeTxRunner{})
+
+	rc := fixtures.NewRC(tenantID, userID)
+	u, err := svc.EnsureSelfProvisioned(context.Background(), rc)
+	require.NoError(t, err)
+	assert.Equal(t, userID, u.ID)
+}
+
+// lockNotAcquiredCache wraps MockCache but always returns false from SetNX
+// (simulates the "lock already held" case without returning an error).
+type lockNotAcquiredCache struct {
+	*fixtures.MockCache
+}
+
+func (c *lockNotAcquiredCache) SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
+	return false, nil // lock not acquired — another goroutine holds it
+}
+
+// firstCallNotFoundRepo: first FindByID call returns ErrUserNotFound,
+// subsequent calls return the stored user. Simulates the race where the winner
+// creates the row between the loser's first read and its SetNX call.
+type firstCallNotFoundRepo struct {
+	user      *domain.User
+	callCount int
+}
+
+func (r *firstCallNotFoundRepo) FindByID(_ context.Context, _, _ uuid.UUID) (*domain.User, error) {
+	r.callCount++
+	if r.callCount == 1 {
+		return nil, domain.NewError(domain.ErrUserNotFound, "not found on first call")
+	}
+	return r.user, nil
+}
+func (r *firstCallNotFoundRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]*domain.User, error) {
+	return nil, nil
+}
+func (r *firstCallNotFoundRepo) Upsert(_ context.Context, u *domain.User) error { return nil }
+func (r *firstCallNotFoundRepo) Update(_ context.Context, _ *domain.User, _ *int64) error {
+	return nil
+}
+func (r *firstCallNotFoundRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
+	return nil
+}
+func (r *firstCallNotFoundRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }

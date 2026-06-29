@@ -163,3 +163,141 @@ type errorOnUpsertPrefsRepo struct {
 func (r *errorOnUpsertPrefsRepo) UpsertLLMPrefs(_ context.Context, _ *domain.LLMPreferences, _ *int64) error {
 	return r.err
 }
+
+// ── Provision: FindByID non-UserNotFound DB error (line 60-62) ───────────────
+
+func TestProvision_FindByIDNonUserNotFoundError(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	dbErr := errors.New("connection refused")
+	repo := &errorOnFindByIDRepo{err: dbErr}
+	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+
+	_, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID: userID, TenantID: tenantID, Email: "err@example.com",
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, dbErr)
+}
+
+// ── Provision: UpsertPrimaryEmail error inside transaction (line 93-95) ──────
+
+func TestProvision_UpsertPrimaryEmailFails(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	emailErr := errors.New("email upsert failed")
+	repo := &errorOnUpsertPrimaryEmailRepo{
+		users:    make(map[uuid.UUID]*domain.User),
+		emailErr: emailErr,
+	}
+	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+
+	_, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID: userID, TenantID: tenantID, Email: "email-err@example.com",
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, emailErr)
+}
+
+// ── PatchIdentity: user with nil Credentials (line 153-155) ──────────────────
+
+func TestPatchIdentity_UserWithNilCredentials_InitializesMap(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.Credentials = nil // nil map triggers the initialization branch
+	repo.users[userID] = u
+	svc := newSvc(repo)
+
+	result, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID:      userID,
+		TenantID:    tenantID,
+		Credentials: map[string]string{"new_key": "new_value"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "new_value", result.Credentials["new_key"])
+}
+
+// ── PatchIdentity: UpsertPrimaryEmail error inside transaction (line 184-186) ─
+
+func TestPatchIdentity_UpsertPrimaryEmailFails(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	emailErr := errors.New("email upsert failed in patch")
+	repo := &errorOnUpsertPrimaryEmailRepo{
+		users:    map[uuid.UUID]*domain.User{userID: fixtures.NewUser(tenantID, userID)},
+		emailErr: emailErr,
+	}
+	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+
+	newEmail := "newemail@example.com"
+	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, Email: &newEmail,
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, emailErr)
+}
+
+// ── SoftDelete: FindByID returns non-UserNotFound DB error (line 211) ─────────
+
+func TestSoftDelete_FindByIDNonUserNotFoundError(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	dbErr := errors.New("connection refused")
+	repo := &errorOnFindByIDRepo{err: dbErr}
+	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+
+	err := svc.SoftDelete(context.Background(), tenantID, userID)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, dbErr)
+}
+
+// ── helper fakes ──────────────────────────────────────────────────────────────
+
+// Returns the configured error for every FindByID call (simulates a DB connection failure)
+type errorOnFindByIDRepo struct {
+	err error
+}
+
+func (r *errorOnFindByIDRepo) FindByID(_ context.Context, _, _ uuid.UUID) (*domain.User, error) {
+	return nil, r.err
+}
+func (r *errorOnFindByIDRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]*domain.User, error) {
+	return nil, nil
+}
+func (r *errorOnFindByIDRepo) Upsert(_ context.Context, _ *domain.User) error           { return nil }
+func (r *errorOnFindByIDRepo) Update(_ context.Context, _ *domain.User, _ *int64) error { return nil }
+func (r *errorOnFindByIDRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
+	return nil
+}
+func (r *errorOnFindByIDRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
+
+// Succeeds on Upsert but fails on UpsertPrimaryEmail
+type errorOnUpsertPrimaryEmailRepo struct {
+	users    map[uuid.UUID]*domain.User
+	emailErr error
+}
+
+func (r *errorOnUpsertPrimaryEmailRepo) FindByID(_ context.Context, _, userID uuid.UUID) (*domain.User, error) {
+	if u, ok := r.users[userID]; ok {
+		return u, nil
+	}
+	return nil, domain.NewError(domain.ErrUserNotFound, "not found")
+}
+func (r *errorOnUpsertPrimaryEmailRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]*domain.User, error) {
+	return nil, nil
+}
+func (r *errorOnUpsertPrimaryEmailRepo) Upsert(_ context.Context, u *domain.User) error {
+	r.users[u.ID] = u
+	return nil
+}
+func (r *errorOnUpsertPrimaryEmailRepo) Update(_ context.Context, u *domain.User, _ *int64) error {
+	r.users[u.ID] = u
+	return nil
+}
+func (r *errorOnUpsertPrimaryEmailRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
+	return r.emailErr
+}
+func (r *errorOnUpsertPrimaryEmailRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}

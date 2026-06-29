@@ -295,6 +295,127 @@ func TestSetAvailability_TargetUserNotFound(t *testing.T) {
 	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
 }
 
+// ── SetAvailability: busy status ─────────────────────────────────────────────
+
+// TC: Set busy status (not OOO — no window validation required)
+func TestSetAvailability_Busy(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
+
+	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityBusy,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityBusy, a.Status)
+}
+
+// ── SetAvailability: correct expected_version succeeds ────────────────────────
+
+// TC P-09 / availability: matching expected_version allows the upsert
+func TestSetAvailability_CorrectExpectedVersion_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	availRepo.Avails[userID] = &domain.Availability{
+		UserID: userID, TenantID: tenantID, Status: domain.AvailabilityAvailable, RecordVersion: 4,
+	}
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(availRepo, userRepo)
+
+	correctVersion := int64(4)
+	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:          domain.AvailabilityBusy,
+		ExpectedVersion: &correctVersion,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityBusy, a.Status)
+}
+
+// ── SetAvailability: note field is preserved ──────────────────────────────────
+
+func TestSetAvailability_NotePreserved(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
+
+	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityBusy,
+		Note:   "Focus time — not available for meetings",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Focus time — not available for meetings", a.Note)
+}
+
+// ── SetAvailability: setting back to available after OOO ─────────────────────
+
+func TestSetAvailability_BackToAvailableAfterOOO(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	from := time.Now().UTC()
+	until := from.Add(48 * time.Hour)
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	availRepo.Avails[userID] = &domain.Availability{
+		UserID:   userID,
+		TenantID: tenantID,
+		Status:   domain.AvailabilityOOO,
+		OOOFrom:  &from,
+		OOOUntil: &until,
+	}
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(availRepo, userRepo)
+
+	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityAvailable,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityAvailable, a.Status)
+	// OOO fields are cleared by the upsert
+	assert.Nil(t, a.OOOFrom, "ooo_from must be cleared when setting back to available")
+	assert.Nil(t, a.OOOUntil, "ooo_until must be cleared when setting back to available")
+}
+
+// ── SetAvailability: delegate same as user is rejected ───────────────────────
+
+func TestSetAvailability_DelegateSameAsUser_Rejected(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
+
+	from := time.Now().UTC()
+	until := from.Add(24 * time.Hour)
+	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:     domain.AvailabilityOOO,
+		OOOFrom:    &from,
+		OOOUntil:   &until,
+		DelegateID: &userID, // same as target user
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrInvalidDelegate))
+}
+
+// ── GetAvailability: result after a write ────────────────────────────────────
+
+func TestGetAvailability_AfterSet_ReturnsUpdatedStatus(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(availRepo, userRepo)
+
+	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityBusy,
+	})
+	require.NoError(t, err)
+
+	a, err := svc.GetAvailability(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityBusy, a.Status)
+}
+
 // ── SetAvailability: cache.Delete failure is non-fatal ────────────────────────
 
 func TestSetAvailability_CacheDeleteError_Succeeds(t *testing.T) {

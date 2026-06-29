@@ -182,3 +182,30 @@ func TestSweepExpiredOOO_MultipleRows_FirstEmitError_OthersSucceed(t *testing.T)
 	assert.Equal(t, int64(3), count)
 	assert.ErrorIs(t, err, firstErr)
 }
+
+// ── SweepExpiredOOO: cache.Delete failure sets firstErr (line 122-124) ────────
+
+// When the event is published but the subsequent cache.Delete fails,
+// the error is recorded as firstErr and returned.
+func TestSweepExpiredOOO_CacheDeleteError_ReturnedAsFirstErr(t *testing.T) {
+	tenantID := uuid.New()
+	userID := uuid.New()
+	repo := &expiredOOORepo{
+		expired: []*domain.Availability{
+			{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityAvailable},
+		},
+	}
+	pub := fixtures.NewMockContextEventPublisher()
+	cacheErr := errors.New("cache delete failed")
+	cache := fixtures.NewFailingOnDeleteMockCache(cacheErr)
+	svc := service.NewAvailabilityService(
+		repo,
+		&fakeUserRepo{users: make(map[uuid.UUID]*domain.User)},
+		cache,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	count, err := svc.SweepExpiredOOO(context.Background())
+	assert.Equal(t, int64(1), count)
+	assert.ErrorIs(t, err, cacheErr, "cache delete error must be returned as firstErr")
+}

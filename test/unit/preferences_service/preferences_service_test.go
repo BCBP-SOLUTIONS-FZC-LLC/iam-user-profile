@@ -374,3 +374,104 @@ func TestReplaceNotifPrefs_CacheDeleteError_Succeeds(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 }
+
+// ── UpdateLLMPrefs: all valid writing tones ───────────────────────────────────
+
+// TC: each valid tone value is accepted at the service layer
+func TestUpdateLLMPrefs_WritingTone_AllValid(t *testing.T) {
+	validTones := []string{"formal", "technical", "concise", "persuasive", "neutral"}
+	for _, tone := range validTones {
+		t.Run(tone, func(t *testing.T) {
+			tenantID, userID := uuid.New(), uuid.New()
+			svc := newSvc(fixtures.NewFakePreferencesRepo())
+
+			toneCopy := tone
+			p, err := svc.UpdateLLMPrefs(context.Background(), tenantID, userID, service.UpdateLLMPrefsInput{
+				WritingTone: &toneCopy,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tone, p.WritingTone)
+		})
+	}
+}
+
+// TC: all valid urgency thresholds are accepted
+func TestReplaceNotifPrefs_AllUrgencyThresholds(t *testing.T) {
+	urgencies := []domain.UrgencyThreshold{
+		domain.UrgencyAny, domain.UrgencyNormal, domain.UrgencyHigh, domain.UrgencyCritical,
+	}
+	for _, urgency := range urgencies {
+		t.Run(string(urgency), func(t *testing.T) {
+			tenantID, userID := uuid.New(), uuid.New()
+			svc := newSvc(fixtures.NewFakePreferencesRepo())
+			prefs := []*domain.NotificationPreference{
+				{EventType: "test.event", Channel: domain.ChannelEmail, UrgencyThreshold: urgency},
+			}
+			result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			assert.Equal(t, urgency, result[0].UrgencyThreshold)
+		})
+	}
+}
+
+// TC: replace with empty list deletes all preferences
+func TestReplaceNotifPrefs_EmptyList_DeletesAll(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	prefsRepo := fixtures.NewFakePreferencesRepo()
+	prefsRepo.NotifPrefs[userID] = []*domain.NotificationPreference{
+		{EventType: "old.event", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+	}
+	svc := newSvc(prefsRepo)
+
+	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, []*domain.NotificationPreference{})
+	require.NoError(t, err)
+	assert.Empty(t, result, "replacing with empty list must delete all preferences")
+}
+
+// TC: event_type is open vocabulary (any string accepted)
+func TestReplaceNotifPrefs_OpenVocabularyEventType(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(fixtures.NewFakePreferencesRepo())
+	prefs := []*domain.NotificationPreference{
+		{EventType: "custom.business.event.v3", Channel: domain.ChannelPush, UrgencyThreshold: domain.UrgencyHigh},
+	}
+	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	assert.Equal(t, "custom.business.event.v3", result[0].EventType)
+}
+
+// TC: idempotent replace (call twice with same data — second is a no-op)
+func TestReplaceNotifPrefs_Idempotent(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(fixtures.NewFakePreferencesRepo())
+	prefs := []*domain.NotificationPreference{
+		{EventType: "task.assigned", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+	}
+
+	result1, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
+	require.NoError(t, err)
+	result2, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
+	require.NoError(t, err)
+	assert.Equal(t, len(result1), len(result2))
+}
+
+// TC: correct version for LLM prefs update succeeds
+func TestUpdateLLMPrefs_CorrectVersion_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	prefsRepo := fixtures.NewFakePreferencesRepo()
+	prefsRepo.LLMPrefs[userID] = &domain.LLMPreferences{
+		UserID: userID, TenantID: tenantID, RecordVersion: 5,
+	}
+	svc := newSvc(prefsRepo)
+
+	correctVersion := int64(5)
+	model := "claude-sonnet-4-6"
+	p, err := svc.UpdateLLMPrefs(context.Background(), tenantID, userID, service.UpdateLLMPrefsInput{
+		PreferredModel:  &model,
+		ExpectedVersion: &correctVersion,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "claude-sonnet-4-6", p.PreferredModel)
+}

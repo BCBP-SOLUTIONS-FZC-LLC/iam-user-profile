@@ -1,6 +1,7 @@
 package validator_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -612,6 +613,144 @@ func TestSignatureContentType_RejectsGIF(t *testing.T) {
 func TestSignatureContentType_RejectsEmpty(t *testing.T) {
 	errs := service.ValidateSignatureContentType("content_type", "")
 	assert.True(t, hasErr(errs, "content_type", "invalid_content_type"))
+}
+
+// ── ValidateAvailabilityStatus ───────────────────────────────────────────────
+
+func TestAvailabilityStatus_Valid(t *testing.T) {
+	for _, s := range []string{"available", "busy", "ooo"} {
+		errs := service.ValidateAvailabilityStatus("status", s)
+		assert.Empty(t, errs, "status=%q must be valid", s)
+	}
+}
+
+func TestAvailabilityStatus_Invalid(t *testing.T) {
+	errs := service.ValidateAvailabilityStatus("status", "sleeping")
+	assert.True(t, hasErr(errs, "status", "invalid_status"))
+}
+
+func TestAvailabilityStatus_Empty(t *testing.T) {
+	errs := service.ValidateAvailabilityStatus("status", "")
+	assert.True(t, hasErr(errs, "status", "invalid_status"))
+}
+
+// ── ValidateNotificationChannel ──────────────────────────────────────────────
+
+func TestNotificationChannel_Valid(t *testing.T) {
+	for _, ch := range []string{"email", "sms", "in_app", "push"} {
+		errs := service.ValidateNotificationChannel("channel", ch)
+		assert.Empty(t, errs, "channel=%q must be valid", ch)
+	}
+}
+
+func TestNotificationChannel_Invalid(t *testing.T) {
+	errs := service.ValidateNotificationChannel("channel", "telegram")
+	assert.True(t, hasErr(errs, "channel", "invalid_channel"))
+}
+
+func TestNotificationChannel_Empty(t *testing.T) {
+	errs := service.ValidateNotificationChannel("channel", "")
+	assert.True(t, hasErr(errs, "channel", "invalid_channel"))
+}
+
+// ── ValidateUrgencyThreshold ─────────────────────────────────────────────────
+
+func TestUrgencyThreshold_Valid(t *testing.T) {
+	for _, u := range []string{"any", "normal", "high", "critical"} {
+		errs := service.ValidateUrgencyThreshold("urgency_threshold", u)
+		assert.Empty(t, errs, "urgency=%q must be valid", u)
+	}
+}
+
+func TestUrgencyThreshold_Invalid(t *testing.T) {
+	errs := service.ValidateUrgencyThreshold("urgency_threshold", "low")
+	assert.True(t, hasErr(errs, "urgency_threshold", "invalid_urgency_threshold"))
+}
+
+func TestUrgencyThreshold_Empty(t *testing.T) {
+	errs := service.ValidateUrgencyThreshold("urgency_threshold", "")
+	assert.True(t, hasErr(errs, "urgency_threshold", "invalid_urgency_threshold"))
+}
+
+// ── ValidateUserSource ───────────────────────────────────────────────────────
+
+func TestUserSource_Valid(t *testing.T) {
+	for _, s := range []string{"local", "federated"} {
+		errs := service.ValidateUserSource("source", s)
+		assert.Empty(t, errs, "source=%q must be valid", s)
+	}
+}
+
+func TestUserSource_Invalid(t *testing.T) {
+	errs := service.ValidateUserSource("source", "keycloak")
+	assert.True(t, hasErr(errs, "source", "invalid_source"))
+}
+
+func TestUserSource_Uppercase(t *testing.T) {
+	// "Federated" (capital F) is not normalized — must be rejected
+	errs := service.ValidateUserSource("source", "Federated")
+	assert.True(t, hasErr(errs, "source", "invalid_source"))
+}
+
+func TestUserSource_Empty_Accepted(t *testing.T) {
+	// empty source is accepted (caller defaults to "local")
+	errs := service.ValidateUserSource("source", "")
+	assert.Empty(t, errs)
+}
+
+// ── ValidateUserStatus ───────────────────────────────────────────────────────
+
+func TestUserStatus_Valid(t *testing.T) {
+	for _, s := range []string{"active", "disabled"} {
+		errs := service.ValidateUserStatus("status", s)
+		assert.Empty(t, errs, "status=%q must be valid", s)
+	}
+}
+
+func TestUserStatus_Deleted_Rejected(t *testing.T) {
+	// "deleted" is intentionally excluded — use SoftDelete endpoint instead
+	errs := service.ValidateUserStatus("status", "deleted")
+	assert.True(t, hasErr(errs, "status", "invalid_status"))
+}
+
+func TestUserStatus_Invalid(t *testing.T) {
+	errs := service.ValidateUserStatus("status", "suspended")
+	assert.True(t, hasErr(errs, "status", "invalid_status"))
+}
+
+func TestUserStatus_Empty_Accepted(t *testing.T) {
+	errs := service.ValidateUserStatus("status", "")
+	assert.Empty(t, errs)
+}
+
+// ── ValidateCredentials: additional edge cases ────────────────────────────────
+
+func TestCredentials_TooManyKeys(t *testing.T) {
+	creds := make(map[string]string, 51)
+	for i := 0; i < 51; i++ {
+		creds[fmt.Sprintf("key%d", i)] = "value"
+	}
+	errs := service.ValidateCredentials("credentials", creds)
+	assert.True(t, hasErr(errs, "credentials", "too_many_keys"))
+}
+
+func TestCredentials_KeyTooLong(t *testing.T) {
+	longKey := strings.Repeat("k", 65) // > 64 chars
+	errs := service.ValidateCredentials("credentials", map[string]string{longKey: "value"})
+	assert.True(t, hasErr(errs, "credentials."+longKey, "key_too_long"))
+}
+
+func TestCredentials_EmptyValue_Accepted(t *testing.T) {
+	errs := service.ValidateCredentials("credentials", map[string]string{"cert": ""})
+	assert.Empty(t, errs, "empty value must be accepted (no credential for that key)")
+}
+
+// ── ValidateEmail: non-ASCII domain ──────────────────────────────────────────
+
+func TestEmail_NonASCIIDomain_Rejected(t *testing.T) {
+	// IDN must be punycode-encoded; raw non-ASCII is rejected
+	errs := service.ValidateEmail("email", "user@münchen.de")
+	assert.True(t, hasErr(errs, "email", "invalid_format"))
 }
 
 // ── FieldError JSON marshaling (structural) ───────────────────────────────────
