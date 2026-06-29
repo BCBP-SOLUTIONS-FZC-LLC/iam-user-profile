@@ -54,7 +54,8 @@ help:
 	@echo "  make cover           - coverage profile + open HTML report"
 	@echo "  make cover-func      - coverage summary by function"
 	@echo "  make ci              - tidy + vet + lint + test-ci + build"
-	@echo "  make docker-up       - start local PostgreSQL + Valkey (Redis)"
+	@echo "  make docker-up       - start local infra with LocalStack community (no token needed)"
+	@echo "  make docker-up-pro   - start local infra with LocalStack Pro (requires LOCALSTACK_AUTH_TOKEN in .env)"
 	@echo "  make docker-down     - stop local containers"
 	@echo "  make fmt-check       - verify gofmt formatting (no changes applied)"
 	@echo "  make mod-verify      - go mod verify (check module download integrity)"
@@ -168,6 +169,12 @@ build:
 docker-up:
 	@echo "Starting local PostgreSQL + PgBouncer + Valkey + LocalStack (community)..."
 	docker compose up -d postgres pgbouncer redis localstack
+
+.PHONY: docker-up-pro
+docker-up-pro:
+	@echo "Starting local PostgreSQL + PgBouncer + Valkey + LocalStack Pro (Glue + KMS)..."
+	@grep -q '^LOCALSTACK_AUTH_TOKEN=.\+' .env 2>/dev/null || { echo "ERROR: LOCALSTACK_AUTH_TOKEN not set in .env"; exit 1; }
+	docker compose -f docker-compose.yml -f docker-compose.pro.yml up -d postgres pgbouncer redis localstack
 
 .PHONY: docker-down
 docker-down:
