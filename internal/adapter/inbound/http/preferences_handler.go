@@ -119,6 +119,12 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 		writingTone = &wt
 		errs = append(errs, service.ValidateLLMTone("writing_tone", wt)...)
 	}
+	if len(req.ContextDocuments) > 0 {
+		errs = append(errs, service.ValidateContextDocuments("context_documents", req.ContextDocuments)...)
+	}
+	if len(req.Templates) > 0 {
+		errs = append(errs, service.ValidateTemplates("templates", req.Templates)...)
+	}
 	if respondValidationErrors(c, h.log, errs, rc) {
 		return
 	}
@@ -248,7 +254,7 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 
 	errs = nil
 	for i, p := range req.Preferences {
-		// NP-18: missing event_type → 422 (service layer, not binding)
+		// NP-18: missing event_type → 422
 		if p.EventType == "" {
 			errs = append(errs, service.FieldError{
 				Field:   fmt.Sprintf("preferences[%d].event_type", i),
@@ -256,10 +262,10 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 				Message: "event_type is required",
 			})
 		}
-		// NP-19: missing channel → 422 (ValidateNotificationChannel catches empty string)
-		// NP-20: missing urgency_threshold → 422 (ValidateUrgencyThreshold catches empty string)
-		errs = append(errs, service.ValidateNotificationChannel(
-			fmt.Sprintf("preferences[%d].channel", i), string(p.Channel))...)
+		// NP-19: channels must be a 1–4 element slice of valid values
+		// NP-20: missing urgency_threshold → 422
+		errs = append(errs, service.ValidateNotificationChannels(
+			fmt.Sprintf("preferences[%d].channels", i), p.Channels)...)
 		errs = append(errs, service.ValidateUrgencyThreshold(
 			fmt.Sprintf("preferences[%d].urgency_threshold", i), string(p.UrgencyThreshold))...)
 	}
@@ -269,9 +275,13 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 
 	prefs := make([]*domain.NotificationPreference, len(req.Preferences))
 	for i, p := range req.Preferences {
+		channels := make([]domain.NotificationChannel, len(p.Channels))
+		for j, ch := range p.Channels {
+			channels[j] = domain.NotificationChannel(ch)
+		}
 		prefs[i] = &domain.NotificationPreference{
 			EventType:        p.EventType,
-			Channel:          domain.NotificationChannel(p.Channel),
+			Channels:         channels,
 			UrgencyThreshold: domain.UrgencyThreshold(p.UrgencyThreshold),
 		}
 	}
@@ -287,9 +297,13 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 func toNotifPrefsResponse(prefs []*domain.NotificationPreference) []gin.H {
 	out := make([]gin.H, len(prefs))
 	for i, p := range prefs {
+		channels := make([]string, len(p.Channels))
+		for j, ch := range p.Channels {
+			channels[j] = string(ch)
+		}
 		out[i] = gin.H{
 			"event_type":        p.EventType,
-			"channel":           p.Channel,
+			"channels":          channels,
 			"urgency_threshold": p.UrgencyThreshold,
 		}
 	}

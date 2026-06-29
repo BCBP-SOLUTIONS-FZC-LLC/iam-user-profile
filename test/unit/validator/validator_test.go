@@ -33,7 +33,7 @@ func TestDisplayName_Valid(t *testing.T) {
 	cases := []string{
 		"Alice",
 		"Alice Smith",
-		strings.Repeat("a", 255), // exactly at limit
+		strings.Repeat("a", 200), // exactly at limit
 		"Ünïcödé Näme",           // unicode OK (no control chars)
 		"O'Brien",                // apostrophe
 		"100% Engineer",          // special chars
@@ -372,9 +372,9 @@ func TestCredentials_ItemTooLong(t *testing.T) {
 }
 
 func TestCredentials_ItemExactlyMaxLen(t *testing.T) {
-	exactItem := strings.Repeat("a", 100)
+	exactItem := strings.Repeat("a", 64)
 	creds := map[string]string{"key": exactItem}
-	noErr(t, service.ValidateCredentials("credentials", creds), "100-char item is at limit")
+	noErr(t, service.ValidateCredentials("credentials", creds), "64-char item is at limit")
 }
 
 func TestCredentials_InvalidCharsAtSign(t *testing.T) {
@@ -612,6 +612,68 @@ func TestSignatureContentType_RejectsGIF(t *testing.T) {
 func TestSignatureContentType_RejectsEmpty(t *testing.T) {
 	errs := service.ValidateSignatureContentType("content_type", "")
 	assert.True(t, hasErr(errs, "content_type", "invalid_content_type"))
+}
+
+// ── ValidateContextDocuments ──────────────────────────────────────────────────
+
+func TestValidateContextDocuments_AcceptsUpToTen(t *testing.T) {
+	docs := make([]string, 10)
+	for i := range docs {
+		docs[i] = "doc"
+	}
+	noErr(t, service.ValidateContextDocuments("context_documents", docs), "exactly 10 docs")
+}
+
+func TestValidateContextDocuments_RejectsElevenItems(t *testing.T) {
+	docs := make([]string, 11)
+	errs := service.ValidateContextDocuments("context_documents", docs)
+	assert.True(t, hasErr(errs, "context_documents", "too_many_items"))
+}
+
+func TestValidateContextDocuments_RejectsItemOver1000Chars(t *testing.T) {
+	docs := []string{strings.Repeat("a", 1001)}
+	errs := service.ValidateContextDocuments("context_documents", docs)
+	assert.True(t, hasErr(errs, "context_documents[0]", "item_too_long"))
+}
+
+func TestValidateContextDocuments_AcceptsItemAt1000Chars(t *testing.T) {
+	docs := []string{strings.Repeat("a", 1000)}
+	noErr(t, service.ValidateContextDocuments("context_documents", docs), "item at exactly 1000 chars")
+}
+
+func TestValidateContextDocuments_AcceptsEmpty(t *testing.T) {
+	noErr(t, service.ValidateContextDocuments("context_documents", []string{}), "empty slice")
+}
+
+// ── ValidateTemplates ─────────────────────────────────────────────────────────
+
+func TestValidateTemplates_AcceptsUpToTwenty(t *testing.T) {
+	tmpl := make([]string, 20)
+	for i := range tmpl {
+		tmpl[i] = "template"
+	}
+	noErr(t, service.ValidateTemplates("templates", tmpl), "exactly 20 templates")
+}
+
+func TestValidateTemplates_RejectsTwentyOneItems(t *testing.T) {
+	tmpl := make([]string, 21)
+	errs := service.ValidateTemplates("templates", tmpl)
+	assert.True(t, hasErr(errs, "templates", "too_many_items"))
+}
+
+func TestValidateTemplates_RejectsItemOver500Chars(t *testing.T) {
+	tmpl := []string{strings.Repeat("a", 501)}
+	errs := service.ValidateTemplates("templates", tmpl)
+	assert.True(t, hasErr(errs, "templates[0]", "item_too_long"))
+}
+
+func TestValidateTemplates_AcceptsItemAt500Chars(t *testing.T) {
+	tmpl := []string{strings.Repeat("a", 500)}
+	noErr(t, service.ValidateTemplates("templates", tmpl), "item at exactly 500 chars")
+}
+
+func TestValidateTemplates_AcceptsEmpty(t *testing.T) {
+	noErr(t, service.ValidateTemplates("templates", []string{}), "empty slice")
 }
 
 // ── FieldError JSON marshaling (structural) ───────────────────────────────────
