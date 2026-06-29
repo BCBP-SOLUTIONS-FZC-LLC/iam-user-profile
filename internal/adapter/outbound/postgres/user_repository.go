@@ -86,7 +86,7 @@ func (r *UserRepository) FindManyByIDs(ctx context.Context, tenantID uuid.UUID, 
 			       signature_key, signature_image_hash, status, source, provisional, credentials,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
-			WHERE id = ANY($1::uuid[]) AND tenant_id = $2 AND status != 'deleted'`, pgArrayLiteral, tenantID)
+			WHERE id = ANY($1::uuid[]) AND tenant_id = $2`, pgArrayLiteral, tenantID)
 		if err != nil {
 			return err
 		}
@@ -294,10 +294,10 @@ func scanUser(row interface {
 	Scan(...any) error
 }, u *domain.User) error {
 	// Nullable columns use *string so pgx can map SQL NULL → nil without error.
-	var username, phone, signatureKey, signatureImageHash *string
+	var email, username, phone, signatureKey, signatureImageHash *string
 	var credJSON []byte
 	err := row.Scan(
-		&u.ID, &u.TenantID, &u.Email, &username,
+		&u.ID, &u.TenantID, &email, &username,
 		&u.DisplayName, &u.DisplayNameOverridden,
 		&u.JobTitle, &u.JobTitleOverridden,
 		&u.Timezone, &u.Locale, &phone,
@@ -308,6 +308,7 @@ func scanUser(row interface {
 	if err != nil {
 		return err
 	}
+	u.Email = email
 	if username != nil {
 		u.Username = *username
 	}

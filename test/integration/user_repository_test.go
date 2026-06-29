@@ -82,6 +82,35 @@ func TestUserRepository_FindManyByIDs(t *testing.T) {
 	assert.Len(t, users, 3)
 }
 
+func TestUserRepository_FindManyByIDs_IncludesSoftDeletedUser(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID := uuid.New()
+	activeID := uuid.New()
+	deletedID := uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, activeID, "active@example.com")
+	seedUser(ctx, t, rawPool, tenantID, deletedID, "deleted@example.com")
+	_, err := rawPool.Exec(ctx, `UPDATE users SET status = 'deleted' WHERE id = $1`, deletedID)
+	require.NoError(t, err)
+
+	repo := pgadapter.NewUserRepository(pool)
+	users, err := repo.FindManyByIDs(
+		fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, activeID)),
+		tenantID, []uuid.UUID{activeID, deletedID},
+	)
+	require.NoError(t, err)
+	require.Len(t, users, 2, "batch must include soft-deleted users (callers need status:deleted, not a missing entry)")
+
+	byID := make(map[uuid.UUID]*domain.User, 2)
+	for _, u := range users {
+		byID[u.ID] = u
+	}
+	assert.Equal(t, domain.UserStatusActive, byID[activeID].Status)
+	assert.Equal(t, domain.UserStatusDeleted, byID[deletedID].Status)
+}
+
 func TestUserRepository_FindManyByIDs_PartialMatch(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)

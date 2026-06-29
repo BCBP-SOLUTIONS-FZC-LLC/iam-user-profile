@@ -26,7 +26,7 @@ func newFakeUserRepo() *fakeUserRepo {
 
 func (r *fakeUserRepo) FindByID(_ context.Context, _, userID uuid.UUID) (*domain.User, error) {
 	u, ok := r.users[userID]
-	if !ok {
+	if !ok || u.Status == domain.UserStatusDeleted {
 		return nil, domain.NewError(domain.ErrUserNotFound, "not found")
 	}
 	return u, nil
@@ -401,7 +401,7 @@ func TestBatchGetUsers_SoftDeletedUserReturnedWithDeletedStatus(t *testing.T) {
 	deletedUser := fixtures.NewUser(tenantID, deletedID)
 	deletedUser.Status = domain.UserStatusDeleted
 	deletedUser.DisplayName = "Deleted user"
-	deletedUser.Email = "deleted+" + deletedID.String() + "@invalid"
+	deletedUser.Email = fixtures.StrPtr("deleted+" + deletedID.String() + "@invalid")
 	repo.users[deletedID] = deletedUser
 
 	svc := newSvc(repo)
