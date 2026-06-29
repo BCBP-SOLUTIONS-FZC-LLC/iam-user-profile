@@ -47,21 +47,20 @@ func TestUserRepository_FindByID_NotFound(t *testing.T) {
 	assert.ErrorIs(t, err, domain.ErrUserNotFound)
 }
 
-func TestUserRepository_FindByID_DeletedUserNotFound(t *testing.T) {
+func TestUserRepository_FindByID_ReturnsSoftDeletedUser(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
 	defer cleanup()
 
 	tenantID, userID := uuid.New(), uuid.New()
 	seedUser(ctx, t, rawPool, tenantID, userID, "deleted@example.com")
-	// Mark as deleted
 	_, err := rawPool.Exec(ctx, `UPDATE users SET status = 'deleted' WHERE id = $1`, userID)
 	require.NoError(t, err)
 
 	repo := pgadapter.NewUserRepository(pool)
-	_, err = repo.FindByID(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), tenantID, userID)
-	require.Error(t, err)
-	assert.ErrorIs(t, err, domain.ErrUserNotFound)
+	u, err := repo.FindByID(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.UserStatusDeleted, u.Status, "FindByID must return soft-deleted users with status:deleted (LLD §5.4)")
 }
 
 func TestUserRepository_FindManyByIDs(t *testing.T) {

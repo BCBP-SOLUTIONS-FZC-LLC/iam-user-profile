@@ -26,7 +26,7 @@ func newFakeUserRepo() *fakeUserRepo {
 
 func (r *fakeUserRepo) FindByID(_ context.Context, _, userID uuid.UUID) (*domain.User, error) {
 	u, ok := r.users[userID]
-	if !ok || u.Status == domain.UserStatusDeleted {
+	if !ok {
 		return nil, domain.NewError(domain.ErrUserNotFound, "not found")
 	}
 	return u, nil
