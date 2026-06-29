@@ -387,6 +387,37 @@ func TestBatchGetUsers_ExceedsMaxIDs_Error(t *testing.T) {
 	assert.Contains(t, err.Error(), "exceeds maximum")
 }
 
+// ── BatchGetUsers: soft-deleted user returned with status=deleted (TC-NEW-05) ─
+
+// LLD §5.4 #2: "Soft-deleted users are returned, not omitted: a status='deleted'
+// row comes back with its scrubbed fields and status:'deleted'."
+func TestBatchGetUsers_SoftDeletedUserReturnedWithDeletedStatus(t *testing.T) {
+	tenantID := uuid.New()
+	activeID := uuid.New()
+	deletedID := uuid.New()
+
+	repo := newFakeUserRepo()
+	repo.users[activeID] = fixtures.NewUser(tenantID, activeID)
+	deletedUser := fixtures.NewUser(tenantID, deletedID)
+	deletedUser.Status = domain.UserStatusDeleted
+	deletedUser.DisplayName = "Deleted user"
+	deletedUser.Email = "deleted+" + deletedID.String() + "@invalid"
+	repo.users[deletedID] = deletedUser
+
+	svc := newSvc(repo)
+	users, err := svc.BatchGetUsers(context.Background(), tenantID, []uuid.UUID{activeID, deletedID})
+	require.NoError(t, err)
+	require.Len(t, users, 2)
+
+	byID := make(map[uuid.UUID]*domain.User, 2)
+	for _, u := range users {
+		byID[u.ID] = u
+	}
+	assert.Equal(t, domain.UserStatusActive, byID[activeID].Status)
+	assert.Equal(t, domain.UserStatusDeleted, byID[deletedID].Status, "soft-deleted user must appear in batch result")
+	assert.Equal(t, "Deleted user", byID[deletedID].DisplayName, "display_name must be scrubbed sentinel")
+}
+
 // ── UpdateUser: cache.Delete failure is non-fatal ─────────────────────────────
 
 func TestUpdateUser_CacheDeleteError_Succeeds(t *testing.T) {

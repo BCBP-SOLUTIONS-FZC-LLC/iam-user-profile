@@ -470,7 +470,7 @@ func TestOOO_BothNil(t *testing.T) {
 // ── ValidateLLMTone ───────────────────────────────────────────────────────────
 
 func TestLLMTone_Valid(t *testing.T) {
-	for _, v := range []string{"formal", "casual", "technical", "conversational"} {
+	for _, v := range []string{"formal", "technical", "concise", "persuasive", "neutral"} {
 		noErr(t, service.ValidateLLMTone("writing_tone", v), v)
 	}
 }
@@ -480,7 +480,7 @@ func TestLLMTone_Empty(t *testing.T) {
 }
 
 func TestLLMTone_Invalid(t *testing.T) {
-	cases := []string{"Formal", "CASUAL", "friendly", "professional", "random", "formal "}
+	cases := []string{"Formal", "casual", "conversational", "friendly", "professional", "random", "formal "}
 	for _, v := range cases {
 		errs := service.ValidateLLMTone("writing_tone", v)
 		assert.True(t, hasErr(errs, "writing_tone", "invalid_tone"), "expected error for %q", v)
@@ -580,6 +580,38 @@ func TestSignatureKey_PartialPrefixMatch(t *testing.T) {
 	key := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaX/file.png"
 	errs := service.ValidateSignatureKey("object_key", key, tenantID)
 	assert.True(t, hasErr(errs, "object_key", "invalid_key"))
+}
+
+// ── ValidateSignatureContentType: accepted types and SVG rejection (TC-NEW-06) ─
+
+// LLD §5.4 #10: "image/svg+xml is deliberately not allowed — SVG can carry
+// <script>/external references, making it a stored-XSS / SSRF vector."
+// This is a semantic security rule → service layer → 422 (not 400).
+func TestSignatureContentType_AcceptsPNG(t *testing.T) {
+	noErr(t, service.ValidateSignatureContentType("content_type", "image/png"), "PNG must be accepted")
+}
+
+func TestSignatureContentType_AcceptsJPEG(t *testing.T) {
+	noErr(t, service.ValidateSignatureContentType("content_type", "image/jpeg"), "JPEG must be accepted")
+}
+
+func TestSignatureContentType_RejectsSVG(t *testing.T) {
+	// SVG is explicitly forbidden (security concern). The handler calls
+	// respondValidationErrors which maps this to HTTP 422. SIG-06 currently
+	// returns 400; this test documents the LLD-correct behaviour (TC-NEW-06).
+	errs := service.ValidateSignatureContentType("content_type", "image/svg+xml")
+	assert.True(t, hasErr(errs, "content_type", "invalid_content_type"),
+		"image/svg+xml must be rejected with invalid_content_type (→ 422)")
+}
+
+func TestSignatureContentType_RejectsGIF(t *testing.T) {
+	errs := service.ValidateSignatureContentType("content_type", "image/gif")
+	assert.True(t, hasErr(errs, "content_type", "invalid_content_type"))
+}
+
+func TestSignatureContentType_RejectsEmpty(t *testing.T) {
+	errs := service.ValidateSignatureContentType("content_type", "")
+	assert.True(t, hasErr(errs, "content_type", "invalid_content_type"))
 }
 
 // ── FieldError JSON marshaling (structural) ───────────────────────────────────

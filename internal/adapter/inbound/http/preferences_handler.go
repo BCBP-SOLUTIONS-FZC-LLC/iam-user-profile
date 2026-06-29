@@ -11,12 +11,13 @@ import (
 )
 
 type PreferencesHandler struct {
-	svc *service.PreferencesService
-	log HandlerLogger
+	svc   *service.PreferencesService
+	users *service.UserService
+	log   HandlerLogger
 }
 
-func NewPreferencesHandler(svc *service.PreferencesService, log HandlerLogger) *PreferencesHandler {
-	return &PreferencesHandler{svc: svc, log: log}
+func NewPreferencesHandler(svc *service.PreferencesService, users *service.UserService, log HandlerLogger) *PreferencesHandler {
+	return &PreferencesHandler{svc: svc, users: users, log: log}
 }
 
 // GetLLMPrefs returns the LLM preferences for a user.
@@ -48,6 +49,11 @@ func (h *PreferencesHandler) GetLLMPrefs(c *gin.Context) {
 
 	if userID != rc.UserID && !rc.IsAdmin() {
 		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "cannot read another user's LLM preferences"})
+		return
+	}
+
+	if _, _, err := h.users.GetUser(ctx, rc.TenantID, userID); err != nil {
+		handleError(c, err, h.log)
 		return
 	}
 
@@ -95,8 +101,13 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 		return
 	}
 
+	if _, _, err := h.users.GetUser(ctx, rc.TenantID, userID); err != nil {
+		handleError(c, err, h.log)
+		return
+	}
+
 	var req PutLLMPrefsRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := bindJSONStrict(c, &req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
 		return
 	}
@@ -160,6 +171,11 @@ func (h *PreferencesHandler) GetNotifPrefs(c *gin.Context) {
 		return
 	}
 
+	if _, _, err := h.users.GetUser(ctx, rc.TenantID, userID); err != nil {
+		handleError(c, err, h.log)
+		return
+	}
+
 	prefs, err := h.svc.GetNotifPrefs(ctx, rc.TenantID, userID)
 	if err != nil {
 		handleError(c, err, h.log)
@@ -203,14 +219,45 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 		return
 	}
 
+	if _, _, err := h.users.GetUser(ctx, rc.TenantID, userID); err != nil {
+		handleError(c, err, h.log)
+		return
+	}
+
 	var req PutNotifPrefsRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := bindJSONStrict(c, &req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
 		return
 	}
 
+	seen := make(map[string]bool, len(req.Preferences))
 	var errs []service.FieldError
 	for i, p := range req.Preferences {
+		if seen[p.EventType] {
+			errs = append(errs, service.FieldError{
+				Field:   fmt.Sprintf("preferences[%d].event_type", i),
+				Code:    "duplicate_event_type",
+				Message: fmt.Sprintf("duplicate event_type '%s'", p.EventType),
+			})
+		}
+		seen[p.EventType] = true
+	}
+	if respondValidationErrors(c, h.log, errs, rc) {
+		return
+	}
+
+	errs = nil
+	for i, p := range req.Preferences {
+		// NP-18: missing event_type → 422 (service layer, not binding)
+		if p.EventType == "" {
+			errs = append(errs, service.FieldError{
+				Field:   fmt.Sprintf("preferences[%d].event_type", i),
+				Code:    "required",
+				Message: "event_type is required",
+			})
+		}
+		// NP-19: missing channel → 422 (ValidateNotificationChannel catches empty string)
+		// NP-20: missing urgency_threshold → 422 (ValidateUrgencyThreshold catches empty string)
 		errs = append(errs, service.ValidateNotificationChannel(
 			fmt.Sprintf("preferences[%d].channel", i), string(p.Channel))...)
 		errs = append(errs, service.ValidateUrgencyThreshold(

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -85,6 +86,10 @@ func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string
 		Key:    aws.String(objectKey),
 	})
 	if err != nil {
+		var nsk *s3types.NoSuchKey
+		if errors.As(err, &nsk) {
+			return "", domain.NewError(domain.ErrUserNotFound, "signature object not found in S3")
+		}
 		return "", fmt.Errorf("get object for hash: %w", err)
 	}
 	defer out.Body.Close() //nolint:errcheck

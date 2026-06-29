@@ -216,15 +216,15 @@ func main() {
 	}
 
 	outboxRunner, err := outbox.NewRunner(outbox.Config{
-		Pool:                pool,
-		Publisher:           snsPublisher,
-		PollInterval:        outboxPollInterval,
-		BatchSize:           outboxBatchSize,
-		MaxAttempts:         outboxMaxAttempts,
-		DrainTimeout:        outboxDrainTimeout,
-		PublishConcurrency:  outboxPublishConcurrency,
-		PublishTimeout:      outboxPublishTimeout,
-		StartupJitter:       outboxStartupJitter,
+		Pool:               pool,
+		Publisher:          snsPublisher,
+		PollInterval:       outboxPollInterval,
+		BatchSize:          outboxBatchSize,
+		MaxAttempts:        outboxMaxAttempts,
+		DrainTimeout:       outboxDrainTimeout,
+		PublishConcurrency: outboxPublishConcurrency,
+		PublishTimeout:     outboxPublishTimeout,
+		StartupJitter:      outboxStartupJitter,
 	})
 	if err != nil {
 		panic(fmt.Sprintf("create outbox runner: %v", err))
@@ -363,7 +363,7 @@ func main() {
 	// Protected API routes — RequireAuth + ContextMiddleware + GUC bridge.
 	userH := httpadapter.NewUserHandler(userSvc, availSvc, log)
 	availH := httpadapter.NewAvailabilityHandler(availSvc, log)
-	prefsH := httpadapter.NewPreferencesHandler(prefsSvc, log)
+	prefsH := httpadapter.NewPreferencesHandler(prefsSvc, userSvc, log)
 	llmH := httpadapter.NewLLMContextHandler(llmCtxSvc, log)
 	sigH := httpadapter.NewSignatureHandler(userSvc, objectStore, log)
 	internalH := httpadapter.NewInternalHandler(provSvc, cache, log)
@@ -589,9 +589,9 @@ func validateRequiredEnv(appEnv string) {
 
 func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log consumer.Logger) {
 	const (
-		interval             = 24 * time.Hour
-		processedEventsTTL   = 7 * 24 * time.Hour
-		rlsLogTTL            = 30 * 24 * time.Hour
+		interval           = 24 * time.Hour
+		processedEventsTTL = 7 * 24 * time.Hour
+		rlsLogTTL          = 30 * 24 * time.Hour
 	)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

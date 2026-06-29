@@ -14,6 +14,13 @@ import (
 
 const batchGetMaxIDs = 200
 
+// deletedUserFinder is an optional capability of UserRepository implementations
+// that can look up users regardless of their deletion status. It is used only by
+// EnsureSelfProvisioned to guard against re-provisioning a GDPR-erased account.
+type deletedUserFinder interface {
+	FindByIDIncludeDeleted(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, error)
+}
+
 type UpdateUserInput struct {
 	DisplayName           *string
 	DisplayNameOverridden *bool
@@ -280,6 +287,19 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 	}
 	if !isDomainError(err, domain.ErrUserNotFound) {
 		return nil, err
+	}
+
+	// Guard against re-provisioning a soft-deleted user: FindByID filters out
+	// deleted rows (status != 'deleted'), so a deleted user looks like ErrUserNotFound.
+	// Check with FindByIDIncludeDeleted (if the repository supports it) — if the
+	// record exists as deleted, return ErrUserNotFound rather than silently
+	// recreating a GDPR-erased account.
+	if finder, ok := s.users.(deletedUserFinder); ok {
+		if existing, lookupErr := finder.FindByIDIncludeDeleted(ctx, rc.TenantID, rc.UserID); lookupErr == nil {
+			if existing.Status == domain.UserStatusDeleted {
+				return nil, domain.NewError(domain.ErrUserNotFound, fmt.Sprintf("user %s not found", rc.UserID))
+			}
+		}
 	}
 
 	// Lazy self-provision: create the user, seed availability and LLM preference

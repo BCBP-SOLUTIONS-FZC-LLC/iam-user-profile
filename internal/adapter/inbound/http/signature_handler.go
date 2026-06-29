@@ -82,7 +82,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 	}
 
 	var req PresignRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := bindJSONStrict(c, &req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
 		return
 	}
@@ -142,7 +142,7 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 	}
 
 	var req ConfirmSignatureRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := bindJSONStrict(c, &req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
 		return
 	}
@@ -151,6 +151,12 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 	errs = append(errs, service.ValidateSignatureHash("signature_image_hash", req.SignatureImageHash)...)
 	errs = append(errs, service.ValidateSignatureKey("object_key", req.ObjectKey, rc.TenantID)...)
 	if respondValidationErrors(c, h.log, errs, rc) {
+		return
+	}
+
+	// Verify user exists before reading from S3
+	if _, _, err := h.users.GetUser(ctx, rc.TenantID, userID); err != nil {
+		handleError(c, err, h.log)
 		return
 	}
 

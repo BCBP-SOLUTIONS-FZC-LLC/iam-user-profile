@@ -12,6 +12,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type UserRepository struct {
@@ -32,6 +33,27 @@ func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUI
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
 			WHERE id = $1 AND tenant_id = $2 AND status != 'deleted'`, userID, tenantID)
+		return scanUser(row, &u)
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, domain.NewError(domain.ErrUserNotFound, fmt.Sprintf("user %s not found", userID))
+		}
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (r *UserRepository) FindByIDIncludeDeleted(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, error) {
+	var u domain.User
+	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `
+			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
+			       job_title, job_title_overridden, timezone, locale, phone,
+			       signature_key, signature_image_hash, status, source, provisional, credentials,
+			       record_version, created_at, updated_at, deleted_at
+			FROM users
+			WHERE id = $1 AND tenant_id = $2`, userID, tenantID)
 		return scanUser(row, &u)
 	})
 	if err != nil {
@@ -101,7 +123,7 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 				signature_key, signature_image_hash, status, source, provisional, credentials,
 				created_at, updated_at
 			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19)
-			ON CONFLICT (id) DO UPDATE SET
+			ON CONFLICT (id, tenant_id) DO UPDATE SET
 				email                  = EXCLUDED.email,
 				username               = EXCLUDED.username,
 				display_name           = CASE WHEN users.display_name_overridden THEN users.display_name ELSE EXCLUDED.display_name END,
@@ -110,7 +132,8 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 				locale                 = EXCLUDED.locale,
 				credentials            = EXCLUDED.credentials,
 				provisional            = EXCLUDED.provisional AND users.provisional,
-				status                 = EXCLUDED.status`,
+				status                 = EXCLUDED.status
+			WHERE users.deleted_at IS NULL`,
 			user.ID, user.TenantID, user.Email, user.Username,
 			user.DisplayName, user.DisplayNameOverridden,
 			user.JobTitle, user.JobTitleOverridden,
@@ -119,7 +142,14 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 			user.Status, user.Source, user.Provisional, credJSON,
 			user.CreatedAt, user.UpdatedAt,
 		)
-		return err
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return domain.NewError(domain.ErrUserAlreadyExists, "user already exists")
+			}
+			return err
+		}
+		return nil
 	})
 }
 
@@ -237,17 +267,16 @@ func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.U
 		if err != nil {
 			return err
 		}
-		// tenant_id omitted: userID is globally unique (UUID v4), these are
-		// cascaded deletes within the same tx where the user row was already
-		// validated for tenant ownership. RLS on each table provides an
-		// additional layer if the GUC is set.
+		// tenant_id is required: user_id is no longer globally unique after
+		// migration 008 (composite PK). Scoping deletes to (user_id, tenant_id)
+		// ensures only the correct tenant's child rows are removed.
 		for _, q := range []string{
-			`DELETE FROM user_availability WHERE user_id = $1`,
-			`DELETE FROM user_llm_preferences WHERE user_id = $1`,
-			`DELETE FROM user_notification_preferences WHERE user_id = $1`,
-			`DELETE FROM user_emails WHERE user_id = $1`,
+			`DELETE FROM user_availability WHERE user_id = $1 AND tenant_id = $2`,
+			`DELETE FROM user_llm_preferences WHERE user_id = $1 AND tenant_id = $2`,
+			`DELETE FROM user_notification_preferences WHERE user_id = $1 AND tenant_id = $2`,
+			`DELETE FROM user_emails WHERE user_id = $1 AND tenant_id = $2`,
 		} {
-			if _, err := tx.Exec(ctx, q, userID); err != nil {
+			if _, err := tx.Exec(ctx, q, userID, tenantID); err != nil {
 				return err
 			}
 		}

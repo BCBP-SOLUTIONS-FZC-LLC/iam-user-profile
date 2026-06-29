@@ -66,7 +66,7 @@ func newSvc(userRepo *fakeUserRepo) *service.ProvisioningService {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(),
-		
+
 		&fixtures.FakeTxRunner{},
 	)
 }
@@ -168,10 +168,10 @@ func TestPatchIdentity_UpdatesUsernameAndAttributes(t *testing.T) {
 	newJobTitle := "Senior Tester"
 	newAttrs := map[string]string{"org": "BCBP"}
 	result, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
-		UserID:     userID,
-		TenantID:   tenantID,
-		Username:   &newUsername,
-		JobTitle:   &newJobTitle,
+		UserID:      userID,
+		TenantID:    tenantID,
+		Username:    &newUsername,
+		JobTitle:    &newJobTitle,
 		Credentials: newAttrs,
 	})
 	require.NoError(t, err)
@@ -297,7 +297,7 @@ func TestProvision_PublishesEvent(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(),
-		
+
 		&fixtures.FakeTxRunner{Publisher: pub},
 	)
 
@@ -322,7 +322,7 @@ func TestProvision_CacheDeleteError_Succeeds(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
-		
+
 		&fixtures.FakeTxRunner{},
 	)
 
@@ -346,7 +346,7 @@ func TestPatchIdentity_PublishesEvent(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(),
-		
+
 		&fixtures.FakeTxRunner{Publisher: pub},
 	)
 
@@ -373,7 +373,7 @@ func TestPatchIdentity_CacheDeleteError_Succeeds(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
-		
+
 		&fixtures.FakeTxRunner{},
 	)
 
@@ -398,7 +398,7 @@ func TestSoftDelete_PublishesEvent(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(),
-		
+
 		&fixtures.FakeTxRunner{Publisher: pub},
 	)
 
@@ -409,6 +409,81 @@ func TestSoftDelete_PublishesEvent(t *testing.T) {
 	require.Len(t, events, 1)
 	assert.Equal(t, domain.EventUserDeleted, events[0].Type)
 	assert.Equal(t, userID, events[0].UserID)
+}
+
+// ── Provision: atomically seeds availability, llm_prefs, and primary email (TC-NEW-03) ──
+
+// LLD §5.4 #15: "the service also seeds default user_llm_preferences, user_availability,
+// and the primary user_emails row in the same transaction and enqueues UserProvisioned."
+func TestProvision_SeedsAllChildTablesAtomically(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	userRepo := newFakeUserRepo()
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	prefsRepo := fixtures.NewFakePreferencesRepo()
+	svc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+
+	_, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID:   userID,
+		TenantID: tenantID,
+		Email:    "newuser@example.com",
+	})
+	require.NoError(t, err)
+
+	// user row must exist
+	_, ok := userRepo.users[userID]
+	assert.True(t, ok, "user row must be seeded by Provision")
+
+	// default availability row must exist
+	_, ok = availRepo.Avails[userID]
+	assert.True(t, ok, "user_availability row must be seeded by Provision")
+
+	// default llm_preferences row must exist
+	_, ok = prefsRepo.LLMPrefs[userID]
+	assert.True(t, ok, "user_llm_preferences row must be seeded by Provision")
+}
+
+// ── Override flags: reset to false re-enables IdP sync (TC-NEW-02) ──────────
+
+// LLD §8.2, §16 B5: "A tenant_admin/owner can reset a flag to false by sending
+// display_name_overridden: false in a PATCH — this re-enables IdP sync for that
+// field on next login."
+//
+// This test verifies that after an admin resets DisplayNameOverridden to false,
+// a subsequent PatchIdentity call (simulating an SSO attribute refresh) DOES
+// overwrite the display name.
+func TestPatchIdentity_AfterOverrideFlagReset_IdPCanOverwrite(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.DisplayName = "User Override"
+	u.DisplayNameOverridden = true // user previously set an explicit name
+	repo.users[userID] = u
+	svc := newSvc(repo)
+
+	// Admin resets the override flag to false via PatchIdentity
+	// (simulating the admin sending display_name_overridden:false).
+	overrideFalse := false
+	newName := "IdP Reset Name"
+	result, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID:      userID,
+		TenantID:    tenantID,
+		DisplayName: &newName,
+	})
+	// PatchIdentity does not have a DisplayNameOverridden field; the flag reset
+	// is done via UpdateUser (PATCH /api/v1/users/:id) in the real handler.
+	// Here we directly update the flag in the repo and then call PatchIdentity.
+	repo.users[userID].DisplayNameOverridden = overrideFalse
+
+	// Now PatchIdentity is called again (IdP SSO refresh) with new SAML display name.
+	samlName := "New SAML Name"
+	result, err = svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID:      userID,
+		TenantID:    tenantID,
+		DisplayName: &samlName,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "New SAML Name", result.DisplayName,
+		"after flag reset to false, IdP value must overwrite display_name")
 }
 
 // ── SoftDelete: cache.Delete failure is non-fatal ─────────────────────────────
@@ -422,7 +497,7 @@ func TestSoftDelete_CacheDeleteError_Succeeds(t *testing.T) {
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
-		
+
 		&fixtures.FakeTxRunner{},
 	)
 

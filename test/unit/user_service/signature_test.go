@@ -168,6 +168,26 @@ func (r *errorOnUpdateRepo) Update(_ context.Context, _ *domain.User, _ *int64) 
 	return errors.New("update failed")
 }
 
+// ── GetUserForSignatureUpdate: stale expected_version → ErrVersionConflict (TC-NEW-10) ──
+
+// LLD §5.5 / §17 / §9.1: version_conflict → 409 when record_version in DB does
+// not match expected_version supplied by the client (optimistic concurrency guard).
+func TestGetUserForSignatureUpdate_StaleVersion_VersionConflict(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.RecordVersion = 5
+	repo.users[userID] = u
+	svc := newSvc(repo)
+
+	stale := int64(3) // DB version is 5; client sends 3 — stale
+	_, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID,
+		"tenant/user.png", "sha256abc", &stale)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrVersionConflict),
+		"stale expected_version must return ErrVersionConflict → HTTP 409")
+}
+
 type alwaysErrorRepo struct {
 	err error
 }

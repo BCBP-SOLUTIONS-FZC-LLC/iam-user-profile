@@ -17,9 +17,9 @@ const ActorSystem = "iam-system"
 // These queues are owned by their respective consuming services; this service publishes
 // to the SNS topic only. Constants are informational — used in documentation and tests.
 const (
-	QueueAuditLog  = "user-audit-q"   // Audit Log Service — all four event types
-	QueueAuthZ     = "user-authz-q"   // AuthZ Enrichment — user.updated, user.availability.changed, user.deleted
-	QueueWorkflow  = "user-wf-q"      // Workflow Service — user.availability.changed, user.deleted
+	QueueAuditLog = "user-audit-q" // Audit Log Service — all four event types
+	QueueAuthZ    = "user-authz-q" // AuthZ Enrichment — user.updated, user.availability.changed, user.deleted
+	QueueWorkflow = "user-wf-q"    // Workflow Service — user.availability.changed, user.deleted
 )
 
 // ChangedField constants are the canonical values for UserUpdatedPayload.ChangedFields.

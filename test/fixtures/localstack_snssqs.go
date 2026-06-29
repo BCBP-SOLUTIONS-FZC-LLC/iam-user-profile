@@ -38,16 +38,16 @@ const (
 //
 // Use NewLocalStackSNSSQS to construct; the container is terminated on t.Cleanup.
 type LocalStackSNSSQS struct {
-	Container        testcontainers.Container
-	EndpointURL      string
-	SNSClient        *sns.Client
-	SQSClient        *sqs.Client
+	Container   testcontainers.Container
+	EndpointURL string
+	SNSClient   *sns.Client
+	SQSClient   *sqs.Client
 	// TopicARN is the ARN of the pre-created iam-user-events SNS topic.
-	TopicARN         string
+	TopicARN string
 	// AuditQueueURL is the URL of user-audit-q (subscribed to all event types).
-	AuditQueueURL    string
+	AuditQueueURL string
 	// AuthZQueueURL is the URL of user-authz-q (user.updated, user.availability.changed, user.deleted).
-	AuthZQueueURL    string
+	AuthZQueueURL string
 	// WorkflowQueueURL is the URL of user-wf-q (user.availability.changed, user.deleted).
 	WorkflowQueueURL string
 }

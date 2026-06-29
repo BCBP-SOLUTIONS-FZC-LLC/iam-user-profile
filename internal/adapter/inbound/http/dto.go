@@ -48,7 +48,7 @@ type AvailabilityResp struct {
 // credentials values may contain alphanumeric, +, -, /, ., (, ), and spaces only.
 // Credentials are merged with existing values (not replaced). To delete a credential key, pass it in delete_credentials.
 type PatchUserRequest struct {
-	DisplayName           *string           `json:"display_name"            binding:"omitempty,max=255"       example:"Alice Smith"`
+	DisplayName           *string           `json:"display_name"            binding:"omitempty,max=255"        example:"Alice Smith"`
 	DisplayNameOverridden *bool             `json:"display_name_overridden"                                   example:"true"`
 	JobTitle              *string           `json:"job_title"               binding:"omitempty,max=255"       example:"Staff Engineer"`
 	JobTitleOverridden    *bool             `json:"job_title_overridden"                                      example:"false"`
@@ -85,9 +85,9 @@ type PutAvailabilityRequest struct {
 	Status          AvailabilityStatus `json:"status"           binding:"required"                         example:"ooo"`
 	OOOFrom         *time.Time         `json:"ooo_from"                                                      format:"date-time" example:"2026-07-01T00:00:00Z"`
 	OOOUntil        *time.Time         `json:"ooo_until"                                                     format:"date-time" example:"2026-07-14T23:59:59Z"`
-	DelegateID      *uuid.UUID `json:"delegate_id"  format:"uuid"                                                       example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
-	Note            string     `json:"note"             binding:"omitempty,max=500"                  example:"Annual leave — contact delegate"`
-	ExpectedVersion *int64     `json:"expected_version" binding:"omitempty,min=1"                    example:"1"`
+	DelegateID      *uuid.UUID         `json:"delegate_id"  format:"uuid"                                                       example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	Note            string             `json:"note"             binding:"omitempty,max=500"                  example:"Annual leave — contact delegate"`
+	ExpectedVersion *int64             `json:"expected_version" binding:"omitempty,min=1"                    example:"1"`
 }
 
 // ── LLM Preferences ───────────────────────────────────────────────────────────
@@ -95,10 +95,10 @@ type PutAvailabilityRequest struct {
 type LLMPrefsResponse struct {
 	PreferredModel   string      `json:"preferred_model"  example:"claude-opus-4-7"`
 	WritingTone      WritingTone `json:"writing_tone"     example:"technical"`
-	Templates        []string  `json:"templates"`
-	ContextDocuments []string  `json:"context_documents"`
-	RecordVersion    int64     `json:"record_version"   example:"2"`
-	UpdatedAt        time.Time `json:"updated_at"       format:"date-time" example:"2026-01-01T00:00:00Z"`
+	Templates        []string    `json:"templates"`
+	ContextDocuments []string    `json:"context_documents"`
+	RecordVersion    int64       `json:"record_version"   example:"2"`
+	UpdatedAt        time.Time   `json:"updated_at"       format:"date-time" example:"2026-01-01T00:00:00Z"`
 }
 
 // PutLLMPrefsRequest replaces the user's LLM model and writing preferences.
@@ -106,18 +106,18 @@ type LLMPrefsResponse struct {
 type PutLLMPrefsRequest struct {
 	PreferredModel   *string      `json:"preferred_model"  binding:"omitempty,min=1,max=128"                   example:"claude-opus-4-7"`
 	WritingTone      *WritingTone `json:"writing_tone"     binding:"omitempty"                                            example:"technical"`
-	Templates        []string `json:"templates"          binding:"omitempty,max=20,dive,min=1,max=500"`
-	ContextDocuments []string `json:"context_documents"  binding:"omitempty,max=10,dive,min=1,max=1000"`
-	ExpectedVersion  *int64   `json:"expected_version"   binding:"omitempty,min=1"                       example:"1"`
+	Templates        []string     `json:"templates"          binding:"omitempty,max=20,dive,min=1,max=500"`
+	ContextDocuments []string     `json:"context_documents"  binding:"omitempty,max=10,dive,min=1,max=1000"`
+	ExpectedVersion  *int64       `json:"expected_version"   binding:"omitempty,min=1"                       example:"1"`
 }
 
 // ── Notification Preferences ─────────────────────────────────────────────────
 
 // NotifPrefItem is a single event-type notification routing rule.
 type NotifPrefItem struct {
-	EventType        string              `json:"event_type"        binding:"required,event_type,max=100"                             example:"document.approved"`
-	Channel          NotificationChannel `json:"channel"           binding:"required" example:"email"`
-	UrgencyThreshold UrgencyThreshold    `json:"urgency_threshold" binding:"required" example:"normal"`
+	EventType        string              `json:"event_type"        binding:"omitempty,event_type,max=100" example:"document.approved"`
+	Channel          NotificationChannel `json:"channel"           binding:"omitempty"                    example:"email"`
+	UrgencyThreshold UrgencyThreshold    `json:"urgency_threshold" binding:"omitempty"                    example:"normal"`
 }
 
 type PutNotifPrefsRequest struct {
@@ -132,10 +132,10 @@ type PresignRequest struct {
 }
 
 type PresignResponse struct {
-	UploadURL       string `json:"upload_url"          example:"https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."`
-	ObjectKey       string `json:"object_key"          example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
-	ExpiresIn       int    `json:"expires_in_seconds"  example:"300"`
-	MaxFileSizeBytes int64 `json:"max_file_size_bytes" example:"1048576"`
+	UploadURL        string `json:"upload_url"          example:"https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."`
+	ObjectKey        string `json:"object_key"          example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
+	ExpiresIn        int    `json:"expires_in_seconds"  example:"300"`
+	MaxFileSizeBytes int64  `json:"max_file_size_bytes" example:"1048576"`
 }
 
 // ConfirmSignatureRequest confirms a completed signature upload.
@@ -155,9 +155,9 @@ type ConfirmSignatureRequest struct {
 type ProvisionRequest struct {
 	UserID      uuid.UUID         `json:"user_id"      binding:"required" format:"uuid"               example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
 	TenantID    uuid.UUID         `json:"tenant_id"    binding:"required" format:"uuid"               example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
-	Email       string            `json:"email"        binding:"required,email,max=254"               example:"alice.smith@acmecorp.com"`
-	Username    string            `json:"username"     binding:"omitempty,username,min=3,max=64"      example:"alice_smith"`
-	DisplayName string            `json:"display_name" binding:"omitempty,max=255"                    example:"Alice Smith"`
+	Email       string            `json:"email"        binding:"required,max=254"                     example:"alice.smith@acmecorp.com"`
+	Username    string            `json:"username"     binding:"omitempty,min=3,max=64"              example:"alice_smith"`
+	DisplayName string            `json:"display_name" binding:"omitempty,max=255"                   example:"Alice Smith"`
 	JobTitle    string            `json:"job_title"    binding:"omitempty,max=255"                    example:"Senior Engineer"`
 	Source      string            `json:"source"       binding:"omitempty"                            example:"local"`
 	Credentials map[string]string `json:"credentials" example:"department:Engineering,employee_id:E-1042,org:BCBP"`
@@ -168,9 +168,9 @@ type ProvisionRequest struct {
 // display_name must be 1-255 chars with no control characters (optional).
 // Credentials are merged with existing values (not replaced). To delete a credential key, pass it in delete_credentials.
 type PatchIdentityRequest struct {
-	Email             *string           `json:"email"                binding:"omitempty,email,max=254"         example:"alice.smith@acmecorp.com"`
-	Username          *string           `json:"username"            binding:"omitempty,username,min=3,max=64" example:"alice_smith"`
-	DisplayName       *string           `json:"display_name"        binding:"omitempty,max=255"               example:"Alice Smith"`
+	Email             *string           `json:"email"                binding:"omitempty,max=254"               example:"alice.smith@acmecorp.com"`
+	Username          *string           `json:"username"            binding:"omitempty,min=3,max=64"         example:"alice_smith"`
+	DisplayName       *string           `json:"display_name"        binding:"omitempty,max=255"              example:"Alice Smith"`
 	JobTitle          *string           `json:"job_title"           binding:"omitempty,max=255"               example:"Staff Engineer"`
 	Status            *string           `json:"status"              binding:"omitempty,max=20"                example:"disabled"`
 	Credentials       map[string]string `json:"credentials"         example:"department:Engineering,employee_id:E-1042,org:BCBP"`

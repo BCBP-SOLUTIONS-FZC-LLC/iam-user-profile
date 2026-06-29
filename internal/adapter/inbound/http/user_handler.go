@@ -119,16 +119,16 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 	}
 
 	var req BatchRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := bindJSONStrict(c, &req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
 		return
 	}
 	if len(req.IDs) == 0 {
-		c.JSON(http.StatusUnprocessableEntity, ErrorResponse{Code: "empty_batch", Message: "at least 1 id is required"})
+		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "empty_batch", Message: "at least 1 id is required"})
 		return
 	}
 	if len(req.IDs) > 200 {
-		c.JSON(http.StatusUnprocessableEntity, ErrorResponse{Code: "too_many_ids", Message: "max 200 ids per batch"})
+		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "too_many_ids", Message: "max 200 ids per batch"})
 		return
 	}
 
@@ -211,8 +211,17 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 	}
 
 	var req PatchUserRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := bindJSONStrict(c, &req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		return
+	}
+
+	if req.DisplayName == nil && req.DisplayNameOverridden == nil &&
+		req.JobTitle == nil && req.JobTitleOverridden == nil &&
+		req.Timezone == nil && req.Locale == nil && req.Phone == nil &&
+		req.Credentials == nil && len(req.DeleteCredentials) == 0 &&
+		req.ExpectedVersion == nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "empty_patch", Message: "request body must contain at least one field to update"})
 		return
 	}
 

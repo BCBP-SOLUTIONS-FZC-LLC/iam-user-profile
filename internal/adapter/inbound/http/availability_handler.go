@@ -94,7 +94,7 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 	}
 
 	var req PutAvailabilityRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := bindJSONStrict(c, &req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
 		return
 	}

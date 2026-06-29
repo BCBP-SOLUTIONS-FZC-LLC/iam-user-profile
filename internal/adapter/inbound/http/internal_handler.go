@@ -73,7 +73,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	}
 
 	var req ProvisionRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := bindJSONStrict(c, &req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
 		return
 	}
@@ -93,6 +93,9 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	}
 	if req.Source != "" {
 		errs = append(errs, service.ValidateUserSource("source", req.Source)...)
+	}
+	if len(req.Credentials) > 0 {
+		errs = append(errs, service.ValidateCredentials("credentials", req.Credentials)...)
 	}
 	// Provision runs as system; use header-verified tenant, not the body-supplied value.
 	rc := &requestctx.RequestContext{UserID: req.UserID, TenantID: callerRC.TenantID}
@@ -172,8 +175,15 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 	}
 
 	var req PatchIdentityRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := bindJSONStrict(c, &req); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		return
+	}
+
+	if req.Email == nil && req.Username == nil && req.DisplayName == nil &&
+		req.JobTitle == nil && req.Status == nil &&
+		req.Credentials == nil && len(req.DeleteCredentials) == 0 {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "empty_patch", Message: "request body must contain at least one field to update"})
 		return
 	}
 
@@ -253,6 +263,10 @@ func (h *InternalHandler) DeleteUser(c *gin.Context) {
 	}
 
 	if err := h.prov.SoftDelete(ctx, rc.TenantID, userID); err != nil {
+		if de, ok := unwrapDomainError(err); ok && de.Code == "user_not_found" {
+			c.Status(http.StatusNoContent)
+			return
+		}
 		handleError(c, err, h.log)
 		return
 	}

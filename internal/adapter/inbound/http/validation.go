@@ -1,6 +1,7 @@
 package http
 
 import (
+	"encoding/json"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -67,6 +68,17 @@ func RegisterValidators() {
 	}); err != nil {
 		panic("failed to register 'event_type' validator: " + err.Error())
 	}
+}
+
+// bindJSONStrict decodes the JSON body and rejects unknown fields.
+// Use instead of ShouldBindJSON to return 400 for unrecognised keys.
+func bindJSONStrict(c *gin.Context, v any) error {
+	dec := json.NewDecoder(c.Request.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	return binding.Validator.ValidateStruct(v)
 }
 
 // respondValidationErrors logs each field error at WARN level (without PII) and

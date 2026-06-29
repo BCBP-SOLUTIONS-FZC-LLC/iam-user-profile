@@ -36,17 +36,23 @@ func NewAvailabilityService(
 }
 
 func (s *AvailabilityService) GetAvailability(ctx context.Context, tenantID, userID uuid.UUID) (*domain.Availability, error) {
+	if _, err := s.users.FindByID(ctx, tenantID, userID); err != nil {
+		return nil, err
+	}
 	return s.avail.FindByUserID(ctx, tenantID, userID)
 }
 
 func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, userID uuid.UUID, input SetAvailabilityInput) (*domain.Availability, error) {
+	if _, err := s.users.FindByID(ctx, tenantID, userID); err != nil {
+		return nil, err
+	}
 	if input.Status == domain.AvailabilityOOO {
 		if err := s.validateOOOWindow(input.OOOFrom, input.OOOUntil); err != nil {
 			return nil, err
 		}
 	}
 	if input.DelegateID != nil {
-		if err := s.validateDelegate(ctx, tenantID, *input.DelegateID); err != nil {
+		if err := s.validateDelegate(ctx, tenantID, userID, *input.DelegateID); err != nil {
 			return nil, err
 		}
 	}
@@ -121,7 +127,10 @@ func (s *AvailabilityService) validateOOOWindow(from, until *time.Time) error {
 	return nil
 }
 
-func (s *AvailabilityService) validateDelegate(ctx context.Context, tenantID, delegateID uuid.UUID) error {
+func (s *AvailabilityService) validateDelegate(ctx context.Context, tenantID, userID, delegateID uuid.UUID) error {
+	if delegateID == userID {
+		return domain.NewError(domain.ErrInvalidDelegate, "delegate must be a different user")
+	}
 	delegate, err := s.users.FindByID(ctx, tenantID, delegateID)
 	if err != nil {
 		return domain.NewError(domain.ErrInvalidDelegate, "delegate not found in tenant")

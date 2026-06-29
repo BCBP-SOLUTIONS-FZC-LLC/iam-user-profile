@@ -37,7 +37,7 @@ var (
 	usernameValRe = regexp.MustCompile(`^[a-z0-9_-]+$`)
 
 	validLLMTones = map[string]bool{
-		"formal": true, "casual": true, "technical": true, "conversational": true,
+		"formal": true, "technical": true, "concise": true, "persuasive": true, "neutral": true,
 	}
 
 	validAvailabilityStatuses = map[string]bool{
@@ -107,6 +107,12 @@ func ValidateEmail(field, v string) []FieldError {
 	}
 	// TLD must be at least 2 chars to prevent injection and spoofing.
 	domain := v[strings.LastIndex(v, "@")+1:]
+	// Reject non-ASCII domain (IDN must be punycode-encoded before reaching this service).
+	for _, r := range domain {
+		if r > 127 {
+			return []FieldError{fe(field, "invalid_format", "must be a valid RFC 5322 email address")}
+		}
+	}
 	lastDot := strings.LastIndex(domain, ".")
 	if lastDot < 0 || len(domain[lastDot+1:]) < 2 {
 		return []FieldError{fe(field, "invalid_tld", "email domain must have a TLD of at least 2 characters")}
@@ -227,7 +233,7 @@ func ValidateLLMTone(field, v string) []FieldError {
 		return nil
 	}
 	if !validLLMTones[v] {
-		return []FieldError{fe(field, "invalid_tone", "must be one of: formal, casual, technical, conversational")}
+		return []FieldError{fe(field, "invalid_tone", "must be one of: formal, technical, concise, persuasive, neutral")}
 	}
 	return nil
 }

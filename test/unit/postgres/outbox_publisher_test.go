@@ -15,9 +15,9 @@ import (
 func TestOutboxPublisher_Enqueue_UnmarshalablePayload(t *testing.T) {
 	pub := pgadapter.NewOutboxPublisher("iam-user-profile")
 	evt := &domain.DomainEvent{
-		ID:      uuid.New().String(),
-		Type:    domain.EventUserProvisioned,
-		Data:    make(chan struct{}), // chan cannot be JSON-marshaled
+		ID:   uuid.New().String(),
+		Type: domain.EventUserProvisioned,
+		Data: make(chan struct{}), // chan cannot be JSON-marshaled
 	}
 	// tx is nil; we fail before using it because json.Marshal returns an error first.
 	err := pub.Enqueue(context.Background(), nil, evt)
