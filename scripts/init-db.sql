@@ -18,6 +18,11 @@ BEGIN
   END IF;
 END $$;
 
+-- BYPASSRLS is required so that data-migration UPDATE/INSERT statements (which run
+-- as user_profile_migrator with app.tenant_id unset) are not filtered by the tenant
+-- RLS policy after migration 014 adds FORCE ROW LEVEL SECURITY to all tables.
+ALTER ROLE user_profile_migrator BYPASSRLS;
+
 GRANT CONNECT ON DATABASE user_profile TO user_profile_app, user_profile_migrator;
 GRANT ALL PRIVILEGES ON DATABASE user_profile TO user_profile_migrator;
 GRANT USAGE, CREATE ON SCHEMA public TO user_profile_migrator;
@@ -25,3 +30,8 @@ GRANT USAGE, CREATE ON SCHEMA public TO user_profile_migrator;
 GRANT USAGE ON SCHEMA public TO user_profile_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO user_profile_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO user_profile_app;
+-- App must be able to invoke security-definer functions referenced by RLS policies.
+-- Grants are applied here (not in migrations) because the role must exist first.
+GRANT EXECUTE ON FUNCTION app_tenant_id()                        TO user_profile_app;
+GRANT EXECUTE ON FUNCTION log_rls_violation(TEXT, UUID, TEXT)    TO user_profile_app;
+GRANT EXECUTE ON FUNCTION rls_check_tenant(UUID, TEXT)           TO user_profile_app;

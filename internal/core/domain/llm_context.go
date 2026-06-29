@@ -9,6 +9,7 @@ type LLMContext struct {
 	JobTitle           string
 	Timezone           string
 	Locale             string
+	Credentials        map[string]string
 	PreferredModel     string
 	WritingTone        string
 	Templates          []string

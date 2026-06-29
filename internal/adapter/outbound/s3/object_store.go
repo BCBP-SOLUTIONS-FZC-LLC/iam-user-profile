@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/google/uuid"
 )
 
@@ -46,7 +47,7 @@ func (s *ObjectStore) PresignPut(ctx context.Context, tenantID, userID uuid.UUID
 		ServerSideEncryption: s3types.ServerSideEncryptionAwsKms,
 	}, s3.WithPresignExpires(s.presignExpiry))
 	if err != nil {
-		return nil, fmt.Errorf("presign put: %w", err)
+		return nil, wrapS3Err(fmt.Errorf("presign put: %w", err))
 	}
 
 	return &port.PresignResult{
@@ -61,7 +62,7 @@ func (s *ObjectStore) PresignGet(ctx context.Context, objectKey string) (string,
 		Key:    aws.String(objectKey),
 	}, s3.WithPresignExpires(s.presignExpiry))
 	if err != nil {
-		return "", fmt.Errorf("presign get: %w", err)
+		return "", wrapS3Err(fmt.Errorf("presign get: %w", err))
 	}
 	return req.URL, nil
 }
@@ -71,7 +72,7 @@ func (s *ObjectStore) Delete(ctx context.Context, objectKey string) error {
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(objectKey),
 	})
-	return err
+	return wrapS3Err(err)
 }
 
 // MaxSignatureSizeBytes is the enforced upper bound for signature images.
@@ -90,7 +91,7 @@ func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string
 		if errors.As(err, &nsk) {
 			return "", domain.NewError(domain.ErrUserNotFound, "signature object not found in S3")
 		}
-		return "", fmt.Errorf("get object for hash: %w", err)
+		return "", wrapS3Err(fmt.Errorf("get object for hash: %w", err))
 	}
 	defer out.Body.Close() //nolint:errcheck
 
@@ -104,4 +105,30 @@ func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string
 		return "", domain.NewError(domain.ErrInvalidSize, fmt.Sprintf("signature image exceeds the %d byte limit", MaxSignatureSizeBytes))
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// wrapS3Err classifies S3 errors into dependency_unavailable (5xx and network
+// failures) vs. configuration/permission errors (4xx), which are left as-is.
+// Domain errors already set by the caller (e.g. ErrUserNotFound for NoSuchKey)
+// and context cancellations are passed through unchanged.
+func wrapS3Err(err error) error {
+	if err == nil {
+		return nil
+	}
+	var de *domain.DomainError
+	if errors.As(err, &de) {
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var httpErr *smithyhttp.ResponseError
+	if errors.As(err, &httpErr) {
+		if httpErr.HTTPStatusCode() >= 500 {
+			return domain.NewError(domain.ErrDependencyUnavailable, "storage service unavailable")
+		}
+		return err // 4xx: IAM/config issue, not a transient outage
+	}
+	// No HTTP response: network-level failure (DNS, TCP, TLS)
+	return domain.NewError(domain.ErrDependencyUnavailable, "storage service unreachable")
 }

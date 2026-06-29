@@ -60,9 +60,15 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 	if err != nil && !errors.Is(err, domain.ErrUserNotFound) {
 		return nil, err
 	}
-	if existing != nil {
-		return nil, domain.NewError(domain.ErrUserAlreadyExists, "user "+input.UserID.String()+" already exists")
+	// Idempotent replay: fully-provisioned record already exists — return it
+	// without writing. Emitting a duplicate UserProvisioned event would confuse
+	// downstream consumers that treat it as "new user" signal.
+	if existing != nil && !existing.Provisional {
+		return existing, nil
 	}
+	// Provisional stub (lazy self-provision): fall through so the upsert enriches
+	// the record with real identity data and clears the provisional flag
+	// (SQL: provisional = EXCLUDED.provisional AND users.provisional → false).
 
 	source := input.Source
 	if source == "" {
@@ -72,7 +78,7 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 	user := &domain.User{
 		ID:          input.UserID,
 		TenantID:    input.TenantID,
-		Email:       input.Email,
+		Email:       &input.Email,
 		Username:    input.Username,
 		DisplayName: input.DisplayName,
 		JobTitle:    input.JobTitle,
@@ -133,7 +139,7 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 
 	var changedFields []string
 	if input.Email != nil {
-		user.Email = *input.Email
+		user.Email = input.Email
 		changedFields = append(changedFields, domain.FieldEmail)
 	}
 	if input.Username != nil {

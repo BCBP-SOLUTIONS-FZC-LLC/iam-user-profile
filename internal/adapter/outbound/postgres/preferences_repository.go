@@ -53,6 +53,10 @@ func (r *PreferencesRepository) UpsertLLMPrefs(ctx context.Context, p *domain.LL
 	if p.ContextDocuments == nil {
 		p.ContextDocuments = []string{}
 	}
+	// writing_tone is an ENUM — empty string is not a valid value.
+	if p.WritingTone == "" {
+		p.WritingTone = "neutral"
+	}
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		if expectedVersion != nil {
 			result, err := tx.Exec(ctx, `
@@ -93,9 +97,10 @@ func (r *PreferencesRepository) FindNotifPrefs(ctx context.Context, tenantID, us
 	var prefs []*domain.NotificationPreference
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT user_id, tenant_id, event_type, channel, urgency_threshold, updated_at
+			SELECT user_id, tenant_id, event_type, channels, urgency_threshold,
+			       record_version, deleted_at, updated_at
 			FROM user_notification_preferences
-			WHERE user_id = $1 AND tenant_id = $2
+			WHERE user_id = $1 AND tenant_id = $2 AND deleted_at IS NULL
 			ORDER BY event_type`, userID, tenantID)
 		if err != nil {
 			return err
@@ -103,8 +108,16 @@ func (r *PreferencesRepository) FindNotifPrefs(ctx context.Context, tenantID, us
 		defer rows.Close()
 		for rows.Next() {
 			var p domain.NotificationPreference
-			if err := rows.Scan(&p.UserID, &p.TenantID, &p.EventType, &p.Channel, &p.UrgencyThreshold, &p.UpdatedAt); err != nil {
+			var channelStrs []string
+			if err := rows.Scan(
+				&p.UserID, &p.TenantID, &p.EventType, &channelStrs,
+				&p.UrgencyThreshold, &p.RecordVersion, &p.DeletedAt, &p.UpdatedAt,
+			); err != nil {
 				return err
+			}
+			p.Channels = make([]domain.NotificationChannel, len(channelStrs))
+			for i, s := range channelStrs {
+				p.Channels[i] = domain.NotificationChannel(s)
 			}
 			prefs = append(prefs, &p)
 		}
@@ -115,14 +128,22 @@ func (r *PreferencesRepository) FindNotifPrefs(ctx context.Context, tenantID, us
 
 func (r *PreferencesRepository) ReplaceNotifPrefs(ctx context.Context, tenantID, userID uuid.UUID, prefs []*domain.NotificationPreference) error {
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `DELETE FROM user_notification_preferences WHERE user_id = $1 AND tenant_id = $2`, userID, tenantID); err != nil {
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM user_notification_preferences WHERE user_id = $1 AND tenant_id = $2`,
+			userID, tenantID,
+		); err != nil {
 			return err
 		}
 		for _, p := range prefs {
+			channelStrs := make([]string, len(p.Channels))
+			for i, c := range p.Channels {
+				channelStrs[i] = string(c)
+			}
 			if _, err := tx.Exec(ctx, `
-				INSERT INTO user_notification_preferences (user_id, tenant_id, event_type, channel, urgency_threshold)
+				INSERT INTO user_notification_preferences
+				       (user_id, tenant_id, event_type, channels, urgency_threshold)
 				VALUES ($1,$2,$3,$4,$5)`,
-				userID, tenantID, p.EventType, p.Channel, p.UrgencyThreshold,
+				userID, tenantID, p.EventType, channelStrs, p.UrgencyThreshold,
 			); err != nil {
 				return err
 			}

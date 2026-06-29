@@ -191,10 +191,13 @@ definitions:
     type: object
   http.NotifPrefItem:
     properties:
-      channel:
-        allOf:
-        - $ref: '#/definitions/http.NotificationChannel'
-        example: email
+      channels:
+        example:
+        - '["email"'
+        - '"in_app"]'
+        items:
+          type: string
+        type: array
       event_type:
         example: document.approved
         maxLength: 100
@@ -203,17 +206,16 @@ definitions:
         allOf:
         - $ref: '#/definitions/http.UrgencyThreshold'
         example: normal
-    required:
-    - channel
-    - event_type
-    - urgency_threshold
     type: object
   http.NotifPrefItemResponse:
     properties:
-      channel:
-        allOf:
-        - $ref: '#/definitions/http.NotificationChannel'
-        example: email
+      channels:
+        example:
+        - '["email"'
+        - '"in_app"]'
+        items:
+          type: string
+        type: array
       event_type:
         example: document.approved
         type: string
@@ -229,18 +231,6 @@ definitions:
           $ref: '#/definitions/http.NotifPrefItemResponse'
         type: array
     type: object
-  http.NotificationChannel:
-    enum:
-    - email
-    - sms
-    - in_app
-    - push
-    type: string
-    x-enum-varnames:
-    - NotificationChannelEmail
-    - NotificationChannelSMS
-    - NotificationChannelInApp
-    - NotificationChannelPush
   http.PaginationMeta:
     properties:
       limit:
@@ -600,15 +590,17 @@ definitions:
   http.WritingTone:
     enum:
     - formal
-    - casual
     - technical
-    - conversational
+    - concise
+    - persuasive
+    - neutral
     type: string
     x-enum-varnames:
     - WritingToneFormal
-    - WritingToneCasual
     - WritingToneTechnical
-    - WritingToneConversational
+    - WritingToneConcise
+    - WritingTonePersuasive
+    - WritingToneNeutral
 host: localhost:8080
 info:
   contact:
@@ -840,9 +832,9 @@ paths:
       - Internal
   /users/{id}:
     get:
-      description: Returns the full user profile. Users may only retrieve their own
-        profile unless they hold the admin role. If the caller requests their own
-        profile and it does not exist, it is provisioned lazily.
+      description: Returns the full user profile for any member of the same tenant
+        (§5.3 — required for dashboards and assignee pickers). If the caller requests
+        their own profile and it does not exist, it is provisioned lazily.
       parameters:
       - description: User UUID
         format: uuid
@@ -859,10 +851,6 @@ paths:
             $ref: '#/definitions/http.UserResponse'
         "400":
           description: Bad Request
-          schema:
-            $ref: '#/definitions/http.ErrorResponse'
-        "403":
-          description: Forbidden
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "404":
@@ -1196,8 +1184,9 @@ paths:
       - Notification Preferences
   /users/{id}/signature:
     delete:
-      description: Soft-deletes the signature record on the user profile and schedules
-        asynchronous S3 object deletion.
+      description: Deletes the S3 object first, then clears the signature record from
+        the user profile. The S3 delete is synchronous with a 10 s timeout — if it
+        fails, the DB record is preserved and the error is returned to the caller.
       parameters:
       - description: User UUID
         format: uuid
@@ -1241,8 +1230,8 @@ paths:
         or S3 will reject the upload with 403 SignatureDoesNotMatch (MIME spoofing
         is prevented at the S3 layer). Maximum upload size: 1 MB (1,048,576 bytes)
         — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited
-        to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset
-        headers are set on every response.'
+        to 10 requests per burst per user. X-RateLimit-Limit, X-RateLimit-Remaining,
+        and X-RateLimit-Reset headers are set on every response.'
       parameters:
       - description: User UUID
         format: uuid
@@ -1368,14 +1357,15 @@ paths:
     post:
       consumes:
       - application/json
-      description: Returns profiles for up to 200 user IDs. Non-admin callers may
-        only retrieve their own profile; any other IDs in the request are silently
-        treated as missing. IDs with no matching user are listed in the "missing"
-        array. The response includes a cursor-based pagination envelope (limit = IDs
-        requested, total = profiles found, next_cursor omitted for ID-based batch).
-        Future sequential listing endpoints will populate next_cursor for forward
-        iteration. Rate limiting is enforced per caller: X-RateLimit-Limit, X-RateLimit-Remaining,
-        and X-RateLimit-Reset headers are set on every response.
+      description: 'Returns profiles for up to 200 user IDs for any member of the
+        same tenant (§5.3 — required for dashboards and assignee pickers). IDs with
+        no matching user are listed in the "missing" array. The response includes
+        a cursor-based pagination envelope (limit = IDs requested, total = profiles
+        found, next_cursor omitted for ID-based batch). Rate limiting: 20 req/s sustained
+        per user per replica (burst: 5). X-RateLimit-Limit reports the per-replica
+        steady-state rate; effective global limit scales with replica count (see HPA
+        config). X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers
+        are set on every response.'
       parameters:
       - description: Array of user UUIDs (max 200)
         in: body
@@ -1390,13 +1380,13 @@ paths:
           description: OK
           headers:
             X-RateLimit-Limit:
-              description: Maximum requests per burst window
+              description: Sustained requests per second per replica (not global)
               type: integer
             X-RateLimit-Remaining:
-              description: Remaining requests in current window
+              description: Remaining tokens in the current window
               type: integer
             X-RateLimit-Reset:
-              description: Unix timestamp when the limit fully resets
+              description: Unix timestamp when the bucket is fully replenished
               type: integer
           schema:
             $ref: '#/definitions/http.BatchUsersResponse'
@@ -1412,10 +1402,10 @@ paths:
           description: rate limited
           headers:
             X-RateLimit-Limit:
-              description: Maximum requests per burst window
+              description: Sustained requests per second per replica
               type: integer
             X-RateLimit-Remaining:
-              description: Remaining requests (0 when rate-limited)
+              description: Remaining tokens (0 when rate-limited)
               type: integer
             X-RateLimit-Reset:
               description: Unix timestamp when the limit resets
@@ -1444,8 +1434,8 @@ securityDefinitions:
     in: header
     name: x-tenant-roles
     type: apiKey
-    x-ratelimit: '{"default":"100 req/min","burst":5,"scope":"per-user (keyed by
-      x-user-id; each caller gets an independent token bucket)","headers":{"X-RateLimit-Limit":"Maximum
+    x-ratelimit: '{"default":"100 req/min","burst":5,"scope":"per-user (keyed by x-user-id;
+      each caller gets an independent token bucket)","headers":{"X-RateLimit-Limit":"Maximum
       requests per burst window","X-RateLimit-Remaining":"Remaining requests in the
       current window","X-RateLimit-Reset":"Unix timestamp when the limit fully resets"},"notes":"POST
       /users/batch enforces 20 req/s with burst=5 per caller (x-user-id). Idle per-user
@@ -1459,12 +1449,12 @@ swagger: "2.0"
 x-rateLimit:
   default: 100 req/min
   burst: 5
-  scope: per-user (keyed by x-user-id; each caller gets an independent token bucket)
+  scope: per-process (shared across connections on the same replica)
   headers:
     X-RateLimit-Limit: Maximum requests per burst window
     X-RateLimit-Remaining: Remaining requests in the current window
     X-RateLimit-Reset: Unix timestamp when the limit fully resets
-  notes: POST /users/batch enforces 20 req/s with burst=5 per caller (x-user-id). Idle per-user buckets are evicted after 1 hour. Rate-limited requests return HTTP 429.
+  notes: POST /users/batch enforces an additional 20 req/s token-bucket limit per process. Rate-limited requests return HTTP 429.
 x-events:
   topic: iam-user-events
   transport: AWS SNS → SQS (fan-out via subscription filter on event_type MessageAttribute)

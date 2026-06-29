@@ -13,10 +13,11 @@ const (
 type WritingTone string
 
 const (
-	WritingToneFormal         WritingTone = "formal"
-	WritingToneCasual         WritingTone = "casual"
-	WritingToneTechnical      WritingTone = "technical"
-	WritingToneConversational WritingTone = "conversational"
+	WritingToneFormal     WritingTone = "formal"
+	WritingToneTechnical  WritingTone = "technical"
+	WritingToneConcise    WritingTone = "concise"
+	WritingTonePersuasive WritingTone = "persuasive"
+	WritingToneNeutral    WritingTone = "neutral"
 )
 
 // NotificationChannel represents a notification delivery channel.

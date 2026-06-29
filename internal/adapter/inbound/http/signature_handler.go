@@ -12,41 +12,29 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"golang.org/x/time/rate"
 )
 
 const (
-	signaturePresignBurst = 10
-	s3OpTimeout           = 10 * time.Second
+	presignRateLimit = 10
+	presignWindow    = time.Minute
+	s3OpTimeout      = 10 * time.Second
 )
 
 type SignatureHandler struct {
-	users        *service.UserService
-	store        port.ObjectStore
-	log          HandlerLogger
-	presignLimiter *perUserLimiter
+	users *service.UserService
+	store port.ObjectStore
+	cache port.Cache
+	log   HandlerLogger
 }
 
-func NewSignatureHandler(users *service.UserService, store port.ObjectStore, log HandlerLogger) *SignatureHandler {
-	return &SignatureHandler{
-		users:  users,
-		store:  store,
-		log:    log,
-		// Dedicated limiter: signaturePresignBurst=10, matching the X-RateLimit-Limit header.
-		presignLimiter: newLimiterWith(rate.Limit(signaturePresignBurst), signaturePresignBurst),
-	}
-}
-
-// StartRateLimiterSweep begins the time-based idle-entry sweep for the presign
-// rate limiter. Call once from main after the application context is available.
-func (h *SignatureHandler) StartRateLimiterSweep(ctx context.Context) {
-	h.presignLimiter.Start(ctx)
+func NewSignatureHandler(users *service.UserService, store port.ObjectStore, cache port.Cache, log HandlerLogger) *SignatureHandler {
+	return &SignatureHandler{users: users, store: store, cache: cache, log: log}
 }
 
 // PresignSignature requests a presigned S3 URL for uploading a signature image.
 //
 // @Summary      Request signature upload URL
-// @Description  Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. The presigned URL is signed for the exact Content-Type supplied — the PUT request to S3 must include that same Content-Type header or S3 will reject the upload with 403 SignatureDoesNotMatch (MIME spoofing is prevented at the S3 layer). Maximum upload size: 1 MB (1,048,576 bytes) — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited to 10 requests per burst per user. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
+// @Description  Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. The presigned URL is signed for the exact Content-Type supplied — the PUT request to S3 must include that same Content-Type header or S3 will reject the upload with 403 SignatureDoesNotMatch (MIME spoofing is prevented at the S3 layer). Maximum upload size: 1 MB (1,048,576 bytes) — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited to 10 requests per minute per user, enforced via a shared Valkey counter so the limit is consistent across all replicas. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
 // @Tags         Signature
 // @Accept       json
 // @Produce      json
@@ -80,14 +68,15 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 		return
 	}
 
-	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "write requires admin role"})
+	if userID != rc.UserID {
+		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "signature upload is owner-only"})
 		return
 	}
 
 	// Rate limit by caller identity (rc.UserID), not target userID.
 	// Keying on target would allow an admin to bypass the limit by rotating targets.
-	if !checkRateLimit(c, h.presignLimiter.get(rc.UserID), signaturePresignBurst, "too many presign requests") {
+	rlKey := h.cache.PresignRateLimitKey(rc.TenantID, rc.UserID)
+	if !checkPresignRateLimit(c, h.cache, rlKey, presignRateLimit, presignWindow, h.log, "too many presign requests") {
 		return
 	}
 
@@ -118,13 +107,14 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 // ConfirmSignature confirms a completed signature upload and stores the object key on the user record.
 //
 // @Summary      Confirm signature upload
-// @Description  Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix. Content-Type enforcement is handled by S3 at upload time (see PresignSignature); this endpoint re-reads the object to compute the hash, so any content that reached S3 has already passed the MIME check.
+// @Description  Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. Returns 201 on first upload, 200 on replace. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix. Content-Type enforcement is handled by S3 at upload time (see PresignSignature); this endpoint re-reads the object to compute the hash, so any content that reached S3 has already passed the MIME check.
 // @Tags         Signature
 // @Accept       json
 // @Produce      json
 // @Param        id       path      string                   true  "User UUID"  format(uuid)
 // @Param        request  body      ConfirmSignatureRequest   true  "Object key and expected hash"
-// @Success      200      {object}  SignatureConfirmResponse
+// @Success      201      {object}  SignatureConfirmResponse  "signature created (first upload)"
+// @Success      200      {object}  SignatureConfirmResponse  "signature replaced"
 // @Failure      400      {object}  ErrorResponse
 // @Failure      403      {object}  ErrorResponse
 // @Failure      413      {object}  ErrorResponse  "uploaded object exceeds 1 MB limit"
@@ -146,8 +136,8 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 		return
 	}
 
-	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "write requires admin role"})
+	if userID != rc.UserID {
+		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "signature upload is owner-only"})
 		return
 	}
 
@@ -180,7 +170,7 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 		return
 	}
 
-	user, err := h.users.GetUserForSignatureUpdate(ctx, rc.TenantID, userID, req.ObjectKey, serverHash, req.ExpectedVersion)
+	user, isNew, err := h.users.GetUserForSignatureUpdate(ctx, rc.TenantID, userID, req.ObjectKey, serverHash, req.ExpectedVersion)
 	if err != nil {
 		handleError(c, err, h.log)
 		return
@@ -190,7 +180,11 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 		metrics.SignaturesUploaded.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	status := http.StatusOK
+	if isNew {
+		status = http.StatusCreated
+	}
+	c.JSON(status, gin.H{
 		"user_id":              user.ID,
 		"signature_key":        user.SignatureKey,
 		"signature_image_hash": user.SignatureImageHash,
@@ -300,7 +294,7 @@ func (h *SignatureHandler) GetSignatureURL(c *gin.Context) {
 	}
 
 	if user.SignatureKey == "" {
-		c.JSON(http.StatusNotFound, ErrorResponse{Code: "no_signature", Message: "user has no signature"})
+		c.JSON(http.StatusNotFound, ErrorResponse{Code: "signature_not_found", Message: "user has no signature"})
 		return
 	}
 

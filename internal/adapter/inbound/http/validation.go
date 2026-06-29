@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/gin-gonic/gin"
@@ -126,6 +127,30 @@ func respondValidationErrors(c *gin.Context, log HandlerLogger, errs []service.F
 		Details: details,
 	})
 	c.Abort()
+	return true
+}
+
+// checkPresignRateLimit enforces the shared per-user presign rate limit via a
+// Valkey fixed-window counter. Returns false (and writes a 429) when the caller
+// has exceeded limit requests within window. Fails open when the cache is
+// unavailable so a Valkey outage does not block signature uploads.
+func checkPresignRateLimit(c *gin.Context, cache port.Cache, key string, limit int, window time.Duration, log HandlerLogger, msg string) bool {
+	count, resetAt, err := cache.RateLimitIncr(c.Request.Context(), key, window)
+	if err != nil {
+		log.Warn("presign_rate_limit_unavailable", map[string]any{"error": err.Error(), "key": key})
+		c.Header("X-RateLimit-Limit", strconv.Itoa(limit))
+		c.Header("X-RateLimit-Remaining", strconv.Itoa(limit))
+		c.Header("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(window).Unix(), 10))
+		return true
+	}
+	remaining := max(limit-int(count), 0)
+	c.Header("X-RateLimit-Limit", strconv.Itoa(limit))
+	c.Header("X-RateLimit-Remaining", strconv.Itoa(remaining))
+	c.Header("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+	if count > int64(limit) {
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, ErrorResponse{Code: "rate_limited", Message: msg})
+		return false
+	}
 	return true
 }
 

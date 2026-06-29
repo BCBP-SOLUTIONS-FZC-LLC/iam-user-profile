@@ -36,7 +36,7 @@ func TestUserRepository_SoftDelete_ClearsChildRows(t *testing.T) {
 	for _, stmt := range []string{
 		`INSERT INTO user_availability (user_id, tenant_id, status) VALUES ($1, $2, 'available')`,
 		`INSERT INTO user_llm_preferences (user_id, tenant_id) VALUES ($1, $2)`,
-		`INSERT INTO user_notification_preferences (user_id, tenant_id, event_type, channel, urgency_threshold) VALUES ($1, $2, 'test.event', 'email', 'any')`,
+		`INSERT INTO user_notification_preferences (user_id, tenant_id, event_type, channels, urgency_threshold) VALUES ($1, $2, 'test.event', ARRAY['email'], 'any')`,
 	} {
 		_, err = rawPool.Exec(ctx, stmt, userID, tenantID)
 		require.NoError(t, err)
@@ -79,8 +79,8 @@ func TestPreferencesRepository_ReplaceNotifPrefs_DuplicateEventType_Fails(t *tes
 	// Two prefs with the same event_type violate the PRIMARY KEY → inner loop error.
 	err := repo.ReplaceNotifPrefs(appCtx, tenantID, userID,
 		[]*domain.NotificationPreference{
-			{EventType: "same.event", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
-			{EventType: "same.event", Channel: domain.ChannelPush, UrgencyThreshold: domain.UrgencyHigh},
+			{EventType: "same.event", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
+			{EventType: "same.event", Channels: []domain.NotificationChannel{domain.ChannelPush}, UrgencyThreshold: domain.UrgencyHigh},
 		})
 	require.Error(t, err, "duplicate event_type must trigger a PK violation in the insert loop")
 }
@@ -160,8 +160,8 @@ func TestPreferencesRepository_FindNotifPrefs_Multiple(t *testing.T) {
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 
 	prefs := []*domain.NotificationPreference{
-		{EventType: "evt-a", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
-		{EventType: "evt-b", Channel: domain.ChannelPush, UrgencyThreshold: domain.UrgencyHigh},
+		{EventType: "evt-a", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
+		{EventType: "evt-b", Channels: []domain.NotificationChannel{domain.ChannelPush}, UrgencyThreshold: domain.UrgencyHigh},
 	}
 	err := repo.ReplaceNotifPrefs(appCtx, tenantID, userID, prefs)
 	require.NoError(t, err)

@@ -2,6 +2,7 @@ package fixtures
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -12,13 +13,17 @@ import (
 	"github.com/google/uuid"
 )
 
+// StrPtr returns a pointer to the given string value. Convenience helper for
+// constructing domain.User literals in tests (Email is *string).
+func StrPtr(s string) *string { return &s }
+
 // NewUser returns a minimal active user for testing.
 func NewUser(tenantID, userID uuid.UUID) *domain.User {
 	now := time.Now().UTC()
 	return &domain.User{
 		ID:            userID,
 		TenantID:      tenantID,
-		Email:         "test+" + userID.String()[:8] + "@example.com",
+		Email:         StrPtr("test+" + userID.String()[:8] + "@example.com"),
 		Username:      "testuser",
 		DisplayName:   "Test User",
 		JobTitle:      "Engineer",
@@ -258,6 +263,20 @@ func (c *MockCache) SignatureKey(tenantID, userID uuid.UUID) string {
 
 func (c *MockCache) NotifPrefsKey(tenantID, userID uuid.UUID) string {
 	return "up:notif:" + tenantID.String() + ":" + userID.String()
+}
+
+func (c *MockCache) PresignRateLimitKey(tenantID, userID uuid.UUID) string {
+	return "up:rl:sig:" + tenantID.String() + ":" + userID.String()
+}
+
+func (c *MockCache) RateLimitIncr(_ context.Context, key string, window time.Duration) (int64, time.Time, error) {
+	var count int64
+	if v, ok := c.store[key]; ok {
+		count, _ = strconv.ParseInt(string(v), 10, 64)
+	}
+	count++
+	c.store[key] = []byte(strconv.FormatInt(count, 10))
+	return count, time.Now().Add(window), nil
 }
 
 // ── Failing Mock Cache ────────────────────────────────────────────────────────

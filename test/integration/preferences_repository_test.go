@@ -44,7 +44,7 @@ func TestPreferencesRepository_UpsertLLMPrefs_Create(t *testing.T) {
 		UserID:           userID,
 		TenantID:         tenantID,
 		PreferredModel:   "claude-sonnet-4-6",
-		WritingTone:      "professional",
+		WritingTone:      "formal",
 		Templates:        []string{"tmpl-a"},
 		ContextDocuments: []string{"doc-1"},
 	}
@@ -54,7 +54,7 @@ func TestPreferencesRepository_UpsertLLMPrefs_Create(t *testing.T) {
 	got, err := repo.FindLLMPrefs(appCtx, tenantID, userID)
 	require.NoError(t, err)
 	assert.Equal(t, "claude-sonnet-4-6", got.PreferredModel)
-	assert.Equal(t, "professional", got.WritingTone)
+	assert.Equal(t, "formal", got.WritingTone)
 	assert.Equal(t, []string{"tmpl-a"}, got.Templates)
 }
 
@@ -117,8 +117,8 @@ func TestPreferencesRepository_NotifPrefs_RoundTrip(t *testing.T) {
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 
 	prefs := []*domain.NotificationPreference{
-		{EventType: "task.assigned", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
-		{EventType: "approval.required", Channel: domain.ChannelInApp, UrgencyThreshold: domain.UrgencyHigh},
+		{EventType: "task.assigned", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
+		{EventType: "approval.required", Channels: []domain.NotificationChannel{domain.ChannelInApp}, UrgencyThreshold: domain.UrgencyHigh},
 	}
 	err := repo.ReplaceNotifPrefs(appCtx, tenantID, userID, prefs)
 	require.NoError(t, err)
@@ -127,7 +127,7 @@ func TestPreferencesRepository_NotifPrefs_RoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, "approval.required", got[0].EventType) // ordered by event_type
-	assert.Equal(t, domain.ChannelInApp, got[0].Channel)
+	assert.Equal(t, []domain.NotificationChannel{domain.ChannelInApp}, got[0].Channels)
 }
 
 func TestPreferencesRepository_NotifPrefs_EmptyByDefault(t *testing.T) {
@@ -155,13 +155,13 @@ func TestPreferencesRepository_NotifPrefs_Replace(t *testing.T) {
 
 	// Set initial prefs
 	err := repo.ReplaceNotifPrefs(appCtx, tenantID, userID, []*domain.NotificationPreference{
-		{EventType: "old.event", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+		{EventType: "old.event", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
 	})
 	require.NoError(t, err)
 
 	// Replace with new set
 	err = repo.ReplaceNotifPrefs(appCtx, tenantID, userID, []*domain.NotificationPreference{
-		{EventType: "new.event", Channel: domain.ChannelPush, UrgencyThreshold: domain.UrgencyCritical},
+		{EventType: "new.event", Channels: []domain.NotificationChannel{domain.ChannelPush}, UrgencyThreshold: domain.UrgencyCritical},
 	})
 	require.NoError(t, err)
 

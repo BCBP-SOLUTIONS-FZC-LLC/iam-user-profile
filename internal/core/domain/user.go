@@ -29,7 +29,7 @@ const (
 type User struct {
 	ID                    UserID
 	TenantID              TenantID
-	Email                 string
+	Email                 *string
 	Username              string
 	DisplayName           string
 	DisplayNameOverridden bool

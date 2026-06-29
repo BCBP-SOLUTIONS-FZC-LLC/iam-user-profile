@@ -233,6 +233,12 @@ func main() {
 			outboxStartupJitter = d
 		}
 	}
+	var outboxClaimLeaseDuration time.Duration
+	if s := os.Getenv("OUTBOX_CLAIM_LEASE_DURATION"); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			outboxClaimLeaseDuration = d
+		}
+	}
 
 	outboxRunner, err := outbox.NewRunner(outbox.Config{
 		Pool:               pool,
@@ -244,12 +250,16 @@ func main() {
 		PublishConcurrency: outboxPublishConcurrency,
 		PublishTimeout:     outboxPublishTimeout,
 		StartupJitter:      outboxStartupJitter,
+		ClaimLeaseDuration: outboxClaimLeaseDuration,
 	})
 	if err != nil {
 		panic(fmt.Sprintf("create outbox runner: %v", err))
 	}
 
 	// 7. Repositories and services
+	if n, err := strconv.Atoi(os.Getenv("CACHE_TTL_SECONDS")); err == nil && n > 0 {
+		service.CacheBaseTTL = time.Duration(n) * time.Second
+	}
 	userRepo := pgadapter.NewUserRepository(pool)
 	availRepo := pgadapter.NewAvailabilityRepository(pool)
 	prefsRepo := pgadapter.NewPreferencesRepository(pool)
@@ -309,8 +319,12 @@ func main() {
 			log.Error("outbox runner stopped", map[string]interface{}{"error": err.Error()})
 		}
 	}()
+	processedEventsTTL := 7 * 24 * time.Hour
+	if n, err := strconv.Atoi(os.Getenv("PROCESSED_EVENTS_TTL_DAYS")); err == nil && n > 0 {
+		processedEventsTTL = time.Duration(n) * 24 * time.Hour
+	}
 	go runOOOSweep(ctx, availSvc, log)
-	go runMaintenanceSweep(ctx, pgadapter.NewMaintenanceSweeper(pool), log)
+	go runMaintenanceSweep(ctx, pgadapter.NewMaintenanceSweeper(pool), outboxRunner, processedEventsTTL, log)
 	// Only start the SQS consumer goroutine when a queue URL is configured.
 	// An empty URL means MVP idle mode — no goroutine, no queue probe spam.
 	if sqsQueueURL != "" {
@@ -426,13 +440,13 @@ func main() {
 	availH := httpadapter.NewAvailabilityHandler(availSvc, log)
 	prefsH := httpadapter.NewPreferencesHandler(prefsSvc, userSvc, log)
 	llmH := httpadapter.NewLLMContextHandler(llmCtxSvc, log)
-	sigH := httpadapter.NewSignatureHandler(userSvc, objectStore, log)
+	sigH := httpadapter.NewSignatureHandler(userSvc, objectStore, cache, log)
 	internalH := httpadapter.NewInternalHandler(provSvc, cache, log)
 
-	// Rate-limiter sweeps evict idle per-user entries on a 1 h timer alongside
+	// Rate-limiter sweep evicts idle per-user entries on a 1 h timer alongside
 	// the existing size-threshold sweep, preventing unbounded memory growth.
+	// (Presign rate limiting is now enforced via a shared Valkey counter — no sweep needed.)
 	userH.StartRateLimiterSweep(ctx)
-	sigH.StartRateLimiterSweep(ctx)
 
 	protected := append(
 		gincommon.ProtectedMiddlewares(cfg),
@@ -726,11 +740,11 @@ func validateRequiredEnv(appEnv string) {
 	}
 }
 
-func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log consumer.Logger) {
+func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, runner *outbox.Runner, processedEventsTTL time.Duration, log consumer.Logger) {
 	const (
-		interval           = 24 * time.Hour
-		processedEventsTTL = 7 * 24 * time.Hour
-		rlsLogTTL          = 30 * 24 * time.Hour
+		interval          = 24 * time.Hour
+		rlsLogTTL         = 30 * 24 * time.Hour
+		outboxPruneLimit  = 1000 // rows per call; keeps lock hold time bounded
 	)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -747,6 +761,12 @@ func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSwee
 					"processed_events_deleted": peDel,
 					"rls_log_deleted":          rlsDel,
 				})
+			}
+			pruned, err := runner.PrunePublished(ctx, processedEventsTTL, outboxPruneLimit)
+			if err != nil {
+				log.Error("outbox prune error", map[string]any{"error": err.Error()})
+			} else {
+				log.Info("outbox prune completed", map[string]any{"rows_deleted": pruned})
 			}
 		}
 	}

@@ -106,6 +106,7 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 	if req.Status == AvailabilityStatusOOO {
 		errs = append(errs, service.ValidateOOOWindow("ooo_from", "ooo_until", req.OOOFrom, req.OOOUntil)...)
 	}
+	errs = append(errs, service.ValidateNote("note", req.Note)...)
 	if respondValidationErrors(c, h.log, errs, rc) {
 		return
 	}

@@ -46,7 +46,7 @@ func (s *PreferencesService) GetLLMPrefs(ctx context.Context, tenantID, userID u
 	}
 
 	if raw, err := json.Marshal(prefs); err == nil {
-		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(300*time.Second)); err != nil {
+		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(CacheBaseTTL)); err != nil {
 			slog.Warn("cache set failed", "op", "get_llm_prefs", "error", err.Error())
 		}
 	}
@@ -134,7 +134,7 @@ func (s *PreferencesService) GetNotifPrefs(ctx context.Context, tenantID, userID
 	}
 
 	if raw, err := json.Marshal(prefs); err == nil {
-		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(300*time.Second)); err != nil {
+		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(CacheBaseTTL)); err != nil {
 			slog.Warn("cache set failed", "op", "get_notif_prefs", "error", err.Error())
 		}
 	}
@@ -143,8 +143,16 @@ func (s *PreferencesService) GetNotifPrefs(ctx context.Context, tenantID, userID
 
 func (s *PreferencesService) ReplaceNotifPrefs(ctx context.Context, tenantID, userID uuid.UUID, prefs []*domain.NotificationPreference) ([]*domain.NotificationPreference, error) {
 	for _, p := range prefs {
-		if _, ok := domain.ValidChannels[p.Channel]; !ok {
-			return nil, domain.NewError(domain.ErrInvalidChannel, "unknown channel: "+string(p.Channel))
+		if len(p.Channels) == 0 {
+			return nil, domain.NewError(domain.ErrInvalidChannel, "at least one channel is required")
+		}
+		if len(p.Channels) > 4 {
+			return nil, domain.NewError(domain.ErrInvalidChannel, "at most 4 channels are allowed")
+		}
+		for _, ch := range p.Channels {
+			if _, ok := domain.ValidChannels[ch]; !ok {
+				return nil, domain.NewError(domain.ErrInvalidChannel, "unknown channel: "+string(ch))
+			}
 		}
 		if _, ok := domain.ValidUrgencies[p.UrgencyThreshold]; !ok {
 			return nil, domain.NewError(domain.ErrInvalidUrgency, "unknown urgency: "+string(p.UrgencyThreshold))

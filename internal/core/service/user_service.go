@@ -219,11 +219,12 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 	return updatedUser, err
 }
 
-func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, userID uuid.UUID, objectKey, hash string, expectedVersion *int64) (*domain.User, error) {
+func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, userID uuid.UUID, objectKey, hash string, expectedVersion *int64) (*domain.User, bool, error) {
 	user, err := s.users.FindByID(ctx, tenantID, userID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	isNew := user.SignatureKey == ""
 	user.SignatureKey = objectKey
 	user.SignatureImageHash = hash
 
@@ -237,13 +238,14 @@ func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, u
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID), s.cache.SignatureKey(tenantID, userID)); err != nil {
 		slog.Warn("cache invalidation failed", "op", "signature_update", "error", err.Error())
 	}
-	return s.users.FindByID(ctx, tenantID, userID)
+	updated, err := s.users.FindByID(ctx, tenantID, userID)
+	return updated, isNew, err
 }
 
 func (s *UserService) ClearSignature(ctx context.Context, tenantID, userID uuid.UUID) error {
@@ -309,7 +311,7 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 		// Provisional placeholder: unique per user, tenant-scoped unique index is
 		// on (tenant_id, email) so two concurrent self-provisions in the same tenant
 		// would collide on email="" — use a UUID-derived address to prevent that.
-		Email:       "provisional+" + rc.UserID.String() + "@invalid",
+		Email:       strPtr("provisional+" + rc.UserID.String() + "@invalid"),
 		Status:      domain.UserStatusActive,
 		Source:      domain.UserSourceLocal,
 		Provisional: true,
