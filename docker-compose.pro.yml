@@ -10,7 +10,7 @@
 #   - All other services (S3, SNS, SQS) work identically to community
 services:
   localstack:
-    image: localstack/localstack-pro:4.4.0
+    image: localstack/localstack-pro:latest
     environment:
       SERVICES: s3,kms,glue,sns,sqs
       LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN}
