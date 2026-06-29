@@ -30,7 +30,8 @@ func TestUserRepository_FindByID_Found(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, userID, u.ID)
 	assert.Equal(t, tenantID, u.TenantID)
-	assert.Equal(t, "alice@example.com", u.Email)
+	require.NotNil(t, u.Email)
+	assert.Equal(t, "alice@example.com", *u.Email)
 }
 
 func TestUserRepository_FindByID_NotFound(t *testing.T) {
@@ -110,7 +111,7 @@ func TestUserRepository_Upsert_Create(t *testing.T) {
 	repo := pgadapter.NewUserRepository(pool)
 	now := time.Now().UTC()
 	user := &domain.User{
-		ID: userID, TenantID: tenantID, Email: "new@example.com",
+		ID: userID, TenantID: tenantID, Email: fixtures.StrPtr("new@example.com"),
 		DisplayName: "New User", Timezone: "UTC", Locale: "en-US",
 		Status: domain.UserStatusActive, Credentials: map[string]string{},
 		CreatedAt: now, UpdatedAt: now,
@@ -121,7 +122,8 @@ func TestUserRepository_Upsert_Create(t *testing.T) {
 
 	found, err := repo.FindByID(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), tenantID, userID)
 	require.NoError(t, err)
-	assert.Equal(t, "new@example.com", found.Email)
+	require.NotNil(t, found.Email)
+	assert.Equal(t, "new@example.com", *found.Email)
 }
 
 func TestUserRepository_Update_Success(t *testing.T) {
@@ -181,6 +183,32 @@ func TestUserRepository_SoftDelete(t *testing.T) {
 	_, err = repo.FindByID(appCtx, tenantID, userID)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, domain.ErrUserNotFound)
+}
+
+// TestUserRepository_Update_BumpsRecordVersion verifies the touch_row DB trigger
+// increments record_version exactly once per successful update that changes data.
+func TestUserRepository_Update_BumpsRecordVersion(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "bump@example.com")
+	repo := pgadapter.NewUserRepository(pool)
+
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+	before, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, before.RecordVersion, "seed inserts record_version=1")
+
+	before.DisplayName = "After Bump"
+	err = repo.Update(appCtx, before, nil)
+	require.NoError(t, err)
+
+	after, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, after.RecordVersion, "touch_row trigger must increment record_version on update")
+	assert.Equal(t, "After Bump", after.DisplayName)
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
