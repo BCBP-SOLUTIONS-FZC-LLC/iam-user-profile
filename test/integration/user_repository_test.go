@@ -208,9 +208,9 @@ func TestUserRepository_SoftDelete(t *testing.T) {
 	err := repo.SoftDelete(appCtx, tenantID, userID)
 	require.NoError(t, err)
 
-	_, err = repo.FindByID(appCtx, tenantID, userID)
-	require.Error(t, err)
-	assert.ErrorIs(t, err, domain.ErrUserNotFound)
+	u, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.UserStatusDeleted, u.Status, "soft-deleted user must be returned with status:deleted")
 }
 
 // TestUserRepository_Update_BumpsRecordVersion verifies the touch_row DB trigger
