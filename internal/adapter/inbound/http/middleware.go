@@ -93,7 +93,7 @@ func RequireSystemRole() gin.HandlerFunc {
 func handleError(c *gin.Context, err error, log HandlerLogger) {
 	if de, ok := unwrapDomainError(err); ok {
 		status := domainErrorStatus(de.Code)
-		c.JSON(status, ErrorResponse{Code: de.Code, Message: de.Message})
+		c.AbortWithStatusJSON(status, ErrorResponse{Code: de.Code, Message: de.Message})
 		return
 	}
 	log.Error("unhandled error", map[string]interface{}{
@@ -104,7 +104,7 @@ func handleError(c *gin.Context, err error, log HandlerLogger) {
 	if appEnv := os.Getenv("APP_ENV"); appEnv == "dev" || appEnv == "development" || appEnv == "local" {
 		msg = err.Error()
 	}
-	c.JSON(http.StatusInternalServerError, ErrorResponse{
+	c.AbortWithStatusJSON(http.StatusInternalServerError, ErrorResponse{
 		Code:    "internal_error",
 		Message: msg,
 	})

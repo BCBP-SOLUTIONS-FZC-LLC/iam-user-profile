@@ -150,7 +150,7 @@ iam-user-profile/
 │           └── s3/                    # Signature object store (aws-sdk-go-v2)
 ├── api/asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas
 ├── docs/swagger/                      # Auto-generated Swaggo output (checked in)
-├── deploy/helm/                       # Helm chart + environment values
+├── deploy/helm/                       # Helm chart; supports classic Ingress and Envoy Gateway HTTPRoute
 └── test/
     ├── unit/                          # Fast unit tests — no Docker required
     ├── postgres/                      # RLS + DB integration (testcontainers-go)
@@ -498,7 +498,7 @@ Omit `expected_version` for last-writer-wins semantics (acceptable for low-conte
 
 | Endpoint | Limit | Scope |
 |----------|-------|-------|
-| `POST /users/batch` | 20 req/s · burst 5 | Per caller (keyed by `x-user-id`) — each user gets an independent in-process token bucket; idle buckets are evicted after 1 hour |
+| `POST /users/batch` | 20 req/s sustained · burst 5 | Per caller (`x-user-id`) — in-process token bucket; `X-RateLimit-Limit` header reports **20** (sustained rate per replica); idle buckets evicted after 1 hour |
 | `POST /users/:id/signature` | 10 req / burst | Per process (in-memory token bucket) — acceptable behind the API gateway; 429s are cheap to retry |
 | All other endpoints | No hard limit | Subject to API gateway throttling |
 
@@ -890,11 +890,11 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `PG_DBNAME` | `user_profile` | — | Database name |
 | `PG_SSLMODE` | `disable` / `require` | `require` | TLS mode; set `disable` for local dev |
 | `PG_BOUNCER_MODE` | `true` / `false` | `false` (prod); `true` (local dev) | Enables simple-query protocol; required when pool routes through PgBouncer transaction pooling |
-| `MIGRATION_DATABASE_URL` | `postgres://...@localhost:5432/...` | — | Direct Postgres DSN for migrations (bypasses PgBouncer — advisory locks are session-scoped). Falls back to `DATABASE_URL`/`PG_*` if unset |
+| `MIGRATION_DATABASE_URL` | `postgres://...@localhost:5432/...` | — | **Required.** Direct Postgres DSN for migrations (bypasses PgBouncer — advisory locks are session-scoped). Must point directly at Postgres (port 5432), not PgBouncer. |
 | `PG_MAX_CONNS` | `10` | `10` | Pool max connections |
 | `PG_MIN_CONNS` | `0` | `0` | Pool min idle connections |
 | `PG_SLOW_QUERY_THRESHOLD` | `200ms` | `200ms` | Log queries slower than this |
-| `VALKEY_URL` | `localhost:6379` | — | Valkey / Redis connection string |
+| `VALKEY_URL` | `rediss://localhost:6379` | — | Valkey / Redis connection string. **Must use `rediss://` scheme in `production` and `staging`** — plaintext URL causes startup failure in those environments. |
 | `SNS_TOPIC_ARN` | `arn:aws:sns:...` | — | SNS topic for `iam-user-events` |
 | `SQS_QUEUE_URL` | `https://sqs...` | — | SQS queue URL (empty = consumer idle at MVP) |
 | `AWS_REGION` | `ap-south-1` | `ap-south-1` | AWS region |
@@ -914,6 +914,8 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `OOO_SWEEP_INTERVAL_SECONDS` | `60` | `60` | Interval for expiring OOO windows |
 | `RAG_SERVICE_URL` | `http://localhost:8081` | — | RAG & Generation service (LLM model allow-list) |
 | `RAG_MODELS_CACHE_TTL` | `5m` | `5m` | Cache TTL for allowed model list |
+| `FALLBACK_LLM_MODELS` | `claude-sonnet-4-6,claude-haiku-4-5` | (built-in list) | Comma-separated override for the LLM model allow-list; used when RAG service is unavailable or returns no models |
+| `DOCS_AUTH_TOKEN` | `<random-secret>` | — | Bearer token required to access `/swagger` and `/asyncapi` in production (`APP_ENV=production`). If unset in production, developer tools are served unauthenticated (startup warning logged). |
 
 ---
 
@@ -930,6 +932,8 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | **Username normalisation** | Usernames are normalised to lowercase on ingest from the IdP. The service validator (`ValidateUsername`) enforces `[a-z0-9_-]{3,64}` after normalisation. |
 | **Credentials** | Credential values are stored as a comma-separated list with a restricted character set (`[a-zA-Z0-9\-/(). ]`). Values containing `@`, `+`, or control characters are rejected at the API layer. |
 | **Internal endpoints** | `/internal/*` routes require the `iam-system` role. Enforce this at the API gateway; never expose internal routes to the public internet. |
+| **Valkey TLS** | `VALKEY_URL` must use `rediss://` (TLS) scheme in `production` and `staging` environments. The service fails to start if a plaintext URL is detected in those environments. |
+| **Developer tools auth** | When `APP_ENV=production`, `/swagger` and `/asyncapi` routes require `Authorization: Bearer <DOCS_AUTH_TOKEN>`. If `DOCS_AUTH_TOKEN` is not set, a startup warning is logged and the routes are unauthenticated. Disable `DOCS_ENABLED` in production to eliminate the routes entirely. |
 
 ---
 
@@ -953,14 +957,15 @@ GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 **Additional CI jobs:**
 - `lint-dockerfile` — Hadolint best-practice check
 - `build-image` — Docker Buildx multi-platform build cached to GHA + GHCR registry cache (fork-safe)
-- `coverage` — full test suite with coverage gate (≥ 95%); emits `pct` output consumed by PR summary
+- `changelog-check` — fails the PR if `CHANGELOG.md` is not updated when files under `internal/`, `api/`, `deploy/`, or `cmd/` change
+- `coverage` — combined unit + postgres + integration coverage with gate **≥ 70%**; emits `pct` output consumed by PR summary
 - `trivy` — CVE scan (CRITICAL/HIGH/UNKNOWN); SARIF uploaded to Security tab; CycloneDX SBOM artifact retained 90 days
 - `smoke` — smoke tests against the cached image
 - `pr-summary` — posts or updates a single Markdown status table on every PR push, including live coverage %
 
 **Push to `main`** — `push` job: builds and pushes a multi-platform image (`linux/amd64` + `linux/arm64`) to GHCR, signs it with Cosign keyless signing (Sigstore OIDC), and self-verifies the signature.
 
-**Release** (`v*` tags): validate → build → docker (CVE scan + SBOM + Cosign sign+verify) → GitHub Release with semver tags, `checksums.txt`, CycloneDX SBOM, and SLSA provenance. Schema registry jobs (`schema-registry.yml`) register event schemas to AWS Glue via `schema-gov register` and commit `docs/schema-changelog.md`.
+**Release** (`v*` tags): validate → build → docker (CVE scan + SBOM + Cosign sign+verify) → **deploy-gate** (Helm upgrade + rollout verify + 2-min error-rate check; auto-rollback via `helm rollback` on failure) → GitHub Release with semver tags, `checksums.txt`, CycloneDX SBOM, and SLSA provenance. Schema registry jobs (`schema-registry.yml`) register event schemas to AWS Glue via `schema-gov register` and commit `docs/schema-changelog.md`.
 
 ---
 
@@ -975,10 +980,12 @@ GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 | `postgres` | `postgres:17-alpine` | `5432` | Primary store with RLS (direct connections for migrations) |
 | `pgbouncer` | `edoburu/pgbouncer` | `5433` | Connection pooler (transaction mode) — app connects here |
 | `redis` | `valkey/valkey:8-alpine` | `6379` | Cache (Valkey is Redis-compatible) |
-| `localstack` | `localstack/localstack-pro:latest` | `4566` | S3, SNS, SQS, KMS, Glue (Pro licence for Glue) |
+| `localstack` | `localstack/localstack:4.4.0` | `4566` | S3, SNS, SQS (community edition; Glue and KMS require Pro licence) |
+
+> **LocalStack community vs Pro:** the default `docker-compose.yml` uses the community image which supports S3, SNS, and SQS. Glue Schema Registry and KMS are Pro-only. When `GLUE_REGISTRY_NAME` is unset (the default for local dev), the service starts with `NoopCodec` — events publish as plain JSON without the Glue wire-format header. A `docker-compose.override.yml` is included for community-mode overrides and is automatically applied by `make docker-up`.
 
 ```bash
-# Start all three infrastructure containers
+# Start all infrastructure containers (community LocalStack by default)
 make docker-up        # equivalent to: docker compose up -d
 
 # Stop and remove containers (data volumes preserved)

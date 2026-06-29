@@ -6,7 +6,7 @@
     "user_id",
     "status"
   ],
-  "additionalProperties": false,
+  "additionalProperties": true,
   "properties": {
     "user_id": {
       "type": "string",

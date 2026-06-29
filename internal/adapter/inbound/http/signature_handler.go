@@ -3,9 +3,11 @@ package http
 import (
 	"context"
 	"net/http"
+	"os"
 	"time"
 
-	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
+	s3pkg "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/gin-gonic/gin"
@@ -14,31 +16,37 @@ import (
 )
 
 const (
-	signaturePresignLimit = 10
 	signaturePresignBurst = 10
+	s3OpTimeout           = 10 * time.Second
 )
 
 type SignatureHandler struct {
-	users *service.UserService
-	store port.ObjectStore
-	log   HandlerLogger
-	// per-user rate limiters are managed externally (valkey token bucket in prod)
-	limiter *rate.Limiter
+	users        *service.UserService
+	store        port.ObjectStore
+	log          HandlerLogger
+	presignLimiter *perUserLimiter
 }
 
 func NewSignatureHandler(users *service.UserService, store port.ObjectStore, log HandlerLogger) *SignatureHandler {
 	return &SignatureHandler{
-		users:   users,
-		store:   store,
-		log:     log,
-		limiter: rate.NewLimiter(rate.Limit(signaturePresignLimit), signaturePresignBurst),
+		users:  users,
+		store:  store,
+		log:    log,
+		// Dedicated limiter: signaturePresignBurst=10, matching the X-RateLimit-Limit header.
+		presignLimiter: newLimiterWith(rate.Limit(signaturePresignBurst), signaturePresignBurst),
 	}
+}
+
+// StartRateLimiterSweep begins the time-based idle-entry sweep for the presign
+// rate limiter. Call once from main after the application context is available.
+func (h *SignatureHandler) StartRateLimiterSweep(ctx context.Context) {
+	h.presignLimiter.Start(ctx)
 }
 
 // PresignSignature requests a presigned S3 URL for uploading a signature image.
 //
 // @Summary      Request signature upload URL
-// @Description  Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. The presigned URL is signed for the exact Content-Type supplied — the PUT request to S3 must include that same Content-Type header or S3 will reject the upload with 403 SignatureDoesNotMatch (MIME spoofing is prevented at the S3 layer). Maximum upload size: 1 MB (1,048,576 bytes) — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
+// @Description  Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. The presigned URL is signed for the exact Content-Type supplied — the PUT request to S3 must include that same Content-Type header or S3 will reject the upload with 403 SignatureDoesNotMatch (MIME spoofing is prevented at the S3 layer). Maximum upload size: 1 MB (1,048,576 bytes) — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited to 10 requests per burst per user. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
 // @Tags         Signature
 // @Accept       json
 // @Produce      json
@@ -77,7 +85,9 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 		return
 	}
 
-	if !checkRateLimit(c, h.limiter, signaturePresignBurst, "too many presign requests") {
+	// Rate limit by caller identity (rc.UserID), not target userID.
+	// Keying on target would allow an admin to bypass the limit by rotating targets.
+	if !checkRateLimit(c, h.presignLimiter.get(rc.UserID), signaturePresignBurst, "too many presign requests") {
 		return
 	}
 
@@ -101,7 +111,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 		UploadURL:        result.URL,
 		ObjectKey:        result.ObjectKey,
 		ExpiresIn:        300,
-		MaxFileSizeBytes: s3adapter.MaxSignatureSizeBytes,
+		MaxFileSizeBytes: s3pkg.MaxSignatureSizeBytes,
 	})
 }
 
@@ -154,8 +164,10 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 		return
 	}
 
-	// Server-side hash verification
-	serverHash, err := h.store.ComputeHash(ctx, req.ObjectKey)
+	// Server-side hash verification with a bounded timeout.
+	hashCtx, hashCancel := context.WithTimeout(ctx, s3OpTimeout)
+	defer hashCancel()
+	serverHash, err := h.store.ComputeHash(hashCtx, req.ObjectKey)
 	if err != nil {
 		handleError(c, err, h.log)
 		return
@@ -168,11 +180,14 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 		return
 	}
 
-	// Store the signature key directly on the user; pass expected_version for optimistic locking
 	user, err := h.users.GetUserForSignatureUpdate(ctx, rc.TenantID, userID, req.ObjectKey, serverHash, req.ExpectedVersion)
 	if err != nil {
 		handleError(c, err, h.log)
 		return
+	}
+
+	if metrics.SignaturesUploaded != nil {
+		metrics.SignaturesUploaded.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -185,7 +200,7 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 // DeleteSignature removes the stored signature from a user profile.
 //
 // @Summary      Delete user signature
-// @Description  Soft-deletes the signature record on the user profile and schedules asynchronous S3 object deletion.
+// @Description  Deletes the S3 object first, then clears the signature record from the user profile. The S3 delete is synchronous with a 10 s timeout — if it fails, the DB record is preserved and the error is returned to the caller.
 // @Tags         Signature
 // @Produce      json
 // @Param        id   path      string  true  "User UUID"  format(uuid)
@@ -221,25 +236,26 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 		return
 	}
 
-	// Clear the DB record first; if this fails, the S3 object is still referenced.
+	// S3 delete FIRST: if this fails, the DB record is preserved and the caller
+	// can retry. The reverse order (DB clear then S3 delete) would orphan the S3
+	// object permanently on goroutine failure, breaking GDPR erasure.
+	if user.SignatureKey != "" {
+		delCtx, cancel := context.WithTimeout(ctx, s3OpTimeout)
+		defer cancel()
+		if err := h.store.Delete(delCtx, user.SignatureKey); err != nil {
+			handleError(c, err, h.log)
+			return
+		}
+	}
+
+	// DB clear only after S3 succeeds (or there was no object to delete).
 	if err := h.users.ClearSignature(ctx, rc.TenantID, userID); err != nil {
 		handleError(c, err, h.log)
 		return
 	}
 
-	if user.SignatureKey != "" {
-		key := user.SignatureKey
-		// Best-effort async S3 delete — log failures so orphaned objects are visible.
-		go func() {
-			delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if err := h.store.Delete(delCtx, key); err != nil {
-				h.log.Warn("s3 signature delete failed", map[string]any{
-					"object_key": key,
-					"error":      err.Error(),
-				})
-			}
-		}()
+	if metrics.SignaturesDeleted != nil {
+		metrics.SignaturesDeleted.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
 	}
 
 	c.Status(http.StatusNoContent)
@@ -266,7 +282,6 @@ func (h *SignatureHandler) GetSignatureURL(c *gin.Context) {
 	if !ok {
 		return
 	}
-	// Defence-in-depth: all other internal handlers have this explicit guard.
 	if !rc.HasRole("iam-system") {
 		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
 		return

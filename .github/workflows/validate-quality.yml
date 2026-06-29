@@ -38,7 +38,14 @@ jobs:
             go.sum
             go.mod
 
+      - name: Configure private module access
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+
       - name: Download modules
+        env:
+          GOPRIVATE: github.com/BCBP-SOLUTIONS-FZC-LLC/*
+          GONOSUMDB: github.com/BCBP-SOLUTIONS-FZC-LLC/*
         run: go mod download
 
       - name: Verify modules
@@ -82,3 +89,15 @@ jobs:
             echo "::error file=go.mod,title=Vulnerability found::govulncheck detected vulnerabilities — run 'make vuln-check' locally to view details."
             exit 1
           fi
+
+      # Enforce digest-pinned FROM lines in the Dockerfile. Floating tags (e.g.
+      # golang:1.26.4-alpine without @sha256:...) can be silently overwritten by
+      # upstream maintainers, breaking supply-chain guarantees. Run
+      # `make pin-base-images` (requires docker) to update the pinned digests.
+      - name: Dockerfile base image digest check
+        run: |
+          if grep -E '^FROM [^ ]+:[^ @]+( AS .+)?$' Dockerfile; then
+            echo "::error file=Dockerfile,title=Unpinned base image::Dockerfile FROM lines must use digest-pinned references (e.g. golang:1.26.4-alpine@sha256:...). Run 'make pin-base-images' to update."
+            exit 1
+          fi
+          echo "Dockerfile base images are digest-pinned."

@@ -38,19 +38,47 @@ jobs:
             go.sum
             go.mod
 
+      # Rewrite HTTPS → authenticated HTTPS so go mod download can access private
+      # BCBP-SOLUTIONS-FZC-LLC modules. GOPRIVATE bypasses the GOSUM proxy for them.
+      - name: Configure private module access
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+
       - name: Download modules
+        env:
+          GOPRIVATE: github.com/BCBP-SOLUTIONS-FZC-LLC/*
+          GONOSUMDB: github.com/BCBP-SOLUTIONS-FZC-LLC/*
         run: go mod download
 
       - name: Verify modules
         run: go mod verify
 
-      # Mandatory blocking gate: runs the full test suite with -race.
+      # Mandatory blocking gate: runs the full test suite with -race and coverage.
       # Any data race detected here blocks all downstream jobs (coverage,
       # trivy, smoke, push, release). Do NOT remove or skip.
-      - name: Race Detector — unit · postgres · integration
+      - name: Tests — unit · postgres · integration (race + coverage)
         env:
           TESTCONTAINERS_RYUK_DISABLED: 'true'
-        run: make race
+        run: make test-ci
+
+      # Merge the three per-group coverage profiles into one and assert the
+      # combined statement coverage meets the 70% minimum threshold.
+      # Raise the threshold as the test suite matures — do not lower it.
+      - name: Coverage threshold gate (≥ 70%)
+        run: |
+          # Append postgres and integration profiles onto the unit profile.
+          # Skip headers (line 1) on appended files to keep the format valid.
+          tail -n +2 coverage-postgres.out >> coverage.out
+          tail -n +2 coverage-int.out      >> coverage.out
+
+          COVERAGE=$(go tool cover -func=coverage.out | awk '/^total:/{gsub(/%/,""); print $3}')
+          echo "Combined coverage: ${COVERAGE}%"
+
+          if awk "BEGIN{exit ($COVERAGE >= 70)}"; then
+            echo "::error file=coverage.out,title=Coverage below threshold::Combined coverage ${COVERAGE}% is below the 70% minimum — add tests for uncovered paths."
+            exit 1
+          fi
+          echo "Coverage gate passed (${COVERAGE}% >= 70%)"
 
       # Enforces Clean Architecture dependency rules defined in .go-arch-lint.yml.
       # Prevents adapter code from being imported by core/domain or core/service.

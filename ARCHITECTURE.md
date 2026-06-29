@@ -27,7 +27,7 @@ graph TD
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
         postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository\nmigrations/ (golang-migrate SQL)"]
         valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only)"]
-        eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec"]
+        eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec · ValidatingCodec\n(fail-closed: unknown schema → error)"]
         s3["s3/\nObjectStore — PresignPut · PresignGet\nComputeHash · Delete"]
     end
 
@@ -116,7 +116,7 @@ Every HTTP request passes through the full middleware stack before reaching a ha
 ```mermaid
 sequenceDiagram
     participant Client
-    participant GW as API Gateway
+    participant GW as Envoy Gateway / API Gateway
     participant OBS as ObservabilityMiddlewares
     participant AUTH as RequireAuth + GUCBridge
     participant H as Gin Handler
@@ -444,7 +444,7 @@ sequenceDiagram
     TX ->>+ OB: UPDATE / INSERT business row — same transaction
     OB -->>- TX: row affected
     SVC ->> Codec: Encode(ctx, event.Type, jsonPayload)
-    Note over Codec: GlueCodec: prepend 18-byte Glue header [0x03][0x00][16-byte schema version UUID]<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
+    Note over Codec: ValidatingCodec: validate payload against JSON Schema (fail-closed — unknown type → error)<br/>GlueCodec: prepend 18-byte Glue header [0x03][0x00][16-byte schema version UUID]<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
     Codec -->> SVC: (encoded bytes, schemaVersionID)
     TX ->>+ OB: INSERT outbox_events(id UUID-v7, type, payload JSONB)\n— Glue-encoded, same transaction as business UPDATE
     OB -->>- TX: inserted
@@ -669,6 +669,8 @@ The `outbox_events` table is the durability backstop for all three options — e
 | GUC context required for tenant-scoped repository calls | All code paths outside `GUCBridgeMiddleware` (SQS consumer, cron) must check `pgcommon.GUCSetFromContext(ctx)` before calling tenant-scoped repos; `ResetExpiredOOO` is the only sanctioned bypass (uses `sysPool`) |
 | Batch rate limiting is per caller, not per process | `perUserLimiter` in `user_handler.go` — `get(userID)` returns an independent `*rate.Limiter` per `x-user-id`; idle entries are evicted after 1 hour when the map exceeds 10 000 entries. User A exhausting their bucket has zero effect on user B |
 | Events are informational, not authorization grants | Consumers must re-read authoritative state from User Profile (or their own storage) before making decision-critical access-control changes; event payloads are at-least-once, point-in-time snapshots |
+| ValidatingCodec is fail-closed | `ValidatingCodec.Encode` returns an error for any event type not registered at startup — inner codec is never called, event is never enqueued. Prevents silent publishing of schema-less events. |
+| SoftDelete is idempotent | `ProvisioningService.SoftDelete` returns `nil` when the user is not found — Keycloak may retry `user.deleted` events after the row is already gone; treating not-found as success prevents event-processing loops. |
 
 ---
 

@@ -63,6 +63,8 @@ const (
 	usernameMinLen = 3
 	usernameMaxLen = 64
 	credItemMaxLen = 100
+	credMaxKeys    = 50
+	credKeyMaxLen  = 64
 )
 
 func fe(field, code, msg string) FieldError {
@@ -173,8 +175,15 @@ func ValidateUsername(field, v string) []FieldError {
 // Example value: "AWS-SAA, GCP-Associate, CISM".
 // Prevents log-line injection and display confusion.
 func ValidateCredentials(field string, creds map[string]string) []FieldError {
+	if len(creds) > credMaxKeys {
+		return []FieldError{fe(field, "too_many_keys", "credentials map must not exceed 50 entries")}
+	}
 	var errs []FieldError
 	for k, v := range creds {
+		if len(k) > credKeyMaxLen {
+			errs = append(errs, fe(field+"."+k, "key_too_long", "credential key must be 64 characters or fewer"))
+			continue
+		}
 		if v == "" {
 			continue
 		}
@@ -285,6 +294,8 @@ var (
 	validUserSources = map[string]bool{
 		"local": true, "federated": true,
 	}
+	// "deleted" is intentionally excluded — use SoftDelete to set this status;
+	// it scrubs PII fields and emits the correct domain event.
 	validUserStatuses = map[string]bool{
 		"active": true, "disabled": true,
 	}

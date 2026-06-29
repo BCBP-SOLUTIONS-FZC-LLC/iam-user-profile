@@ -101,19 +101,21 @@ services:
       retries: 10
 
   localstack:
-    image: localstack/localstack-pro:latest
+    # Community edition — supports S3, SNS, SQS. No licence required.
+    # Glue Schema Registry and KMS are Pro-only; the service starts with NoopCodec
+    # when GLUE_REGISTRY_NAME is unset (the default for local dev).
+    # Pro opt-in: docker compose -f docker-compose.yml -f docker-compose.pro.yml up
+    image: localstack/localstack:4.4.0
     ports:
       - "4566:4566"
     environment:
-      SERVICES: s3,kms,glue,sns,sqs
+      SERVICES: s3,sns,sqs
       DEBUG: 0
       AWS_DEFAULT_REGION: ap-south-1
-      LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - localstack_data:/var/lib/localstack
       - ./scripts/init-localstack.sh:/etc/localstack/init/ready.d/init-localstack.sh
-      - ./internal/eventschema:/etc/localstack/init/schemas:ro
     healthcheck:
       test: ["CMD", "awslocal", "s3", "ls"]
       interval: 5s

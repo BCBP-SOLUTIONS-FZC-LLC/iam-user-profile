@@ -6,7 +6,7 @@
     "user_id",
     "deleted_at"
   ],
-  "additionalProperties": false,
+  "additionalProperties": true,
   "properties": {
     "user_id": {
       "type": "string",

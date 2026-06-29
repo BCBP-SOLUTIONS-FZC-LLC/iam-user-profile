@@ -18,6 +18,14 @@ func newSvc(availRepo *fixtures.FakeAvailabilityRepo, userRepo *fakeUserRepo) *s
 	return service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 }
 
+// seedUser inserts an active user into repo so SetAvailability's user-existence
+// guard passes. The service now validates the target user before any other check.
+func seedUser(repo *fakeUserRepo, tenantID, userID uuid.UUID) {
+	repo.users[userID] = &domain.User{
+		ID: userID, TenantID: tenantID, Status: domain.UserStatusActive,
+	}
+}
+
 // ── fakeUserRepo (minimal — only FindByID needed) ─────────────────────────────
 
 type fakeUserRepo struct {
@@ -71,7 +79,9 @@ func TestGetAvailability_ReturnsStored(t *testing.T) {
 
 func TestSetAvailability_Available(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
-	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
 
 	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
 		Status: domain.AvailabilityAvailable,
@@ -82,7 +92,9 @@ func TestSetAvailability_Available(t *testing.T) {
 
 func TestSetAvailability_OOO_ValidWindow(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
-	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
 
 	from := time.Now().UTC()
 	until := from.Add(48 * time.Hour)
@@ -97,7 +109,9 @@ func TestSetAvailability_OOO_ValidWindow(t *testing.T) {
 
 func TestSetAvailability_OOO_InvalidWindow(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
-	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
 
 	from := time.Now().UTC().Add(48 * time.Hour) // from AFTER until
 	until := time.Now().UTC()
@@ -112,7 +126,9 @@ func TestSetAvailability_OOO_InvalidWindow(t *testing.T) {
 
 func TestSetAvailability_OOO_EqualTimesInvalid(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
-	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
 
 	same := time.Now().UTC()
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
@@ -128,6 +144,7 @@ func TestSetAvailability_DelegateNotFound(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	delegateID := uuid.New() // not in user repo
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID) // target user must exist; delegate intentionally absent
 	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
 
 	from := time.Now().UTC()
@@ -148,6 +165,7 @@ func TestSetAvailability_DelegateInactive(t *testing.T) {
 	userRepo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
 		delegateID: {ID: delegateID, TenantID: tenantID, Status: domain.UserStatusDisabled},
 	}}
+	seedUser(userRepo, tenantID, userID)
 	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
 
 	from := time.Now().UTC()
@@ -168,6 +186,7 @@ func TestSetAvailability_DelegateActive_Succeeds(t *testing.T) {
 	userRepo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
 		delegateID: {ID: delegateID, TenantID: tenantID, Status: domain.UserStatusActive},
 	}}
+	seedUser(userRepo, tenantID, userID)
 	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
 
 	from := time.Now().UTC()
@@ -189,7 +208,9 @@ func TestSetAvailability_VersionConflict(t *testing.T) {
 	availRepo.Avails[userID] = &domain.Availability{
 		UserID: userID, TenantID: tenantID, Status: domain.AvailabilityAvailable, RecordVersion: 5,
 	}
-	svc := newSvc(availRepo, &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(availRepo, userRepo)
 
 	wrongVersion := int64(2)
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
@@ -206,6 +227,7 @@ func TestSetAvailability_PublishesAvailabilityChangedEvent(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
 
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub})
@@ -226,7 +248,9 @@ func TestSetAvailability_PublishesAvailabilityChangedEvent(t *testing.T) {
 
 func TestSetAvailability_OOO_NilWindow_Error(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
-	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
 
 	// Both OOOFrom and OOOUntil nil → triggers nil-pointer guard in validateOOOWindow.
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
@@ -240,7 +264,9 @@ func TestSetAvailability_OOO_NilWindow_Error(t *testing.T) {
 
 func TestSetAvailability_OOO_ExceedsMaxDays_Error(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
-	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
 
 	from := time.Now().UTC()
 	until := from.Add(181 * 24 * time.Hour) // 181 days > 180-day maximum
@@ -253,12 +279,29 @@ func TestSetAvailability_OOO_ExceedsMaxDays_Error(t *testing.T) {
 	assert.True(t, errors.Is(err, domain.ErrOOOWindowInvalid))
 }
 
+// ── SetAvailability: target user not found ───────────────────────────────────
+
+func TestSetAvailability_TargetUserNotFound(t *testing.T) {
+	// Do NOT seed the target user — the service must reject the call before
+	// attempting any availability write.
+	tenantID, userID := uuid.New(), uuid.New()
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
+
+	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityBusy,
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
+}
+
 // ── SetAvailability: cache.Delete failure is non-fatal ────────────────────────
 
 func TestSetAvailability_CacheDeleteError_Succeeds(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
 	cache := fixtures.NewFailingOnDeleteMockCache(errors.New("cache down"))
 	svc := service.NewAvailabilityService(availRepo, userRepo, cache, &fixtures.FakeTxRunner{})
 

@@ -1,3 +1,4 @@
+{{- if .Values.podDisruptionBudget.enabled }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -7,8 +8,10 @@ metadata:
 spec:
   # At least 2 pods must remain available during voluntary disruptions
   # (node drains, rolling updates). With minReplicas: 3 this allows
-  # one pod to be evicted at a time.
-  minAvailable: 2
+  # one pod to be evicted at a time without violating the anti-affinity
+  # requirement or taking the service below quorum.
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
   selector:
     matchLabels:
       {{- include "iam-user-profile.selectorLabels" . | nindent 6 }}
+{{- end }}

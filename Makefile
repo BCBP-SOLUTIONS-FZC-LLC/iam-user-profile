@@ -63,6 +63,7 @@ help:
 	@echo "  make swag             - generate Swagger docs from annotations (output: docs/swagger/)"
 	@echo "  make godoc            - serve docs locally via pkgsite (http://localhost:8080)"
 	@echo "  make clean            - remove build artefacts"
+	@echo "  make pin-base-images  - fetch SHA digests and pin Dockerfile base images"
 	@echo ""
 	@echo "Schema governance (platform-schemagov v0.3.0):"
 	@echo "  make schema-pull      - pull the schema-gov Docker image"
@@ -165,13 +166,26 @@ build:
 
 .PHONY: docker-up
 docker-up:
-	@echo "Starting local PostgreSQL + PgBouncer + Valkey + LocalStack..."
+	@echo "Starting local PostgreSQL + PgBouncer + Valkey + LocalStack (community)..."
 	docker compose up -d postgres pgbouncer redis localstack
 
 .PHONY: docker-down
 docker-down:
 	@echo "Stopping local containers..."
 	docker compose down
+
+.PHONY: pin-base-images
+pin-base-images:
+	@echo "Fetching SHA digests for Dockerfile base images..."
+	@GOLANG_DIGEST=$$(docker buildx imagetools inspect golang:1.26.4-alpine --format '{{.Manifest.Digest}}') && \
+	 DISTROLESS_DIGEST=$$(docker buildx imagetools inspect gcr.io/distroless/static-debian12:nonroot --format '{{.Manifest.Digest}}') && \
+	 sed -i.bak \
+	   -e "s|FROM golang:1.26.4-alpine|FROM golang:1.26.4-alpine@$$GOLANG_DIGEST|" \
+	   -e "s|FROM gcr.io/distroless/static-debian12:nonroot|FROM gcr.io/distroless/static-debian12:nonroot@$$DISTROLESS_DIGEST|" \
+	   Dockerfile && rm -f Dockerfile.bak && \
+	 echo "golang:1.26.4-alpine $$GOLANG_DIGEST" > .docker-digests && \
+	 echo "gcr.io/distroless/static-debian12:nonroot $$DISTROLESS_DIGEST" >> .docker-digests && \
+	 echo "Digests written to .docker-digests — commit both Dockerfile and .docker-digests"
 
 # -----------------------------
 # CI

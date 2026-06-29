@@ -25,10 +25,12 @@ spec:
         target:
           type: Utilization
           averageUtilization: {{ .Values.autoscaling.targetMemoryUtilizationPercentage }}
-    {{- /* RPS-based scaling requires a prometheus-adapter rule that exposes
-         http_requests_per_second as a custom metrics API object. Configure the
-         adapter rule and re-enable this block when the rule is in place.
     {{- if .Values.autoscaling.targetRPSPerReplica }}
+    # RPS-based scaling: more accurate than CPU for this I/O-bound service.
+    # PREREQUISITE: the prometheus-adapter must be installed and configured with
+    # the rule at deploy/monitoring/prometheus-adapter-rule.yaml. Without it this
+    # metric is silently absent from the custom metrics API and HPA falls back to
+    # CPU/memory only. See deploy/monitoring/README.md for setup instructions.
     - type: Pods
       pods:
         metric:
@@ -37,5 +39,4 @@ spec:
           type: AverageValue
           averageValue: {{ .Values.autoscaling.targetRPSPerReplica }}
     {{- end }}
-    */ -}}
 {{- end }}

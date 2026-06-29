@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"net/http"
 	"sync"
 	"time"
@@ -25,14 +26,51 @@ type limiterEntry struct {
 }
 
 // perUserLimiter maintains one token-bucket per user ID. Idle entries are
-// evicted lazily when the map grows past batchLimiterMaxSize.
+// evicted lazily when the map grows past batchLimiterMaxSize and periodically
+// by a time-based background goroutine started via Start.
 type perUserLimiter struct {
-	mu      sync.Mutex
-	entries map[uuid.UUID]*limiterEntry
+	mu        sync.Mutex
+	entries   map[uuid.UUID]*limiterEntry
+	rateLimit rate.Limit
+	burst     int
 }
 
 func newPerUserLimiter() *perUserLimiter {
-	return &perUserLimiter{entries: make(map[uuid.UUID]*limiterEntry)}
+	return &perUserLimiter{
+		entries:   make(map[uuid.UUID]*limiterEntry),
+		rateLimit: rate.Limit(batchRateLimit),
+		burst:     batchRateBurst,
+	}
+}
+
+// newLimiterWith creates a perUserLimiter with explicit rate and burst values,
+// used when the caller needs different limits than the batch defaults.
+func newLimiterWith(r rate.Limit, burst int) *perUserLimiter {
+	return &perUserLimiter{
+		entries:   make(map[uuid.UUID]*limiterEntry),
+		rateLimit: r,
+		burst:     burst,
+	}
+}
+
+// Start runs a background goroutine that sweeps idle entries on every
+// batchLimiterIdleTTL tick, preventing unbounded memory growth in instances
+// that serve fewer than batchLimiterMaxSize distinct users.
+func (p *perUserLimiter) Start(ctx context.Context) {
+	go func() {
+		t := time.NewTicker(batchLimiterIdleTTL)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				p.mu.Lock()
+				p.sweep()
+				p.mu.Unlock()
+			}
+		}
+	}()
 }
 
 // get returns the rate.Limiter for userID, creating one on first access.
@@ -41,7 +79,7 @@ func (p *perUserLimiter) get(userID uuid.UUID) *rate.Limiter {
 	defer p.mu.Unlock()
 	e, ok := p.entries[userID]
 	if !ok {
-		e = &limiterEntry{lim: rate.NewLimiter(rate.Limit(batchRateLimit), batchRateBurst)}
+		e = &limiterEntry{lim: rate.NewLimiter(p.rateLimit, p.burst)}
 		p.entries[userID] = e
 	}
 	e.lastSeen = time.Now()
@@ -75,6 +113,12 @@ func NewUserHandler(svc *service.UserService, avail *service.AvailabilityService
 		log:          log,
 		batchLimiter: newPerUserLimiter(),
 	}
+}
+
+// StartRateLimiterSweep begins the time-based idle-entry sweep for the batch
+// limiter. Call once from main after the application context is available.
+func (h *UserHandler) StartRateLimiterSweep(ctx context.Context) {
+	h.batchLimiter.Start(ctx)
 }
 
 // GetUser returns a user profile by ID.
@@ -134,20 +178,20 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 // BatchGetUsers retrieves multiple user profiles in a single request.
 //
 // @Summary      Batch get user profiles
-// @Description  Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the "missing" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Future sequential listing endpoints will populate next_cursor for forward iteration. Rate limiting is enforced per caller: X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
+// @Description  Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the "missing" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Rate limiting: 20 req/s sustained per user per replica (burst: 5). X-RateLimit-Limit reports the per-replica steady-state rate; effective global limit scales with replica count (see HPA config). X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
 // @Tags         Users
 // @Accept       json
 // @Produce      json
 // @Param        request  body      BatchRequest       true  "Array of user UUIDs (max 200)"
 // @Success      200      {object}  BatchUsersResponse
-// @Header       200      {integer} X-RateLimit-Limit     "Maximum requests per burst window"
-// @Header       200      {integer} X-RateLimit-Remaining "Remaining requests in current window"
-// @Header       200      {integer} X-RateLimit-Reset     "Unix timestamp when the limit fully resets"
+// @Header       200      {integer} X-RateLimit-Limit     "Sustained requests per second per replica (not global)"
+// @Header       200      {integer} X-RateLimit-Remaining "Remaining tokens in the current window"
+// @Header       200      {integer} X-RateLimit-Reset     "Unix timestamp when the bucket is fully replenished"
 // @Failure      400      {object}  ErrorResponse
 // @Failure      422      {object}  ErrorResponse
 // @Failure      429      {object}  ErrorResponse  "rate limited"
-// @Header       429      {integer} X-RateLimit-Limit     "Maximum requests per burst window"
-// @Header       429      {integer} X-RateLimit-Remaining "Remaining requests (0 when rate-limited)"
+// @Header       429      {integer} X-RateLimit-Limit     "Sustained requests per second per replica"
+// @Header       429      {integer} X-RateLimit-Remaining "Remaining tokens (0 when rate-limited)"
 // @Header       429      {integer} X-RateLimit-Reset     "Unix timestamp when the limit resets"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID
@@ -203,8 +247,10 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		resp = append(resp, toUserResponse(u, nil))
 	}
 
+	// Build the missing list from requestedIDs only — non-admin callers must not
+	// learn whether IDs they were not permitted to fetch exist in the system.
 	missing := make([]uuid.UUID, 0)
-	for _, id := range req.IDs {
+	for _, id := range requestedIDs {
 		if _, ok := found[id]; !ok {
 			missing = append(missing, id)
 		}
@@ -214,7 +260,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		Users:   resp,
 		Missing: missing,
 		Pagination: PaginationMeta{
-			Limit: len(req.IDs),
+			Limit: len(requestedIDs),
 			Total: len(resp),
 		},
 	})

@@ -5,6 +5,14 @@ image:
   pullPolicy: IfNotPresent
   tag: ""
 
+serviceAccount:
+  create: true
+  # Annotations added to the ServiceAccount — use for IRSA on EKS:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/iam-user-profile-role
+  # When IRSA is configured, remove AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
+  # from envFromSecret / secretValues and rely on the pod's ambient IAM role instead.
+  annotations: {}
+
 service:
   type: ClusterIP
   port: 8080
@@ -40,7 +48,9 @@ env:
   OUTBOX_PUBLISH_TIMEOUT: "10s"
   OUTBOX_STARTUP_JITTER: "2s"
   OOO_SWEEP_INTERVAL_SECONDS: "60"
+  SQS_QUEUE_URL: ""           # Inbound SQS consumer queue; leave blank for idle consumer (MVP)
   PG_SLOW_QUERY_THRESHOLD: "200ms"
+  PG_STATEMENT_TIMEOUT: "5s"    # Server-side query timeout; prevents hung queries from draining the pool
   AWS_REGION: "ap-south-1"
   GLUE_REGISTRY_NAME: ""  # Set to Glue Schema Registry name; empty → NoopCodec (dev/test only)
   S3_PRESIGN_EXPIRY_SECONDS: "300"
@@ -55,27 +65,45 @@ envFromSecret:
   - MIGRATION_DATABASE_URL
   - VALKEY_URL
   - SNS_TOPIC_ARN
-  - SQS_QUEUE_URL
   - GLUE_REGISTRY_ARN
   - AWS_ACCESS_KEY_ID
   - AWS_SECRET_ACCESS_KEY
   - S3_BUCKET
 
-# Secret values — set via --set or a Helm secrets plugin.
-# All keys listed in envFromSecret must have a non-empty value here or helm install fails.
-# In production, use ESO / SealedSecrets instead of this map.
+# existingSecret — preferred for production.
+# Set to the name of a pre-existing Kubernetes Secret whose keys match envFromSecret.
+# When set, the chart will NOT create a Secret resource; secretValues is ignored.
+# Use with External Secrets Operator, AWS Secrets Manager CSI, or Sealed Secrets:
+#   existingSecret: "iam-user-profile-secrets"
+existingSecret: ""
+
+# rotationEpoch — used only when existingSecret is set.
+# Bump this value to trigger a rolling restart after an external secret is rotated:
+#   helm upgrade ... --set rotationEpoch=$(date +%s)
+rotationEpoch: "0"
+
+# Secret values — used ONLY when existingSecret is empty.
+# Pass via --set or a Helm secrets plugin (never commit real values).
+# Warning: Helm stores these in the release history Secret (base64, not encrypted).
+# In production, always prefer existingSecret over this map.
 secretValues:
   DATABASE_URL: ""
   MIGRATION_DATABASE_URL: ""
   VALKEY_URL: ""
   SNS_TOPIC_ARN: ""
-  SQS_QUEUE_URL: ""
   GLUE_REGISTRY_ARN: ""
   AWS_ACCESS_KEY_ID: ""
   AWS_SECRET_ACCESS_KEY: ""
   S3_BUCKET: ""
 
 terminationGracePeriodSeconds: 75   # 30 s HTTP drain + 30 s outbox drain + 15 s buffer
+
+# podDisruptionBudget — ensures at least 2 pods survive voluntary disruptions
+# (node drains, cluster upgrades). Requires replicaCount >= 3 (the default);
+# set enabled: false only when running fewer than 3 replicas (dev/staging scale-down).
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
 
 # startupProbe covers the migration window on cold start / schema upgrades.
 # Once it passes, liveness and readiness take over. failureThreshold * periodSeconds
@@ -106,3 +134,135 @@ readinessProbe:
   periodSeconds: 10
   failureThreshold: 3
   timeoutSeconds: 3
+
+# NetworkPolicy — enabled by default. Restricts traffic to the ingress controller /
+# gateway namespace and the monitoring namespace (for /metrics). Override to false
+# only in environments where the CNI plugin does not support NetworkPolicy.
+#
+# Envoy Gateway: data-plane Envoy proxy pods run in the same namespace as the
+# Gateway resource (not envoy-gateway-system, which is the control plane).
+# Set ingressControllerNamespaceSelector to the Gateway's namespace label and
+# ingressControllerPodSelector to the Envoy pod labels so the NetworkPolicy
+# allows only gateway traffic, not arbitrary pods in that namespace.
+networkPolicy:
+  enabled: true
+  # Namespace label selector for the ingress controller / Envoy Gateway data-plane.
+  # nginx-ingress:   kubernetes.io/metadata.name: ingress-nginx
+  # Envoy Gateway:   kubernetes.io/metadata.name: <namespace where Gateway lives>
+  ingressControllerNamespaceSelector:
+    kubernetes.io/metadata.name: envoy-gateway-system
+  # Optional pod label selector — combined with namespaceSelector (logical AND).
+  # Envoy Gateway data-plane pods carry:
+  #   gateway.envoyproxy.io/owning-gateway-name: <gateway-name>
+  #   gateway.envoyproxy.io/owning-gateway-namespace: <gateway-namespace>
+  # Leave empty ({}) to allow all pods in the ingress controller namespace.
+  ingressControllerPodSelector: {}
+  #   gateway.envoyproxy.io/owning-gateway-name: iam-gateway
+  metricsIngress:
+    enabled: true
+    # Namespace where Prometheus runs.
+    namespaceSelector:
+      kubernetes.io/metadata.name: monitoring
+    # Pod label selector for the Prometheus pod.
+    podSelector:
+      app.kubernetes.io/name: prometheus
+  # Extra ingress rules (raw NetworkPolicy ingress spec entries).
+  additionalIngressRules: []
+  # Extra egress rules (raw NetworkPolicy egress spec entries).
+  additionalEgressRules: []
+
+# ServiceMonitor — requires kube-prometheus-stack (monitoring.coreos.com/v1 CRD).
+# Enable to have Prometheus auto-discover and scrape /metrics.
+# NOTE: PrometheusRule (alerting rules) is also gated on this flag — no scrape
+# means no metrics, which means all alerts stay permanently inactive. Set to
+# true (and add the correct serviceMonitorSelector labels) before relying on
+# any alert in deploy/monitoring/ or deploy/helm/templates/prometheusrule.yaml.
+serviceMonitor:
+  enabled: true
+  interval: "30s"
+  scrapeTimeout: "10s"
+  # Labels added to the ServiceMonitor (must match your Prometheus operator's
+  # serviceMonitorSelector — typically: release: kube-prometheus-stack).
+  additionalLabels: {}
+  # Relabeling rules applied to scraped metrics before ingestion.
+  relabelings: []
+  # Restrict to this namespace; omit to match the release namespace.
+  namespaceSelector: {}
+
+# Ingress — disabled by default.
+# type: HTTPRoute  — Envoy Gateway / any Gateway API-compatible controller (recommended)
+# type: Ingress    — classic nginx / traefik Ingress controller
+ingress:
+  enabled: false
+  type: HTTPRoute
+
+  # ── Hosts (shared by both types) ─────────────────────────────────────────
+  hosts:
+    - host: iam-user-profile.example.com
+      paths:
+        - path: /api/v1
+          # HTTPRoute types: PathPrefix | Exact
+          # Ingress types:   Prefix | Exact | ImplementationSpecific
+          pathType: PathPrefix
+
+  # ── Gateway API (type: HTTPRoute) ────────────────────────────────────────
+  # Reference the Gateway resource that Envoy Gateway manages.
+  # The Gateway must be deployed separately (e.g. via the envoy-gateway Helm chart).
+  #
+  # Minimal example:
+  #   apiVersion: gateway.networking.k8s.io/v1
+  #   kind: Gateway
+  #   metadata:
+  #     name: iam-gateway
+  #     namespace: envoy-gateway-system
+  #   spec:
+  #     gatewayClassName: eg
+  #     listeners:
+  #       - name: https
+  #         protocol: HTTPS
+  #         port: 443
+  #         tls:
+  #           mode: Terminate
+  #           certificateRefs:
+  #             - name: iam-tls-secret
+  gateway:
+    name: ""              # required — name of the Gateway resource
+    namespace: ""         # optional — defaults to the release namespace
+    sectionName: ""       # optional — target a specific listener (e.g. "https")
+
+  # Envoy Gateway SecurityPolicy — CORS and gateway-level rate limiting.
+  # Requires gateway.envoyproxy.io/v1alpha1 CRD (Envoy Gateway v0.6+).
+  # The in-process per-user token-bucket limiter remains active in all cases.
+  securityPolicy:
+    enabled: false
+    cors:
+      enabled: false
+      allowOrigins: []
+        # - "https://iam.example.com"
+      allowMethods:
+        - GET
+        - POST
+        - PUT
+        - PATCH
+        - DELETE
+        - OPTIONS
+      allowHeaders:
+        - Authorization
+        - Content-Type
+        - X-Tenant-ID
+        - X-User-ID
+        - X-Idempotency-Key
+      maxAge: "86400"
+    rateLimit:
+      enabled: false
+      requestsPerUnit: 1000
+      unit: Second          # Second | Minute | Hour
+
+  # ── Classic Ingress (type: Ingress) ──────────────────────────────────────
+  className: ""
+  annotations: {}
+    # cert-manager.io/cluster-issuer: letsencrypt-prod
+  tls: []
+  #  - secretName: iam-user-profile-tls
+  #    hosts:
+  #      - iam-user-profile.example.com

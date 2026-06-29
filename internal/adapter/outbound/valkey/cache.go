@@ -18,11 +18,30 @@ type Cache struct {
 
 var _ port.Cache = (*Cache)(nil)
 
+// New creates a Cache from addr. addr may be a plain host:port or a full URL:
+//   - "host:6379"               → plain TCP, no auth
+//   - "redis://user:pass@host"  → TCP with password
+//   - "rediss://user:pass@host" → TLS + password (required in production)
+//
+// URL parsing is delegated to go-redis; invalid URLs fall back to addr-as-hostport.
 func New(addr string) *Cache {
-	client := redis.NewClient(&redis.Options{
-		Addr: addr,
-	})
-	return &Cache{client: client}
+	opts, err := redis.ParseURL(addr)
+	if err != nil {
+		opts = &redis.Options{Addr: addr}
+	}
+	// Apply safe connection timeouts when the URL omits them.
+	// A stalled or partitioned Valkey node with no timeout would hold a goroutine
+	// (and the DB connection it may be guarding) for up to the 30 s app timeout.
+	if opts.DialTimeout == 0 {
+		opts.DialTimeout = 2 * time.Second
+	}
+	if opts.ReadTimeout == 0 {
+		opts.ReadTimeout = 1 * time.Second
+	}
+	if opts.WriteTimeout == 0 {
+		opts.WriteTimeout = 1 * time.Second
+	}
+	return &Cache{client: redis.NewClient(opts)}
 }
 
 func NewFromClient(client *redis.Client) *Cache {
@@ -59,6 +78,10 @@ func (c *Cache) MGet(ctx context.Context, keys []string) ([][]byte, error) {
 
 func (c *Cache) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
 	return c.client.Set(ctx, key, value, ttl).Err()
+}
+
+func (c *Cache) SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
+	return c.client.SetNX(ctx, key, value, ttl).Result()
 }
 
 func (c *Cache) Delete(ctx context.Context, keys ...string) error {

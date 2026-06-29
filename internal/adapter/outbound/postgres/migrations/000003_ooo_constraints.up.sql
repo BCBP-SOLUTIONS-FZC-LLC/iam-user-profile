@@ -10,15 +10,22 @@
 --   • ooo_until must be strictly after ooo_from.
 -- This mirrors the service-layer ValidateOOOWindow rule and prevents invalid
 -- data from bypassing the application via direct SQL or future services.
-ALTER TABLE user_availability
-    ADD CONSTRAINT chk_ooo_window CHECK (
-        status != 'ooo'
-        OR (
-            ooo_from  IS NOT NULL
-            AND ooo_until IS NOT NULL
-            AND ooo_until > ooo_from
-        )
-    );
+-- Wrapped in DO block so DR replay (migrate up on an already-migrated DB) is
+-- idempotent. ADD CONSTRAINT without NOT VALID takes an AccessExclusiveLock
+-- while validating existing rows; on large tables consider NOT VALID + VALIDATE
+-- in a separate low-traffic window.
+DO $$ BEGIN
+    ALTER TABLE user_availability
+        ADD CONSTRAINT chk_ooo_window CHECK (
+            status != 'ooo'
+            OR (
+                ooo_from  IS NOT NULL
+                AND ooo_until IS NOT NULL
+                AND ooo_until > ooo_from
+            )
+        );
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 -- ── OOO sweep performance index ───────────────────────────────────────────────
 -- The OOO sweep goroutine runs every 60 s and executes:

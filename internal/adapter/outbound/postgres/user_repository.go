@@ -12,6 +12,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type UserRepository struct {
@@ -119,7 +120,16 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 			user.Status, user.Source, user.Provisional, credJSON,
 			user.CreatedAt, user.UpdatedAt,
 		)
-		return err
+		if err != nil {
+			var pgErr *pgconn.PgError
+			// unique_violation on the active-email index → surface as a domain conflict
+			// so handleError returns 409 instead of leaking a raw DB message as 500.
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "email") {
+				return domain.NewError(domain.ErrUserAlreadyExists, "a user with this email already exists in this tenant")
+			}
+			return err
+		}
+		return nil
 	})
 }
 
@@ -177,8 +187,12 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 		if err != nil {
 			return err
 		}
-		if result.RowsAffected() == 0 && expectedVersion != nil {
-			return domain.NewError(domain.ErrVersionConflict, "record_version mismatch")
+		if result.RowsAffected() == 0 {
+			if expectedVersion != nil {
+				return domain.NewError(domain.ErrVersionConflict, "record_version mismatch")
+			}
+			// Row disappeared between FindByID and Update (concurrent soft-delete).
+			return domain.NewError(domain.ErrUserNotFound, "user not found or already deleted")
 		}
 		return nil
 	})

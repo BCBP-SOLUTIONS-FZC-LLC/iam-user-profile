@@ -1,0 +1,167 @@
+# Prometheus alerting rules for the iam-user-profile application.
+#
+# HTTP request metrics (http_request_duration_seconds, http_requests_total) are
+# emitted by platform-gincommon. Business event counters (iam_*_total) are
+# registered in internal/adapter/outbound/metrics/business.go.
+#
+# Deploy via PrometheusRule CRD (kube-prometheus-stack) or include in a
+# Prometheus --rule-files directory.
+#
+# Labels on all HTTP metrics (from platform-gincommon):
+#   service  — "iam-user-profile"
+#   method   — HTTP method
+#   path     — route pattern (e.g. /api/v1/users/:id)
+#   status   — HTTP status code
+
+groups:
+  - name: iam_user_profile_availability
+    rules:
+
+      # ── Service down ──────────────────────────────────────────────────────────
+      - alert: IAMUserProfileDown
+        expr: |
+          absent(up{job="iam-user-profile"} == 1)
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: iam-user-profile has no healthy instances
+          description: >-
+            No iam-user-profile pods have been scraped as healthy for 2 minutes.
+            Check pod readiness: kubectl get pods -l app.kubernetes.io/name=iam-user-profile
+
+      # ── Pod count below minimum ───────────────────────────────────────────────
+      - alert: IAMUserProfileReplicasMissing
+        expr: |
+          sum(up{job="iam-user-profile"}) < 2
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: iam-user-profile running below minimum replica count
+          description: >-
+            Fewer than 2 replicas are healthy. The PDB requires minAvailable=2;
+            a further disruption will block node drains.
+            Current healthy count: {{ $value }}.
+
+  - name: iam_user_profile_errors
+    rules:
+
+      # ── HTTP 5xx error rate ───────────────────────────────────────────────────
+      - alert: IAMUserProfileHighErrorRate
+        expr: |
+          sum(rate(http_requests_total{job="iam-user-profile", status=~"5.."}[5m]))
+            /
+          sum(rate(http_requests_total{job="iam-user-profile"}[5m]))
+          > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: iam-user-profile 5xx error rate above 5%
+          description: >-
+            {{ $value | humanizePercentage }} of requests are returning 5xx errors
+            over the last 5 minutes. Investigate recent deployments, dependency
+            health (Postgres, Valkey, SNS), and application logs.
+
+      # ── HTTP 5xx error rate — critical ────────────────────────────────────────
+      - alert: IAMUserProfileCriticalErrorRate
+        expr: |
+          sum(rate(http_requests_total{job="iam-user-profile", status=~"5.."}[5m]))
+            /
+          sum(rate(http_requests_total{job="iam-user-profile"}[5m]))
+          > 0.20
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: iam-user-profile 5xx error rate above 20%
+          description: >-
+            {{ $value | humanizePercentage }} of requests are returning 5xx errors.
+            This exceeds the critical threshold. Escalate immediately — the service
+            is severely degraded.
+
+  - name: iam_user_profile_latency
+    rules:
+
+      # ── p99 request latency ───────────────────────────────────────────────────
+      - alert: IAMUserProfileHighLatency
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le) (
+              rate(http_request_duration_seconds_bucket{job="iam-user-profile"}[5m])
+            )
+          ) > 2.0
+        for: 10m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: iam-user-profile p99 latency above 2s
+          description: >-
+            The p99 request duration is {{ $value | humanizeDuration }}, exceeding
+            the 2s SLO threshold. The 30s application timeout will not yet be triggered,
+            but user-facing latency is degraded. Check slow-query logs
+            (PG_SLOW_QUERY_THRESHOLD) and Valkey response times.
+
+      # ── p99 request latency — critical ───────────────────────────────────────
+      - alert: IAMUserProfileCriticalLatency
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le) (
+              rate(http_request_duration_seconds_bucket{job="iam-user-profile"}[5m])
+            )
+          ) > 25.0
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: iam-user-profile p99 latency above 25s — approaching timeout
+          description: >-
+            The p99 request duration is {{ $value | humanizeDuration }}, approaching
+            the 30s application-level timeout. Requests are likely timing out for
+            a significant fraction of users. Immediate investigation required.
+
+  - name: iam_user_profile_outbox
+    rules:
+
+      # ── Outbox events stuck ───────────────────────────────────────────────────
+      # Outbox events that have exceeded max attempts remain in the table indefinitely
+      # (dead-letter pattern). A growing count means SNS is unreachable or the
+      # outbox runner is not draining.
+      - alert: IAMUserProfileOutboxStuck
+        expr: |
+          increase(iam_users_provisioned_total[30m]) > 0
+          unless
+          increase(http_requests_total{job="iam-user-profile", path="/api/v1/internal/users", method="POST", status="201"}[30m]) > 0
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: iam-user-profile users provisioned but events may not be publishing
+          description: >-
+            Users are being provisioned but event publication cannot be confirmed.
+            Check the outbox runner logs for SNS publish errors and verify
+            SNS_TOPIC_ARN connectivity.
+
+      # ── Sustained provisioning spike ─────────────────────────────────────────
+      - alert: IAMUserProfileProvisioningSpike
+        expr: |
+          rate(iam_users_provisioned_total[5m]) > 10
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: iam-user-profile provisioning rate unusually high
+          description: >-
+            More than 10 users per second are being provisioned.
+            Rate: {{ $value | humanize }}/s.
+            This may indicate a bulk import, a provisioning loop, or a retry storm.
+            Verify the caller (IAM gateway / Keycloak event handler).

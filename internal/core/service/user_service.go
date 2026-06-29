@@ -212,7 +212,7 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 		return nil, err
 	}
 
-	if err := s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID)); err != nil {
+	if err := s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID), s.cache.LLMContextKey(tenantID, userID)); err != nil {
 		slog.Warn("cache invalidation failed", "op", "update_user", "error", err.Error())
 	}
 	updatedUser, err = s.users.FindByID(ctx, tenantID, userID)
@@ -282,13 +282,36 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 		return nil, err
 	}
 
+	// Distributed lock prevents two concurrent requests from both entering the
+	// provision path and emitting duplicate UserProvisioned events. The loser
+	// re-reads the DB row the winner created.
+	lockKey := "provision:lock:" + rc.UserID.String()
+	acquired, lockErr := s.cache.SetNX(ctx, lockKey, []byte("1"), 30*time.Second)
+	if lockErr != nil {
+		// Cache is unavailable — proceed without the lock. Worst case is a rare duplicate
+		// UserProvisioned event, which is far less harmful than returning 404 to a valid user.
+		slog.Warn("provision lock unavailable — proceeding without lock",
+			"user_id", rc.UserID.String(), "error", lockErr.Error())
+	} else if !acquired {
+		// Another goroutine holds the lock and is provisioning this user right now.
+		// Re-read the row the winner created (or return ErrUserNotFound to retry next request).
+		return s.users.FindByID(ctx, rc.TenantID, rc.UserID)
+	} else {
+		defer s.cache.Delete(ctx, lockKey) //nolint:errcheck
+	}
+
 	// Lazy self-provision: create the user, seed availability and LLM preference
 	// defaults, and publish UserProvisioned — all in one transaction.
 	now := time.Now().UTC()
 	newUser := &domain.User{
-		ID:          rc.UserID,
-		TenantID:    rc.TenantID,
+		ID:       rc.UserID,
+		TenantID: rc.TenantID,
+		// Provisional placeholder: unique per user, tenant-scoped unique index is
+		// on (tenant_id, email) so two concurrent self-provisions in the same tenant
+		// would collide on email="" — use a UUID-derived address to prevent that.
+		Email:       "provisional+" + rc.UserID.String() + "@invalid",
 		Status:      domain.UserStatusActive,
+		Source:      domain.UserSourceLocal,
 		Provisional: true,
 		Timezone:    "UTC",
 		Locale:      "en-US",

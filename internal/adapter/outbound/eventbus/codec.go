@@ -3,7 +3,9 @@ package eventbus
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/glue"
 	gluetypes "github.com/aws/aws-sdk-go-v2/service/glue/types"
@@ -109,6 +111,41 @@ func (g *GlueCodec) fetchVersionID(ctx context.Context, schemaName string) (stri
 		return "", fmt.Errorf("nil SchemaVersionId for schema %q in registry %q", schemaName, g.registryName)
 	}
 	return *out.SchemaVersionId, nil
+}
+
+// StartRefresher runs a background goroutine that re-fetches every cached schema
+// version ID at the given interval. This ensures that schema updates in the Glue
+// registry are picked up without requiring a pod restart. The goroutine exits when
+// ctx is cancelled. Fetch errors are non-fatal — the stale cached ID remains in use
+// until the next successful refresh.
+func (g *GlueCodec) StartRefresher(ctx context.Context, interval time.Duration) {
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				g.mu.RLock()
+				names := make([]string, 0, len(g.versionCache))
+				for name := range g.versionCache {
+					names = append(names, name)
+				}
+				g.mu.RUnlock()
+				for _, name := range names {
+					if id, err := g.fetchVersionID(ctx, name); err == nil {
+						g.mu.Lock()
+						g.versionCache[name] = id
+						g.mu.Unlock()
+					} else {
+						slog.Warn("glue schema version refresh failed — using cached ID",
+							"schema", name, "error", err.Error())
+					}
+				}
+			}
+		}
+	}()
 }
 
 func prependGlueHeader(schemaVersionID string, payload []byte) ([]byte, error) {

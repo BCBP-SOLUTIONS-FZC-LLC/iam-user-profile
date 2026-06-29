@@ -3,9 +3,11 @@ package http
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
@@ -57,17 +59,35 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		return
 	}
 
-	// Idempotency: check for a cached response from a previous successful call.
+	// Idempotency: atomic set-if-not-exists prevents two concurrent requests with
+	// the same key from both executing the provision and hitting a 409 unique conflict.
+	// First caller acquires the lock (SetNX succeeds); second caller gets the cached
+	// response from the first caller's write after provisioning completes.
 	idempotencyKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
 	if len(idempotencyKey) > 128 {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_idempotency_key", Message: "Idempotency-Key must be 128 characters or fewer"})
 		return
 	}
+	var cacheKey, lockKey string
 	if idempotencyKey != "" {
-		cacheKey := "provision:idp:" + idempotencyKey
+		cacheKey = "provision:idp:" + idempotencyKey
+		lockKey = "provision:lock:" + idempotencyKey
 		if cached, err := h.cache.Get(ctx, cacheKey); err == nil && len(cached) > 0 {
 			c.Header("Idempotency-Key", idempotencyKey)
 			c.Data(http.StatusCreated, "application/json; charset=utf-8", cached)
+			return
+		}
+		// Atomic lock: only the first concurrent request proceeds to Provision.
+		// The loser checks for a completed response once more; if still missing it
+		// returns 409 so the caller retries after a backoff rather than racing the DB
+		// unique constraint.
+		if acquired, err := h.cache.SetNX(ctx, lockKey, []byte("1"), idempotencyTTL); err == nil && !acquired {
+			if cached, err2 := h.cache.Get(ctx, cacheKey); err2 == nil && len(cached) > 0 {
+				c.Header("Idempotency-Key", idempotencyKey)
+				c.Data(http.StatusCreated, "application/json; charset=utf-8", cached)
+				return
+			}
+			c.JSON(http.StatusConflict, ErrorResponse{Code: "duplicate_request", Message: "a request with this Idempotency-Key is already being processed"})
 			return
 		}
 	}
@@ -121,14 +141,22 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 
 	user, err := h.prov.Provision(ctx, input)
 	if err != nil {
+		// Release the lock so the caller can retry with the same Idempotency-Key
+		// after fixing the underlying error (e.g. validation failure, DB conflict).
+		if lockKey != "" {
+			_ = h.cache.Delete(ctx, lockKey)
+		}
 		handleError(c, err, h.log)
 		return
 	}
 
+	if metrics.UsersProvisioned != nil {
+		metrics.UsersProvisioned.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
+	}
+
 	resp := toUserResponse(user, nil)
-	if idempotencyKey != "" {
+	if cacheKey != "" {
 		if data, err := json.Marshal(resp); err == nil {
-			cacheKey := "provision:idp:" + idempotencyKey
 			_ = h.cache.Set(ctx, cacheKey, data, idempotencyTTL)
 		}
 		c.Header("Idempotency-Key", idempotencyKey)
@@ -255,6 +283,9 @@ func (h *InternalHandler) DeleteUser(c *gin.Context) {
 	if err := h.prov.SoftDelete(ctx, rc.TenantID, userID); err != nil {
 		handleError(c, err, h.log)
 		return
+	}
+	if metrics.UsersDeleted != nil {
+		metrics.UsersDeleted.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
 	}
 	c.Status(http.StatusNoContent)
 }

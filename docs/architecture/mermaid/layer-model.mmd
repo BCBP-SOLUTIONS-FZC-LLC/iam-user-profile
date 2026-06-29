@@ -12,7 +12,7 @@ graph TD
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
         postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository\nmigrations/ (golang-migrate SQL)"]
         valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only)"]
-        eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec"]
+        eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec · ValidatingCodec"]
         s3["s3/\nObjectStore — PresignPut · PresignGet\nComputeHash · Delete"]
     end
 
