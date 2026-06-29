@@ -1,0 +1,23 @@
+# LocalStack Pro override — enables Glue Schema Registry and KMS.
+# Requires a valid LOCALSTACK_AUTH_TOKEN (set in .env).
+#
+#   LOCALSTACK_AUTH_TOKEN=<your-token> \
+#   docker compose -f docker-compose.yml -f docker-compose.pro.yml up
+#
+# With Pro:
+#   - Glue Schema Registry: set GLUE_REGISTRY_NAME in .env to activate GlueCodec
+#   - KMS: S3 objects are encrypted server-side
+#   - All other services (S3, SNS, SQS) work identically to community
+services:
+  localstack:
+    image: localstack/localstack-pro:4.4.0
+    environment:
+      SERVICES: s3,kms,glue,sns,sqs
+      LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN}
+    volumes:
+      - ./internal/eventschema:/etc/localstack/init/schemas:ro
+
+  app:
+    environment:
+      GLUE_REGISTRY_NAME: ${GLUE_REGISTRY_NAME:-iam-user-profile-registry}
+      GLUE_REGISTRY_ARN: ${GLUE_REGISTRY_ARN:-}

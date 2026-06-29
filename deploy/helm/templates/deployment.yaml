@@ -11,14 +11,30 @@ spec:
   selector:
     matchLabels:
       {{- include "iam-user-profile.selectorLabels" . | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # maxSurge: 0 is required with hard pod anti-affinity on a 3-node cluster.
+      # A surge pod cannot be scheduled when every node already holds a replica —
+      # the rollout would stall indefinitely. Use maxUnavailable: 1 instead.
+      maxSurge: 0
+      maxUnavailable: 1
   template:
     metadata:
       labels:
         {{- include "iam-user-profile.selectorLabels" . | nindent 8 }}
       annotations:
+        {{- if .Values.existingSecret }}
+        # When using an external secret (ESO / CSI), bump rotationEpoch to force
+        # a rollout after secret rotation:
+        #   helm upgrade ... --set rotationEpoch=$(date +%s)
+        rotationEpoch: {{ .Values.rotationEpoch | default "0" | quote }}
+        {{- else }}
         # Force rollout when the Secret changes (checksum triggers pod recycling).
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
     spec:
+      serviceAccountName: {{ if .Values.serviceAccount.create }}{{ include "iam-user-profile.fullname" . }}{{ else }}default{{ end }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
         runAsNonRoot: true
@@ -48,11 +64,12 @@ spec:
             - name: {{ $key }}
               value: {{ $val | quote }}
             {{- end }}
+            {{- $secretName := default (printf "%s-secrets" (include "iam-user-profile.fullname" .)) .Values.existingSecret }}
             {{- range .Values.envFromSecret }}
             - name: {{ . }}
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "iam-user-profile.fullname" $ }}-secrets
+                  name: {{ $secretName }}
                   key: {{ . }}
             {{- end }}
           startupProbe:
@@ -64,12 +81,12 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       affinity:
-        # Spread pods across nodes for high availability.
+        # Hard anti-affinity: require pods to land on different nodes.
+        # preferred (soft) anti-affinity allows all replicas on one node —
+        # a single node failure would take the service to zero despite the PDB.
         podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              podAffinityTerm:
-                labelSelector:
-                  matchLabels:
-                    {{- include "iam-user-profile.selectorLabels" . | nindent 20 }}
-                topologyKey: kubernetes.io/hostname
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  {{- include "iam-user-profile.selectorLabels" . | nindent 18 }}
+              topologyKey: kubernetes.io/hostname

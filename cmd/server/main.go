@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -151,7 +152,7 @@ func main() {
 	// Build the event codec. When GLUE_REGISTRY_NAME is set, use the Glue Schema
 	// Registry wire format (production). Fall back to a noop codec in dev/test
 	// environments where no registry is configured.
-	var codec eventbusadapter.Codec = eventbusadapter.NoopCodec{}
+	var rawCodec eventbusadapter.Codec = eventbusadapter.NoopCodec{}
 	if registryName := os.Getenv("GLUE_REGISTRY_NAME"); registryName != "" {
 		glueSchemas := []string{
 			domain.EventUserProvisioned,
@@ -163,19 +164,37 @@ func main() {
 		if err != nil {
 			panic(fmt.Sprintf("init glue codec: %v", err))
 		}
-		codec = gc
+		// Refresh schema version IDs every 5 minutes so schema updates in the
+		// Glue registry take effect without a pod restart.
+		gc.StartRefresher(ctx, 5*time.Minute)
+		rawCodec = gc
+	}
+	// ValidatingCodec validates every event payload against its embedded JSON Schema
+	// before encoding — malformed events are rejected at the outbox boundary, not
+	// discovered by downstream consumers.
+	codec, err := eventbusadapter.NewValidatingCodec(rawCodec)
+	if err != nil {
+		panic(fmt.Sprintf("init validating codec: %v", err))
 	}
 	outboxPublisher := eventbusadapter.New("iam-user-profile", codec)
 	txRunner := pgadapter.NewTxRunner(pool, outboxPublisher)
 
 	// 6. Events publisher + outbox runner
-	snsPublisher, err := events.NewSNSPublisher(events.SNSConfig{
-		TopicARN:    os.Getenv("SNS_TOPIC_ARN"),
-		Region:      envOr("AWS_REGION", "us-east-1"),
-		EndpointURL: os.Getenv("AWS_ENDPOINT_URL"),
-	})
-	if err != nil {
-		panic(fmt.Sprintf("create SNS publisher: %v", err))
+	// Use a noop publisher when SNS_TOPIC_ARN is unset (dev/test).
+	// validateRequiredEnv allows it to be empty in dev mode, but NewSNSPublisher
+	// returns an error on an empty TopicARN — so guard the call explicitly.
+	var snsPublisher events.Publisher
+	if topicARN := os.Getenv("SNS_TOPIC_ARN"); topicARN != "" {
+		snsPublisher, err = events.NewSNSPublisher(events.SNSConfig{
+			TopicARN:    topicARN,
+			Region:      envOr("AWS_REGION", "us-east-1"),
+			EndpointURL: os.Getenv("AWS_ENDPOINT_URL"),
+		})
+		if err != nil {
+			panic(fmt.Sprintf("create SNS publisher: %v", err))
+		}
+	} else {
+		snsPublisher = noopPublisher{}
 	}
 
 	outboxPollInterval := 500 * time.Millisecond
@@ -242,7 +261,7 @@ func main() {
 	}
 	objectStore := s3adapter.New(s3Client, envOr("S3_BUCKET", "user-profile-signatures"), presignExpiry)
 
-	allowedModels := startModelFetcher(ctx)
+	allowedModels := startModelFetcher(ctx, log)
 
 	userSvc := service.NewUserService(userRepo, availRepo, prefsRepo, cache, txRunner)
 	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, txRunner)
@@ -292,11 +311,15 @@ func main() {
 	}()
 	go runOOOSweep(ctx, availSvc, log)
 	go runMaintenanceSweep(ctx, pgadapter.NewMaintenanceSweeper(pool), log)
-	go func() {
-		if err := sqsConsumer.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Error("SQS consumer stopped", map[string]interface{}{"error": err.Error()})
-		}
-	}()
+	// Only start the SQS consumer goroutine when a queue URL is configured.
+	// An empty URL means MVP idle mode — no goroutine, no queue probe spam.
+	if sqsQueueURL != "" {
+		go func() {
+			if err := sqsConsumer.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Error("SQS consumer stopped", map[string]interface{}{"error": err.Error()})
+			}
+		}()
+	}
 
 	// 9. Router — follow the middleware order from platform-gincommon README:
 	//    TimeoutMiddleware → ObservabilityMiddlewares → public routes
@@ -305,9 +328,45 @@ func main() {
 
 	// Swagger UI and AsyncAPI are registered BEFORE any middleware so the timeout and
 	// observability wrappers don't interfere with their streaming response writers.
-	if appEnv != "production" {
+	// API docs are served when not in production OR when explicitly opted in via
+	// DOCS_ENABLED=true. When enabled in production, set DOCS_AUTH_TOKEN to require
+	// a bearer token — otherwise the full API surface is exposed unauthenticated.
+	if appEnv != "production" || os.Getenv("DOCS_ENABLED") == "true" {
+		// Defense-in-depth security headers for the docs surface.
+		// Swagger UI requires 'unsafe-inline' and 'unsafe-eval' for its bundled JS.
+		docsSecHeaders := func(c *gin.Context) {
+			c.Header("X-Frame-Options", "DENY")
+			c.Header("X-Content-Type-Options", "nosniff")
+			c.Header("Content-Security-Policy",
+				"default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "+
+					"style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'")
+			c.Next()
+		}
+
+		var docsAuthMiddleware gin.HandlerFunc
+		if appEnv == "production" {
+			// In production, gate docs behind a static bearer token.
+			// Set DOCS_AUTH_TOKEN to a secret value; leave it empty to skip the guard
+			// (logged as a warning — ensure the deployment is not internet-reachable).
+			if docsToken := os.Getenv("DOCS_AUTH_TOKEN"); docsToken != "" {
+				docsAuthMiddleware = func(c *gin.Context) {
+					if c.GetHeader("Authorization") != "Bearer "+docsToken {
+						c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+							"code":    "unauthorized",
+							"message": "docs require Authorization: Bearer <DOCS_AUTH_TOKEN>",
+						})
+					}
+				}
+			} else {
+				log.Warn("DOCS_ENABLED in production without DOCS_AUTH_TOKEN — API surface is unauthenticated", nil)
+				docsAuthMiddleware = func(c *gin.Context) { c.Next() }
+			}
+		} else {
+			docsAuthMiddleware = func(c *gin.Context) { c.Next() }
+		}
+
 		stdSwagger := ginSwagger.WrapHandler(swaggerFiles.Handler)
-		r.GET("/swagger/*any", func(c *gin.Context) {
+		r.GET("/swagger/*any", docsSecHeaders, docsAuthMiddleware, func(c *gin.Context) {
 			switch {
 			case strings.HasSuffix(c.Request.URL.Path, "/index.css"):
 				httpadapter.SwaggerThemeHandler(c)
@@ -317,7 +376,7 @@ func main() {
 				stdSwagger(c)
 			}
 		})
-		r.GET("/asyncapi", httpadapter.AsyncAPIHandler)
+		r.GET("/asyncapi", docsSecHeaders, docsAuthMiddleware, httpadapter.AsyncAPIHandler)
 	}
 
 	// Enforce a 1 MB body size limit on all routes to prevent memory exhaustion
@@ -344,7 +403,9 @@ func main() {
 			return
 		}
 		if err := cache.Health(c.Request.Context()); err != nil {
-			c.JSON(http.StatusOK, gin.H{"status": "degraded", "cache": "down"})
+			// Return 503 so the pod is removed from the Service endpoint set —
+			// keeping it in rotation silently amplifies DB load on every cache miss.
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not ready", "cache": "down"})
 			return
 		}
 		// Gate readiness on the outbox runner completing its first successful poll
@@ -367,6 +428,11 @@ func main() {
 	llmH := httpadapter.NewLLMContextHandler(llmCtxSvc, log)
 	sigH := httpadapter.NewSignatureHandler(userSvc, objectStore, log)
 	internalH := httpadapter.NewInternalHandler(provSvc, cache, log)
+
+	// Rate-limiter sweeps evict idle per-user entries on a 1 h timer alongside
+	// the existing size-threshold sweep, preventing unbounded memory growth.
+	userH.StartRateLimiterSweep(ctx)
+	sigH.StartRateLimiterSweep(ctx)
 
 	protected := append(
 		gincommon.ProtectedMiddlewares(cfg),
@@ -455,6 +521,12 @@ func main() {
 		log.Error("outbox runner drain error", map[string]interface{}{"error": err.Error()})
 	}
 
+	// 5. Close Valkey client — drains the connection pool after all cache reads
+	//    from in-flight requests have completed (HTTP server already shut down).
+	if err := cache.Close(); err != nil {
+		log.Error("valkey client close error", map[string]interface{}{"error": err.Error()})
+	}
+
 	// Flush OTel spans and buffered Zap logs — called AFTER the server has stopped
 	// accepting requests so all span data from in-flight requests is already queued.
 	shutdownTracing()
@@ -464,6 +536,17 @@ func main() {
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+
+// noopPublisher silently discards published events. Used when SNS_TOPIC_ARN is
+// unset (dev/test environments where no broker is running).
+type noopPublisher struct{}
+
+func (noopPublisher) Publish(_ context.Context, _ events.Envelope[json.RawMessage]) error {
+	return nil
+}
+func (noopPublisher) PublishBatch(_ context.Context, _ []events.Envelope[json.RawMessage]) error {
+	return nil
+}
 
 // ragHTTPClient is a properly bounded HTTP client for the RAG service model-list
 // endpoint. http.DefaultClient has no IdleConnTimeout, allowing stalled TCP
@@ -484,7 +567,7 @@ func envOr(key, def string) string {
 	return def
 }
 
-func startModelFetcher(ctx context.Context) func() []string {
+func startModelFetcher(ctx context.Context, log consumer.Logger) func() []string {
 	ragURL := envOr("RAG_SERVICE_URL", "http://localhost:8081")
 
 	pollInterval := 5 * time.Minute
@@ -495,9 +578,34 @@ func startModelFetcher(ctx context.Context) func() []string {
 	}
 
 	var mu sync.RWMutex
+	// Default allow-list used when the RAG service is unreachable at startup.
+	// Override via FALLBACK_LLM_MODELS (comma-separated) to avoid stale compiled-in values.
 	models := []string{"claude-sonnet-4-6", "claude-opus-4-7"}
+	if override := os.Getenv("FALLBACK_LLM_MODELS"); override != "" {
+		var custom []string
+		for _, m := range strings.Split(override, ",") {
+			if s := strings.TrimSpace(m); s != "" {
+				custom = append(custom, s)
+			}
+		}
+		if len(custom) > 0 {
+			models = custom
+		}
+	}
 
 	go func() {
+		// Fetch immediately so the allow-list reflects the RAG service's current
+		// state from the first request, not after the first poll interval elapses.
+		if fetched, err := fetchModels(ctx, ragURL); err == nil && len(fetched) > 0 {
+			mu.Lock()
+			models = fetched
+			mu.Unlock()
+		} else if err != nil {
+			// Log so operators know the allow-list is using the compiled-in default.
+			// The service still starts; LLM preference validation will be conservative.
+			log.Warn("RAG model fetch failed at startup — using built-in default list",
+				map[string]any{"url": ragURL, "error": err.Error()})
+		}
 		ticker := time.NewTicker(pollInterval)
 		defer ticker.Stop()
 		for {
@@ -509,6 +617,9 @@ func startModelFetcher(ctx context.Context) func() []string {
 					mu.Lock()
 					models = fetched
 					mu.Unlock()
+				} else if err != nil {
+					log.Warn("periodic RAG model fetch failed — allow-list unchanged",
+						map[string]any{"url": ragURL, "error": err.Error()})
 				}
 			}
 		}
@@ -532,10 +643,13 @@ func fetchModels(ctx context.Context, ragURL string) ([]string, error) {
 		return nil, err
 	}
 	defer resp.Body.Close() //nolint:errcheck
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("RAG models endpoint returned %d", resp.StatusCode)
+	}
 	var result struct {
 		Models []string `json:"models"`
 	}
-	return result.Models, json.NewDecoder(resp.Body).Decode(&result)
+	return result.Models, json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&result)
 }
 
 // validateRequiredEnv panics with a descriptive message if any environment
@@ -554,6 +668,7 @@ func validateRequiredEnv(appEnv string) {
 		{"SNS_TOPIC_ARN", true, "SNS topic ARN is required; events will queue but never publish without it"},
 		{"GLUE_REGISTRY_NAME", true, "Glue registry name required for schema-encoded events; noop codec used without it"},
 		{"GLUE_REGISTRY_ARN", true, "Glue registry ARN required for IAM policy scoping"},
+		{"RAG_SERVICE_URL", true, "RAG service URL required for LLM model allow-list; service starts on built-in defaults without it"},
 	}
 
 	var missing []string
@@ -567,8 +682,32 @@ func validateRequiredEnv(appEnv string) {
 		missing = append(missing, r.key+": "+r.reason)
 	}
 
+	// DATABASE_URL is optional when PG_HOST + PG_USER + PG_PASSWORD are all set —
+	// DSNFromEnv() builds the URL from individual PG_* vars in that case.
+	if os.Getenv("DATABASE_URL") == "" &&
+		(os.Getenv("PG_HOST") == "" || os.Getenv("PG_USER") == "" || os.Getenv("PG_PASSWORD") == "") {
+		missing = append(missing, "DATABASE_URL (or PG_HOST + PG_USER + PG_PASSWORD): PostgreSQL connection is required for the application pool")
+	}
+
+	// MIGRATION_DATABASE_URL is optional — falls back to DSNFromEnv() when unset,
+	// which is safe for direct-Postgres setups (no PgBouncer). Required when
+	// PG_BOUNCER_MODE=true because advisory locks are session-scoped.
+	if os.Getenv("MIGRATION_DATABASE_URL") == "" && os.Getenv("PG_BOUNCER_MODE") == "true" &&
+		os.Getenv("DATABASE_URL") == "" {
+		missing = append(missing, "MIGRATION_DATABASE_URL: required when PG_BOUNCER_MODE=true — migrations must bypass PgBouncer (use the direct Postgres port 5432)")
+	}
+
+	// Enforce TLS on the Valkey connection in production/staging. A plaintext
+	// connection exposes session tokens and idempotency keys on the network.
+	isProd := appEnv == "production" || appEnv == "staging"
+	if isProd {
+		if valkeyURL := os.Getenv("VALKEY_URL"); valkeyURL != "" && !strings.HasPrefix(valkeyURL, "rediss://") {
+			missing = append(missing, "VALKEY_URL: must use rediss:// scheme in production/staging for TLS — got a plaintext URL")
+		}
+	}
+
 	if len(missing) > 0 {
-		msg := "startup aborted — required environment variables are not set:\n"
+		msg := "startup aborted — required environment variables are not set or are misconfigured:\n"
 		for _, m := range missing {
 			msg += "  • " + m + "\n"
 		}
@@ -615,6 +754,9 @@ func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSwee
 
 func runOOOSweep(ctx context.Context, availSvc *service.AvailabilityService, log consumer.Logger) {
 	interval, _ := strconv.Atoi(envOr("OOO_SWEEP_INTERVAL_SECONDS", "60"))
+	if interval <= 0 {
+		interval = 60 // guard: time.NewTicker panics on non-positive duration
+	}
 	base := time.Duration(interval) * time.Second
 	const maxBackoff = 10 * time.Minute
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
@@ -29,8 +30,20 @@ func DSNFromEnv() string {
 	sslmode := envOrDB("PG_SSLMODE", "require")
 	// url.PathEscape encodes special chars (@ : / ?) in user/pass so that
 	// passwords containing those chars don't break the URL structure.
-	return fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s",
+	dsn := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s",
 		url.PathEscape(user), url.PathEscape(pass), host, port, dbname, sslmode)
+
+	// Apply a server-side statement timeout so hung queries release pool
+	// connections instead of holding them for the full 30 s HTTP deadline.
+	// PG_STATEMENT_TIMEOUT accepts a Go duration string (e.g. "5s", "500ms").
+	// Ignored when DATABASE_URL is used — set options there instead.
+	if t := os.Getenv("PG_STATEMENT_TIMEOUT"); t != "" {
+		if d, err := time.ParseDuration(t); err == nil && d > 0 {
+			// PostgreSQL expects milliseconds as an integer.
+			dsn += fmt.Sprintf("&options=-c%%20statement_timeout%%3D%d", d.Milliseconds())
+		}
+	}
+	return dsn
 }
 
 // MigrationDSNFromEnv returns the DSN to use for schema migrations.

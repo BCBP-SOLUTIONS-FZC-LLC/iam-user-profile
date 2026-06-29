@@ -12,12 +12,14 @@ CREATE EXTENSION IF NOT EXISTS citext;
 
 -- ── ENUM types ────────────────────────────────────────────────────────────────
 
-CREATE TYPE user_status              AS ENUM ('active', 'disabled', 'deleted');
-CREATE TYPE user_availability_status AS ENUM ('available', 'ooo', 'busy');
-CREATE TYPE urgency_threshold_level  AS ENUM ('any', 'normal', 'high', 'critical');
-CREATE TYPE notification_channel     AS ENUM ('email', 'sms', 'in_app', 'push');
-CREATE TYPE email_source             AS ENUM ('local', 'sso', 'import', 'admin');
-CREATE TYPE user_source              AS ENUM ('local', 'federated');
+-- DO blocks make each CREATE TYPE idempotent: safe to replay if schema_migrations
+-- is lost (DR scenario). duplicate_object is the correct exception code for PG 9.6+.
+DO $$ BEGIN CREATE TYPE user_status              AS ENUM ('active', 'disabled', 'deleted');            EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE user_availability_status AS ENUM ('available', 'ooo', 'busy');                 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE urgency_threshold_level  AS ENUM ('any', 'normal', 'high', 'critical');        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE notification_channel     AS ENUM ('email', 'sms', 'in_app', 'push');           EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE email_source             AS ENUM ('local', 'sso', 'import', 'admin');          EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE user_source              AS ENUM ('local', 'federated');                       EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- ── users ─────────────────────────────────────────────────────────────────────
 

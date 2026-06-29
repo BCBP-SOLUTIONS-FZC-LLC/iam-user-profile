@@ -279,12 +279,13 @@ func TestSoftDelete_Idempotent(t *testing.T) {
 }
 
 func TestSoftDelete_UserNotFound(t *testing.T) {
+	// SoftDelete is idempotent: a not-found user is treated as already deleted.
+	// This supports Keycloak event retries that may fire after the user is gone.
 	tenantID := uuid.New()
 	svc := newSvc(newFakeUserRepo())
 
 	err := svc.SoftDelete(context.Background(), tenantID, uuid.New())
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
+	require.NoError(t, err)
 }
 
 // ── Provision: EventPublisher branch ─────────────────────────────────────────

@@ -144,8 +144,15 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 		)
 		if err != nil {
 			var pgErr *pgconn.PgError
+<<<<<<< HEAD
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 				return domain.NewError(domain.ErrUserAlreadyExists, "user already exists")
+=======
+			// unique_violation on the active-email index → surface as a domain conflict
+			// so handleError returns 409 instead of leaking a raw DB message as 500.
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "email") {
+				return domain.NewError(domain.ErrUserAlreadyExists, "a user with this email already exists in this tenant")
+>>>>>>> origin/feat/schema-registry-ci-hardening
 			}
 			return err
 		}
@@ -207,8 +214,12 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 		if err != nil {
 			return err
 		}
-		if result.RowsAffected() == 0 && expectedVersion != nil {
-			return domain.NewError(domain.ErrVersionConflict, "record_version mismatch")
+		if result.RowsAffected() == 0 {
+			if expectedVersion != nil {
+				return domain.NewError(domain.ErrVersionConflict, "record_version mismatch")
+			}
+			// Row disappeared between FindByID and Update (concurrent soft-delete).
+			return domain.NewError(domain.ErrUserNotFound, "user not found or already deleted")
 		}
 		return nil
 	})

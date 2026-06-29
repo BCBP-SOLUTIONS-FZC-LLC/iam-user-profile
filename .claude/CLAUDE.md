@@ -113,8 +113,9 @@ iam-user-profile/
 │       │   └── consumer/              # SQS consumer (wired, empty subscription at MVP)
 │       │       └── user_event_consumer.go
 │       └── outbound/
-│           ├── eventbus/              # event publishing: Glue encode → insertEnvelope (PgBouncer-safe JSONB)
+│           ├── eventbus/              # event publishing: validate → Glue encode → insertEnvelope (PgBouncer-safe JSONB)
 │           │   ├── codec.go           # Codec interface, GlueCodec (18-byte header), NoopCodec
+│           │   ├── validating_codec.go # ValidatingCodec — wraps inner codec; validates against JSON Schema; fail-closed
 │           │   └── publisher.go       # Publisher (implements port.EventPublisher)
 │           ├── postgres/              # repository impls + migrations/
 │           │   ├── user_repository.go
@@ -143,6 +144,9 @@ iam-user-profile/
 │   ├── init-db.sql                    # local dev DB setup (roles, extensions)
 │   └── init-localstack.sh             # LocalStack S3 bucket + SNS topic bootstrap
 ├── deploy/helm/                       # Helm chart + values.yaml
+│   └── templates/
+│       ├── httproute.yaml             # Gateway API HTTPRoute (ingress.type: HTTPRoute — Envoy Gateway)
+│       └── securitypolicy.yaml        # Envoy Gateway SecurityPolicy (CORS + gateway-level rate limit)
 ├── test/
 │   ├── unit/                          # fast unit tests (mocks, no Docker)
 │   ├── postgres/                      # RLS + DB integration (testcontainers)
@@ -192,6 +196,7 @@ require (
 - **`internal/adapter/outbound/postgres/user_repository.go`** — `Upsert`/`Update` pre-serialize `Credentials` via `json.Marshal` before passing to pgx (required for PgBouncer simple-protocol mode).
 - **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam-user-events`: channel, all four message types, Glue wire-format trait, per-event payload schemas.
 - **`internal/adapter/outbound/eventbus/codec.go`** — `Codec` interface; `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup); `NoopCodec` (dev/test).
+- **`internal/adapter/outbound/eventbus/validating_codec.go`** — `ValidatingCodec` wraps an inner `Codec`; validates the JSON payload against the registered JSON Schema before calling the inner codec. Returns an error for any unregistered event type (fail-closed). All 4 domain event types must be registered in `NewValidatingCodec`.
 - **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → Glue-encodes → `insertEnvelope` (PgBouncer-safe JSONB insert; bypasses `platform-events/outbox.Enqueue` which passes `[]byte` — invalid JSONB in simple-protocol mode).
 - **`internal/adapter/outbound/postgres/outbox_publisher.go`** — legacy `EventPublisher` impl; superseded by `eventbus/publisher.go` (kept for reference).
 - **`internal/adapter/outbound/valkey/cache.go`** — cache implementation (go-redis/v9).

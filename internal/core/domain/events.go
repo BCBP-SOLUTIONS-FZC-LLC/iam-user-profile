@@ -41,8 +41,11 @@ const (
 	FieldTemplates               = "templates"
 	FieldContextDocuments        = "context_documents"
 	FieldNotificationPreferences = "notification_preferences"
-	FieldSource                  = "source"
-	FieldStatus                  = "status"
+	// FieldSource is reserved for future use; it is intentionally absent from the
+	// UserUpdatedPayload.ChangedFields validate tag and user.updated.json enum because
+	// source is immutable after provisioning and never updated via PatchIdentity.
+	FieldSource = "source"
+	FieldStatus = "status"
 )
 
 type DomainEvent struct {
@@ -62,28 +65,28 @@ type DomainEvent struct {
 // it is intentionally absent from payload structs to avoid mismatch risk.
 
 type UserProvisionedPayload struct {
-	UserID    UserID     `json:"user_id"`
-	Email     string     `json:"email"`
-	Username  string     `json:"username,omitempty"`
-	Source    UserSource `json:"source"`
-	CreatedAt time.Time  `json:"created_at"`
+	UserID    UserID     `json:"user_id"            validate:"required"`
+	Email     string     `json:"email"              validate:"required,email"`
+	Username  string     `json:"username,omitempty" validate:"omitempty,min=1,max=255"`
+	Source    UserSource `json:"source"             validate:"required,oneof=local federated"`
+	CreatedAt time.Time  `json:"created_at"         validate:"required"`
 }
 
 type UserUpdatedPayload struct {
-	UserID        UserID   `json:"user_id"`
-	ChangedFields []string `json:"changed_fields"`
-	Email         *string  `json:"email,omitempty"`
+	UserID        UserID   `json:"user_id"        validate:"required"`
+	ChangedFields []string `json:"changed_fields" validate:"dive,oneof=display_name job_title timezone locale phone credentials email username signature_key signature_image_hash preferred_model writing_tone templates context_documents notification_preferences status"`
+	Email         *string  `json:"email,omitempty" validate:"omitempty,email"`
 }
 
 type UserAvailabilityChangedPayload struct {
-	UserID         UserID             `json:"user_id"`
-	Status         AvailabilityStatus `json:"status"`
-	OooFrom        *time.Time         `json:"ooo_from,omitempty"`
-	OooUntil       *time.Time         `json:"ooo_until,omitempty"`
-	DelegateUserID *UserID            `json:"delegate_user_id,omitempty"`
+	UserID         UserID             `json:"user_id"                    validate:"required"`
+	Status         AvailabilityStatus `json:"status"                     validate:"required,oneof=available busy ooo"`
+	OooFrom        *time.Time         `json:"ooo_from,omitempty"         validate:"omitempty"`
+	OooUntil       *time.Time         `json:"ooo_until,omitempty"        validate:"omitempty"`
+	DelegateUserID *UserID            `json:"delegate_user_id,omitempty" validate:"omitempty"`
 }
 
 type UserDeletedPayload struct {
-	UserID    UserID    `json:"user_id"`
-	DeletedAt time.Time `json:"deleted_at"`
+	UserID    UserID    `json:"user_id"    validate:"required"`
+	DeletedAt time.Time `json:"deleted_at" validate:"required"`
 }

@@ -24,7 +24,7 @@ func unwrapDomainError(err error) (*domain.DomainError, bool) {
 func mustRC(c *gin.Context) (*requestctx.RequestContext, bool) {
 	rc, ok := requestctx.FromContext(c.Request.Context())
 	if !ok {
-		c.JSON(http.StatusUnauthorized, ErrorResponse{
+		c.AbortWithStatusJSON(http.StatusUnauthorized, ErrorResponse{
 			Code:    "missing_context",
 			Message: "request context not set — check middleware configuration",
 		})

@@ -1,18 +1,123 @@
+# CI for https://github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile
+#
+# Parallel flow:
+#
+#   validate-test ──────┐
+#   lint-dockerfile ────┤──► coverage ──┐
+#   build-image ────────┤   trivy ──────┤──► pr-summary (PR events only)
+#                       └── smoke ──────┤──► push       (push events only, needs quality too)
+#   validate-quality ───────────────────┘
+#
+# validate-test gates coverage/trivy/smoke (correctness).
+# validate-quality gates push/release only (style + lint).
+# pr-summary posts a status table on pull_request events (skipped if upstream jobs fail).
+#
 name: CI
 
-on:
+"on":
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
-    branches: [main]
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  IMAGE_NAME: ghcr.io/bcbp-solutions-fzc-llc/iam-user-profile
+  BUILDKIT_PROGRESS: plain
 
 jobs:
-  validate:
-    uses: ./.github/workflows/validate.yml
+  # ── runs in parallel with validate-quality + lint-dockerfile + build-image ─
+  validate-test:
+    name: Validate / Test
+    uses: ./.github/workflows/validate-test.yml
 
-  coverage:
-    needs: validate
+  # ── runs in parallel with validate-test + lint-dockerfile + build-image ───
+  validate-quality:
+    name: Validate / Quality
+    uses: ./.github/workflows/validate-quality.yml
+
+  # ── runs in parallel with validate-test + build-image ────────────────────
+  lint-dockerfile:
+    name: Lint Dockerfile
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.3.0
+        with:
+          dockerfile: Dockerfile
+          ignore: DL3008
+
+      - name: Check .dockerignore exists
+        run: test -f .dockerignore
+
+  # ── runs in parallel with validate + lint-dockerfile ─────────────────────
+  build-image:
+    name: Build image (cache)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+
+      # SOURCE_DATE_EPOCH + cache targets (grouped in docker-build-prep.sh).
+      - name: Prepare Docker build
+        id: cache
+        env:
+          REGISTRY_REF: ${{ env.IMAGE_NAME }}:buildcache
+          CAN_PUSH: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        run: bash .github/scripts/docker-build-prep.sh
+
+      # Log in so registry cache reads (and writes on non-fork runs) are authenticated.
+      - name: Log in to GHCR
+        uses: docker/login-action@v4.2.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.1.0
+
+      # Build and write all layers to GHA + registry cache (no local load needed here).
+      - name: Build image → cache
+        uses: docker/build-push-action@v7.2.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          load: false
+          # Pull fresh base image on push/manual runs; skip on PRs for speed.
+          pull: ${{ github.event_name != 'pull_request' }}
+          cache-from: ${{ steps.cache.outputs.from }}
+          cache-to: ${{ steps.cache.outputs.to }}
+          build-args: |
+            BUILD_VERSION=${{ github.sha }}
+            SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
+
+  # ── gates on validate-test + lint-dockerfile + build-image ───────────────
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    needs: [validate-test, lint-dockerfile, build-image]
+    timeout-minutes: 20
+    outputs:
+      pct: ${{ steps.gate.outputs.pct }}
     services:
       postgres:
         image: postgres:17-alpine
@@ -22,52 +127,268 @@ jobs:
           POSTGRES_DB: user_profile
         ports:
           - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 5
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
         image: valkey/valkey:8-alpine
         ports:
           - 6379:6379
+        options: '--health-cmd "valkey-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10'
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
 
-      - uses: actions/setup-go@v5
+      - name: Set up Go
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache-dependency-path: |
+            go.sum
+            go.mod
 
+      # -race is intentionally omitted here. Race detection is enforced by the
+      # mandatory "Race Detector" step in the validate/test job, which must pass
+      # before this job starts. Removing -race makes the coverage pass ~30% faster.
       - name: Run tests with coverage
         env:
           PG_HOST: localhost
+          PG_PORT: '5432'
           PG_USER: user_profile_app
           PG_PASSWORD: testpassword
           PG_DBNAME: user_profile
           PG_SSLMODE: disable
+          MIGRATION_DATABASE_URL: postgres://user_profile_app:testpassword@localhost:5432/user_profile?sslmode=disable
           VALKEY_URL: localhost:6379
+          TESTCONTAINERS_RYUK_DISABLED: 'true'
+          S3_BUCKET: test-signatures
         run: make test-ci
 
-      - name: Check coverage gate (≥ 95%)
-        run: |
-          coverage=$(go tool cover -func=coverage.out | grep total | awk '{print $3}' | tr -d '%')
-          echo "Coverage: ${coverage}%"
-          if (( $(echo "$coverage < 95" | bc -l) )); then
-            echo "Coverage ${coverage}% is below 95% gate"
-            exit 1
-          fi
+      - name: Coverage gate (≥ 95%)
+        id: gate
+        run: bash .github/scripts/coverage-gate.sh
 
-  build:
-    needs: coverage
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v7.0.1
+        if: always()
         with:
-          go-version-file: go.mod
-          cache: true
+          name: coverage-report-${{ github.sha }}
+          path: coverage.out
+          if-no-files-found: ignore
+          retention-days: 30
 
-      - name: Build binary
-        run: make build
+  # ── gates on build-image, runs in parallel with coverage + smoke ─────────
+  trivy:
+    name: Trivy CVE scan
+    runs-on: ubuntu-latest
+    needs: [validate-test, lint-dockerfile, build-image]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.1.0
+
+      # Restore from GHA cache (all layers cached → near-instant rebuild).
+      - name: Load image from cache
+        uses: docker/build-push-action@v7.2.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: iam-user-profile-ci-test
+          cache-from: type=gha
+          build-args: BUILD_VERSION=${{ github.sha }}
+
+      - name: Cache Trivy DB
+        uses: actions/cache@v6.0.0
+        with:
+          path: /tmp/trivy-cache
+          key: trivy-db-${{ runner.os }}
+          restore-keys: |
+            trivy-db-${{ runner.os }}-
+
+      # Table format: human-readable in CI logs; fails on CRITICAL/HIGH/UNKNOWN.
+      - name: Trivy scan — CRITICAL / HIGH / UNKNOWN
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: iam-user-profile-ci-test
+          format: table
+          exit-code: '1'
+          severity: CRITICAL,HIGH,UNKNOWN
+          ignore-unfixed: true
+          cache-dir: /tmp/trivy-cache
+
+      # SARIF format: uploads to GitHub Security tab.
+      - name: Trivy scan — SARIF upload
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: iam-user-profile-ci-test
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: '0'
+          ignore-unfixed: true
+          cache-dir: /tmp/trivy-cache
+
+      - name: Upload SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v4.36.2
+        continue-on-error: true
+        with:
+          sarif_file: trivy-results.sarif
+
+      # CycloneDX SBOM — full component inventory for compliance / audit.
+      - name: Trivy SBOM — CycloneDX
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: iam-user-profile-ci-test
+          format: cyclonedx
+          output: sbom.cyclonedx.json
+          exit-code: '0'
+          cache-dir: /tmp/trivy-cache
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: sbom-${{ github.sha }}
+          path: sbom.cyclonedx.json
+          retention-days: 90
+
+  # ── gates on validate-test + build-image, runs in parallel with coverage + trivy
+  smoke:
+    name: Smoke tests
+    runs-on: ubuntu-latest
+    needs: [validate-test, lint-dockerfile, build-image]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.1.0
+
+      # Restore from GHA cache (all layers cached → near-instant rebuild).
+      - name: Load image from cache
+        uses: docker/build-push-action@v7.2.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: iam-user-profile-ci-test
+          cache-from: type=gha
+          build-args: BUILD_VERSION=${{ github.sha }}
+
+      - name: Smoke tests
+        run: bash .github/scripts/smoke-tests.sh
+
+  # ── posts or updates a single comment on every PR push ───────────────────
+  pr-summary:
+    name: PR summary
+    runs-on: ubuntu-latest
+    needs: [validate-test, validate-quality, lint-dockerfile, build-image, coverage, trivy, smoke]
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+
+      - name: Post or update summary comment
+        uses: actions/github-script@v7.1.0
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        with:
+          script-path: .github/scripts/pr-summary.js
+
+  # ── push to GHCR on merge to main ────────────────────────────────────────
+  push:
+    name: Push image → GHCR
+    runs-on: ubuntu-latest
+    needs: [coverage, trivy, smoke, validate-quality]
+    if: github.event_name == 'push'
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+
+      - name: Set SOURCE_DATE_EPOCH
+        run: bash .github/scripts/set-source-date-epoch.sh
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4.2.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6.1.0
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-,format=short
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.1.0
+
+      - name: Build and push
+        id: pushed
+        uses: docker/build-push-action@v7.2.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          pull: true
+          push: true
+          provenance: true
+          sbom: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BUILD_VERSION=${{ github.sha }}
+            SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
+          cache-from: |
+            type=gha
+            type=registry,ref=${{ env.IMAGE_NAME }}:buildcache
+          cache-to: |
+            type=gha,mode=max
+            type=registry,ref=${{ env.IMAGE_NAME }}:buildcache,mode=max
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.2
+
+      # Keyless signing via Sigstore OIDC — no long-lived key to rotate or leak.
+      # Verifiable with: cosign verify --certificate-identity-regexp ACTOR \
+      #   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+      #   ghcr.io/bcbp-solutions-fzc-llc/iam-user-profile@DIGEST
+      - name: Sign image with Cosign
+        run: |
+          cosign sign --yes \
+            "${{ env.IMAGE_NAME }}@${{ steps.pushed.outputs.digest }}"
+
+      - name: Verify image signature
+        run: |
+          cosign verify \
+            --certificate-identity-regexp "^https://github\.com/${{ github.repository }}/.github/workflows/.*@refs/heads/(main|master)$" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${{ env.IMAGE_NAME }}@${{ steps.pushed.outputs.digest }}"
+
+      - name: Log image digest
+        env:
+          IMAGE_DIGEST: ${{ steps.pushed.outputs.digest }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: bash .github/scripts/log-image-digest.sh

@@ -63,20 +63,28 @@ CREATE TABLE IF NOT EXISTS users (
     deleted_at              TIMESTAMPTZ
 );
 
--- Unique constraint on (id, tenant_id) enables composite FK from child tables
-ALTER TABLE users ADD CONSTRAINT users_id_tenant_uq UNIQUE (id, tenant_id);
+-- Unique constraint on (id, tenant_id) enables composite FK from child tables.
+DO $$ BEGIN
+  ALTER TABLE users ADD CONSTRAINT users_id_tenant_uq UNIQUE (id, tenant_id);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS users_tenant_email_active_idx
     ON users (tenant_id, email) WHERE status != 'deleted';
 
+-- DROP + CREATE is the idiomatic idempotency pattern for triggers (no IF NOT EXISTS).
+DROP TRIGGER IF EXISTS users_touch_row ON users;
 CREATE TRIGGER users_touch_row
     BEFORE UPDATE ON users
     FOR EACH ROW EXECUTE FUNCTION touch_row();
 
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
-CREATE POLICY users_rls ON users
-    USING (tenant_id = app_tenant_id())
-    WITH CHECK (tenant_id = app_tenant_id());
+DO $$ BEGIN
+    CREATE POLICY users_rls ON users
+        USING (tenant_id = app_tenant_id())
+        WITH CHECK (tenant_id = app_tenant_id());
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 -- ── user_availability ─────────────────────────────────────────────────────────
 
@@ -95,14 +103,18 @@ CREATE TABLE IF NOT EXISTS user_availability (
     FOREIGN KEY (user_id, tenant_id) REFERENCES users (id, tenant_id) ON DELETE CASCADE
 );
 
+DROP TRIGGER IF EXISTS user_availability_touch_row ON user_availability;
 CREATE TRIGGER user_availability_touch_row
     BEFORE UPDATE ON user_availability
     FOR EACH ROW EXECUTE FUNCTION touch_row();
 
 ALTER TABLE user_availability ENABLE ROW LEVEL SECURITY;
-CREATE POLICY user_availability_rls ON user_availability
-    USING (tenant_id = app_tenant_id())
-    WITH CHECK (tenant_id = app_tenant_id());
+DO $$ BEGIN
+    CREATE POLICY user_availability_rls ON user_availability
+        USING (tenant_id = app_tenant_id())
+        WITH CHECK (tenant_id = app_tenant_id());
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 -- ── user_llm_preferences ──────────────────────────────────────────────────────
 
@@ -119,14 +131,18 @@ CREATE TABLE IF NOT EXISTS user_llm_preferences (
     FOREIGN KEY (user_id, tenant_id) REFERENCES users (id, tenant_id) ON DELETE CASCADE
 );
 
+DROP TRIGGER IF EXISTS user_llm_preferences_touch_row ON user_llm_preferences;
 CREATE TRIGGER user_llm_preferences_touch_row
     BEFORE UPDATE ON user_llm_preferences
     FOR EACH ROW EXECUTE FUNCTION touch_row();
 
 ALTER TABLE user_llm_preferences ENABLE ROW LEVEL SECURITY;
-CREATE POLICY user_llm_preferences_rls ON user_llm_preferences
-    USING (tenant_id = app_tenant_id())
-    WITH CHECK (tenant_id = app_tenant_id());
+DO $$ BEGIN
+    CREATE POLICY user_llm_preferences_rls ON user_llm_preferences
+        USING (tenant_id = app_tenant_id())
+        WITH CHECK (tenant_id = app_tenant_id());
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 -- ── user_notification_preferences ────────────────────────────────────────────
 
@@ -142,9 +158,12 @@ CREATE TABLE IF NOT EXISTS user_notification_preferences (
 );
 
 ALTER TABLE user_notification_preferences ENABLE ROW LEVEL SECURITY;
-CREATE POLICY user_notification_preferences_rls ON user_notification_preferences
-    USING (tenant_id = app_tenant_id())
-    WITH CHECK (tenant_id = app_tenant_id());
+DO $$ BEGIN
+    CREATE POLICY user_notification_preferences_rls ON user_notification_preferences
+        USING (tenant_id = app_tenant_id())
+        WITH CHECK (tenant_id = app_tenant_id());
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 -- ── user_emails ───────────────────────────────────────────────────────────────
 
@@ -163,14 +182,18 @@ CREATE TABLE IF NOT EXISTS user_emails (
 CREATE UNIQUE INDEX IF NOT EXISTS user_emails_primary_idx
     ON user_emails (user_id, tenant_id) WHERE is_primary = true AND status = 'active';
 
+DROP TRIGGER IF EXISTS user_emails_sync_primary ON user_emails;
 CREATE TRIGGER user_emails_sync_primary
     AFTER INSERT OR UPDATE ON user_emails
     FOR EACH ROW EXECUTE FUNCTION sync_primary_email();
 
 ALTER TABLE user_emails ENABLE ROW LEVEL SECURITY;
-CREATE POLICY user_emails_rls ON user_emails
-    USING (tenant_id = app_tenant_id())
-    WITH CHECK (tenant_id = app_tenant_id());
+DO $$ BEGIN
+    CREATE POLICY user_emails_rls ON user_emails
+        USING (tenant_id = app_tenant_id())
+        WITH CHECK (tenant_id = app_tenant_id());
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 -- NOTE: outbox_events and outbox_dead_letters are owned by platform-events.
 -- Their schema is applied via outbox.ApplySchema — do NOT define them here.

@@ -1,0 +1,120 @@
+# Reusable workflow — test gate.
+# Race detector (unit · postgres · integration) + arch lint +
+# Swagger staleness + event schema sync.
+# Called by ci.yml and release.yml. Gates coverage, trivy, and smoke.
+name: Validate / Test
+
+"on":
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Git ref to check out (leave empty to use the caller ref)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            go.mod
+
+      # Rewrite HTTPS → authenticated HTTPS so go mod download can access private
+      # BCBP-SOLUTIONS-FZC-LLC modules. GOPRIVATE bypasses the GOSUM proxy for them.
+      - name: Configure private module access
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+
+      - name: Download modules
+        env:
+          GOPRIVATE: github.com/BCBP-SOLUTIONS-FZC-LLC/*
+          GONOSUMDB: github.com/BCBP-SOLUTIONS-FZC-LLC/*
+        run: go mod download
+
+      - name: Verify modules
+        run: go mod verify
+
+      # Mandatory blocking gate: runs the full test suite with -race and coverage.
+      # Any data race detected here blocks all downstream jobs (coverage,
+      # trivy, smoke, push, release). Do NOT remove or skip.
+      - name: Tests — unit · postgres · integration (race + coverage)
+        env:
+          TESTCONTAINERS_RYUK_DISABLED: 'true'
+        run: make test-ci
+
+      # Merge the three per-group coverage profiles into one and assert the
+      # combined statement coverage meets the 70% minimum threshold.
+      # Raise the threshold as the test suite matures — do not lower it.
+      - name: Coverage threshold gate (≥ 70%)
+        run: |
+          # Append postgres and integration profiles onto the unit profile.
+          # Skip headers (line 1) on appended files to keep the format valid.
+          tail -n +2 coverage-postgres.out >> coverage.out
+          tail -n +2 coverage-int.out      >> coverage.out
+
+          COVERAGE=$(go tool cover -func=coverage.out | awk '/^total:/{gsub(/%/,""); print $3}')
+          echo "Combined coverage: ${COVERAGE}%"
+
+          if awk "BEGIN{exit ($COVERAGE >= 70)}"; then
+            echo "::error file=coverage.out,title=Coverage below threshold::Combined coverage ${COVERAGE}% is below the 70% minimum — add tests for uncovered paths."
+            exit 1
+          fi
+          echo "Coverage gate passed (${COVERAGE}% >= 70%)"
+
+      # Enforces Clean Architecture dependency rules defined in .go-arch-lint.yml.
+      # Prevents adapter code from being imported by core/domain or core/service.
+      - name: Cache go-arch-lint binary
+        uses: actions/cache@v6.0.0
+        with:
+          path: ~/go/bin
+          key: go-arch-lint-${{ runner.os }}-v1.15.0
+
+      - name: Architecture lint
+        run: bash .github/scripts/arch-lint.sh
+
+      # Regenerates Swagger docs from handler annotations and fails if the
+      # committed artefacts (docs/swagger/) are stale.
+      - name: Swagger staleness check
+        run: |
+          echo "::group::Regenerate Swagger docs"
+          make swag
+          echo "::endgroup::"
+          if ! git diff --exit-code docs/swagger/; then
+            echo "::error file=docs/swagger/swagger.yaml,title=Swagger stale::Swagger docs are out of date — run 'make swag' and commit docs/swagger/."
+            exit 1
+          fi
+
+      # api/asyncapi.yaml is the single source of truth for event payload schemas.
+      # internal/eventschema/*.json are derived from it and read by the
+      # schema-gov governance tool (schema-gov validate --schema-dir internal/eventschema).
+      # --check mode exits 1 if any file would change without writing.
+      - name: Event schema sync check (AsyncAPI → JSON)
+        env:
+          SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.3.0
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}":/workspace \
+            -e GITHUB_ACTIONS \
+            "${SCHEMA_GOV_IMAGE}" extract \
+            --asyncapi   api/asyncapi.yaml \
+            --schema-dir internal/eventschema \
+            --check

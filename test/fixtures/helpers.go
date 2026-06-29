@@ -223,6 +223,14 @@ func (c *MockCache) Set(_ context.Context, key string, value []byte, _ time.Dura
 	return nil
 }
 
+func (c *MockCache) SetNX(_ context.Context, key string, value []byte, _ time.Duration) (bool, error) {
+	if _, exists := c.store[key]; exists {
+		return false, nil
+	}
+	c.store[key] = value
+	return true, nil
+}
+
 func (c *MockCache) Delete(_ context.Context, keys ...string) error {
 	for _, k := range keys {
 		delete(c.store, k)
@@ -283,4 +291,11 @@ func (c *FailingMockCache) Set(ctx context.Context, key string, value []byte, tt
 		return c.SetErr
 	}
 	return c.MockCache.Set(ctx, key, value, ttl)
+}
+
+func (c *FailingMockCache) SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
+	if c.SetErr != nil {
+		return false, c.SetErr
+	}
+	return c.MockCache.SetNX(ctx, key, value, ttl)
 }

@@ -27,7 +27,7 @@ graph TD
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
         postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository\nmigrations/ (golang-migrate SQL)"]
         valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only)"]
-        eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec"]
+        eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec · ValidatingCodec\n(fail-closed: unknown schema → error)"]
         s3["s3/\nObjectStore — PresignPut · PresignGet\nComputeHash · Delete"]
     end
 
@@ -116,7 +116,7 @@ Every HTTP request passes through the full middleware stack before reaching a ha
 ```mermaid
 sequenceDiagram
     participant Client
-    participant GW as API Gateway
+    participant GW as Envoy Gateway / API Gateway
     participant OBS as ObservabilityMiddlewares
     participant AUTH as RequireAuth + GUCBridge
     participant H as Gin Handler
@@ -400,7 +400,7 @@ flowchart TD
         R5 --> R6[Return entity]
     end
 
-    subgraph batch["Batch Read  POST /users/batch"]
+    subgraph batch["Batch Read  POST /users/batch\n(20 req/s · burst 5 per caller)"]
         B1([MGET all N keys — 1 round-trip]) --> B2{Any misses?}
         B2 -- no  --> B3[Return all from cache]
         B2 -- yes --> B4[SELECT WHERE id = ANY misses — 1 query]
@@ -444,7 +444,7 @@ sequenceDiagram
     TX ->>+ OB: UPDATE / INSERT business row — same transaction
     OB -->>- TX: row affected
     SVC ->> Codec: Encode(ctx, event.Type, jsonPayload)
-    Note over Codec: GlueCodec: prepend 18-byte Glue header [0x03][0x00][16-byte schema version UUID]<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
+    Note over Codec: ValidatingCodec: validate payload against JSON Schema (fail-closed — unknown type → error)<br/>GlueCodec: prepend 18-byte Glue header [0x03][0x00][16-byte schema version UUID]<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
     Codec -->> SVC: (encoded bytes, schemaVersionID)
     TX ->>+ OB: INSERT outbox_events(id UUID-v7, type, payload JSONB)\n— Glue-encoded, same transaction as business UPDATE
     OB -->>- TX: inserted
@@ -667,7 +667,10 @@ The `outbox_events` table is the durability backstop for all three options — e
 | Optimistic lock version is monotonic | DB trigger increments `record_version`; application never sets it directly |
 | `payload.tenant_id` never present in events | `domain/events.go` comment + AsyncAPI `components/schemas` note; `envelope.tenant_id` is authoritative — payload structs intentionally omit it to eliminate mismatch risk |
 | GUC context required for tenant-scoped repository calls | All code paths outside `GUCBridgeMiddleware` (SQS consumer, cron) must check `pgcommon.GUCSetFromContext(ctx)` before calling tenant-scoped repos; `ResetExpiredOOO` is the only sanctioned bypass (uses `sysPool`) |
+| Batch rate limiting is per caller, not per process | `perUserLimiter` in `user_handler.go` — `get(userID)` returns an independent `*rate.Limiter` per `x-user-id`; idle entries are evicted after 1 hour when the map exceeds 10 000 entries. User A exhausting their bucket has zero effect on user B |
 | Events are informational, not authorization grants | Consumers must re-read authoritative state from User Profile (or their own storage) before making decision-critical access-control changes; event payloads are at-least-once, point-in-time snapshots |
+| ValidatingCodec is fail-closed | `ValidatingCodec.Encode` returns an error for any event type not registered at startup — inner codec is never called, event is never enqueued. Prevents silent publishing of schema-less events. |
+| SoftDelete is idempotent | `ProvisioningService.SoftDelete` returns `nil` when the user is not found — Keycloak may retry `user.deleted` events after the row is already gone; treating not-found as success prevents event-processing loops. |
 
 ---
 
@@ -680,6 +683,43 @@ Before a downstream service subscribes to `iam-user-events`, verify the followin
 - [ ] Use the 16-byte header UUID (bytes 2–17) with `glue:GetSchemaVersion` for schema lookup — `envelope.specversion` is always `"1"` (the message format semantic version); `envelope.dataschema` is the 16-byte Glue schema version UUID (absent in dev/NoopCodec)
 - [ ] Handle unknown `event_type` values gracefully (log + skip, not error) — new types may be added in future releases
 - [ ] Ignore unknown JSON fields in the payload — backward-compatible updates add fields without bumping `event_type`
+
+**Forward-compatibility (required per-language settings)**
+
+Non-breaking schema updates (added fields, widened enums, optional→ required relaxed) are
+deployed to producers before every consumer is updated. Consumers **must** be forward-compatible
+or they will fail when the producer starts emitting the new fields.
+
+| Language / Framework | Required setting | Incorrect default |
+|---|---|---|
+| **Go** `encoding/json` | _no `DisallowUnknownFields()`_ on the decoder | `json.Decoder.DisallowUnknownFields()` panics on new fields |
+| **Go** `github.com/bytedance/sonic` | _no `ConfigStrict`_ | `sonic.ConfigStrict` treats extra fields as errors |
+| **Java** Jackson | `mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)` | `@JsonIgnoreProperties(ignoreUnknown = true)` must be present |
+| **Python** Pydantic v2 | `model_config = ConfigDict(extra='ignore')` | `extra='forbid'` (strict mode) raises `ValidationError` |
+| **Python** dataclasses-json | `@dataclass_json` with no extra-field config | default behaviour raises on unknown fields in some versions |
+| **Kotlin** kotlinx.serialization | `Json { ignoreUnknownKeys = true }` | default rejects unknown keys |
+| **TypeScript** `class-validator` | no `@Exclude()` on payload class unless paired with `skipMissingProperties: true` | strict whitelist classes silently drop new fields |
+
+**Enum safety**
+
+- [ ] All `switch`/`match`/`when` on enum values MUST include a `default`/`else`/`otherwise` branch — enum widening (a new value added) is a backward-compatible change and will be deployed without a consumer migration cycle
+- [ ] `changed_fields` items: iterate the array for known values rather than asserting a fixed set; future field names will appear in `changed_fields` before the consumer handles the new field
+
+**Rollout sequence for non-breaking schema changes**
+
+When `schema-gov diff` emits `⚠` consumer-impact warnings, the deploy order matters:
+
+```
+1. Merge the schema PR  →  Glue schema registered with new UUID
+2. Deploy ALL consumers  →  running with forward-compatible code (ignore unknown fields)
+3. Deploy the producer   →  starts emitting payloads with new fields / wider enums
+```
+
+Reversing steps 2 and 3 is safe ONLY if every consumer already satisfies all items above.
+If in doubt: consumers first.
+
+A consumer that fails to ignore unknown fields will crash or silently drop messages when the
+producer deploys. Monitor DLQ depth in the 30 minutes following a producer rollout.
 
 **Idempotency**
 - [ ] Record `(id, consumer_name)` in a unique-constrained table **before** committing any side-effect
@@ -701,6 +741,82 @@ Before a downstream service subscribes to `iam-user-events`, verify the followin
 **Observability**
 - [ ] Emit a metric or alert on DLQ delivery
 - [ ] Log `id` and `type` on every processed message for end-to-end traceability
+
+---
+
+## Schema lifecycle
+
+Every breaking schema change requires a new versioned event type (e.g. `user.updated.v2`). Without
+explicit lifecycle tracking these old versions accumulate in the Glue Schema Registry indefinitely —
+**schema explosion**. The `x-lifecycle` annotation in `api/asyncapi.yaml` and the
+`schema-gov validate` CI check (Pass 4) enforce a four-state lifecycle machine for every
+registered event type.
+
+### States
+
+```
+  active ──→ deprecated ──→ retired ──→ (deleted from repo + Glue)
+```
+
+| State | Meaning | CI behaviour |
+|-------|---------|-------------|
+| `active` | Current version. Producers and consumers should use this. | Pass |
+| `deprecated` | A replacement exists; consumers must migrate by `retire-after`. | Warn as deadline approaches (≤ 30 days); **fail** if deadline has passed |
+| `retired` | Producers have stopped emitting; Glue schema must be deleted. | **Fail** — prints `aws glue delete-schema` + `git rm` cleanup commands |
+| *(removed)* | Entry removed from asyncapi.yaml and internal/eventschema/. | No check — lifecycle is clean |
+
+### Annotation format
+
+In `api/asyncapi.yaml`, under `components/messages/<MessageName>`:
+
+```yaml
+# Active schema — no additional fields required.
+x-lifecycle:
+  status: active
+
+# Deprecated schema — replacement pointer and deadline are required.
+x-lifecycle:
+  status: deprecated
+  deprecated-by: user.updated.v2   # required: name of the replacement event type
+  retire-after: "2026-12-01"       # recommended: ISO-8601 deadline for consumer migration
+                                   # CI warns within 30 days and fails if passed
+
+# Retired schema — CI fails immediately with cleanup commands.
+x-lifecycle:
+  status: retired
+```
+
+### Typical migration protocol
+
+When a breaking change is required:
+
+1. **Create** `user.updated.v2` in `api/asyncapi.yaml`; run `make extract-schemas` to derive `internal/eventschema/user.updated.v2.json` and commit it
+2. **Mark** the old message `status: deprecated`, add `deprecated-by: user.updated.v2`, and set a
+   `retire-after` date (minimum 90 days to allow all consumer teams to migrate)
+3. **Notify** consumers; link to the `x-forward-compatibility` block in asyncapi.yaml for per-language
+   settings required to handle the transition safely
+4. **Deploy producer** in dual-publish mode: emit both `user.updated` and `user.updated.v2`
+5. **At retire-after**: confirm all consumers have migrated, move `status` to `retired`
+6. **Cleanup** (within one sprint of marking `retired` — CI will fail until done):
+   - Delete from Glue: `aws glue delete-schema --schema-id 'RegistryName=<REG>,SchemaName=user.updated'`
+   - Remove the file: `git rm internal/eventschema/user.updated.json`
+   - Remove the `UserUpdated` message entry from `api/asyncapi.yaml`
+   - Stop dual-publish in the producer
+
+### Enforcement layers
+
+| Layer | What it catches |
+|-------|----------------|
+| `schema-gov validate` Pass 4 | Missing annotation, deprecated without pointer, overdue deadline, `retired` not yet cleaned up |
+| `schema-gov validate` Pass 3 | Enum description changes that indicate a semantic break requiring a version bump |
+| `schema-gov validate` Pass 7 | AsyncAPI message without a matching `*.json` schema file (coverage gap) |
+| `schema-gov diff` | Structural breaking changes (field removal, type change, enum narrowing) that require a `.v2` |
+| `schema-gov prune` (dry-run) | Glue schema still registered after repo file is removed (post-cleanup verification) — warns, never deletes in CI |
+
+The first four checks are pre-upload and run via `docker run schema-gov` before AWS credentials
+are configured, so violations fail the PR before any Glue state is modified.
+`schema-gov prune` dry-run runs after credentials are configured (reads Glue registry state)
+but never deletes — deletions require an explicit `schema-gov prune --execute` via `schema-prune.yml`.
 
 ---
 

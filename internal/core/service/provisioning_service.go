@@ -168,16 +168,24 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 		changedFields = append(changedFields, domain.FieldStatus)
 	}
 
+	// Skip the write entirely when nothing changed — avoids spurious user.updated
+	// events with empty changed_fields that would confuse downstream consumers.
+	if len(changedFields) == 0 && input.Email == nil {
+		return s.users.FindByID(ctx, input.TenantID, input.UserID)
+	}
+
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
-		if err := s.users.Update(txCtx, user, nil); err != nil {
-			return err
+		if len(changedFields) > 0 {
+			if err := s.users.Update(txCtx, user, nil); err != nil {
+				return err
+			}
 		}
 		if input.Email != nil {
 			if err := s.users.UpsertPrimaryEmail(txCtx, input.TenantID, input.UserID, *input.Email); err != nil {
 				return err
 			}
 		}
-		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+		if pub, ok := port.EventPublisherFromContext(txCtx); ok && len(changedFields) > 0 {
 			return pub.EnqueueCtx(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields))
 		}
 		return nil
@@ -186,7 +194,7 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 		return nil, err
 	}
 
-	if err := s.cache.Delete(ctx, s.cache.UserKey(input.TenantID, input.UserID)); err != nil {
+	if err := s.cache.Delete(ctx, s.cache.UserKey(input.TenantID, input.UserID), s.cache.LLMContextKey(input.TenantID, input.UserID)); err != nil {
 		slog.Warn("cache invalidation failed", "op", "patch_identity", "error", err.Error())
 	}
 	return s.users.FindByID(ctx, input.TenantID, input.UserID)
@@ -195,6 +203,11 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 func (s *ProvisioningService) SoftDelete(ctx context.Context, tenantID, userID uuid.UUID) error {
 	user, err := s.users.FindByID(ctx, tenantID, userID)
 	if err != nil {
+		// FindByID filters WHERE status != 'deleted', so a not-found error means the
+		// user is already deleted. Treat as success so Keycloak event retries return 204.
+		if errors.Is(err, domain.ErrUserNotFound) {
+			return nil
+		}
 		return err
 	}
 	if user.Status == domain.UserStatusDeleted {

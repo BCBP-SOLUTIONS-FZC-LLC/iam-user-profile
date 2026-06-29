@@ -13,11 +13,11 @@ ALTER TABLE user_emails ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 DROP INDEX IF EXISTS user_emails_primary_idx;
 
 -- Unique active email per tenant — rejects duplicate active addresses at DB level
-CREATE UNIQUE INDEX uq_user_emails_active
+CREATE UNIQUE INDEX IF NOT EXISTS uq_user_emails_active
     ON user_emails (tenant_id, email) WHERE deleted_at IS NULL;
 
 -- One active primary email per user
-CREATE UNIQUE INDEX user_emails_primary_idx
+CREATE UNIQUE INDEX IF NOT EXISTS user_emails_primary_idx
     ON user_emails (user_id, tenant_id) WHERE is_primary = true AND deleted_at IS NULL;
 
 -- Update sync trigger: fire only for active (non-deleted) primary rows;

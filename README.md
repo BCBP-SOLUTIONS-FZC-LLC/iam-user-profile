@@ -150,7 +150,7 @@ iam-user-profile/
 │           └── s3/                    # Signature object store (aws-sdk-go-v2)
 ├── api/asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas
 ├── docs/swagger/                      # Auto-generated Swaggo output (checked in)
-├── deploy/helm/                       # Helm chart + environment values
+├── deploy/helm/                       # Helm chart; supports classic Ingress and Envoy Gateway HTTPRoute
 └── test/
     ├── unit/                          # Fast unit tests — no Docker required
     ├── postgres/                      # RLS + DB integration (testcontainers-go)
@@ -288,6 +288,8 @@ x-tenant-id: <tenant>
 ```
 
 `missing` contains IDs that have no profile yet — handle them gracefully (default display name, assume available).
+
+This endpoint is rate-limited **per caller**: 20 req/s with a burst of 5 (keyed by `x-user-id`). Check `X-RateLimit-Remaining` on each response; back off and retry after `X-RateLimit-Reset` on a `429`.
 
 ### 5. RAG & Generation Service — LLM context
 
@@ -496,10 +498,11 @@ Omit `expected_version` for last-writer-wins semantics (acceptable for low-conte
 
 | Endpoint | Limit | Scope |
 |----------|-------|-------|
-| `POST /users/:id/signature` | 10 req / burst | Per process (Valkey token bucket in production) — acceptable behind the API gateway; 429s are cheap to retry |
+| `POST /users/batch` | 20 req/s sustained · burst 5 | Per caller (`x-user-id`) — in-process token bucket; `X-RateLimit-Limit` header reports **20** (sustained rate per replica); idle buckets evicted after 1 hour |
+| `POST /users/:id/signature` | 10 req / burst | Per process (in-memory token bucket) — acceptable behind the API gateway; 429s are cheap to retry |
 | All other endpoints | No hard limit | Subject to API gateway throttling |
 
-A `429 Too Many Requests` response on the signature endpoint means the caller should back off and retry after a short delay.
+A `429 Too Many Requests` response includes `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers. The caller should back off until the reset timestamp.
 
 ---
 
@@ -546,6 +549,12 @@ make docker-up  # start PostgreSQL + Valkey via docker-compose
 | `make docker-up` | Start PostgreSQL + Valkey + LocalStack |
 | `make docker-down` | Stop containers |
 | `make clean` | Remove `bin/` artefacts |
+| `make extract-schemas` | Derive `internal/eventschema/*.json` from `api/asyncapi.yaml` (runs Docker) |
+| `make schema-pull` | Pull the `platform-schemagov` Docker image (`v0.3.0`) |
+| `make schema-validate` | Validate AsyncAPI + event schemas — 8 passes, no AWS credentials needed |
+| `make schema-diff CURRENT=… PROPOSED=…` | Show compatibility diff between two schema files |
+| `make schema-register` | Register event schemas to Glue (requires `GLUE_REGISTRY_NAME`) |
+| `make schema-prune` | Dry-run: list orphaned Glue schemas; add `EXECUTE=true` to delete |
 
 ### Running a single test
 
@@ -881,11 +890,11 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `PG_DBNAME` | `user_profile` | — | Database name |
 | `PG_SSLMODE` | `disable` / `require` | `require` | TLS mode; set `disable` for local dev |
 | `PG_BOUNCER_MODE` | `true` / `false` | `false` (prod); `true` (local dev) | Enables simple-query protocol; required when pool routes through PgBouncer transaction pooling |
-| `MIGRATION_DATABASE_URL` | `postgres://...@localhost:5432/...` | — | Direct Postgres DSN for migrations (bypasses PgBouncer — advisory locks are session-scoped). Falls back to `DATABASE_URL`/`PG_*` if unset |
+| `MIGRATION_DATABASE_URL` | `postgres://...@localhost:5432/...` | — | **Required.** Direct Postgres DSN for migrations (bypasses PgBouncer — advisory locks are session-scoped). Must point directly at Postgres (port 5432), not PgBouncer. |
 | `PG_MAX_CONNS` | `10` | `10` | Pool max connections |
 | `PG_MIN_CONNS` | `0` | `0` | Pool min idle connections |
 | `PG_SLOW_QUERY_THRESHOLD` | `200ms` | `200ms` | Log queries slower than this |
-| `VALKEY_URL` | `localhost:6379` | — | Valkey / Redis connection string |
+| `VALKEY_URL` | `rediss://localhost:6379` | — | Valkey / Redis connection string. **Must use `rediss://` scheme in `production` and `staging`** — plaintext URL causes startup failure in those environments. |
 | `SNS_TOPIC_ARN` | `arn:aws:sns:...` | — | SNS topic for `iam-user-events` |
 | `SQS_QUEUE_URL` | `https://sqs...` | — | SQS queue URL (empty = consumer idle at MVP) |
 | `AWS_REGION` | `ap-south-1` | `ap-south-1` | AWS region |
@@ -905,6 +914,8 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `OOO_SWEEP_INTERVAL_SECONDS` | `60` | `60` | Interval for expiring OOO windows |
 | `RAG_SERVICE_URL` | `http://localhost:8081` | — | RAG & Generation service (LLM model allow-list) |
 | `RAG_MODELS_CACHE_TTL` | `5m` | `5m` | Cache TTL for allowed model list |
+| `FALLBACK_LLM_MODELS` | `claude-sonnet-4-6,claude-haiku-4-5` | (built-in list) | Comma-separated override for the LLM model allow-list; used when RAG service is unavailable or returns no models |
+| `DOCS_AUTH_TOKEN` | `<random-secret>` | — | Bearer token required to access `/swagger` and `/asyncapi` in production (`APP_ENV=production`). If unset in production, developer tools are served unauthenticated (startup warning logged). |
 
 ---
 
@@ -915,26 +926,46 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | **Trust boundary** | `x-user-id`, `x-tenant-id`, and `x-tenant-roles` must be injected by a **trusted API gateway** after authentication. Never allow clients to set these headers directly. |
 | **Row-Level Security** | Every PostgreSQL query runs with `app.user_id` and `app.tenant_id` GUCs set. RLS policies enforce tenant isolation at the database layer. A missing or mismatched GUC fails closed. |
 | **Signature tenant scope** | `object_key` is validated to start with `<tenant_id>/` before any S3 operation. Server-side SHA-256 verification prevents object substitution attacks. |
-| **Rate limiting** | Signature presign endpoint is rate-limited (10 req/burst) to prevent S3 cost abuse. Production rate limiting uses Valkey token buckets. |
+| **Rate limiting** | `POST /users/batch` is rate-limited per caller (20 req/s, burst 5) — each unique `x-user-id` gets an independent in-process token bucket; idle buckets are evicted after 1 hour. Signature presign endpoint is rate-limited (10 req/burst) to prevent S3 cost abuse. All rate-limited endpoints return `X-RateLimit-*` headers on every response. |
 | **Input validation** | All write endpoints return all validation errors (not fail-fast) as structured 422 responses. Validation logs emit field and code only — no PII values are logged. |
 | **PII / GDPR** | `DELETE /internal/users/:id` scrubs all PII fields (email, name, phone, credentials) with anonymous placeholders before soft-deleting. Signature keys are queued for async S3 deletion. |
 | **Username normalisation** | Usernames are normalised to lowercase on ingest from the IdP. The service validator (`ValidateUsername`) enforces `[a-z0-9_-]{3,64}` after normalisation. |
 | **Credentials** | Credential values are stored as a comma-separated list with a restricted character set (`[a-zA-Z0-9\-/(). ]`). Values containing `@`, `+`, or control characters are rejected at the API layer. |
 | **Internal endpoints** | `/internal/*` routes require the `iam-system` role. Enforce this at the API gateway; never expose internal routes to the public internet. |
+| **Valkey TLS** | `VALKEY_URL` must use `rediss://` (TLS) scheme in `production` and `staging` environments. The service fails to start if a plaintext URL is detected in those environments. |
+| **Developer tools auth** | When `APP_ENV=production`, `/swagger` and `/asyncapi` routes require `Authorization: Bearer <DOCS_AUTH_TOKEN>`. If `DOCS_AUTH_TOKEN` is not set, a startup warning is logged and the routes are unauthenticated. Disable `DOCS_ENABLED` in production to eliminate the routes entirely. |
 
 ---
 
 ## CI
 
-GitHub Actions runs on push/PR to `main`:
+GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 
-1. **validate** — `gofmt`, `go mod tidy` drift check, `go vet`, `golangci-lint`, `govulncheck`, `go-arch-lint`
-2. **test** — unit + postgres integration (testcontainers) with `-race` detector
-3. **coverage** — `make cover` with the configured gates
-4. **build** — compile binary; verify clean output
-5. **swagger** — `make swag` and assert `docs/swagger/` is up to date
+**`validate-test` job:**
+1. Race detector — unit + postgres + integration with `-race`
+2. Architecture lint — `go-arch-lint` (binary cached) enforces Clean Architecture dependency rules
+3. Swagger staleness check — `make swag` + assert `docs/swagger/` is up to date
+4. Event schema sync — `schema-gov extract --check` verifies `internal/eventschema/*.json` matches `api/asyncapi.yaml`
 
-Release (`v*` tags): validate → build → docker image → push to GHCR → GitHub Release.
+**`validate-quality` job:**
+5. Format — `gofmt`
+6. Tidy drift — `go mod tidy` + diff check
+7. Vet — `go vet ./...`
+8. Lint — `golangci-lint` (with inline GHA annotations)
+9. Vulnerability scan — `govulncheck`
+
+**Additional CI jobs:**
+- `lint-dockerfile` — Hadolint best-practice check
+- `build-image` — Docker Buildx multi-platform build cached to GHA + GHCR registry cache (fork-safe)
+- `changelog-check` — fails the PR if `CHANGELOG.md` is not updated when files under `internal/`, `api/`, `deploy/`, or `cmd/` change
+- `coverage` — combined unit + postgres + integration coverage with gate **≥ 70%**; emits `pct` output consumed by PR summary
+- `trivy` — CVE scan (CRITICAL/HIGH/UNKNOWN); SARIF uploaded to Security tab; CycloneDX SBOM artifact retained 90 days
+- `smoke` — smoke tests against the cached image
+- `pr-summary` — posts or updates a single Markdown status table on every PR push, including live coverage %
+
+**Push to `main`** — `push` job: builds and pushes a multi-platform image (`linux/amd64` + `linux/arm64`) to GHCR, signs it with Cosign keyless signing (Sigstore OIDC), and self-verifies the signature.
+
+**Release** (`v*` tags): validate → build → docker (CVE scan + SBOM + Cosign sign+verify) → **deploy-gate** (Helm upgrade + rollout verify + 2-min error-rate check; auto-rollback via `helm rollback` on failure) → GitHub Release with semver tags, `checksums.txt`, CycloneDX SBOM, and SLSA provenance. Schema registry jobs (`schema-registry.yml`) register event schemas to AWS Glue via `schema-gov register` and commit `docs/schema-changelog.md`.
 
 ---
 
@@ -949,10 +980,12 @@ Release (`v*` tags): validate → build → docker image → push to GHCR → Gi
 | `postgres` | `postgres:17-alpine` | `5432` | Primary store with RLS (direct connections for migrations) |
 | `pgbouncer` | `edoburu/pgbouncer` | `5433` | Connection pooler (transaction mode) — app connects here |
 | `redis` | `valkey/valkey:8-alpine` | `6379` | Cache (Valkey is Redis-compatible) |
-| `localstack` | `localstack/localstack-pro:latest` | `4566` | S3, SNS, SQS, KMS, Glue (Pro licence for Glue) |
+| `localstack` | `localstack/localstack:4.4.0` | `4566` | S3, SNS, SQS (community edition; Glue and KMS require Pro licence) |
+
+> **LocalStack community vs Pro:** the default `docker-compose.yml` uses the community image which supports S3, SNS, and SQS. Glue Schema Registry and KMS are Pro-only. When `GLUE_REGISTRY_NAME` is unset (the default for local dev), the service starts with `NoopCodec` — events publish as plain JSON without the Glue wire-format header. A `docker-compose.override.yml` is included for community-mode overrides and is automatically applied by `make docker-up`.
 
 ```bash
-# Start all three infrastructure containers
+# Start all infrastructure containers (community LocalStack by default)
 make docker-up        # equivalent to: docker compose up -d
 
 # Stop and remove containers (data volumes preserved)
