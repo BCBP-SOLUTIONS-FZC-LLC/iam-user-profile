@@ -18,6 +18,8 @@
 **Hot endpoint:**
 - `POST /api/v1/users/batch` — up to 200 UUIDs, returns ordered profile + availability. Uses POST (not GET) because URL would exceed practical safe limits (~7,400 chars). Served from Valkey cache. p99 SLO: 30 ms.
 
+**Presign rate limit:** `POST /users/:id/signature` enforces a per-user fixed-window limit via a Valkey counter (key: `up:rl:presign:{tenant}:{user}`). Fails open on cache error — a Valkey outage does not block uploads.
+
 **Key endpoints (18 total):**
 
 | # | Method | Path | Purpose |

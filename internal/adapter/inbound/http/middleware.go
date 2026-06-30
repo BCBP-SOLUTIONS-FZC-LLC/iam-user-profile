@@ -54,9 +54,11 @@ func GUCBridgeMiddleware() gin.HandlerFunc {
 		}
 		ctx := requestctx.WithContext(c.Request.Context(), rc)
 
-		// Bridge to pgcommon GUCSet — obtain zero value via GUCSetFromContext,
-		// populate exported fields, store back. This avoids importing the
-		// platform-pgcommon internal package directly.
+		// WithGUCSet (not WithValidatedGUCSet) is deliberate: both user ID and
+		// tenant ID are already parsed as uuid.UUID above, so the values stored
+		// in the GUC set are structurally valid before they reach the DB.
+		// WithValidatedGUCSet would re-validate the same strings at the pool
+		// layer with no additional safety gain (LLD §3.3.2 — accepted).
 		g, _ := pgcommon.GUCSetFromContext(ctx)
 		g.UserID = platformRc.UserID
 		g.TenantID = platformRc.TenantID

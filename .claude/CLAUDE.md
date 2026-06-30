@@ -109,7 +109,8 @@ iam-user-profile/
 │       │   │   ├── middleware.go          # GUCBridgeMiddleware, handleError, domainErrorStatus
 │       │   │   ├── dto.go
 │       │   │   ├── errors.go              # ErrorResponse, ValidationErrorsResponse, unwrapDomainError
-│       │   │   └── validation.go          # respondValidationErrors, mustRC
+│       │   │   ├── validation.go          # respondValidationErrors, mustRC
+│       │   │   └── ratelimit_test.go      # presign rate-limit tests (white-box, package http)
 │       │   └── consumer/              # SQS consumer (wired, empty subscription at MVP)
 │       │       └── user_event_consumer.go
 │       └── outbound/
@@ -155,8 +156,8 @@ iam-user-profile/
 │   ├── smoke/                         # live services
 │   └── fixtures/                      # shared test helpers
 ├── Dockerfile  docker-compose.yml  Makefile  go.mod  .golangci.yml
-├── ARCHITECTURE.md                    # detailed architecture documentation (644 lines)
-└── README.md                          # onboarding + quick-start (991 lines)
+├── ARCHITECTURE.md                    # detailed architecture documentation (~900 lines)
+└── README.md                          # onboarding + quick-start (~1300 lines)
 ```
 
 ### Shared library dependencies
@@ -187,7 +188,7 @@ require (
 - **`cmd/server/main.go`** — wiring, pool setup, middleware config, graceful shutdown; `validateRequiredEnv`, `startModelFetcher`, `runOOOSweep`.
 - **`cmd/server/swagger_info.go`** — swaggo `@title`/`@version`/security definition annotations; entry point for `make swag`.
 - **`internal/core/domain/*.go`** — entities, value objects, `DomainError`; no external deps.
-- **`internal/core/service/validator.go`** — all field-level validation functions (`ValidateDisplayName`, `ValidatePhone`, `ValidateTimezone`, `ValidateLocale`, `ValidateLLMTone`, `ValidateCredentials`).
+- **`internal/core/service/validator.go`** — all field-level validation functions (`ValidateDisplayName`, `ValidatePhone`, `ValidateTimezone`, `ValidateLocale`, `ValidateLLMTone`, `ValidateCredentials`, `ValidateContextDocuments` ≤10×≤1000 chars, `ValidateTemplates` ≤20×≤500 chars).
 - **`internal/core/service/*.go`** — use cases, event building.
 - **`internal/adapter/inbound/http/middleware.go`** — `GUCBridgeMiddleware` (bridges gincommon identity headers → typed `RequestContext` + pgcommon `GUCSet`); `handleError`/`domainErrorStatus`.
 - **`internal/adapter/inbound/http/errors.go`** — `ErrorResponse`, `ValidationErrorsResponse`, `unwrapDomainError`.
