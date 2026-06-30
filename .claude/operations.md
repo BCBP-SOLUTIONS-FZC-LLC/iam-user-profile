@@ -99,6 +99,13 @@
 | `OUTBOX_POLL_INTERVAL` | `500ms` | Outbox runner poll cycle |
 | `OUTBOX_BATCH_SIZE` | `50` | Records per poll cycle |
 | `OUTBOX_MAX_ATTEMPTS` | `5` | Before moving to dead-letter |
+| `OUTBOX_DRAIN_TIMEOUT` | `30s` | Drain timeout during graceful shutdown |
+| `OUTBOX_PUBLISH_CONCURRENCY` | `1` | Concurrent SNS publish goroutines |
+| `OUTBOX_PUBLISH_TIMEOUT` | (platform default) | Per-message SNS publish timeout |
+| `OUTBOX_STARTUP_JITTER` | `0` | Random delay before first outbox poll |
+| `OUTBOX_CLAIM_LEASE_DURATION` | (platform default) | Lease duration for outbox batch claim |
+| `PROCESSED_EVENTS_TTL_DAYS` | `7` | Days to retain processed SQS event IDs |
+| `CACHE_TTL_SECONDS` | `300` | Base cache TTL (actual TTL = base ± 30 s jitter) |
 | `OOO_SWEEP_INTERVAL_SECONDS` | `60` | CronJob interval for OOO expiry reset |
 | `RAG_SERVICE_URL` | — | RAG & Generation Service base URL (LLM model allow-list fetch) |
 | `RAG_MODELS_CACHE_TTL` | `5m` | In-process TTL for the allowed model list |
@@ -109,22 +116,30 @@ See `.env-example` for full list.
 
 GitHub Actions (`.github/workflows/`):
 
-1. **validate.yml** (reusable):
-   - `go mod download` + `go mod verify`
-   - `gofmt -l` check
+1. **validate-test.yml** — on push/PR:
+   - Race detector: unit + postgres + integration with `-race`
+   - Architecture lint: `go-arch-lint` enforces Clean Architecture rules
+   - Swagger staleness: `make swag` + diff
+   - Schema sync: `schema-gov extract --check`
+   - Schema validation: `schema-gov validate` (8 passes, no AWS needed)
+
+2. **validate-quality.yml** — on push/PR:
+   - `gofmt` check
    - `go mod tidy` drift check
    - `go vet`
-   - `golangci-lint`
-   - `govulncheck ./internal/... ./pkg/...`
-   - `make test-ci` (unit + postgres/integration with race detector)
-   - `go-arch-lint` (dependency rules)
+   - `golangci-lint` (inline GHA annotations)
+   - `govulncheck`
+   - `go mod verify`
 
-2. **ci.yml** (push/PR to main):
-   - Calls validate.yml
-   - Coverage check (≥ 95% gate)
-   - `make build`
+3. **Additional jobs:**
+   - `lint-dockerfile` — Hadolint
+   - `build-image` — Docker Buildx multi-platform + GHCR cache
+   - `changelog-check` — fails if CHANGELOG.md not updated when source changes
+   - `coverage` — ≥ 70% gate (unit + postgres + integration combined)
+   - `trivy` — CVE scan (CRITICAL/HIGH); SARIF + CycloneDX SBOM
+   - `smoke` — smoke tests against cached image
+   - `pr-summary` — posts Markdown status table on every PR push
 
-3. **release.yml** (push of `v*` tags):
-   - Calls validate.yml
-   - Builds Docker image, pushes to GHCR with semver tags
-   - Creates GitHub Release with CHANGELOG notes
+4. **Push to `main`** — builds + pushes multi-platform image to GHCR; signs with Cosign keyless signing (Sigstore OIDC); self-verifies signature.
+
+5. **Release (`v*` tags)** — validate → build → CVE scan → SBOM → Cosign sign+verify → **deploy-gate** (Helm upgrade + rollout verify + 2-min error-rate check; auto-rollback via `helm rollback`) → GitHub Release with semver tags, checksums, SBOM, SLSA provenance. Schema registry jobs register event schemas to Glue via `schema-gov register`.

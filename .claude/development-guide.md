@@ -25,6 +25,7 @@
 - **New endpoint:** Add to route group in `main.go` → handler in `adapter/inbound/http/` → service method → repository method.
 - **New cache key:** Add to `internal/adapter/outbound/valkey/`, update invalidation logic in handlers.
 - **New notification type:** Add `event_type` string to open vocabulary; validated against an allow-list (no CHECK constraint — allows new types without migration).
+- **LLM array field limits:** **`ValidateContextDocuments`** (≤ 10 items × ≤ 1000 chars) and **`ValidateTemplates`** (≤ 20 items × ≤ 500 chars) enforce LLD array limits. Both are called in `preferences_handler.go` `PutLLMPrefs`. DB-level `CHECK` constraints are in migration 017 as defense-in-depth.
 - **New data field on user:** Add column to `users` table migration → domain entity → DTOs → endpoint response → tests.
 - **New outbound event type:** Add struct to `internal/core/domain/events.go` → build in service → enqueue in transaction → document in §7.3.
 - **Replace logger/tracer:** Implement `port.Logger`/`port.Tracer` in `internal/adapter/outbound/`, inject via `Config`.
@@ -72,13 +73,13 @@
 | `invalid_content_type` | Content-Type not image/png or image/jpeg | 422 | Signature upload content-type rejected |
 | `invalid_size` | Signature image exceeds 1 MB | 422 | Signature upload size exceeded |
 | `hash_mismatch` | SHA-256 mismatch on signature confirm | 422 | Server-computed hash ≠ client-supplied hash |
-| `ooo_window_invalid` | `ooo_until` before `ooo_from` | 422 | Availability OOO window inverted |
+| `invalid_ooo_window` | `ooo_until` before `ooo_from` | 422 | Availability OOO window inverted |
 | `insufficient_permissions` | Caller lacks role to write this resource | 403 | AuthZ check failed |
 | `rate_limited` | Presign request limit exceeded | 429 | Too many presign requests (10/min/user) |
 
 ---
 
-**Document version:** 0.5 (aligned with platform-pgcommon v1.1.1 and platform-events v1.3.0)
+**Document version:** 0.6 (aligned with platform-pgcommon v1.1.1 and platform-events v1.3.0)
 
 **Date:** June 2026
 

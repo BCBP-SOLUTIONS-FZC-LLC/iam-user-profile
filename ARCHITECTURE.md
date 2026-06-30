@@ -640,6 +640,7 @@ UPDATE users
 | **PostgreSQL** | Unreachable | All handlers return 5xx | HPA + pod readiness probe; `/readyz` returns 503 to shed load |
 | **Panic in handler** | Any panic | `PanicRecovery` returns 500 JSON | Recorded in metrics and log; other in-flight requests unaffected |
 | **Valkey cache (corrupt entry)** | Mismatched schema version or truncated write leaves an undecodable entry | Without defensive eviction: `GetUser` would return 500 instead of falling back to DB | All cache-read paths evict the corrupt key on decode failure and fall through to PostgreSQL; `slog.Warn` emitted for observability |
+| **Maintenance sweep** | Daily background job fails | `processed_events` and `rls_violation_log` accumulate; outbox published rows grow | Log alert on `maintenance sweep error`; tables self-limit via partial indexes; no correctness impact |
 
 **Outbox runner deployment options** (in order of operational complexity):
 
@@ -671,6 +672,8 @@ The `outbox_events` table is the durability backstop for all three options — e
 | Events are informational, not authorization grants | Consumers must re-read authoritative state from User Profile (or their own storage) before making decision-critical access-control changes; event payloads are at-least-once, point-in-time snapshots |
 | ValidatingCodec is fail-closed | `ValidatingCodec.Encode` returns an error for any event type not registered at startup — inner codec is never called, event is never enqueued. Prevents silent publishing of schema-less events. |
 | SoftDelete is idempotent | `ProvisioningService.SoftDelete` returns `nil` when the user is not found — Keycloak may retry `user.deleted` events after the row is already gone; treating not-found as success prevents event-processing loops. |
+| Soft-deleted users are visible via FindByID and FindManyByIDs | `user_repository.go` — no `status != 'deleted'` filter; callers receive `status: "deleted"` rows (LLD §5.4) |
+| `touch_row()` only bumps `record_version` when data actually changes | Migration 016 WHEN guard — no-op UPDATE leaves `record_version` unchanged; prevents spurious event publishing on idempotent writes |
 
 ---
 

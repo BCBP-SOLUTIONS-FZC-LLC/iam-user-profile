@@ -50,6 +50,17 @@ Reached only after HLD §8.9 active-workflow reconciliation passes upstream.
 4. `DEL` all cache keys for the user.
 5. User `id` retained for audit FK; PII scrubbed.
 
+## Soft-deleted user visibility (LLD §5.4)
+
+`FindByID` and `FindManyByIDs` both return soft-deleted users with `status: "deleted"`. Callers decide what to show — e.g. `GET /users/:id` returns the scrubbed record (`display_name = "Deleted user"`, `email = "deleted+{id}@invalid"`) so downstream callers can distinguish "not found" from "deleted". `user_not_found` is returned only when the record does not exist at all (cross-tenant or never provisioned).
+
+## Maintenance sweep (background, runMaintenanceSweep)
+
+`runMaintenanceSweep` runs once every 24 hours:
+
+1. `sweeper.CleanOldRows(ctx, processedEventsTTL, rlsLogTTL)` deletes rows from `processed_events` older than `PROCESSED_EVENTS_TTL_DAYS` (default 7 days) and rows from `rls_violation_log` older than 30 days.
+2. `runner.PrunePublished(ctx, processedEventsTTL, 1000)` deletes rows from `outbox_events` where `published_at IS NOT NULL` and the row is older than `PROCESSED_EVENTS_TTL_DAYS`. Deletes at most 1000 rows per call to keep lock hold time bounded.
+
 # Concurrency & Consistency
 
 ## Optimistic concurrency (9.1)
