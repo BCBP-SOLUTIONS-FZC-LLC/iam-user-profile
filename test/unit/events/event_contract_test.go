@@ -418,7 +418,7 @@ func TestReplaceNotifPrefs_PublishesUserUpdated_WithNotifPrefsField(t *testing.T
 	)
 
 	prefs := []*domain.NotificationPreference{
-		{EventType: "task.assigned", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+		{EventType: "task.assigned", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
 	}
 	_, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
 	require.NoError(t, err)

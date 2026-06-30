@@ -100,7 +100,7 @@ func TestUpdateLLMPrefs_AllFields(t *testing.T) {
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
 	model := "claude-opus-4-7"
-	tone := "casual"
+	tone := "concise"
 	p, err := svc.UpdateLLMPrefs(context.Background(), tenantID, userID, service.UpdateLLMPrefsInput{
 		PreferredModel:   &model,
 		WritingTone:      &tone,
@@ -109,7 +109,7 @@ func TestUpdateLLMPrefs_AllFields(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "claude-opus-4-7", p.PreferredModel)
-	assert.Equal(t, "casual", p.WritingTone)
+	assert.Equal(t, "concise", p.WritingTone)
 	assert.Equal(t, []string{"t1", "t2"}, p.Templates)
 }
 
@@ -149,8 +149,8 @@ func TestReplaceNotifPrefs_Valid(t *testing.T) {
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
 	prefs := []*domain.NotificationPreference{
-		{EventType: "task.assigned", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
-		{EventType: "approval.required", Channel: domain.ChannelInApp, UrgencyThreshold: domain.UrgencyHigh},
+		{EventType: "task.assigned", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
+		{EventType: "approval.required", Channels: []domain.NotificationChannel{domain.ChannelInApp}, UrgencyThreshold: domain.UrgencyHigh},
 	}
 	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
 	require.NoError(t, err)
@@ -163,7 +163,7 @@ func TestReplaceNotifPrefs_InvalidChannel(t *testing.T) {
 
 	_, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID,
 		[]*domain.NotificationPreference{
-			{EventType: "x", Channel: "telegram", UrgencyThreshold: domain.UrgencyAny},
+			{EventType: "x", Channels: []domain.NotificationChannel{"telegram"}, UrgencyThreshold: domain.UrgencyAny},
 		})
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrInvalidChannel))
@@ -175,7 +175,7 @@ func TestReplaceNotifPrefs_InvalidUrgency(t *testing.T) {
 
 	_, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID,
 		[]*domain.NotificationPreference{
-			{EventType: "x", Channel: domain.ChannelEmail, UrgencyThreshold: "low"},
+			{EventType: "x", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: "low"},
 		})
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrInvalidUrgency))
@@ -186,10 +186,10 @@ func TestReplaceNotifPrefs_AllChannels(t *testing.T) {
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
 	prefs := []*domain.NotificationPreference{
-		{EventType: "a", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
-		{EventType: "b", Channel: domain.ChannelSMS, UrgencyThreshold: domain.UrgencyNormal},
-		{EventType: "c", Channel: domain.ChannelInApp, UrgencyThreshold: domain.UrgencyHigh},
-		{EventType: "d", Channel: domain.ChannelPush, UrgencyThreshold: domain.UrgencyCritical},
+		{EventType: "a", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
+		{EventType: "b", Channels: []domain.NotificationChannel{domain.ChannelSMS}, UrgencyThreshold: domain.UrgencyNormal},
+		{EventType: "c", Channels: []domain.NotificationChannel{domain.ChannelInApp}, UrgencyThreshold: domain.UrgencyHigh},
+		{EventType: "d", Channels: []domain.NotificationChannel{domain.ChannelPush}, UrgencyThreshold: domain.UrgencyCritical},
 	}
 	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
 	require.NoError(t, err)
@@ -200,17 +200,62 @@ func TestReplaceNotifPrefs_ReplacesAll(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	prefsRepo.NotifPrefs[userID] = []*domain.NotificationPreference{
-		{EventType: "old.event", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+		{EventType: "old.event", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
 	}
 	svc := newSvc(prefsRepo)
 
 	newPrefs := []*domain.NotificationPreference{
-		{EventType: "new.event", Channel: domain.ChannelPush, UrgencyThreshold: domain.UrgencyCritical},
+		{EventType: "new.event", Channels: []domain.NotificationChannel{domain.ChannelPush}, UrgencyThreshold: domain.UrgencyCritical},
 	}
 	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, newPrefs)
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	assert.Equal(t, "new.event", result[0].EventType)
+}
+
+func TestReplaceNotifPrefs_EmptyChannels_Error(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(fixtures.NewFakePreferencesRepo())
+
+	_, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID,
+		[]*domain.NotificationPreference{
+			{EventType: "x", Channels: nil, UrgencyThreshold: domain.UrgencyAny},
+		})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrInvalidChannel))
+}
+
+func TestReplaceNotifPrefs_TooManyChannels_Error(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(fixtures.NewFakePreferencesRepo())
+
+	_, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID,
+		[]*domain.NotificationPreference{
+			{
+				EventType: "x",
+				Channels:  []domain.NotificationChannel{domain.ChannelEmail, domain.ChannelSMS, domain.ChannelInApp, domain.ChannelPush, domain.ChannelEmail},
+				UrgencyThreshold: domain.UrgencyAny,
+			},
+		})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrInvalidChannel))
+}
+
+func TestReplaceNotifPrefs_MultipleChannels_Succeeds(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	svc := newSvc(fixtures.NewFakePreferencesRepo())
+
+	prefs := []*domain.NotificationPreference{
+		{
+			EventType:        "task.assigned",
+			Channels:         []domain.NotificationChannel{domain.ChannelEmail, domain.ChannelInApp},
+			UrgencyThreshold: domain.UrgencyHigh,
+		},
+	}
+	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	assert.Equal(t, []domain.NotificationChannel{domain.ChannelEmail, domain.ChannelInApp}, result[0].Channels)
 }
 
 // ── GetLLMPrefs: cache hit ─────────────────────────────────────────────────────
@@ -240,7 +285,7 @@ func TestGetNotifPrefs_CacheHit(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	cache := fixtures.NewMockCache()
 	prefs := []*domain.NotificationPreference{
-		{EventType: "task.assigned", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+		{EventType: "task.assigned", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
 	}
 	raw, _ := json.Marshal(prefs)
 	_ = cache.Set(context.Background(), cache.NotifPrefsKey(tenantID, userID), raw, time.Minute)
@@ -346,7 +391,7 @@ func TestReplaceNotifPrefs_PublishesEvent(t *testing.T) {
 	)
 
 	prefs := []*domain.NotificationPreference{
-		{EventType: "task.assigned", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+		{EventType: "task.assigned", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
 	}
 	_, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
 	require.NoError(t, err)
@@ -368,7 +413,7 @@ func TestReplaceNotifPrefs_CacheDeleteError_Succeeds(t *testing.T) {
 	)
 
 	prefs := []*domain.NotificationPreference{
-		{EventType: "task.assigned", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+		{EventType: "task.assigned", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
 	}
 	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
 	require.NoError(t, err)
@@ -405,7 +450,7 @@ func TestReplaceNotifPrefs_AllUrgencyThresholds(t *testing.T) {
 			tenantID, userID := uuid.New(), uuid.New()
 			svc := newSvc(fixtures.NewFakePreferencesRepo())
 			prefs := []*domain.NotificationPreference{
-				{EventType: "test.event", Channel: domain.ChannelEmail, UrgencyThreshold: urgency},
+				{EventType: "test.event", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: urgency},
 			}
 			result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
 			require.NoError(t, err)
@@ -420,7 +465,7 @@ func TestReplaceNotifPrefs_EmptyList_DeletesAll(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	prefsRepo.NotifPrefs[userID] = []*domain.NotificationPreference{
-		{EventType: "old.event", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+		{EventType: "old.event", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
 	}
 	svc := newSvc(prefsRepo)
 
@@ -434,7 +479,7 @@ func TestReplaceNotifPrefs_OpenVocabularyEventType(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 	prefs := []*domain.NotificationPreference{
-		{EventType: "custom.business.event.v3", Channel: domain.ChannelPush, UrgencyThreshold: domain.UrgencyHigh},
+		{EventType: "custom.business.event.v3", Channels: []domain.NotificationChannel{domain.ChannelPush}, UrgencyThreshold: domain.UrgencyHigh},
 	}
 	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
 	require.NoError(t, err)
@@ -447,7 +492,7 @@ func TestReplaceNotifPrefs_Idempotent(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 	prefs := []*domain.NotificationPreference{
-		{EventType: "task.assigned", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+		{EventType: "task.assigned", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
 	}
 
 	result1, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)

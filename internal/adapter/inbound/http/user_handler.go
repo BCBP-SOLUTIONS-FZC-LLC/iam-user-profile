@@ -124,13 +124,12 @@ func (h *UserHandler) StartRateLimiterSweep(ctx context.Context) {
 // GetUser returns a user profile by ID.
 //
 // @Summary      Get user profile
-// @Description  Returns the full user profile. Users may only retrieve their own profile unless they hold the admin role. If the caller requests their own profile and it does not exist, it is provisioned lazily.
+// @Description  Returns the full user profile for any member of the same tenant (§5.3 — required for dashboards and assignee pickers). If the caller requests their own profile and it does not exist, it is provisioned lazily.
 // @Tags         Users
 // @Produce      json
 // @Param        id   path      string        true  "User UUID"  format(uuid)
 // @Success      200  {object}  UserResponse
 // @Failure      400  {object}  ErrorResponse
-// @Failure      403  {object}  ErrorResponse
 // @Failure      404  {object}  ErrorResponse
 // @Failure      500  {object}  ErrorResponse
 // @Security     UserID
@@ -162,11 +161,6 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 		return
 	}
 
-	if !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "reading another user's profile requires admin role"})
-		return
-	}
-
 	user, avail, err := h.svc.GetUser(ctx, rc.TenantID, userID)
 	if err != nil {
 		handleError(c, err, h.log)
@@ -178,7 +172,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 // BatchGetUsers retrieves multiple user profiles in a single request.
 //
 // @Summary      Batch get user profiles
-// @Description  Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the "missing" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Rate limiting: 20 req/s sustained per user per replica (burst: 5). X-RateLimit-Limit reports the per-replica steady-state rate; effective global limit scales with replica count (see HPA config). X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
+// @Description  Returns profiles for up to 200 user IDs for any member of the same tenant (§5.3 — required for dashboards and assignee pickers). IDs with no matching user are listed in the "missing" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Rate limiting: 20 req/s sustained per user per replica (burst: 5). X-RateLimit-Limit reports the per-replica steady-state rate; effective global limit scales with replica count (see HPA config). X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.
 // @Tags         Users
 // @Accept       json
 // @Produce      json
@@ -222,19 +216,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		return
 	}
 
-	// Non-admins may only retrieve their own profile. Filter the ID list to
-	// self; any other IDs are treated as missing in the response.
-	requestedIDs := req.IDs
-	if !rc.IsAdmin() {
-		requestedIDs = make([]uuid.UUID, 0, 1)
-		for _, id := range req.IDs {
-			if id == rc.UserID {
-				requestedIDs = append(requestedIDs, id)
-			}
-		}
-	}
-
-	users, err := h.svc.BatchGetUsers(ctx, rc.TenantID, requestedIDs)
+	users, err := h.svc.BatchGetUsers(ctx, rc.TenantID, req.IDs)
 	if err != nil {
 		handleError(c, err, h.log)
 		return
@@ -247,10 +229,8 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		resp = append(resp, toUserResponse(u, nil))
 	}
 
-	// Build the missing list from requestedIDs only — non-admin callers must not
-	// learn whether IDs they were not permitted to fetch exist in the system.
 	missing := make([]uuid.UUID, 0)
-	for _, id := range requestedIDs {
+	for _, id := range req.IDs {
 		if _, ok := found[id]; !ok {
 			missing = append(missing, id)
 		}
@@ -260,7 +240,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		Users:   resp,
 		Missing: missing,
 		Pagination: PaginationMeta{
-			Limit: len(requestedIDs),
+			Limit: len(req.IDs),
 			Total: len(resp),
 		},
 	})
@@ -320,6 +300,9 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 	var errs []service.FieldError
 	if req.DisplayName != nil {
 		errs = append(errs, service.ValidateDisplayName("display_name", *req.DisplayName)...)
+	}
+	if req.JobTitle != nil {
+		errs = append(errs, service.ValidateJobTitle("job_title", *req.JobTitle)...)
 	}
 	if req.Phone != nil {
 		errs = append(errs, service.ValidatePhone("phone", *req.Phone)...)

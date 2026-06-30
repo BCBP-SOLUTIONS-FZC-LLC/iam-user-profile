@@ -15,6 +15,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
@@ -284,8 +285,18 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
 
-	pool, _, dbCleanup := fixtures.NewTestDB(ctx, t)
+	pool, rawPool, dbCleanup := fixtures.NewTestDB(ctx, t)
 	defer dbCleanup()
+
+	// Create a separate pool for the outbox runner without GUC injection.
+	// The app pool's GUCProvider is context-aware; contexts lacking GUC values
+	// are handled gracefully, but a plain pool avoids any interaction between
+	// the GUC session state and the runner's background polling.
+	runnerPool, runnerPoolErr := pgcommon.NewPool(ctx, pgcommon.Config{
+		DSN: rawPool.Config().ConnString(),
+	})
+	require.NoError(t, runnerPoolErr, "must create runner pool")
+	defer runnerPool.Close()
 
 	ls := fixtures.NewLocalStackSNSSQS(ctx, t)
 
@@ -325,22 +336,31 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// Verify events were written before starting the runner.
+	var outboxCount int
+	require.NoError(t, rawPool.QueryRow(ctx, `SELECT COUNT(*) FROM outbox_events WHERE published_at IS NULL`).Scan(&outboxCount))
+	require.Equal(t, 2, outboxCount, "expected 2 unpublished outbox events after provision+update")
+
 	// ── Create SNS publisher pointing at LocalStack. ──────────────────────────
 	// events.NewSNSPublisher loads AWS config from the environment; the Setenv
 	// calls above ensure credentials are present.
 	snsPublisher, err := events.NewSNSPublisher(events.SNSConfig{
 		TopicARN:    ls.TopicARN,
-		Region:      "us-east-1",
+		Region:      ls.Region,
 		EndpointURL: ls.EndpointURL,
 	})
 	require.NoError(t, err, "must construct SNS publisher for LocalStack")
 
 	// ── Create outbox runner: reads outbox_events → publishes to SNS. ────────
+	// PublishTimeout is set to 5s per record so the runner can tolerate LocalStack
+	// warm-up latency without holding the test for the full 10s default.
 	runner, err := outbox.NewRunner(outbox.Config{
-		Pool:         pool,
-		Publisher:    snsPublisher,
-		PollInterval: 100 * time.Millisecond,
-		BatchSize:    50,
+		Pool:           runnerPool,
+		Publisher:      snsPublisher,
+		PollInterval:   100 * time.Millisecond,
+		BatchSize:      50,
+		PublishTimeout: 5 * time.Second,
+		Logger:         &tLogger{t},
 	})
 	require.NoError(t, err)
 
@@ -349,12 +369,26 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 	t.Cleanup(func() { cancelRunner(); _ = runner.Stop() })
 	go func() { _ = runner.Start(runCtx) }()
 
-	// Wait for the runner to complete its first poll cycle — all pending outbox
-	// rows should have been published to SNS by this point.
-	select {
-	case <-runner.Ready():
-	case <-time.After(15 * time.Second):
-		t.Fatal("outbox runner did not become ready within 15s")
+	// runner.Start() replaces the internal readyCh under a mutex on every call.
+	// Evaluating runner.Ready() before the goroutine has run returns the old
+	// (pre-Start) channel which is never closed. Poll ready in a loop so we
+	// always observe the channel installed by the current Start invocation.
+	waitReady := func(timeout time.Duration) bool {
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		for {
+			select {
+			case <-runner.Ready():
+				return true
+			case <-deadline.C:
+				return false
+			case <-time.After(10 * time.Millisecond):
+				// re-fetch Ready() in case Start() just replaced readyCh
+			}
+		}
+	}
+	if !waitReady(30 * time.Second) {
+		t.Fatal("outbox runner did not become ready within 30s")
 	}
 
 	// ── Poll SQS until both events arrive (or 10 s timeout). ─────────────────
@@ -398,8 +432,15 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
 
-	pool, _, dbCleanup := fixtures.NewTestDB(ctx, t)
+	pool, rawPool2, dbCleanup := fixtures.NewTestDB(ctx, t)
 	defer dbCleanup()
+
+	// Separate runner pool without GUC injection for outbox runner.
+	snsFitlerRunnerPool, snsFitlerRunnerPoolErr := pgcommon.NewPool(ctx, pgcommon.Config{
+		DSN: rawPool2.Config().ConnString(),
+	})
+	require.NoError(t, snsFitlerRunnerPoolErr, "must create runner pool")
+	defer snsFitlerRunnerPool.Close()
 
 	ls := fixtures.NewLocalStackSNSSQS(ctx, t)
 
@@ -442,16 +483,18 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 	// Wire outbox runner → LocalStack SNS.
 	snsPublisher, err := events.NewSNSPublisher(events.SNSConfig{
 		TopicARN:    ls.TopicARN,
-		Region:      "ap-south-1",
+		Region:      ls.Region,
 		EndpointURL: ls.EndpointURL,
 	})
 	require.NoError(t, err)
 
 	runner, err := outbox.NewRunner(outbox.Config{
-		Pool:         pool,
-		Publisher:    snsPublisher,
-		PollInterval: 100 * time.Millisecond,
-		BatchSize:    50,
+		Pool:           snsFitlerRunnerPool,
+		Publisher:      snsPublisher,
+		PollInterval:   100 * time.Millisecond,
+		BatchSize:      50,
+		PublishTimeout: 5 * time.Second,
+		Logger:         &tLogger{t},
 	})
 	require.NoError(t, err)
 
@@ -459,10 +502,24 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 	t.Cleanup(func() { cancelRunner(); _ = runner.Stop() })
 	go func() { _ = runner.Start(runCtx) }()
 
-	select {
-	case <-runner.Ready():
-	case <-time.After(15 * time.Second):
-		t.Fatal("outbox runner did not become ready within 15s")
+	// Poll runner.Ready() in a loop: runner.Start() replaces readyCh under a mutex
+	// on each call, so evaluating runner.Ready() before the goroutine starts gets
+	// the old (pre-Start) channel which is never closed.
+	waitReady2 := func(timeout time.Duration) bool {
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		for {
+			select {
+			case <-runner.Ready():
+				return true
+			case <-deadline.C:
+				return false
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	if !waitReady2(30 * time.Second) {
+		t.Fatal("outbox runner did not become ready within 30s")
 	}
 
 	// ── user-audit-q: must receive all four event types (no filter). ──────────
@@ -503,6 +560,22 @@ func decodeEnvelope(t *testing.T, payload []byte) events.Envelope[json.RawMessag
 	require.NotEmpty(t, env.ID)
 	require.NotEmpty(t, env.Type)
 	return env
+}
+
+// tLogger implements the outbox runner's port.Logger interface for test output.
+type tLogger struct{ t *testing.T }
+
+func (l *tLogger) Debug(msg string, fields map[string]interface{}) {
+	l.t.Logf("runner DEBUG: %s %v", msg, fields)
+}
+func (l *tLogger) Info(msg string, fields map[string]interface{}) {
+	l.t.Logf("runner INFO: %s %v", msg, fields)
+}
+func (l *tLogger) Warn(msg string, fields map[string]interface{}) {
+	l.t.Logf("runner WARN: %s %v", msg, fields)
+}
+func (l *tLogger) Error(msg string, fields map[string]interface{}) {
+	l.t.Logf("runner ERROR: %s %v", msg, fields)
 }
 
 // extractEventTypes unmarshals a slice of SQS message bodies (envelope JSON) and

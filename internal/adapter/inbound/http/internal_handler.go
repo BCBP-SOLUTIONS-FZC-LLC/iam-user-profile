@@ -108,6 +108,9 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	if req.DisplayName != "" {
 		errs = append(errs, service.ValidateDisplayName("display_name", req.DisplayName)...)
 	}
+	if req.JobTitle != "" {
+		errs = append(errs, service.ValidateJobTitle("job_title", req.JobTitle)...)
+	}
 	if req.Username != "" {
 		errs = append(errs, service.ValidateUsername("username", req.Username)...)
 	}
@@ -227,6 +230,9 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 	}
 	if req.DisplayName != nil && *req.DisplayName != "" {
 		errs = append(errs, service.ValidateDisplayName("display_name", *req.DisplayName)...)
+	}
+	if req.JobTitle != nil {
+		errs = append(errs, service.ValidateJobTitle("job_title", *req.JobTitle)...)
 	}
 	if req.Username != nil {
 		errs = append(errs, service.ValidateUsername("username", *req.Username)...)

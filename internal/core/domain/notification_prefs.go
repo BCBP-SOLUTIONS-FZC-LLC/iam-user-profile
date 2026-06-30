@@ -38,7 +38,9 @@ type NotificationPreference struct {
 	UserID           UserID
 	TenantID         TenantID
 	EventType        string
-	Channel          NotificationChannel
+	Channels         []NotificationChannel
 	UrgencyThreshold UrgencyThreshold
+	RecordVersion    int64
+	DeletedAt        *time.Time
 	UpdatedAt        time.Time
 }

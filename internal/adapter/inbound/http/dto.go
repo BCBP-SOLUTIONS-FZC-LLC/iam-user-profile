@@ -12,7 +12,7 @@ import (
 type UserResponse struct {
 	ID                    uuid.UUID         `json:"id"                      format:"uuid" example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
 	TenantID              uuid.UUID         `json:"tenant_id"               format:"uuid" example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
-	Email                 string            `json:"email"                   example:"alice.smith@acmecorp.com"`
+	Email                 *string           `json:"email,omitempty"         example:"alice.smith@acmecorp.com"`
 	Username              string            `json:"username,omitempty"      example:"Alice Smith"`
 	DisplayName           string            `json:"display_name"            example:"Alice Smith"`
 	DisplayNameOverridden bool              `json:"display_name_overridden" example:"true"`
@@ -115,9 +115,9 @@ type PutLLMPrefsRequest struct {
 
 // NotifPrefItem is a single event-type notification routing rule.
 type NotifPrefItem struct {
-	EventType        string              `json:"event_type"        binding:"omitempty,event_type,max=100" example:"document.approved"`
-	Channel          NotificationChannel `json:"channel"           binding:"omitempty"                    example:"email"`
-	UrgencyThreshold UrgencyThreshold    `json:"urgency_threshold" binding:"omitempty"                    example:"normal"`
+	EventType        string           `json:"event_type"        binding:"omitempty,event_type,max=100" example:"document.approved"`
+	Channels         []string         `json:"channels"          binding:"omitempty"                    example:"[\"email\",\"in_app\"]"`
+	UrgencyThreshold UrgencyThreshold `json:"urgency_threshold" binding:"omitempty"                    example:"normal"`
 }
 
 type PutNotifPrefsRequest struct {
@@ -212,9 +212,9 @@ type AvailabilityResponse struct {
 }
 
 type NotifPrefItemResponse struct {
-	EventType        string              `json:"event_type"        example:"document.approved"`
-	Channel          NotificationChannel `json:"channel"           example:"email"`
-	UrgencyThreshold UrgencyThreshold    `json:"urgency_threshold" example:"normal"`
+	EventType        string           `json:"event_type"        example:"document.approved"`
+	Channels         []string         `json:"channels"          example:"[\"email\",\"in_app\"]"`
+	UrgencyThreshold UrgencyThreshold `json:"urgency_threshold" example:"normal"`
 }
 
 type NotifPrefsListResponse struct {
@@ -228,6 +228,7 @@ type LLMContextResponse struct {
 	JobTitle           string             `json:"job_title"                              example:"Staff Engineer"`
 	Timezone           string             `json:"timezone"                               example:"America/New_York"`
 	Locale             string             `json:"locale"                                 example:"en-US"`
+	Credentials        map[string]string  `json:"credentials"`
 	PreferredModel     string             `json:"preferred_model"                        example:"claude-opus-4-7"`
 	WritingTone        WritingTone        `json:"writing_tone"                           example:"technical"`
 	Templates          []string           `json:"templates"`
@@ -317,6 +318,10 @@ func toLLMContextResponse(lc *domain.LLMContext) LLMContextResponse {
 	if docs == nil {
 		docs = []string{}
 	}
+	creds := lc.Credentials
+	if creds == nil {
+		creds = map[string]string{}
+	}
 	return LLMContextResponse{
 		UserID:             lc.UserID,
 		TenantID:           lc.TenantID,
@@ -324,6 +329,7 @@ func toLLMContextResponse(lc *domain.LLMContext) LLMContextResponse {
 		JobTitle:           lc.JobTitle,
 		Timezone:           lc.Timezone,
 		Locale:             lc.Locale,
+		Credentials:        creds,
 		PreferredModel:     lc.PreferredModel,
 		WritingTone:        WritingTone(lc.WritingTone),
 		Templates:          templates,

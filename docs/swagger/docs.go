@@ -10,13 +10,13 @@ const docTemplate = `{
         "x-rateLimit": {
             "default": "100 req/min",
             "burst": 5,
-            "scope": "per-user (keyed by x-user-id; each caller gets an independent token bucket)",
+            "scope": "per-process (shared across connections on the same replica)",
             "headers": {
                 "X-RateLimit-Limit": "Maximum requests per burst window",
                 "X-RateLimit-Remaining": "Remaining requests in the current window",
                 "X-RateLimit-Reset": "Unix timestamp when the limit fully resets"
             },
-            "notes": "POST /users/batch enforces 20 req/s with burst=5 per caller (x-user-id). Idle per-user buckets are evicted after 1 hour. Rate-limited requests return HTTP 429."
+            "notes": "POST /users/batch enforces an additional 20 req/s token-bucket limit per process. Rate-limited requests return HTTP 429."
         },
         "x-events": {
             "topic": "iam-user-events",
@@ -505,7 +505,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Returns profiles for up to 200 user IDs. Non-admin callers may only retrieve their own profile; any other IDs in the request are silently treated as missing. IDs with no matching user are listed in the \"missing\" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Future sequential listing endpoints will populate next_cursor for forward iteration. Rate limiting is enforced per caller: X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
+                "description": "Returns profiles for up to 200 user IDs for any member of the same tenant (§5.3 — required for dashboards and assignee pickers). IDs with no matching user are listed in the \"missing\" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Rate limiting: 20 req/s sustained per user per replica (burst: 5). X-RateLimit-Limit reports the per-replica steady-state rate; effective global limit scales with replica count (see HPA config). X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
                 "consumes": [
                     "application/json"
                 ],
@@ -536,15 +536,15 @@ const docTemplate = `{
                         "headers": {
                             "X-RateLimit-Limit": {
                                 "type": "integer",
-                                "description": "Maximum requests per burst window"
+                                "description": "Sustained requests per second per replica (not global)"
                             },
                             "X-RateLimit-Remaining": {
                                 "type": "integer",
-                                "description": "Remaining requests in current window"
+                                "description": "Remaining tokens in the current window"
                             },
                             "X-RateLimit-Reset": {
                                 "type": "integer",
-                                "description": "Unix timestamp when the limit fully resets"
+                                "description": "Unix timestamp when the bucket is fully replenished"
                             }
                         }
                     },
@@ -568,11 +568,11 @@ const docTemplate = `{
                         "headers": {
                             "X-RateLimit-Limit": {
                                 "type": "integer",
-                                "description": "Maximum requests per burst window"
+                                "description": "Sustained requests per second per replica"
                             },
                             "X-RateLimit-Remaining": {
                                 "type": "integer",
-                                "description": "Remaining requests (0 when rate-limited)"
+                                "description": "Remaining tokens (0 when rate-limited)"
                             },
                             "X-RateLimit-Reset": {
                                 "type": "integer",
@@ -599,7 +599,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Returns the full user profile. Users may only retrieve their own profile unless they hold the admin role. If the caller requests their own profile and it does not exist, it is provisioned lazily.",
+                "description": "Returns the full user profile for any member of the same tenant (§5.3 — required for dashboards and assignee pickers). If the caller requests their own profile and it does not exist, it is provisioned lazily.",
                 "produces": [
                     "application/json"
                 ],
@@ -626,12 +626,6 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
-                        "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
-                        }
-                    },
-                    "403": {
-                        "description": "Forbidden",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -1213,7 +1207,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. The presigned URL is signed for the exact Content-Type supplied — the PUT request to S3 must include that same Content-Type header or S3 will reject the upload with 403 SignatureDoesNotMatch (MIME spoofing is prevented at the S3 layer). Maximum upload size: 1 MB (1,048,576 bytes) — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited to 10 requests per burst. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
+                "description": "Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. The presigned URL is signed for the exact Content-Type supplied — the PUT request to S3 must include that same Content-Type header or S3 will reject the upload with 403 SignatureDoesNotMatch (MIME spoofing is prevented at the S3 layer). Maximum upload size: 1 MB (1,048,576 bytes) — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited to 10 requests per burst per user. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1319,7 +1313,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Soft-deletes the signature record on the user profile and schedules asynchronous S3 object deletion.",
+                "description": "Deletes the S3 object first, then clears the signature record from the user profile. The S3 delete is synchronous with a 10 s timeout — if it fails, the DB record is preserved and the error is returned to the caller.",
                 "produces": [
                     "application/json"
                 ],
@@ -1645,19 +1639,16 @@ const docTemplate = `{
         },
         "http.NotifPrefItem": {
             "type": "object",
-            "required": [
-                "channel",
-                "event_type",
-                "urgency_threshold"
-            ],
             "properties": {
-                "channel": {
-                    "allOf": [
-                        {
-                            "$ref": "#/definitions/http.NotificationChannel"
-                        }
-                    ],
-                    "example": "email"
+                "channels": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "[\"email\"",
+                        "\"in_app\"]"
+                    ]
                 },
                 "event_type": {
                     "type": "string",
@@ -1677,13 +1668,15 @@ const docTemplate = `{
         "http.NotifPrefItemResponse": {
             "type": "object",
             "properties": {
-                "channel": {
-                    "allOf": [
-                        {
-                            "$ref": "#/definitions/http.NotificationChannel"
-                        }
-                    ],
-                    "example": "email"
+                "channels": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "[\"email\"",
+                        "\"in_app\"]"
+                    ]
                 },
                 "event_type": {
                     "type": "string",
@@ -1709,21 +1702,6 @@ const docTemplate = `{
                     }
                 }
             }
-        },
-        "http.NotificationChannel": {
-            "type": "string",
-            "enum": [
-                "email",
-                "sms",
-                "in_app",
-                "push"
-            ],
-            "x-enum-varnames": [
-                "NotificationChannelEmail",
-                "NotificationChannelSMS",
-                "NotificationChannelInApp",
-                "NotificationChannelPush"
-            ]
         },
         "http.PaginationMeta": {
             "type": "object",
@@ -2218,15 +2196,17 @@ const docTemplate = `{
             "type": "string",
             "enum": [
                 "formal",
-                "casual",
                 "technical",
-                "conversational"
+                "concise",
+                "persuasive",
+                "neutral"
             ],
             "x-enum-varnames": [
                 "WritingToneFormal",
-                "WritingToneCasual",
                 "WritingToneTechnical",
-                "WritingToneConversational"
+                "WritingToneConcise",
+                "WritingTonePersuasive",
+                "WritingToneNeutral"
             ]
         }
     },

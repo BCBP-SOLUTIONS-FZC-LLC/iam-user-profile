@@ -87,8 +87,12 @@ func setupTestDB(t *testing.T) (*pgcommon.Pool, *pgxpool.Pool) {
 		GRANT USAGE, SELECT
 		ON ALL SEQUENCES IN SCHEMA public TO user_profile_app`)
 	require.NoError(t, err)
-	// Allow app role to call the app_tenant_id() security-definer function.
+	// Allow app role to call security-definer functions referenced by RLS policies.
 	_, err = rawPool.Exec(ctx, `GRANT EXECUTE ON FUNCTION app_tenant_id() TO user_profile_app`)
+	require.NoError(t, err)
+	_, err = rawPool.Exec(ctx, `GRANT EXECUTE ON FUNCTION log_rls_violation(TEXT, UUID, TEXT) TO user_profile_app`)
+	require.NoError(t, err)
+	_, err = rawPool.Exec(ctx, `GRANT EXECUTE ON FUNCTION rls_check_tenant(UUID, TEXT) TO user_profile_app`)
 	require.NoError(t, err)
 
 	// Build the app-role DSN from the superuser DSN.

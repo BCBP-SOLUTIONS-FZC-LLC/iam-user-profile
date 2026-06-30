@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"net/mail"
 	"regexp"
 	"strings"
@@ -62,23 +63,28 @@ const (
 	emailMaxLen    = 254 // RFC 5321 §4.5.3
 	usernameMinLen = 3
 	usernameMaxLen = 64
-	credItemMaxLen = 100
-	credMaxKeys    = 50
+	credItemMaxLen = 64
+	credMaxKeys    = 32
 	credKeyMaxLen  = 64
+	noteMaxLen          = 500
+	ctxDocsMax          = 10
+	ctxDocItemMaxLen    = 1000
+	templatesMax        = 20
+	templateItemMaxLen  = 500
 )
 
 func fe(field, code, msg string) FieldError {
 	return FieldError{Field: field, Code: code, Message: msg}
 }
 
-// ValidateDisplayName checks v is 1-255 chars with no control characters.
+// ValidateDisplayName checks v is 1-200 chars with no control characters.
 func ValidateDisplayName(field, v string) []FieldError {
 	if v == "" {
 		return []FieldError{fe(field, "required", "must not be empty")}
 	}
 	var errs []FieldError
-	if len([]rune(v)) > 255 {
-		errs = append(errs, fe(field, "too_long", "must be 255 characters or fewer"))
+	if len([]rune(v)) > 200 {
+		errs = append(errs, fe(field, "too_long", "must be 200 characters or fewer"))
 	}
 	for _, r := range v {
 		if unicode.IsControl(r) {
@@ -182,7 +188,7 @@ func ValidateUsername(field, v string) []FieldError {
 // Prevents log-line injection and display confusion.
 func ValidateCredentials(field string, creds map[string]string) []FieldError {
 	if len(creds) > credMaxKeys {
-		return []FieldError{fe(field, "too_many_keys", "credentials map must not exceed 50 entries")}
+		return []FieldError{fe(field, "too_many_keys", "credentials map must not exceed 32 entries")}
 	}
 	var errs []FieldError
 	for k, v := range creds {
@@ -203,7 +209,7 @@ func ValidateCredentials(field string, creds map[string]string) []FieldError {
 			}
 			if len(item) > credItemMaxLen {
 				errs = append(errs, fe(field+"."+k, "item_too_long",
-					"each credential item must be 100 characters or fewer"))
+					"each credential item must be 64 characters or fewer"))
 				continue
 			}
 			if !credItemRe.MatchString(item) {
@@ -255,12 +261,92 @@ func ValidateAvailabilityStatus(field, v string) []FieldError {
 	return nil
 }
 
+// ValidateJobTitle checks v is at most 200 chars with no control characters.
+// Empty values are accepted — job title is an optional field.
+func ValidateJobTitle(field, v string) []FieldError {
+	if v == "" {
+		return nil
+	}
+	var errs []FieldError
+	if len([]rune(v)) > 200 {
+		errs = append(errs, fe(field, "too_long", "must be 200 characters or fewer"))
+	}
+	for _, r := range v {
+		if unicode.IsControl(r) {
+			errs = append(errs, fe(field, "invalid_chars", "must not contain control characters"))
+			break
+		}
+	}
+	return errs
+}
+
+// ValidateNote checks v is at most 500 chars. Empty values are accepted.
+func ValidateNote(field, v string) []FieldError {
+	if v == "" {
+		return nil
+	}
+	if len([]rune(v)) > noteMaxLen {
+		return []FieldError{fe(field, "too_long", "must be 500 characters or fewer")}
+	}
+	return nil
+}
+
+// ValidateContextDocuments checks the slice has at most 10 entries and each
+// entry is at most 1000 characters.
+func ValidateContextDocuments(field string, docs []string) []FieldError {
+	if len(docs) > ctxDocsMax {
+		return []FieldError{fe(field, "too_many_items", "must not exceed 10 context documents")}
+	}
+	var errs []FieldError
+	for i, doc := range docs {
+		if len([]rune(doc)) > ctxDocItemMaxLen {
+			errs = append(errs, fe(fmt.Sprintf("%s[%d]", field, i), "item_too_long",
+				"each context document must be 1000 characters or fewer"))
+		}
+	}
+	return errs
+}
+
+// ValidateTemplates checks the slice has at most 20 entries and each entry is
+// at most 500 characters.
+func ValidateTemplates(field string, templates []string) []FieldError {
+	if len(templates) > templatesMax {
+		return []FieldError{fe(field, "too_many_items", "must not exceed 20 templates")}
+	}
+	var errs []FieldError
+	for i, t := range templates {
+		if len([]rune(t)) > templateItemMaxLen {
+			errs = append(errs, fe(fmt.Sprintf("%s[%d]", field, i), "item_too_long",
+				"each template must be 500 characters or fewer"))
+		}
+	}
+	return errs
+}
+
 // ValidateNotificationChannel checks v is one of the accepted delivery channels.
 func ValidateNotificationChannel(field, v string) []FieldError {
 	if !validNotificationChannels[v] {
 		return []FieldError{fe(field, "invalid_channel", "must be one of: email, sms, in_app, push")}
 	}
 	return nil
+}
+
+// ValidateNotificationChannels validates a 1–4 element slice of channel strings.
+func ValidateNotificationChannels(field string, vs []string) []FieldError {
+	if len(vs) == 0 {
+		return []FieldError{fe(field, "required", "at least one channel is required")}
+	}
+	if len(vs) > 4 {
+		return []FieldError{fe(field, "too_many_channels", "at most 4 channels are allowed")}
+	}
+	var errs []FieldError
+	for i, v := range vs {
+		if !validNotificationChannels[v] {
+			errs = append(errs, fe(fmt.Sprintf("%s[%d]", field, i), "invalid_channel",
+				"must be one of: email, sms, in_app, push"))
+		}
+	}
+	return errs
 }
 
 // ValidateUrgencyThreshold checks v is one of the accepted urgency levels.

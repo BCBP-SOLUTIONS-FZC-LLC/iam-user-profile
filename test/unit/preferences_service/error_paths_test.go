@@ -42,7 +42,7 @@ func TestReplaceNotifPrefs_RepoError_Propagated(t *testing.T) {
 
 	_, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID,
 		[]*domain.NotificationPreference{
-			{EventType: "x", Channel: domain.ChannelEmail, UrgencyThreshold: domain.UrgencyAny},
+			{EventType: "x", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
 		})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, replaceErr)

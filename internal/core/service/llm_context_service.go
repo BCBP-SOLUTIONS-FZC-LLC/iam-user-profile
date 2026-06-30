@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
-	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
@@ -69,6 +68,7 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 		JobTitle:           user.JobTitle,
 		Timezone:           user.Timezone,
 		Locale:             user.Locale,
+		Credentials:        user.Credentials,
 		PreferredModel:     llmPrefs.PreferredModel,
 		WritingTone:        llmPrefs.WritingTone,
 		Templates:          templates,
@@ -77,7 +77,7 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 	}
 
 	if raw, err := json.Marshal(lc); err == nil {
-		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(300*time.Second)); err != nil {
+		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(CacheBaseTTL)); err != nil {
 			slog.Warn("cache set failed", "op", "get_llm_context", "error", err.Error())
 		}
 	}

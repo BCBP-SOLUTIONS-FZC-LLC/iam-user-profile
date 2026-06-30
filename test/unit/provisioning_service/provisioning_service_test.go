@@ -87,7 +87,8 @@ func TestProvision_CreatesNewUser(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, userID, u.ID)
-	assert.Equal(t, "alice@example.com", u.Email)
+	require.NotNil(t, u.Email)
+	assert.Equal(t, "alice@example.com", *u.Email)
 	assert.Equal(t, domain.UserStatusActive, u.Status)
 	assert.False(t, u.Provisional)
 }
@@ -104,7 +105,7 @@ func TestProvision_SetsDefaultTimezoneAndLocale(t *testing.T) {
 	assert.Equal(t, "en-US", u.Locale)
 }
 
-func TestProvision_RejectsExistingUser(t *testing.T) {
+func TestProvision_IdempotentReplay_FullyProvisioned(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	svc := newSvc(repo)
@@ -112,13 +113,51 @@ func TestProvision_RejectsExistingUser(t *testing.T) {
 	input := service.ProvisionInput{
 		UserID: userID, TenantID: tenantID, Email: "c@example.com", DisplayName: "Carol",
 	}
-	_, err := svc.Provision(context.Background(), input)
+	first, err := svc.Provision(context.Background(), input)
 	require.NoError(t, err)
 
-	// Second provision with same user_id — must return user_already_exists (409).
-	_, err = svc.Provision(context.Background(), input)
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, domain.ErrUserAlreadyExists))
+	// Second provision with same fully-provisioned user — idempotent replay returns
+	// the existing record without writing or returning an error.
+	second, err := svc.Provision(context.Background(), input)
+	require.NoError(t, err)
+	assert.Equal(t, first.ID, second.ID)
+	assert.False(t, second.Provisional)
+}
+
+func TestProvision_EnrichesProvisionalUser(t *testing.T) {
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+
+	// Seed a provisional stub created by EnsureSelfProvisioned.
+	provisionalEmail := "provisional+" + userID.String() + "@invalid"
+	stub := &domain.User{
+		ID:          userID,
+		TenantID:    tenantID,
+		Email:       &provisionalEmail,
+		Username:    "",
+		DisplayName: "",
+		Provisional: true,
+		Status:      domain.UserStatusActive,
+		Timezone:    "UTC",
+		Locale:      "en-US",
+	}
+	repo.users[userID] = stub
+
+	svc := newSvc(repo)
+
+	u, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID:      userID,
+		TenantID:    tenantID,
+		Email:       "carol@example.com",
+		Username:    "carol",
+		DisplayName: "Carol Kim",
+		JobTitle:    "Architect",
+	})
+	require.NoError(t, err)
+	assert.False(t, u.Provisional, "provisional flag must be cleared after enrichment")
+	assert.Equal(t, "carol@example.com", *u.Email)
+	assert.Equal(t, "Carol Kim", u.DisplayName)
+	assert.Equal(t, domain.UserStatusActive, u.Status)
 }
 
 // ── PatchIdentity ─────────────────────────────────────────────────────────────
@@ -134,7 +173,8 @@ func TestPatchIdentity_UpdatesEmail(t *testing.T) {
 		UserID: userID, TenantID: tenantID, Email: &newEmail,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "newemail@example.com", u.Email)
+	require.NotNil(t, u.Email)
+	assert.Equal(t, "newemail@example.com", *u.Email)
 }
 
 func TestPatchIdentity_RespectsDisplayNameOverrideFlag(t *testing.T) {
@@ -383,7 +423,8 @@ func TestPatchIdentity_CacheDeleteError_Succeeds(t *testing.T) {
 		UserID: userID, TenantID: tenantID, Email: &email,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "patched@example.com", u.Email)
+	require.NotNil(t, u.Email)
+	assert.Equal(t, "patched@example.com", *u.Email)
 }
 
 // ── SoftDelete: EventPublisher branch ────────────────────────────────────────

@@ -120,11 +120,13 @@ func domainErrorStatus(code string) int {
 		return http.StatusForbidden
 	case "rate_limited":
 		return http.StatusTooManyRequests
+	case "dependency_unavailable":
+		return http.StatusServiceUnavailable
 	case "invalid_size":
 		return http.StatusRequestEntityTooLarge
 	case "invalid_version", "invalid_delegate", "invalid_timezone", "invalid_locale",
 		"unknown_model", "invalid_channel", "invalid_urgency_threshold",
-		"invalid_content_type", "hash_mismatch", "ooo_window_invalid":
+		"invalid_content_type", "hash_mismatch", "invalid_ooo_window":
 		return http.StatusUnprocessableEntity
 	default:
 		return http.StatusInternalServerError

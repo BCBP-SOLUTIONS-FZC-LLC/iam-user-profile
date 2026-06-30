@@ -95,7 +95,7 @@ func TestUserRepository_Upsert_NilCredentials(t *testing.T) {
 
 	now := time.Now().UTC()
 	user := &domain.User{
-		ID: userID, TenantID: tenantID, Email: "nil-creds@example.com",
+		ID: userID, TenantID: tenantID, Email: fixtures.StrPtr("nil-creds@example.com"),
 		DisplayName: "Nil Creds", Timezone: "UTC", Locale: "en-US",
 		Status:      domain.UserStatusActive,
 		Credentials: nil, // triggers the nil guard branch

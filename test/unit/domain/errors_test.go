@@ -78,7 +78,7 @@ func TestSentinels_ErrorsIs_SelfOnly(t *testing.T) {
 		{"invalid_channel", domain.ErrInvalidChannel},
 		{"invalid_urgency", domain.ErrInvalidUrgency},
 		{"hash_mismatch", domain.ErrHashMismatch},
-		{"ooo_window_invalid", domain.ErrOOOWindowInvalid},
+		{"invalid_ooo_window", domain.ErrOOOWindowInvalid},
 		{"insufficient_permissions", domain.ErrInsufficientPerms},
 	}
 	for _, tc := range tests {

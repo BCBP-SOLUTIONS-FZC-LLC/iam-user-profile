@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // DSNFromEnv builds a PostgreSQL connection URL for the application pool.
@@ -78,7 +80,7 @@ func NewTxRunner(pool *pgcommon.Pool, events port.EventPublisher) *TxRunner {
 }
 
 func (r *TxRunner) RunInTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	return pgcommon.RunInTx(ctx, r.pool, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+	return wrapConnErr(pgcommon.RunInTx(ctx, r.pool, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
 		txCtx := withTx(ctx, tx)
 		if r.events != nil {
 			// Inject a ContextEventPublisher that uses the active transaction so
@@ -86,7 +88,7 @@ func (r *TxRunner) RunInTx(ctx context.Context, fn func(ctx context.Context) err
 			txCtx = port.WithEventPublisher(txCtx, &txBoundPublisher{pub: r.events, tx: tx})
 		}
 		return fn(txCtx)
-	})
+	}))
 }
 
 // txBoundPublisher adapts port.EventPublisher (requires pgx.Tx) to
@@ -115,9 +117,34 @@ func TxFromContext(ctx context.Context) (pgx.Tx, bool) {
 // withPool runs fn inside a transaction, joining an existing one if present in ctx.
 func withPool(ctx context.Context, pool *pgcommon.Pool, fn func(pgx.Tx) error) error {
 	if tx, ok := TxFromContext(ctx); ok {
-		return fn(tx)
+		return wrapConnErr(fn(tx))
 	}
-	return pgcommon.RunInTx(ctx, pool, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+	return wrapConnErr(pgcommon.RunInTx(ctx, pool, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
 		return fn(tx)
-	})
+	}))
+}
+
+// wrapConnErr converts non-protocol database errors to dependency_unavailable.
+// Errors that reach this function without a *pgconn.PgError wrapper are connectivity
+// failures (network unreachable, pool exhausted, TLS handshake) rather than SQL errors
+// returned by the server, so 503 is the correct HTTP classification for callers.
+func wrapConnErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var de *domain.DomainError
+	if errors.As(err, &de) {
+		return err
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return err // server responded with a SQL error — not a connectivity failure
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err // request-level cancellation, not a dependency outage
+	}
+	return domain.NewError(domain.ErrDependencyUnavailable, "database unavailable")
 }

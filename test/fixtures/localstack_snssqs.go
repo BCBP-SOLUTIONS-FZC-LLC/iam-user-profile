@@ -40,6 +40,7 @@ const (
 type LocalStackSNSSQS struct {
 	Container   testcontainers.Container
 	EndpointURL string
+	Region      string
 	SNSClient   *sns.Client
 	SQSClient   *sqs.Client
 	// TopicARN is the ARN of the pre-created iam-user-events SNS topic.
@@ -118,6 +119,7 @@ func NewLocalStackSNSSQS(ctx context.Context, t *testing.T) *LocalStackSNSSQS {
 	ls := &LocalStackSNSSQS{
 		Container:   container,
 		EndpointURL: endpointURL,
+		Region:      "ap-south-1",
 		SNSClient:   snsClient,
 		SQSClient:   sqsClient,
 		TopicARN:    topicARN,

@@ -37,10 +37,14 @@ func decodeCachedUserProfile(raw []byte) (*domain.User, *domain.Availability, er
 	return p.User, p.Avail, nil
 }
 
-// cacheUserTTL returns 300 s ± 30 s jitter.
+// CacheBaseTTL is the base TTL for all cache writes. Configurable via
+// CACHE_TTL_SECONDS at startup; defaults to 300 s. ±30 s jitter is applied
+// on top so cache entries for different users don't expire simultaneously.
+var CacheBaseTTL = 300 * time.Second
+
 func cacheUserTTL() time.Duration {
 	jitter := time.Duration(rand.Intn(60)-30) * time.Second
-	return 300*time.Second + jitter
+	return CacheBaseTTL + jitter
 }
 
 func cacheTTL(base time.Duration) time.Duration {
@@ -77,7 +81,7 @@ func buildUserUpdatedEvent(ctx context.Context, u *domain.User, changedFields []
 		ChangedFields: changedFields,
 	}
 	if slices.Contains(changedFields, domain.FieldEmail) {
-		payload.Email = &u.Email
+		payload.Email = u.Email
 	}
 	return &domain.DomainEvent{
 		ID:         uuid.New().String(),
@@ -104,7 +108,7 @@ func buildUserProvisionedEvent(ctx context.Context, u *domain.User) *domain.Doma
 		OccurredAt: time.Now().UTC(),
 		Data: domain.UserProvisionedPayload{
 			UserID:    u.ID,
-			Email:     u.Email,
+			Email:     derefString(u.Email),
 			Username:  u.Username,
 			Source:    u.Source,
 			CreatedAt: u.CreatedAt,
@@ -171,6 +175,15 @@ func buildUserFieldsUpdatedEvent(ctx context.Context, tenantID, userID uuid.UUID
 		IPAddress: ipAddressFromContext(ctx),
 		UserAgent: userAgentFromContext(ctx),
 	}
+}
+
+func strPtr(s string) *string { return &s }
+
+func derefString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 func isDomainError(err error, sentinel error) bool {

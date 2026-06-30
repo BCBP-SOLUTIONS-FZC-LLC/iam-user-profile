@@ -636,7 +636,7 @@ func TestBatchGetUsers_SoftDeletedUserReturnedWithDeletedStatus(t *testing.T) {
 	deletedUser := fixtures.NewUser(tenantID, deletedID)
 	deletedUser.Status = domain.UserStatusDeleted
 	deletedUser.DisplayName = "Deleted user"
-	deletedUser.Email = "deleted+" + deletedID.String() + "@invalid"
+	deletedUser.Email = fixtures.StrPtr("deleted+" + deletedID.String() + "@invalid")
 	repo.users[deletedID] = deletedUser
 
 	svc := newSvc(repo)

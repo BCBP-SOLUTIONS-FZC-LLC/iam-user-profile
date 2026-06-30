@@ -117,7 +117,7 @@ jobs:
       # Commit the archive files produced by execute mode.
       # Skip in dry-run and on schedule (both are read-only).
       - name: Commit archived schemas
-        if: ${{ github.event_name == 'workflow_dispatch' ? inputs.dry_run == false : false }}
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run == false
         env:
           REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
         run: |
@@ -154,7 +154,7 @@ jobs:
   prune-production:
     name: Prune schemas → production
     runs-on: ubuntu-latest
-    if: ${{ github.event_name == 'workflow_dispatch' ? inputs.environment == 'production' : false }}
+    if: github.event_name == 'workflow_dispatch' && inputs.environment == 'production'
     environment: production
     permissions:
       contents: write

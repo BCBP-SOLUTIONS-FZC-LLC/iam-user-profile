@@ -11,6 +11,18 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// rateLimitScript atomically increments a counter and sets its expiry on first
+// write. Returns {count, remaining_pttl_ms} so callers can compute X-RateLimit-Reset
+// without a second round-trip.
+var rateLimitScript = redis.NewScript(`
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+    redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+local pttl = redis.call('PTTL', KEYS[1])
+return {count, pttl}
+`)
+
 // Cache implements port.Cache backed by Valkey (Redis-compatible).
 type Cache struct {
 	client *redis.Client
@@ -29,17 +41,19 @@ func New(addr string) *Cache {
 	if err != nil {
 		opts = &redis.Options{Addr: addr}
 	}
-	// Apply safe connection timeouts when the URL omits them.
-	// A stalled or partitioned Valkey node with no timeout would hold a goroutine
-	// (and the DB connection it may be guarding) for up to the 30 s app timeout.
+	// Apply tight timeouts when the URL omits them. Cache is a soft dependency:
+	// a slow Valkey must degrade to a fast miss, not stall the request until the
+	// DB-backed path is no longer within SLO. 50 ms read/write ensures the fallback
+	// costs less than one DB round-trip. Dial is slightly looser (100 ms) because
+	// new connections are rare in a healthy pool.
 	if opts.DialTimeout == 0 {
-		opts.DialTimeout = 2 * time.Second
+		opts.DialTimeout = 100 * time.Millisecond
 	}
 	if opts.ReadTimeout == 0 {
-		opts.ReadTimeout = 1 * time.Second
+		opts.ReadTimeout = 50 * time.Millisecond
 	}
 	if opts.WriteTimeout == 0 {
-		opts.WriteTimeout = 1 * time.Second
+		opts.WriteTimeout = 50 * time.Millisecond
 	}
 	return &Cache{client: redis.NewClient(opts)}
 }
@@ -109,6 +123,27 @@ func (c *Cache) SignatureKey(tenantID, userID uuid.UUID) string {
 
 func (c *Cache) NotifPrefsKey(tenantID, userID uuid.UUID) string {
 	return fmt.Sprintf("up:notif:%s:%s", tenantID, userID)
+}
+
+func (c *Cache) PresignRateLimitKey(tenantID, userID uuid.UUID) string {
+	return fmt.Sprintf("up:rl:sig:%s:%s", tenantID, userID)
+}
+
+func (c *Cache) RateLimitIncr(ctx context.Context, key string, window time.Duration) (int64, time.Time, error) {
+	res, err := rateLimitScript.Run(ctx, c.client, []string{key}, window.Milliseconds()).Result()
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	vals, ok := res.([]interface{})
+	if !ok || len(vals) < 2 {
+		return 0, time.Time{}, fmt.Errorf("rate_limit_incr: unexpected result type %T", res)
+	}
+	count, _ := vals[0].(int64)
+	pttlMs, _ := vals[1].(int64)
+	if pttlMs <= 0 {
+		pttlMs = window.Milliseconds()
+	}
+	return count, time.Now().Add(time.Duration(pttlMs) * time.Millisecond), nil
 }
 
 func (c *Cache) Health(ctx context.Context) error {

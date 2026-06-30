@@ -3,6 +3,7 @@ package fixtures
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,6 +100,10 @@ func (ls *LocalStackGlue) createRegistryAndSchemas(ctx context.Context, t *testi
 	if _, err := ls.GlueClient.CreateRegistry(ctx, &glue.CreateRegistryInput{
 		RegistryName: aws.String(GlueRegistryName),
 	}); err != nil {
+		// Glue is a LocalStack Pro feature. Skip gracefully in community edition.
+		if isLocalStackProRequired(err) {
+			t.Skipf("skipping: Glue API not available in LocalStack community edition (%v)", err)
+		}
 		t.Fatalf("NewLocalStackGlue: CreateRegistry: %v", err)
 	}
 
@@ -138,4 +143,14 @@ func (ls *LocalStackGlue) SchemaVersionID(ctx context.Context, t *testing.T, sch
 		t.Fatalf("SchemaVersionID %q: %v", schemaName, err)
 	}
 	return aws.ToString(out.SchemaVersionId)
+}
+
+// isLocalStackProRequired returns true when err indicates a LocalStack Pro-only feature
+// (HTTP 501 with "not yet implemented or pro feature" in the error message).
+func isLocalStackProRequired(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "501") || strings.Contains(msg, "pro feature") || strings.Contains(msg, "not yet implemented")
 }
