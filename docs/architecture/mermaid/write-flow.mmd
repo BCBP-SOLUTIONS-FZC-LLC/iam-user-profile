@@ -25,7 +25,7 @@ sequenceDiagram
         DB -->>- TX: 1 row updated
 
         TX ->>+ OB: INSERT outbox_events(id, type, tenant_id, payload, created_at)
-        Note over OB: same transaction — atomicity guaranteed<br/>no dual-write risk
+        Note over OB: ValidatingCodec validates JSON schema before insert (fail-closed)<br/>same transaction — atomicity guaranteed — no dual-write risk
         OB -->>- TX: inserted
 
         TX ->>+ DB: COMMIT
