@@ -1,0 +1,91 @@
+version: 2
+workdir: .
+
+allow:
+  depOnAnyVendor: true
+
+deps:
+  - name: domain
+    in: github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain
+
+  - name: port
+    in: github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port
+
+  - name: service
+    in: github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service
+
+  - name: requestctx
+    in: github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx
+
+  - name: adapters_inbound
+    in:
+      - github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/http
+      - github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/consumer
+
+  - name: adapters_outbound
+    in:
+      - github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres
+      - github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/valkey
+      - github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus
+      - github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3
+      - github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics
+
+  - name: cmd
+    in: github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/cmd/server
+
+commonVendors:
+  - github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon
+  - github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon
+  - github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events
+  - github.com/gin-gonic/gin
+  - github.com/jackc/pgx
+  - go.uber.org/zap
+  - go.opentelemetry.io
+  - github.com/prometheus/client_golang
+  - github.com/google/uuid
+  - github.com/aws/aws-sdk-go-v2
+
+rules:
+  # domain: no internal imports at all — pure value types only
+  domain:
+    mayDependOn: []
+
+  # port: only domain
+  port:
+    mayDependOn:
+      - domain
+
+  # service: domain + port + requestctx
+  service:
+    mayDependOn:
+      - domain
+      - port
+      - requestctx
+
+  # requestctx: no internal deps
+  requestctx:
+    mayDependOn: []
+
+  # inbound adapters: service + port + domain + requestctx (never outbound adapters)
+  adapters_inbound:
+    mayDependOn:
+      - service
+      - port
+      - domain
+      - requestctx
+
+  # outbound adapters: port + domain only (never service, never inbound)
+  adapters_outbound:
+    mayDependOn:
+      - port
+      - domain
+
+  # composition root: wires everything together — may import all layers
+  cmd:
+    mayDependOn:
+      - domain
+      - port
+      - service
+      - requestctx
+      - adapters_inbound
+      - adapters_outbound

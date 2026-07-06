@@ -62,9 +62,9 @@ jobs:
         run: make test-ci
 
       # Merge the three per-group coverage profiles into one and assert the
-      # combined statement coverage meets the 70% minimum threshold.
-      # Raise the threshold as the test suite matures — do not lower it.
-      - name: Coverage threshold gate (≥ 70%)
+      # combined statement coverage meets the 95% minimum threshold.
+      # Do not lower this threshold.
+      - name: Coverage threshold gate (≥ 95%)
         run: |
           # Append postgres and integration profiles onto the unit profile.
           # Skip headers (line 1) on appended files to keep the format valid.
@@ -74,11 +74,11 @@ jobs:
           COVERAGE=$(go tool cover -func=coverage.out | awk '/^total:/{gsub(/%/,""); print $3}')
           echo "Combined coverage: ${COVERAGE}%"
 
-          if awk "BEGIN{exit ($COVERAGE >= 70)}"; then
-            echo "::error file=coverage.out,title=Coverage below threshold::Combined coverage ${COVERAGE}% is below the 70% minimum — add tests for uncovered paths."
+          if awk "BEGIN{exit ($COVERAGE >= 95)}"; then
+            echo "::error file=coverage.out,title=Coverage below threshold::Combined coverage ${COVERAGE}% is below the 95% minimum — add tests for uncovered paths."
             exit 1
           fi
-          echo "Coverage gate passed (${COVERAGE}% >= 70%)"
+          echo "Coverage gate passed (${COVERAGE}% >= 95%)"
 
       # Enforces Clean Architecture dependency rules defined in .go-arch-lint.yml.
       # Prevents adapter code from being imported by core/domain or core/service.
