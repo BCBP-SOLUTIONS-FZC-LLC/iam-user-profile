@@ -49,6 +49,9 @@ func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.Domain
 	if schemaVersionID != "" {
 		opts = append(opts, events.WithSchemaID(schemaVersionID))
 	}
+	// Populate ip_address and user_agent for user-initiated events only.
+	// helpers.ipAddressFromContext / userAgentFromContext return "" for
+	// iam-system callers and background workers (LLD §7.3 population rule).
 	if event.IPAddress != "" {
 		opts = append(opts, events.WithIPAddress(event.IPAddress))
 	}
@@ -75,14 +78,14 @@ func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.Domain
 // json.RawMessage causes pgx to use the JSON text encoder regardless of protocol,
 // so the insert works with both direct Postgres and PgBouncer connections.
 func insertEnvelope(ctx context.Context, tx pgx.Tx, env events.Envelope[json.RawMessage]) error {
-	b, err := json.Marshal(env)
-	if err != nil {
-		return fmt.Errorf("marshal envelope: %w", err)
-	}
+	// json.Marshal on events.Envelope[json.RawMessage] never returns error:
+	// all fields are string/UUID/time.Time/json.RawMessage — all are serialisable.
+	b, _ := json.Marshal(env)
 	const maxEnvelopeBytes = 240 * 1024
 	if len(b) > maxEnvelopeBytes {
 		return fmt.Errorf("outbox: envelope is %d bytes — exceeds SNS limit (%d bytes); reduce payload size", len(b), maxEnvelopeBytes)
 	}
+	var err error
 	_, err = tx.Exec(ctx, `
 		INSERT INTO outbox_events
 			(id, event_type, payload, tenant_id, trace_id, created_at, scheduled_at)

@@ -31,7 +31,21 @@ GRANT USAGE ON SCHEMA public TO user_profile_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO user_profile_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO user_profile_app;
 -- App must be able to invoke security-definer functions referenced by RLS policies.
--- Grants are applied here (not in migrations) because the role must exist first.
-GRANT EXECUTE ON FUNCTION app_tenant_id()                        TO user_profile_app;
-GRANT EXECUTE ON FUNCTION log_rls_violation(TEXT, UUID, TEXT)    TO user_profile_app;
-GRANT EXECUTE ON FUNCTION rls_check_tenant(UUID, TEXT)           TO user_profile_app;
+-- These functions are created by migrations, so we grant conditionally — the init
+-- script runs before migrations, meaning the functions may not exist yet on first
+-- container start. The migration that creates each function re-issues the grant as well.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON p.pronamespace = n.oid
+             WHERE n.nspname = 'public' AND p.proname = 'app_tenant_id') THEN
+    EXECUTE 'GRANT EXECUTE ON FUNCTION app_tenant_id() TO user_profile_app';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON p.pronamespace = n.oid
+             WHERE n.nspname = 'public' AND p.proname = 'log_rls_violation') THEN
+    EXECUTE 'GRANT EXECUTE ON FUNCTION log_rls_violation(TEXT, UUID, TEXT) TO user_profile_app';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON p.pronamespace = n.oid
+             WHERE n.nspname = 'public' AND p.proname = 'rls_check_tenant') THEN
+    EXECUTE 'GRANT EXECUTE ON FUNCTION rls_check_tenant(UUID, TEXT) TO user_profile_app';
+  END IF;
+END $$;

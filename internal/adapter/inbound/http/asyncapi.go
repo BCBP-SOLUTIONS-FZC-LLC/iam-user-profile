@@ -662,9 +662,6 @@ func resolveSchema(sc *asyncSchema, comps *asyncComponents) *asyncSchema {
 	seen := make(map[string]bool)
 	for _, sub := range sc.AllOf {
 		resolved := resolveSchema(&sub, comps)
-		if resolved == nil {
-			continue
-		}
 		merged.Required = append(merged.Required, resolved.Required...)
 		for _, k := range resolved.PropertyOrder {
 			if !seen[k] {

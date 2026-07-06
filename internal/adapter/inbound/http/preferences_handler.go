@@ -68,7 +68,7 @@ func (h *PreferencesHandler) GetLLMPrefs(c *gin.Context) {
 // PutLLMPrefs replaces the LLM preferences for a user.
 //
 // @Summary      Update LLM preferences
-// @Description  Replaces the user's LLM preferences. Users may only update their own preferences unless they hold the admin role. Supports optimistic locking via expected_version. writing_tone must be one of: formal, casual, technical, conversational.
+// @Description  Replaces the user's LLM preferences. Users may only update their own preferences unless they hold the admin role. Supports optimistic locking via expected_version. writing_tone must be one of: formal, technical, concise, persuasive, neutral.
 // @Tags         LLM Preferences
 // @Accept       json
 // @Produce      json

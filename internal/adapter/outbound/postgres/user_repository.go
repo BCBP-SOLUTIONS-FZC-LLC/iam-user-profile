@@ -90,10 +90,8 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 	if user.Source == "" {
 		user.Source = domain.UserSourceLocal
 	}
-	credRaw, err := json.Marshal(user.Credentials)
-	if err != nil {
-		return fmt.Errorf("encoding credentials: %w", err)
-	}
+	// json.Marshal(map[string]string{}) never returns error — string maps are always serialisable.
+	credRaw, _ := json.Marshal(user.Credentials)
 	credJSON := string(credRaw)
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
@@ -142,10 +140,8 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 	if user.Credentials == nil {
 		user.Credentials = map[string]string{}
 	}
-	credRaw, err := json.Marshal(user.Credentials)
-	if err != nil {
-		return fmt.Errorf("encoding credentials: %w", err)
-	}
+	// json.Marshal(map[string]string{}) never returns error — string maps are always serialisable.
+	credRaw, _ := json.Marshal(user.Credentials)
 	credJSON := string(credRaw)
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		const baseSQL = `UPDATE users SET

@@ -36,6 +36,18 @@ func NewAvailabilityService(
 }
 
 func (s *AvailabilityService) GetAvailability(ctx context.Context, tenantID, userID uuid.UUID) (*domain.Availability, error) {
+	// Guard: verify the user exists and is active before returning availability.
+	// Without this, non-existent or soft-deleted users receive a synthetic
+	// zero-value record (RecordVersion:0, status:available) instead of 404.
+	// Cross-tenant requests are handled by RLS in production; in both cases
+	// FindByID returns ErrUserNotFound and we propagate it as 404.
+	user, err := s.users.FindByID(ctx, tenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if user.Status == domain.UserStatusDeleted {
+		return nil, domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
 	return s.avail.FindByUserID(ctx, tenantID, userID)
 }
 

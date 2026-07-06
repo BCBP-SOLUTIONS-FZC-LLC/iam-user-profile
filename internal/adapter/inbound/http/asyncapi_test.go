@@ -378,6 +378,59 @@ func TestUnmarshalYAML_ScalarNode_DecodeFails(t *testing.T) {
 	_ = err
 }
 
+// ── renderPropsTable: property in map but NOT in PropertyOrder → append guard ─
+// Covers `if !seen[k] { keys = append(keys, k) }` and sort comparator body.
+
+// TestRenderPropsTable_NilPropertyOrder covers `keys = sortedKeys(sc.Properties)`.
+// When PropertyOrder is nil/empty, sortedKeys is used as fallback.
+func TestRenderPropsTable_NilPropertyOrder_UsesSortedKeys(t *testing.T) {
+	var buf bytes.Buffer
+	sc := &asyncSchema{
+		Properties: map[string]asyncProp{
+			"bfield": {Type: "string"},
+			"afield": {Type: "integer"},
+		},
+		// PropertyOrder is nil → len(keys) == 0 → `keys = sortedKeys(sc.Properties)` covered
+	}
+	renderPropsTable(&buf, sc, "schema")
+	assert.Contains(t, buf.String(), "afield")
+	assert.Contains(t, buf.String(), "bfield")
+}
+
+func TestRenderPropsTable_PropertyNotInOrder_AppendsToKeys(t *testing.T) {
+	var buf bytes.Buffer
+	sc := &asyncSchema{
+		// "extra" is in Properties but NOT in PropertyOrder → append guard triggers
+		Properties: map[string]asyncProp{
+			"field1": {Type: "string"},
+			"extra":  {Type: "integer"},
+		},
+		PropertyOrder: []string{"field1"}, // "extra" missing from order
+		Required:      []string{"field1"}, // makes field1 required for sort comparator
+	}
+	renderPropsTable(&buf, sc, "schema")
+	// Both properties must appear in the output
+	assert.Contains(t, buf.String(), "field1")
+	assert.Contains(t, buf.String(), "extra")
+}
+
+func TestRenderPropsTable_SortComparator_RequiredFirst(t *testing.T) {
+	var buf bytes.Buffer
+	sc := &asyncSchema{
+		Properties: map[string]asyncProp{
+			"optional": {Type: "string"},
+			"required": {Type: "string"},
+		},
+		// Both in PropertyOrder; one is required → sort comparator called
+		PropertyOrder: []string{"optional", "required"},
+		Required:      []string{"required"},
+	}
+	renderPropsTable(&buf, sc, "schema")
+	// required field should appear (sort comparator body covered)
+	assert.Contains(t, buf.String(), "required")
+	assert.Contains(t, buf.String(), "optional")
+}
+
 // ── renderServers: long description truncation ────────────────────────────────
 
 func TestRenderServers_LongDescription_Truncated(t *testing.T) {

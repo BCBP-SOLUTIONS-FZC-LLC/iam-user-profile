@@ -5,6 +5,7 @@
 package metrics_test
 
 import (
+	"os"
 	"testing"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
@@ -81,6 +82,26 @@ func TestRegister_CalledTwice_DoesNotPanic(t *testing.T) {
 			metrics.Register()
 		}()
 	})
+}
+
+// TestRegister_DevVersion_WhenBuildVersionUnset covers the `version = "dev"` branch
+// inside Register() that runs only when BUILD_VERSION env var is not set.
+// make exports BUILD_VERSION, so we explicitly unset it for this test.
+func TestRegister_DevVersion_WhenBuildVersionUnset(t *testing.T) {
+	orig := os.Getenv("BUILD_VERSION")
+	_ = os.Unsetenv("BUILD_VERSION")
+	defer func() {
+		if orig != "" {
+			_ = os.Setenv("BUILD_VERSION", orig)
+		}
+	}()
+
+	func() {
+		defer func() { recover() }() //nolint:errcheck
+		metrics.Register()           // version = "dev" branch executes here
+	}()
+	// Verify vars are set regardless.
+	assert.NotNil(t, metrics.UsersProvisioned)
 }
 
 // TestRegister_AvailabilityChanges_AllValidStatuses verifies the counter vec

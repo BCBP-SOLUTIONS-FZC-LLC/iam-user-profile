@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -361,7 +362,176 @@ func TestUserRepository_FindManyByIDs_FiltersByTenant(t *testing.T) {
 	_ = appCtxB
 }
 
+// TestUserRepository_FindManyByIDs_EmptySlice_ReturnsEmpty covers the early-return
+// path `return []*domain.User{}, nil` when the caller passes an empty IDs slice.
+// No database round-trip should occur in this case.
+func TestUserRepository_FindManyByIDs_EmptySlice_ReturnsEmpty(t *testing.T) {
+	ctx := context.Background()
+	pool, _, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := pgadapter.NewUserRepository(pool)
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	users, err := repo.FindManyByIDs(appCtx, tenantID, []uuid.UUID{})
+	require.NoError(t, err)
+	assert.Empty(t, users)
+}
+
+// TestUserRepository_Update_WithUsername_SetsUsername covers the
+// `if user.Username != "" { usernameArg = &user.Username }` branch inside Update.
+// When Username is non-empty the pointer must be populated so the DB column is updated.
+func TestUserRepository_Update_WithUsername_SetsUsername(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "username@example.com")
+	repo := pgadapter.NewUserRepository(pool)
+
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+	u, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err)
+
+	// Set a non-empty username — triggers the usernameArg branch.
+	u.Username = "alice_123"
+	u.DisplayName = "Alice"
+	err = repo.Update(appCtx, u, nil)
+	require.NoError(t, err)
+
+	updated, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "alice_123", updated.Username)
+}
+
+// TestUserRepository_Update_UserNotFound_ReturnsNotFoundError covers the
+// `return domain.NewError(ErrUserNotFound, "user not found or already deleted")` path.
+// This fires when RowsAffected() == 0 and expectedVersion is nil — i.e. the WHERE
+// clause matched no rows because the user ID simply does not exist in the tenant.
+func TestUserRepository_Update_UserNotFound_ReturnsNotFoundError(t *testing.T) {
+	ctx := context.Background()
+	pool, _, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := pgadapter.NewUserRepository(pool)
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	// userID was never inserted — Update must surface ErrUserNotFound.
+	user := &domain.User{
+		ID:          uuid.New(), // deliberately unknown ID
+		TenantID:    tenantID,
+		DisplayName: "Ghost",
+		Status:      domain.UserStatusActive,
+		Credentials: map[string]string{},
+	}
+	err := repo.Update(appCtx, user, nil) // no expectedVersion
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
+}
+
+// TestUserRepository_Upsert_DuplicateEmail_ReturnsUserAlreadyExists covers the
+// unique-violation branch in Upsert: when a second user is upserted with an email
+// that already belongs to another active user in the same tenant, the adapter must
+// map pgErr.Code == "23505" → domain.ErrUserAlreadyExists.
+func TestUserRepository_Upsert_DuplicateEmail_ReturnsUserAlreadyExists(t *testing.T) {
+	ctx := context.Background()
+	pool, _, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID := uuid.New()
+	userA := uuid.New()
+	userB := uuid.New()
+
+	repoA := pgadapter.NewUserRepository(pool)
+	appCtxA := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userA))
+
+	sharedEmail := "shared-" + uuid.New().String()[:8] + "@example.com"
+
+	// Insert the first user with the shared email.
+	now := time.Now().UTC()
+	user1 := &domain.User{
+		ID:          userA,
+		TenantID:    tenantID,
+		Email:       &sharedEmail,
+		DisplayName: "User A",
+		Status:      domain.UserStatusActive,
+		Credentials: map[string]string{},
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	require.NoError(t, repoA.Upsert(appCtxA, user1))
+
+	// Attempt to upsert a DIFFERENT user ID with the same email in the same tenant.
+	// The partial unique index users_tenant_email_active_idx fires → pgErr.Code "23505".
+	appCtxB := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userB))
+	user2 := &domain.User{
+		ID:          userB,
+		TenantID:    tenantID,
+		Email:       &sharedEmail, // same email — violates the unique index
+		DisplayName: "User B",
+		Status:      domain.UserStatusActive,
+		Credentials: map[string]string{},
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	err := pgadapter.NewUserRepository(pool).Upsert(appCtxB, user2)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrUserAlreadyExists),
+		"duplicate active email within the same tenant must map to ErrUserAlreadyExists, got: %v", err)
+}
+
 // ── helpers ───────────────────────────────────────────────────────────────────
+
+// TestUserRepository_FindManyByIDs_InvalidCredentialsJSON covers the
+// `return err` inside the `for rows.Next()` loop in FindManyByIDs when
+// scanUser fails to decode credentials JSON (non-object JSON string).
+func TestUserRepository_FindManyByIDs_InvalidCredentialsJSON(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := pgadapter.NewUserRepository(pool)
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	// Insert a user with a JSON string (not object) in credentials — valid JSONB
+	// but json.Unmarshal into map[string]string will fail.
+	now := time.Now().UTC()
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO users (id, tenant_id, email, status, record_version, credentials, created_at, updated_at)
+		VALUES ($1, $2, $3, 'active', 1, '"not_an_object"'::jsonb, $4, $4)`,
+		userID, tenantID, "badcreds@example.com", now,
+	)
+	require.NoError(t, err)
+
+	// FindManyByIDs → rows.Next() → scanUser → json.Unmarshal(credJSON, &map) → error
+	// wrapConnErr wraps the decode error as "dependency_unavailable: database unavailable"
+	_, err = repo.FindManyByIDs(appCtx, tenantID, []uuid.UUID{userID})
+	require.Error(t, err, "must fail when credentials is a JSON string not object")
+}
+
+// TestUserRepository_UpsertPrimaryEmail_UserEmailsTableMissing covers `return err`
+// in UpsertPrimaryEmail when the first UPDATE on user_emails fails.
+func TestUserRepository_UpsertPrimaryEmail_UserEmailsTableMissing(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := pgadapter.NewUserRepository(pool)
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	// Drop user_emails so the UPDATE inside UpsertPrimaryEmail fails.
+	_, err := rawPool.Exec(ctx, `DROP TABLE IF EXISTS user_emails CASCADE`)
+	require.NoError(t, err)
+
+	// UpsertPrimaryEmail → tx.Exec(UPDATE user_emails...) → table missing → error
+	err = repo.UpsertPrimaryEmail(appCtx, tenantID, userID, "new@example.com")
+	require.Error(t, err, "must fail when user_emails table does not exist")
+}
 
 func seedUser(ctx context.Context, t *testing.T, rawPool *pgxpool.Pool, tenantID, userID uuid.UUID, email string) {
 	t.Helper()
@@ -373,3 +543,4 @@ func seedUser(ctx context.Context, t *testing.T, rawPool *pgxpool.Pool, tenantID
 	)
 	require.NoError(t, err)
 }
+

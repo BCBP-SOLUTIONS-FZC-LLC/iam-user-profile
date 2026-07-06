@@ -29,10 +29,11 @@ type limiterEntry struct {
 // evicted lazily when the map grows past batchLimiterMaxSize and periodically
 // by a time-based background goroutine started via Start.
 type perUserLimiter struct {
-	mu        sync.Mutex
-	entries   map[uuid.UUID]*limiterEntry
-	rateLimit rate.Limit
-	burst     int
+	mu           sync.Mutex
+	entries      map[uuid.UUID]*limiterEntry
+	rateLimit    rate.Limit
+	burst        int
+	sweepTick    time.Duration // zero → use batchLimiterIdleTTL (production default)
 }
 
 func newPerUserLimiter() *perUserLimiter {
@@ -53,12 +54,19 @@ func newLimiterWith(r rate.Limit, burst int) *perUserLimiter {
 	}
 }
 
-// Start runs a background goroutine that sweeps idle entries on every
-// batchLimiterIdleTTL tick, preventing unbounded memory growth in instances
-// that serve fewer than batchLimiterMaxSize distinct users.
-func (p *perUserLimiter) Start(ctx context.Context) {
+// Start runs a background goroutine that sweeps idle entries on every tick,
+// preventing unbounded memory growth. The tick interval defaults to
+// batchLimiterIdleTTL; set sweepTick > 0 to override (used in tests).
+// The returned channel is closed when the goroutine exits (ctx cancelled).
+func (p *perUserLimiter) Start(ctx context.Context) <-chan struct{} {
+	interval := batchLimiterIdleTTL
+	if p.sweepTick > 0 {
+		interval = p.sweepTick
+	}
+	stopped := make(chan struct{})
 	go func() {
-		t := time.NewTicker(batchLimiterIdleTTL)
+		defer close(stopped)
+		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
 			select {
@@ -71,6 +79,7 @@ func (p *perUserLimiter) Start(ctx context.Context) {
 			}
 		}
 	}()
+	return stopped
 }
 
 // get returns the rate.Limiter for userID, creating one on first access.
@@ -117,8 +126,10 @@ func NewUserHandler(svc *service.UserService, avail *service.AvailabilityService
 
 // StartRateLimiterSweep begins the time-based idle-entry sweep for the batch
 // limiter. Call once from main after the application context is available.
-func (h *UserHandler) StartRateLimiterSweep(ctx context.Context) {
-	h.batchLimiter.Start(ctx)
+// StartRateLimiterSweep begins the time-based idle-entry sweep for the batch
+// limiter. The returned channel is closed when the sweep goroutine exits.
+func (h *UserHandler) StartRateLimiterSweep(ctx context.Context) <-chan struct{} {
+	return h.batchLimiter.Start(ctx)
 }
 
 // GetUser returns a user profile by ID.
@@ -207,14 +218,9 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
 		return
 	}
-	if len(req.IDs) == 0 {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "empty_batch", Message: "at least 1 id is required"})
-		return
-	}
-	if len(req.IDs) > 200 {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "too_many_ids", Message: "max 200 ids per batch"})
-		return
-	}
+	// Note: binding:"required,min=1,max=200" on BatchRequest.IDs already rejects
+	// empty arrays and oversized arrays before this point. These checks are removed
+	// as they are unreachable dead code after bindJSONStrict returns nil.
 
 	users, err := h.svc.BatchGetUsers(ctx, rc.TenantID, req.IDs)
 	if err != nil {

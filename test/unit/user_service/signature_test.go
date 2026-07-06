@@ -16,6 +16,7 @@ import (
 // ── GetUserForSignatureUpdate ─────────────────────────────────────────────────
 
 func TestGetUserForSignatureUpdate_Success(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -30,6 +31,7 @@ func TestGetUserForSignatureUpdate_Success(t *testing.T) {
 }
 
 func TestGetUserForSignatureUpdate_UserNotFound(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	svc := newSvc(newFakeUserRepo())
 
@@ -39,6 +41,7 @@ func TestGetUserForSignatureUpdate_UserNotFound(t *testing.T) {
 }
 
 func TestGetUserForSignatureUpdate_UpdateFails(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := &errorOnUpdateRepo{fakeUserRepo: newFakeUserRepo()}
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -51,6 +54,7 @@ func TestGetUserForSignatureUpdate_UpdateFails(t *testing.T) {
 // ── ClearSignature ────────────────────────────────────────────────────────────
 
 func TestClearSignature_Success(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -66,6 +70,7 @@ func TestClearSignature_Success(t *testing.T) {
 }
 
 func TestClearSignature_UserNotFound(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	svc := newSvc(newFakeUserRepo())
 
@@ -77,6 +82,7 @@ func TestClearSignature_UserNotFound(t *testing.T) {
 // ── EnsureSelfProvisioned: non-UserNotFound error ─────────────────────────────
 
 func TestEnsureSelfProvisioned_NonNotFoundError_Propagated(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	dbErr := errors.New("connection refused")
 	repo := &alwaysErrorRepo{err: dbErr}
@@ -91,6 +97,7 @@ func TestEnsureSelfProvisioned_NonNotFoundError_Propagated(t *testing.T) {
 // ── GetUserForSignatureUpdate: EventPublisher branch ─────────────────────────
 
 func TestGetUserForSignatureUpdate_PublishesEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -111,6 +118,7 @@ func TestGetUserForSignatureUpdate_PublishesEvent(t *testing.T) {
 // ── GetUserForSignatureUpdate: cache.Delete failure is non-fatal ──────────────
 
 func TestGetUserForSignatureUpdate_CacheDeleteError_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -128,6 +136,7 @@ func TestGetUserForSignatureUpdate_CacheDeleteError_Succeeds(t *testing.T) {
 // ── ClearSignature: EventPublisher branch ─────────────────────────────────────
 
 func TestClearSignature_PublishesEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -148,6 +157,7 @@ func TestClearSignature_PublishesEvent(t *testing.T) {
 // ── ClearSignature: cache.Delete failure is non-fatal ─────────────────────────
 
 func TestClearSignature_CacheDeleteError_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -174,6 +184,7 @@ func (r *errorOnUpdateRepo) Update(_ context.Context, _ *domain.User, _ *int64) 
 // LLD §5.5 / §17 / §9.1: version_conflict → 409 when record_version in DB does
 // not match expected_version supplied by the client (optimistic concurrency guard).
 func TestGetUserForSignatureUpdate_StaleVersion_VersionConflict(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)

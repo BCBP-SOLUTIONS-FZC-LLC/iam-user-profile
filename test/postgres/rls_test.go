@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	eventbusadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
@@ -189,3 +191,66 @@ func TestRLSOnAvailability(t *testing.T) {
 		assert.Equal(t, userID, avail.UserID)
 	})
 }
+
+// TestRLSOnAvailability_CrossTenantPUT is the AV-26 regression test.
+// Verifies that a cross-tenant PUT /users/{id}/availability returns 404
+// via the RLS path: SetAvailability calls users.FindByID(tenantB, userA_ID);
+// PostgreSQL RLS filters the row → ErrUserNotFound → 404.
+//
+// Run with: go test ./test/postgres/... -tags=postgres -v
+func TestRLSOnAvailability_CrossTenantPUT(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+
+	userRepo := pgadapter.NewUserRepository(pool)
+	availRepo := pgadapter.NewAvailabilityRepository(pool)
+	cache := &noopCache{}
+	publisher := eventbusadapter.New("iam-user-profile", eventbusadapter.NoopCodec{})
+	txRunner := pgadapter.NewTxRunner(pool, publisher)
+	svc := service.NewAvailabilityService(availRepo, userRepo, cache, txRunner)
+
+	tenantA := uuid.New()
+	tenantB := uuid.New()
+	userID := uuid.New()
+	now := time.Now().UTC()
+
+	// Seed the user in tenantA as superuser (bypasses RLS).
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO users (id, tenant_id, email, status, record_version, created_at, updated_at)
+		VALUES ($1, $2, $3, 'active', 1, $4, $4)`,
+		userID, tenantA, fmt.Sprintf("av26-%s@example.com", userID), now,
+	)
+	require.NoError(t, err)
+
+	// Caller is from tenantB — GUC set to tenantB.
+	// SetAvailability calls users.FindByID(ctx, tenantB, userID).
+	// RLS: tenant_id = tenantA ≠ app.tenant_id = tenantB → 0 rows → ErrUserNotFound.
+	rcB := &requestctx.RequestContext{UserID: uuid.New(), TenantID: tenantB}
+	ctxB := withGUC(ctx, rcB)
+
+	_, err = svc.SetAvailability(ctxB, tenantB, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityBusy,
+	})
+	require.Error(t, err, "AV-26: cross-tenant PUT availability must return an error")
+	assert.True(t, strings.Contains(err.Error(), "not found"),
+		"AV-26: error must be ErrUserNotFound (RLS filtered the user row), got: %v", err)
+}
+
+// noopCache satisfies port.Cache for RLS tests (no caching needed).
+type noopCache struct{}
+
+func (noopCache) Get(_ context.Context, _ string) ([]byte, error)                             { return nil, nil }
+func (noopCache) MGet(_ context.Context, _ []string) ([][]byte, error)                        { return nil, nil }
+func (noopCache) Set(_ context.Context, _ string, _ []byte, _ time.Duration) error            { return nil }
+func (noopCache) SetNX(_ context.Context, _ string, _ []byte, _ time.Duration) (bool, error)  { return false, nil }
+func (noopCache) Delete(_ context.Context, _ ...string) error                                  { return nil }
+func (noopCache) RateLimitIncr(_ context.Context, _ string, _ time.Duration) (int64, time.Time, error) {
+	return 0, time.Time{}, nil
+}
+func (noopCache) Health(_ context.Context) error                       { return nil }
+func (noopCache) UserKey(_, _ uuid.UUID) string                        { return "" }
+func (noopCache) LLMContextKey(_, _ uuid.UUID) string                  { return "" }
+func (noopCache) LLMPrefsKey(_, _ uuid.UUID) string                    { return "" }
+func (noopCache) SignatureKey(_, _ uuid.UUID) string                   { return "" }
+func (noopCache) NotifPrefsKey(_, _ uuid.UUID) string                  { return "" }
+func (noopCache) PresignRateLimitKey(_, _ uuid.UUID) string            { return "" }

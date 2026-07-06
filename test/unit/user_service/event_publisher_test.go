@@ -17,6 +17,7 @@ import (
 // TestUpdateUser_WithEventPublisher covers the EventPublisher branch
 // (line: if pub, ok := port.EventPublisherFromContext(txCtx); ok).
 func TestUpdateUser_WithEventPublisher_EnqueuesEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -36,6 +37,7 @@ func TestUpdateUser_WithEventPublisher_EnqueuesEvent(t *testing.T) {
 // TestBatchGetUsers_CorruptCachePartial covers the decode-error-fallback branch
 // inside BatchGetUsers (corrupt JSON in cache → append to missIDs).
 func TestBatchGetUsers_CorruptCachePartial(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	id1, id2 := uuid.New(), uuid.New()
 

@@ -10,6 +10,7 @@ import (
 // TestBatchRateLimiter verifies that the in-process rate limiter correctly
 // rejects requests once the burst is exhausted.
 func TestBatchRateLimiter_AllowsUpToBurst(t *testing.T) {
+	t.Parallel()
 	const burst = 5
 	lim := rate.NewLimiter(rate.Limit(20), burst)
 
@@ -19,6 +20,7 @@ func TestBatchRateLimiter_AllowsUpToBurst(t *testing.T) {
 }
 
 func TestBatchRateLimiter_BlocksAfterBurstExhausted(t *testing.T) {
+	t.Parallel()
 	const burst = 5
 	lim := rate.NewLimiter(rate.Limit(20), burst)
 
@@ -35,6 +37,7 @@ func TestBatchRateLimiter_BlocksAfterBurstExhausted(t *testing.T) {
 // user's bucket does not affect another user's allowance — the core guarantee
 // of per-user rate limiting vs. a single shared limiter.
 func TestBatchRateLimiter_UsersHaveIsolatedBuckets(t *testing.T) {
+	t.Parallel()
 	const burst = 5
 
 	// Simulate two users each getting their own limiter (as perUserLimiter.get does).

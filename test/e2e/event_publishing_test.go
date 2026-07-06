@@ -5,9 +5,12 @@ package e2e_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	eventbusadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -589,4 +592,92 @@ func extractEventTypes(t *testing.T, bodies []string) map[string]bool {
 		types[env.Type] = true
 	}
 	return types
+}
+
+// ── TestE2E_DLQ_PoisonMessage_E2E13 ─────────────────────────────────────────
+//
+// Verifies E2E-13: a poison message that consistently fails processing is moved
+// to the DLQ after maxReceiveCount=5 attempts.
+//
+// The test:
+//  1. Sends a raw "poison" JSON message directly to user-audit-q (bypassing SNS).
+//  2. Receives it 5 times WITHOUT deleting it — each receive increments the
+//     ApproximateReceiveCount attribute. After the 5th receive, SQS/LocalStack
+//     moves it to user-audit-q-dlq automatically.
+//  3. Uses ChangeMessageVisibility(0) after each receive to make the message
+//     immediately visible again (avoids waiting for the default 30s timeout).
+//  4. Asserts the message appears in the DLQ and is absent from the main queue.
+//
+// Run: go test -tags=e2e ./test/e2e/... -run TestE2E_DLQ_PoisonMessage_E2E13 -v
+func TestE2E_DLQ_PoisonMessage_E2E13(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+
+	ls := fixtures.NewLocalStackSNSSQS(ctx, t)
+
+	// ── 1. Resolve the DLQ URL for user-audit-q-dlq ───────────────────────────
+	dlqOut, err := ls.SQSClient.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{
+		QueueName: aws.String(fixtures.AuditDLQName),
+	})
+	require.NoError(t, err, "E2E-13: must resolve DLQ URL for %s", fixtures.AuditDLQName)
+	dlqURL := aws.ToString(dlqOut.QueueUrl)
+
+	// ── 2. Send a poison message directly to the audit queue ──────────────────
+	poisonBody := fmt.Sprintf(`{"type":"poison.pill","id":"e2e13-%s","source":"test"}`, t.Name())
+	_, err = ls.SQSClient.SendMessage(ctx, &sqs.SendMessageInput{
+		QueueUrl:    aws.String(ls.AuditQueueURL),
+		MessageBody: aws.String(poisonBody),
+	})
+	require.NoError(t, err, "E2E-13: must send poison message to audit queue")
+
+	// ── 3. Receive message 5 times without deleting (simulates consumer failure) ─
+	// After maxReceiveCount=5 receives, SQS/LocalStack moves it to the DLQ.
+	const maxReceiveCount = 5
+	var receiptHandle *string
+	for attempt := 1; attempt <= maxReceiveCount; attempt++ {
+		// Short visibility timeout poll
+		out, receiveErr := ls.SQSClient.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
+			QueueUrl:            aws.String(ls.AuditQueueURL),
+			MaxNumberOfMessages: 1,
+			WaitTimeSeconds:     2,
+			VisibilityTimeout:   1, // 1-second timeout so message returns quickly
+		})
+		require.NoError(t, receiveErr, "E2E-13: attempt %d: ReceiveMessage must not error", attempt)
+		require.Len(t, out.Messages, 1, "E2E-13: attempt %d: must receive the poison message", attempt)
+
+		receiptHandle = out.Messages[0].ReceiptHandle
+		t.Logf("E2E-13: attempt %d/%d — received message, NOT deleting (simulating failure)",
+			attempt, maxReceiveCount)
+
+		if attempt < maxReceiveCount {
+			// Make message immediately visible for the next receive (skip the visibility timeout).
+			_, visErr := ls.SQSClient.ChangeMessageVisibility(ctx, &sqs.ChangeMessageVisibilityInput{
+				QueueUrl:          aws.String(ls.AuditQueueURL),
+				ReceiptHandle:     receiptHandle,
+				VisibilityTimeout: 0,
+			})
+			require.NoError(t, visErr, "E2E-13: must reset visibility for next attempt")
+		}
+		// On the 5th attempt, let the visibility timeout expire naturally (1s).
+		// LocalStack will then move the message to the DLQ.
+	}
+
+	// ── 4. Wait briefly for LocalStack to move message to DLQ ─────────────────
+	// After the 5th receive + 1s visibility timeout, the DLQ redrive fires.
+	time.Sleep(3 * time.Second)
+
+	// ── 5. Assert: message is in the DLQ ─────────────────────────────────────
+	dlqMessages := ls.PollQueue(ctx, t, dlqURL, 1, 10*time.Second)
+	require.NotEmpty(t, dlqMessages,
+		"E2E-13: poison message must appear in DLQ (%s) after %d failed attempts",
+		fixtures.AuditDLQName, maxReceiveCount)
+	assert.Contains(t, dlqMessages[0], "poison.pill",
+		"E2E-13: DLQ message must be the original poison message body")
+	t.Logf("E2E-13: poison message confirmed in DLQ after %d failed attempts", maxReceiveCount)
+
+	// ── 6. Assert: main queue is now empty ────────────────────────────────────
+	mainQueueMessages := ls.DrainQueue(ctx, t, ls.AuditQueueURL)
+	assert.Empty(t, mainQueueMessages,
+		"E2E-13: main audit queue must be empty after DLQ redrive")
 }

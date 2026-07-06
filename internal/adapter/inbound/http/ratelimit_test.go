@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	otelsdk "go.opentelemetry.io/otel/sdk/trace"
 	"golang.org/x/time/rate"
 )
 
@@ -43,7 +44,7 @@ func (c *errRateLimitCache) RateLimitIncr(_ context.Context, _ string, _ time.Du
 func newGinCtx() (*gin.Context, *httptest.ResponseRecorder) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/", nil).WithContext(context.Background())
+	c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/", nil)
 	return c, w
 }
 
@@ -161,8 +162,37 @@ func TestPerUserLimiter_Sweep_KeepsRecentEntries(t *testing.T) {
 func TestPerUserLimiter_Start_ExitsOnContextCancel(t *testing.T) {
 	l := newLimiterWith(10, 5)
 	ctx, cancel := context.WithCancel(context.Background())
-	l.Start(ctx)
-	cancel() // goroutine should exit cleanly
+	stopped := l.Start(ctx)
+	cancel()
+	// Block until the goroutine closes stopped — ensures line 67 (return after ctx.Done()) is executed.
+	select {
+	case <-stopped:
+		// goroutine exited cleanly — ctx.Done() branch covered
+	case <-time.After(2 * time.Second):
+		t.Fatal("goroutine did not exit after context cancel within 2s")
+	}
+}
+
+// TestPerUserLimiter_Start_TickerPathSweepsEntries covers the case <-t.C branch (line 70)
+// by using a very short sweep interval so the ticker fires during the test.
+func TestPerUserLimiter_Start_TickerPathSweepsEntries(t *testing.T) {
+	l := &perUserLimiter{
+		entries:   make(map[uuid.UUID]*limiterEntry),
+		rateLimit: 10,
+		burst:     5,
+		sweepTick: 5 * time.Millisecond, // fires quickly in tests instead of 1 hour
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := l.Start(ctx)
+	// Wait long enough for the ticker to fire at least once (case <-t.C: branch).
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	select {
+	case <-stopped:
+		// ticker branch AND ctx.Done() branch both covered
+	case <-time.After(2 * time.Second):
+		t.Fatal("goroutine did not exit within 2s")
+	}
 }
 
 // ── checkRateLimit unit tests ─────────────────────────────────────────────────
@@ -190,8 +220,8 @@ func TestCheckRateLimit_BlocksWhenExhausted(t *testing.T) {
 }
 
 func TestNewLimiterWith_AllowsBurst(t *testing.T) {
-	const rate, burst = 1, 3
-	l := newLimiterWith(rate, burst)
+	const r, burst = 1, 3
+	l := newLimiterWith(r, burst)
 	id := uuid.New()
 	lim := l.get(id)
 	// All burst tokens available immediately.
@@ -199,6 +229,21 @@ func TestNewLimiterWith_AllowsBurst(t *testing.T) {
 		assert.True(t, lim.Allow(), "burst token %d must be available", i+1)
 	}
 	assert.False(t, lim.Allow(), "token beyond burst must be denied")
+}
+
+// TestPerUserLimiter_Get_TriggersSweepAtMaxSize covers the
+// `if len(p.entries) > batchLimiterMaxSize { p.sweep() }` branch in get().
+// This requires batchLimiterMaxSize+1 unique entries in the map.
+func TestPerUserLimiter_Get_TriggersSweepAtMaxSize(t *testing.T) {
+	l := newLimiterWith(rate.Limit(batchRateLimit), batchRateBurst)
+	// Fill the map to batchLimiterMaxSize entries.
+	for i := 0; i <= batchLimiterMaxSize; i++ {
+		l.get(uuid.New())
+	}
+	// This call finds len(entries) > batchLimiterMaxSize → p.sweep() called.
+	// sweep() removes nothing (all entries are fresh) but the branch is covered.
+	l.get(uuid.New())
+	assert.Greater(t, len(l.entries), 0)
 }
 
 // ── respondValidationErrors: covers endpoint="" fallback and nil rc ───────────
@@ -346,4 +391,45 @@ func TestGUCBridgeMiddleware_InvalidTenantID_Returns401(t *testing.T) {
 
 	// Invalid tenant ID → GUCBridgeMiddleware returns 401 invalid_identity
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+// TestRespondValidationErrors_WithOtelSpan_CapturesTraceID covers the
+// `traceID = span.SpanContext().TraceID().String()` branch inside respondValidationErrors.
+// A real OTel SDK TracerProvider produces spans with valid span contexts so
+// span.SpanContext().IsValid() returns true — exercising the traceID assignment.
+func TestRespondValidationErrors_WithOtelSpan_CapturesTraceID(t *testing.T) {
+	// Create a real OTel SDK tracer provider so the span context is valid.
+	tp := otelsdk.NewTracerProvider()
+	tracer := tp.Tracer("test")
+	ctx, span := tracer.Start(context.Background(), "test-span")
+	defer span.End()
+
+	c, w := newGinCtx()
+	c.Request = c.Request.WithContext(ctx)
+
+	errs := []service.FieldError{{Field: "name", Code: "required", Message: "name is required"}}
+	respondValidationErrors(c, noopLog{}, errs, nil)
+
+	// The OTel span context is valid → traceID branch executes; response is still 422.
+	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
+}
+
+// ── RegisterValidators: !ok branch (line 45) ─────────────────────────────────
+// Fires when binding.Validator.Engine() does not return *validator.Validate.
+// We temporarily replace the global validator with a stub, call RegisterValidators,
+// and verify it returns early without panic.
+
+type stubValidator struct{}
+
+func (stubValidator) ValidateStruct(any) error { return nil }
+func (stubValidator) Engine() any              { return "not-a-validator" } // NOT *validator.Validate
+
+func TestRegisterValidators_NonValidatorEngine_ReturnsEarly(t *testing.T) {
+	orig := binding.Validator
+	binding.Validator = stubValidator{}
+	defer func() { binding.Validator = orig }()
+
+	// Must not panic — the !ok branch returns immediately.
+	assert.NotPanics(t, func() { RegisterValidators() },
+		"RegisterValidators must return early when engine is not *validator.Validate")
 }

@@ -16,6 +16,7 @@ import (
 // ── PatchIdentity: Update error ───────────────────────────────────────────────
 
 func TestPatchIdentity_UpdateFails(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	updateErr := errors.New("update failed")
 	repo := &errorOnUpdateUserRepo{
@@ -36,6 +37,7 @@ func TestPatchIdentity_UpdateFails(t *testing.T) {
 // ── SoftDelete: SoftDelete error ─────────────────────────────────────────────
 
 func TestSoftDelete_SoftDeleteFails(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	softDeleteErr := errors.New("soft delete failed")
 	repo := &errorOnSoftDeleteRepo{
@@ -53,6 +55,7 @@ func TestSoftDelete_SoftDeleteFails(t *testing.T) {
 // ── Provision: avail.Upsert error ────────────────────────────────────────────
 
 func TestProvision_AvailUpsertFails(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availErr := errors.New("avail upsert failed")
 	availRepo := &errorAvailUpsertRepo{err: availErr}
@@ -140,6 +143,7 @@ func (r *errorAvailUpsertRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Ava
 // ── Provision: prefs.UpsertLLMPrefs error ─────────────────────────────────────
 
 func TestProvision_PrefsUpsertFails(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	prefsErr := errors.New("prefs upsert failed")
 	prefsRepo := &errorOnUpsertPrefsRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), err: prefsErr}
@@ -167,6 +171,7 @@ func (r *errorOnUpsertPrefsRepo) UpsertLLMPrefs(_ context.Context, _ *domain.LLM
 // ── Provision: FindByID non-UserNotFound DB error (line 60-62) ───────────────
 
 func TestProvision_FindByIDNonUserNotFoundError(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	dbErr := errors.New("connection refused")
 	repo := &errorOnFindByIDRepo{err: dbErr}
@@ -183,6 +188,7 @@ func TestProvision_FindByIDNonUserNotFoundError(t *testing.T) {
 // ── Provision: UpsertPrimaryEmail error inside transaction (line 93-95) ──────
 
 func TestProvision_UpsertPrimaryEmailFails(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	emailErr := errors.New("email upsert failed")
 	repo := &errorOnUpsertPrimaryEmailRepo{
@@ -202,6 +208,7 @@ func TestProvision_UpsertPrimaryEmailFails(t *testing.T) {
 // ── PatchIdentity: user with nil Credentials (line 153-155) ──────────────────
 
 func TestPatchIdentity_UserWithNilCredentials_InitializesMap(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -221,6 +228,7 @@ func TestPatchIdentity_UserWithNilCredentials_InitializesMap(t *testing.T) {
 // ── PatchIdentity: UpsertPrimaryEmail error inside transaction (line 184-186) ─
 
 func TestPatchIdentity_UpsertPrimaryEmailFails(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	emailErr := errors.New("email upsert failed in patch")
 	repo := &errorOnUpsertPrimaryEmailRepo{
@@ -241,6 +249,7 @@ func TestPatchIdentity_UpsertPrimaryEmailFails(t *testing.T) {
 // ── SoftDelete: FindByID returns non-UserNotFound DB error (line 211) ─────────
 
 func TestSoftDelete_FindByIDNonUserNotFoundError(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	dbErr := errors.New("connection refused")
 	repo := &errorOnFindByIDRepo{err: dbErr}

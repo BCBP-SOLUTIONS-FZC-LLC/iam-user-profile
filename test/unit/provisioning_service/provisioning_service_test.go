@@ -74,6 +74,7 @@ func newSvc(userRepo *fakeUserRepo) *service.ProvisioningService {
 // ── Provision ─────────────────────────────────────────────────────────────────
 
 func TestProvision_CreatesNewUser(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(newFakeUserRepo())
 
@@ -94,6 +95,7 @@ func TestProvision_CreatesNewUser(t *testing.T) {
 }
 
 func TestProvision_SetsDefaultTimezoneAndLocale(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(newFakeUserRepo())
 
@@ -106,6 +108,7 @@ func TestProvision_SetsDefaultTimezoneAndLocale(t *testing.T) {
 }
 
 func TestProvision_IdempotentReplay_FullyProvisioned(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	svc := newSvc(repo)
@@ -125,6 +128,7 @@ func TestProvision_IdempotentReplay_FullyProvisioned(t *testing.T) {
 }
 
 func TestProvision_EnrichesProvisionalUser(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 
@@ -163,6 +167,7 @@ func TestProvision_EnrichesProvisionalUser(t *testing.T) {
 // ── PatchIdentity ─────────────────────────────────────────────────────────────
 
 func TestPatchIdentity_UpdatesEmail(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -178,6 +183,7 @@ func TestPatchIdentity_UpdatesEmail(t *testing.T) {
 }
 
 func TestPatchIdentity_RespectsDisplayNameOverrideFlag(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -196,6 +202,7 @@ func TestPatchIdentity_RespectsDisplayNameOverrideFlag(t *testing.T) {
 }
 
 func TestPatchIdentity_UpdatesUsernameAndAttributes(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -222,6 +229,7 @@ func TestPatchIdentity_UpdatesUsernameAndAttributes(t *testing.T) {
 // ── Provision error paths ─────────────────────────────────────────────────────
 
 func TestProvision_UpsertFails(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.upsertErr = errors.New("disk full")
@@ -236,6 +244,7 @@ func TestProvision_UpsertFails(t *testing.T) {
 // ── PatchIdentity error paths ─────────────────────────────────────────────────
 
 func TestPatchIdentity_FindByIDFails(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	svc := newSvc(newFakeUserRepo())
 
@@ -248,6 +257,7 @@ func TestPatchIdentity_FindByIDFails(t *testing.T) {
 }
 
 func TestPatchIdentity_UpdatesDisplayName_WhenNotOverridden(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -264,6 +274,7 @@ func TestPatchIdentity_UpdatesDisplayName_WhenNotOverridden(t *testing.T) {
 }
 
 func TestPatchIdentity_RespectsJobTitleOverrideFlag(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -281,6 +292,7 @@ func TestPatchIdentity_RespectsJobTitleOverrideFlag(t *testing.T) {
 }
 
 func TestPatchIdentity_UserNotFound(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	svc := newSvc(newFakeUserRepo())
 
@@ -295,6 +307,7 @@ func TestPatchIdentity_UserNotFound(t *testing.T) {
 // ── SoftDelete ────────────────────────────────────────────────────────────────
 
 func TestSoftDelete_SetsDeletedStatus(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -306,6 +319,7 @@ func TestSoftDelete_SetsDeletedStatus(t *testing.T) {
 }
 
 func TestSoftDelete_Idempotent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -319,6 +333,7 @@ func TestSoftDelete_Idempotent(t *testing.T) {
 }
 
 func TestSoftDelete_UserNotFound(t *testing.T) {
+	t.Parallel()
 	// SoftDelete is idempotent: a not-found user is treated as already deleted.
 	// This supports Keycloak event retries that may fire after the user is gone.
 	tenantID := uuid.New()
@@ -331,6 +346,7 @@ func TestSoftDelete_UserNotFound(t *testing.T) {
 // ── Provision: EventPublisher branch ─────────────────────────────────────────
 
 func TestProvision_PublishesEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewProvisioningService(
@@ -357,6 +373,7 @@ func TestProvision_PublishesEvent(t *testing.T) {
 // ── Provision: cache.Delete failure is non-fatal ─────────────────────────────
 
 func TestProvision_CacheDeleteError_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := service.NewProvisioningService(
 		newFakeUserRepo(),
@@ -377,6 +394,7 @@ func TestProvision_CacheDeleteError_Succeeds(t *testing.T) {
 // ── PatchIdentity: EventPublisher branch ─────────────────────────────────────
 
 func TestPatchIdentity_PublishesEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -406,6 +424,7 @@ func TestPatchIdentity_PublishesEvent(t *testing.T) {
 // ── PatchIdentity: cache.Delete failure is non-fatal ─────────────────────────
 
 func TestPatchIdentity_CacheDeleteError_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -430,6 +449,7 @@ func TestPatchIdentity_CacheDeleteError_Succeeds(t *testing.T) {
 // ── SoftDelete: EventPublisher branch ────────────────────────────────────────
 
 func TestSoftDelete_PublishesEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -458,6 +478,7 @@ func TestSoftDelete_PublishesEvent(t *testing.T) {
 // LLD §5.4 #15: "the service also seeds default user_llm_preferences, user_availability,
 // and the primary user_emails row in the same transaction and enqueues UserProvisioned."
 func TestProvision_SeedsAllChildTablesAtomically(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	userRepo := newFakeUserRepo()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
@@ -487,6 +508,7 @@ func TestProvision_SeedsAllChildTablesAtomically(t *testing.T) {
 // ── Provision: source = federated (TC H-03) ─────────────────────────────────
 
 func TestProvision_WithSourceFederated(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(newFakeUserRepo())
 
@@ -505,6 +527,7 @@ func TestProvision_WithSourceFederated(t *testing.T) {
 // ── Provision: default source is local when omitted (TC V-S-01) ──────────────
 
 func TestProvision_DefaultsSourceToLocal(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(newFakeUserRepo())
 
@@ -518,6 +541,7 @@ func TestProvision_DefaultsSourceToLocal(t *testing.T) {
 // ── PatchIdentity: set status to disabled (TC: internal PATCH status) ────────
 
 func TestPatchIdentity_SetStatusDisabled(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -534,6 +558,7 @@ func TestPatchIdentity_SetStatusDisabled(t *testing.T) {
 // ── PatchIdentity: set status back to active ──────────────────────────────────
 
 func TestPatchIdentity_SetStatusActive(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -552,6 +577,7 @@ func TestPatchIdentity_SetStatusActive(t *testing.T) {
 // ── PatchIdentity: delete credentials ────────────────────────────────────────
 
 func TestPatchIdentity_DeleteCredentials(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -573,6 +599,7 @@ func TestPatchIdentity_DeleteCredentials(t *testing.T) {
 // ── PatchIdentity: merge credentials ─────────────────────────────────────────
 
 func TestPatchIdentity_MergeCredentials(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -593,6 +620,7 @@ func TestPatchIdentity_MergeCredentials(t *testing.T) {
 // ── SoftDelete: already deleted user — no second UserDeleted event ────────────
 
 func TestSoftDelete_AlreadyDeleted_NoSecondEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -620,6 +648,7 @@ func TestSoftDelete_AlreadyDeleted_NoSecondEvent(t *testing.T) {
 // a subsequent PatchIdentity call (simulating an SSO attribute refresh) DOES
 // overwrite the display name.
 func TestPatchIdentity_AfterOverrideFlagReset_IdPCanOverwrite(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -632,7 +661,7 @@ func TestPatchIdentity_AfterOverrideFlagReset_IdPCanOverwrite(t *testing.T) {
 	// (simulating the admin sending display_name_overridden:false).
 	overrideFalse := false
 	newName := "IdP Reset Name"
-	result, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+	_, _ = svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
 		UserID:      userID,
 		TenantID:    tenantID,
 		DisplayName: &newName,
@@ -644,12 +673,12 @@ func TestPatchIdentity_AfterOverrideFlagReset_IdPCanOverwrite(t *testing.T) {
 
 	// Now PatchIdentity is called again (IdP SSO refresh) with new SAML display name.
 	samlName := "New SAML Name"
-	result, err = svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+	result, err2 := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
 		UserID:      userID,
 		TenantID:    tenantID,
 		DisplayName: &samlName,
 	})
-	require.NoError(t, err)
+	require.NoError(t, err2)
 	assert.Equal(t, "New SAML Name", result.DisplayName,
 		"after flag reset to false, IdP value must overwrite display_name")
 }
@@ -657,6 +686,7 @@ func TestPatchIdentity_AfterOverrideFlagReset_IdPCanOverwrite(t *testing.T) {
 // ── SoftDelete: cache.Delete failure is non-fatal ─────────────────────────────
 
 func TestSoftDelete_CacheDeleteError_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)

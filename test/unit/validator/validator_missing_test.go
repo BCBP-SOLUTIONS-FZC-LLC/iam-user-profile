@@ -19,12 +19,14 @@ import (
 
 // VAL-NEW-01: Empty job title is accepted (optional field).
 func TestValidateJobTitle_Empty_Accepted(t *testing.T) {
+	t.Parallel()
 	errs := service.ValidateJobTitle("job_title", "")
 	assert.Empty(t, errs, "empty job_title must be accepted (optional)")
 }
 
 // VAL-NEW-02: A typical job title value is accepted.
 func TestValidateJobTitle_Valid(t *testing.T) {
+	t.Parallel()
 	cases := []string{
 		"Software Engineer",
 		"VP of Engineering",
@@ -40,6 +42,7 @@ func TestValidateJobTitle_Valid(t *testing.T) {
 
 // VAL-NEW-03: A job title exceeding 200 rune characters must be rejected.
 func TestValidateJobTitle_TooLong(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("a", 201)
 	errs := service.ValidateJobTitle("job_title", long)
 	assert.True(t, hasErr(errs, "job_title", "too_long"),
@@ -48,6 +51,7 @@ func TestValidateJobTitle_TooLong(t *testing.T) {
 
 // VAL-NEW-04: Job titles containing control characters must be rejected.
 func TestValidateJobTitle_ControlChar(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		input string
@@ -69,6 +73,7 @@ func TestValidateJobTitle_ControlChar(t *testing.T) {
 // VAL-NEW-05: A job title that is both too long AND contains a control char
 // returns both too_long and invalid_chars errors.
 func TestValidateJobTitle_TooLong_AndControlChar_BothErrors(t *testing.T) {
+	t.Parallel()
 	input := strings.Repeat("a", 201) + "\x00"
 	errs := service.ValidateJobTitle("job_title", input)
 	assert.True(t, hasErr(errs, "job_title", "too_long"),
@@ -81,12 +86,14 @@ func TestValidateJobTitle_TooLong_AndControlChar_BothErrors(t *testing.T) {
 
 // VAL-NEW-06: Empty note is accepted (optional field).
 func TestValidateNote_Empty_Accepted(t *testing.T) {
+	t.Parallel()
 	errs := service.ValidateNote("note", "")
 	assert.Empty(t, errs, "empty note must be accepted (optional)")
 }
 
 // VAL-NEW-07: A typical note value is accepted.
 func TestValidateNote_Valid(t *testing.T) {
+	t.Parallel()
 	cases := []string{
 		"Out of office this week",
 		strings.Repeat("a", 500), // exactly at limit
@@ -100,6 +107,7 @@ func TestValidateNote_Valid(t *testing.T) {
 
 // VAL-NEW-08: A note exceeding 500 rune characters must be rejected.
 func TestValidateNote_TooLong(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("a", 501)
 	errs := service.ValidateNote("note", long)
 	assert.True(t, hasErr(errs, "note", "too_long"),
@@ -108,6 +116,7 @@ func TestValidateNote_TooLong(t *testing.T) {
 
 // VAL-NEW-09: A note at exactly 500 characters must be accepted.
 func TestValidateNote_ExactlyMaxLen_Accepted(t *testing.T) {
+	t.Parallel()
 	at500 := strings.Repeat("a", 500)
 	errs := service.ValidateNote("note", at500)
 	assert.Empty(t, errs, "note at exactly 500 chars must be accepted")
@@ -115,6 +124,7 @@ func TestValidateNote_ExactlyMaxLen_Accepted(t *testing.T) {
 
 // VAL-NEW-10: A note at 501 characters must be rejected.
 func TestValidateNote_OnePastMaxLen_Rejected(t *testing.T) {
+	t.Parallel()
 	at501 := strings.Repeat("a", 501)
 	errs := service.ValidateNote("note", at501)
 	assert.True(t, hasErr(errs, "note", "too_long"))
@@ -122,15 +132,18 @@ func TestValidateNote_OnePastMaxLen_Rejected(t *testing.T) {
 
 // ── ValidateNotificationChannels ──────────────────────────────────────────────
 
-// VAL-NEW-11: An empty channel slice must be rejected (at least one required).
-func TestValidateNotificationChannels_Empty_Error(t *testing.T) {
+// VAL-NEW-11: An empty channel slice is valid — it means the user has muted this
+// event type across all channels (LLD §4.2, §5.4 #9: "An empty array '{}' is
+// explicitly permitted and means the user has muted that event type").
+func TestValidateNotificationChannels_Empty_IsValid_Muted(t *testing.T) {
+	t.Parallel()
 	errs := service.ValidateNotificationChannels("channels", []string{})
-	assert.True(t, hasErr(errs, "channels", "required"),
-		"empty channels slice must produce required error")
+	assert.Empty(t, errs, "empty channels slice must be accepted (muted event type)")
 }
 
 // VAL-NEW-12: A single valid channel is accepted.
 func TestValidateNotificationChannels_SingleValid(t *testing.T) {
+	t.Parallel()
 	for _, ch := range []string{"email", "sms", "in_app", "push"} {
 		errs := service.ValidateNotificationChannels("channels", []string{ch})
 		assert.Empty(t, errs, "single valid channel %q must be accepted", ch)
@@ -139,6 +152,7 @@ func TestValidateNotificationChannels_SingleValid(t *testing.T) {
 
 // VAL-NEW-13: All four valid channels together must be accepted (at limit).
 func TestValidateNotificationChannels_Valid(t *testing.T) {
+	t.Parallel()
 	all := []string{"email", "sms", "in_app", "push"}
 	errs := service.ValidateNotificationChannels("channels", all)
 	assert.Empty(t, errs, "all four valid channels must be accepted")
@@ -146,6 +160,7 @@ func TestValidateNotificationChannels_Valid(t *testing.T) {
 
 // VAL-NEW-14: More than four channels must be rejected.
 func TestValidateNotificationChannels_TooMany(t *testing.T) {
+	t.Parallel()
 	tooMany := []string{"email", "sms", "in_app", "push", "email"}
 	errs := service.ValidateNotificationChannels("channels", tooMany)
 	assert.True(t, hasErr(errs, "channels", "too_many_channels"),
@@ -154,6 +169,7 @@ func TestValidateNotificationChannels_TooMany(t *testing.T) {
 
 // VAL-NEW-15: An invalid channel name must be rejected.
 func TestValidateNotificationChannels_InvalidChannel(t *testing.T) {
+	t.Parallel()
 	errs := service.ValidateNotificationChannels("channels", []string{"telegram"})
 	assert.True(t, hasErr(errs, "channels[0]", "invalid_channel"),
 		"unknown channel must produce invalid_channel error")
@@ -161,6 +177,7 @@ func TestValidateNotificationChannels_InvalidChannel(t *testing.T) {
 
 // VAL-NEW-16: A mix of valid and invalid channels reports only the invalid ones.
 func TestValidateNotificationChannels_MixedValid_And_Invalid(t *testing.T) {
+	t.Parallel()
 	errs := service.ValidateNotificationChannels("channels", []string{"email", "carrier-pigeon"})
 	assert.Empty(t, filterErrs(errs, "channels[0]"),
 		"the valid channel must not produce an error")
@@ -168,11 +185,11 @@ func TestValidateNotificationChannels_MixedValid_And_Invalid(t *testing.T) {
 		"the invalid channel must produce an invalid_channel error")
 }
 
-// VAL-NEW-17: Nil slice is equivalent to empty — at least one channel required.
-func TestValidateNotificationChannels_Nil_Error(t *testing.T) {
+// VAL-NEW-17: Nil slice is treated as empty — which is valid (muted), per LLD §5.4 #9.
+func TestValidateNotificationChannels_Nil_IsValid_Muted(t *testing.T) {
+	t.Parallel()
 	errs := service.ValidateNotificationChannels("channels", nil)
-	assert.True(t, hasErr(errs, "channels", "required"),
-		"nil channel slice must be treated as empty (required error)")
+	assert.Empty(t, errs, "nil channel slice must be treated as empty (muted, not an error)")
 }
 
 // ── helpers (local to this file, supplement the ones in validator_test.go) ────

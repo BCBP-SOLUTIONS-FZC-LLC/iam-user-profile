@@ -27,10 +27,17 @@ func (r *PreferencesRepository) FindLLMPrefs(ctx context.Context, tenantID, user
 			       templates, context_documents, record_version, updated_at
 			FROM user_llm_preferences
 			WHERE user_id = $1 AND tenant_id = $2`, userID, tenantID)
-		return row.Scan(
-			&p.UserID, &p.TenantID, &p.PreferredModel, &p.WritingTone,
+		var writingTone *string
+		if err := row.Scan(
+			&p.UserID, &p.TenantID, &p.PreferredModel, &writingTone,
 			&p.Templates, &p.ContextDocuments, &p.RecordVersion, &p.UpdatedAt,
-		)
+		); err != nil {
+			return err
+		}
+		if writingTone != nil {
+			p.WritingTone = *writingTone
+		}
+		return nil
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -53,9 +60,11 @@ func (r *PreferencesRepository) UpsertLLMPrefs(ctx context.Context, p *domain.LL
 	if p.ContextDocuments == nil {
 		p.ContextDocuments = []string{}
 	}
-	// writing_tone is an ENUM — empty string is not a valid value.
-	if p.WritingTone == "" {
-		p.WritingTone = "neutral"
+	// writing_tone is nullable: NULL means "not set". Pass a *string so pgx
+	// sends NULL when the caller passes an empty string (no preference).
+	var writingTone *string
+	if p.WritingTone != "" {
+		writingTone = &p.WritingTone
 	}
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		if expectedVersion != nil {
@@ -68,7 +77,7 @@ func (r *PreferencesRepository) UpsertLLMPrefs(ctx context.Context, p *domain.LL
 					templates         = EXCLUDED.templates,
 					context_documents = EXCLUDED.context_documents
 				WHERE user_llm_preferences.record_version = $7`,
-				p.UserID, p.TenantID, p.PreferredModel, p.WritingTone, p.Templates, p.ContextDocuments,
+				p.UserID, p.TenantID, p.PreferredModel, writingTone, p.Templates, p.ContextDocuments,
 				*expectedVersion,
 			)
 			if err != nil {
@@ -87,7 +96,7 @@ func (r *PreferencesRepository) UpsertLLMPrefs(ctx context.Context, p *domain.LL
 				writing_tone      = EXCLUDED.writing_tone,
 				templates         = EXCLUDED.templates,
 				context_documents = EXCLUDED.context_documents`,
-			p.UserID, p.TenantID, p.PreferredModel, p.WritingTone, p.Templates, p.ContextDocuments,
+			p.UserID, p.TenantID, p.PreferredModel, writingTone, p.Templates, p.ContextDocuments,
 		)
 		return err
 	})

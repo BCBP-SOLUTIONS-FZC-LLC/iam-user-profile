@@ -44,13 +44,13 @@ type AvailabilityResp struct {
 // phone must be E.164 format (e.g. +12125551234) or omitted.
 // timezone must be a valid IANA timezone name (e.g. America/New_York).
 // locale must be a valid BCP-47 locale tag (e.g. en-US).
-// display_name must be 1-255 chars with no control characters.
+// display_name must be 1-200 chars with no control characters (LLD §5.1).
 // credentials values may contain alphanumeric, +, -, /, ., (, ), and spaces only.
 // Credentials are merged with existing values (not replaced). To delete a credential key, pass it in delete_credentials.
 type PatchUserRequest struct {
-	DisplayName           *string           `json:"display_name"            binding:"omitempty,max=255"        example:"Alice Smith"`
+	DisplayName           *string           `json:"display_name"            binding:"omitempty,max=200"        example:"Alice Smith"`
 	DisplayNameOverridden *bool             `json:"display_name_overridden"                                   example:"true"`
-	JobTitle              *string           `json:"job_title"               binding:"omitempty,max=255"       example:"Staff Engineer"`
+	JobTitle              *string           `json:"job_title"               binding:"omitempty,max=200"       example:"Staff Engineer"`
 	JobTitleOverridden    *bool             `json:"job_title_overridden"                                      example:"false"`
 	Timezone              *string           `json:"timezone"                binding:"omitempty,min=1,max=64"  example:"America/New_York"`
 	Locale                *string           `json:"locale"                  binding:"omitempty,min=2,max=20"  example:"en-US"`
@@ -102,7 +102,7 @@ type LLMPrefsResponse struct {
 }
 
 // PutLLMPrefsRequest replaces the user's LLM model and writing preferences.
-// writing_tone must be one of: formal, casual, technical, conversational.
+// writing_tone must be one of: formal, technical, concise, persuasive, neutral.
 type PutLLMPrefsRequest struct {
 	PreferredModel   *string      `json:"preferred_model"  binding:"omitempty,min=1,max=128"                   example:"claude-opus-4-7"`
 	WritingTone      *WritingTone `json:"writing_tone"     binding:"omitempty"                                            example:"technical"`
@@ -151,27 +151,30 @@ type ConfirmSignatureRequest struct {
 
 // ProvisionRequest provisions a new user profile record.
 // email must be a valid RFC 5322 address in lowercase.
-// display_name must be 1-255 chars with no control characters (optional).
+// display_name must be 1-200 chars with no control characters (optional, LLD §5.1).
+// saml_attributes is forwarded by the Event Consumer from federated IdP assertions;
+// it is accepted and silently ignored (LLD §5.4 #15: "passed through for traceability only").
 type ProvisionRequest struct {
-	UserID      uuid.UUID         `json:"user_id"      binding:"required" format:"uuid"               example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
-	TenantID    uuid.UUID         `json:"tenant_id"    binding:"required" format:"uuid"               example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
-	Email       string            `json:"email"        binding:"required,max=254"                     example:"alice.smith@acmecorp.com"`
-	Username    string            `json:"username"     binding:"omitempty,min=3,max=64"              example:"alice_smith"`
-	DisplayName string            `json:"display_name" binding:"omitempty,max=255"                   example:"Alice Smith"`
-	JobTitle    string            `json:"job_title"    binding:"omitempty,max=255"                    example:"Senior Engineer"`
-	Source      string            `json:"source"       binding:"omitempty"                            example:"local"`
-	Credentials map[string]string `json:"credentials" example:"department:Engineering,employee_id:E-1042,org:BCBP"`
+	UserID          uuid.UUID         `json:"user_id"          binding:"required" format:"uuid"               example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	TenantID        uuid.UUID         `json:"tenant_id"        binding:"required" format:"uuid"               example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
+	Email           string            `json:"email"            binding:"required,max=254"                     example:"alice.smith@acmecorp.com"`
+	Username        string            `json:"username"         binding:"omitempty,min=3,max=64"               example:"alice_smith"`
+	DisplayName     string            `json:"display_name"     binding:"omitempty,max=200"                    example:"Alice Smith"`
+	JobTitle        string            `json:"job_title"        binding:"omitempty,max=200"                    example:"Senior Engineer"`
+	Source          string            `json:"source"           binding:"omitempty"                            example:"local"`
+	Credentials     map[string]string `json:"credentials"      example:"department:Engineering,employee_id:E-1042,org:BCBP"`
+	SamlAttributes  map[string]string `json:"saml_attributes"` // accepted and ignored (LLD §5.4 #15)
 }
 
 // PatchIdentityRequest updates Keycloak-sourced identity fields on an existing profile.
 // email must be a valid RFC 5322 address in lowercase (optional).
-// display_name must be 1-255 chars with no control characters (optional).
+// display_name must be 1-200 chars with no control characters (optional, LLD §5.1).
 // Credentials are merged with existing values (not replaced). To delete a credential key, pass it in delete_credentials.
 type PatchIdentityRequest struct {
 	Email             *string           `json:"email"                binding:"omitempty,max=254"               example:"alice.smith@acmecorp.com"`
 	Username          *string           `json:"username"            binding:"omitempty,min=3,max=64"         example:"alice_smith"`
-	DisplayName       *string           `json:"display_name"        binding:"omitempty,max=255"              example:"Alice Smith"`
-	JobTitle          *string           `json:"job_title"           binding:"omitempty,max=255"               example:"Staff Engineer"`
+	DisplayName       *string           `json:"display_name"        binding:"omitempty,max=200"              example:"Alice Smith"`
+	JobTitle          *string           `json:"job_title"           binding:"omitempty,max=200"               example:"Staff Engineer"`
 	Status            *string           `json:"status"              binding:"omitempty,max=20"                example:"disabled"`
 	Credentials       map[string]string `json:"credentials"         example:"department:Engineering,employee_id:E-1042,org:BCBP"`
 	DeleteCredentials []string          `json:"delete_credentials"  binding:"omitempty,max=100,dive,min=1,max=100" example:"certifications"`
@@ -192,7 +195,7 @@ type ErrorResponse struct {
 type ValidationError struct {
 	Field   string `json:"field"   example:"display_name"`
 	Code    string `json:"code"    example:"too_long"`
-	Message string `json:"message" example:"must be 255 characters or fewer"`
+	Message string `json:"message" example:"must be 200 characters or fewer"`
 }
 
 // ── Swagger-only response types ───────────────────────────────────────────────

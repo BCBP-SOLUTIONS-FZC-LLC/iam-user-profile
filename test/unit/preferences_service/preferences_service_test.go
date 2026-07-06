@@ -25,6 +25,7 @@ func newSvc(prefsRepo *fixtures.FakePreferencesRepo) *service.PreferencesService
 // ── GetLLMPrefs ───────────────────────────────────────────────────────────────
 
 func TestGetLLMPrefs_DefaultsWhenAbsent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -35,6 +36,7 @@ func TestGetLLMPrefs_DefaultsWhenAbsent(t *testing.T) {
 }
 
 func TestGetLLMPrefs_ReturnsStored(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	prefsRepo.LLMPrefs[userID] = &domain.LLMPreferences{
@@ -50,6 +52,7 @@ func TestGetLLMPrefs_ReturnsStored(t *testing.T) {
 // ── UpdateLLMPrefs ────────────────────────────────────────────────────────────
 
 func TestUpdateLLMPrefs_ValidModel(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -62,6 +65,7 @@ func TestUpdateLLMPrefs_ValidModel(t *testing.T) {
 }
 
 func TestUpdateLLMPrefs_UnknownModel(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -74,6 +78,7 @@ func TestUpdateLLMPrefs_UnknownModel(t *testing.T) {
 }
 
 func TestUpdateLLMPrefs_Templates(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -85,6 +90,7 @@ func TestUpdateLLMPrefs_Templates(t *testing.T) {
 }
 
 func TestUpdateLLMPrefs_ContextDocuments(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -96,6 +102,7 @@ func TestUpdateLLMPrefs_ContextDocuments(t *testing.T) {
 }
 
 func TestUpdateLLMPrefs_AllFields(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -114,6 +121,7 @@ func TestUpdateLLMPrefs_AllFields(t *testing.T) {
 }
 
 func TestUpdateLLMPrefs_VersionConflict(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	prefsRepo.LLMPrefs[userID] = &domain.LLMPreferences{
@@ -134,6 +142,7 @@ func TestUpdateLLMPrefs_VersionConflict(t *testing.T) {
 // ── GetNotifPrefs ─────────────────────────────────────────────────────────────
 
 func TestGetNotifPrefs_EmptyByDefault(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -145,6 +154,7 @@ func TestGetNotifPrefs_EmptyByDefault(t *testing.T) {
 // ── ReplaceNotifPrefs ─────────────────────────────────────────────────────────
 
 func TestReplaceNotifPrefs_Valid(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -158,6 +168,7 @@ func TestReplaceNotifPrefs_Valid(t *testing.T) {
 }
 
 func TestReplaceNotifPrefs_InvalidChannel(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -170,6 +181,7 @@ func TestReplaceNotifPrefs_InvalidChannel(t *testing.T) {
 }
 
 func TestReplaceNotifPrefs_InvalidUrgency(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -182,6 +194,7 @@ func TestReplaceNotifPrefs_InvalidUrgency(t *testing.T) {
 }
 
 func TestReplaceNotifPrefs_AllChannels(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -197,6 +210,7 @@ func TestReplaceNotifPrefs_AllChannels(t *testing.T) {
 }
 
 func TestReplaceNotifPrefs_ReplacesAll(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	prefsRepo.NotifPrefs[userID] = []*domain.NotificationPreference{
@@ -214,6 +228,7 @@ func TestReplaceNotifPrefs_ReplacesAll(t *testing.T) {
 }
 
 func TestReplaceNotifPrefs_EmptyChannels_Error(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -226,6 +241,7 @@ func TestReplaceNotifPrefs_EmptyChannels_Error(t *testing.T) {
 }
 
 func TestReplaceNotifPrefs_TooManyChannels_Error(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -242,6 +258,7 @@ func TestReplaceNotifPrefs_TooManyChannels_Error(t *testing.T) {
 }
 
 func TestReplaceNotifPrefs_MultipleChannels_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
@@ -261,6 +278,7 @@ func TestReplaceNotifPrefs_MultipleChannels_Succeeds(t *testing.T) {
 // ── GetLLMPrefs: cache hit ─────────────────────────────────────────────────────
 
 func TestGetLLMPrefs_CacheHit(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	cache := fixtures.NewMockCache()
 	prefs := &domain.LLMPreferences{UserID: userID, TenantID: tenantID, PreferredModel: "cached-model"}
@@ -282,6 +300,7 @@ func TestGetLLMPrefs_CacheHit(t *testing.T) {
 // ── GetNotifPrefs: cache hit ───────────────────────────────────────────────────
 
 func TestGetNotifPrefs_CacheHit(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	cache := fixtures.NewMockCache()
 	prefs := []*domain.NotificationPreference{
@@ -306,6 +325,7 @@ func TestGetNotifPrefs_CacheHit(t *testing.T) {
 // ── GetLLMPrefs: cache.Set failure is non-fatal ───────────────────────────────
 
 func TestGetLLMPrefs_CacheSetError_DoesNotFail(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := service.NewPreferencesService(
 		fixtures.NewFakePreferencesRepo(),
@@ -322,6 +342,7 @@ func TestGetLLMPrefs_CacheSetError_DoesNotFail(t *testing.T) {
 // ── GetNotifPrefs: cache.Set failure is non-fatal ─────────────────────────────
 
 func TestGetNotifPrefs_CacheSetError_DoesNotFail(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := service.NewPreferencesService(
 		fixtures.NewFakePreferencesRepo(),
@@ -338,6 +359,7 @@ func TestGetNotifPrefs_CacheSetError_DoesNotFail(t *testing.T) {
 // ── UpdateLLMPrefs: EventPublisher branch ─────────────────────────────────────
 
 func TestUpdateLLMPrefs_PublishesEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewPreferencesService(
@@ -362,6 +384,7 @@ func TestUpdateLLMPrefs_PublishesEvent(t *testing.T) {
 // ── UpdateLLMPrefs: cache.Delete failure is non-fatal ─────────────────────────
 
 func TestUpdateLLMPrefs_CacheDeleteError_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := service.NewPreferencesService(
 		fixtures.NewFakePreferencesRepo(),
@@ -381,6 +404,7 @@ func TestUpdateLLMPrefs_CacheDeleteError_Succeeds(t *testing.T) {
 // ── ReplaceNotifPrefs: EventPublisher branch ──────────────────────────────────
 
 func TestReplaceNotifPrefs_PublishesEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewPreferencesService(
@@ -404,6 +428,7 @@ func TestReplaceNotifPrefs_PublishesEvent(t *testing.T) {
 // ── ReplaceNotifPrefs: cache.Delete failure is non-fatal ──────────────────────
 
 func TestReplaceNotifPrefs_CacheDeleteError_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := service.NewPreferencesService(
 		fixtures.NewFakePreferencesRepo(),
@@ -424,6 +449,7 @@ func TestReplaceNotifPrefs_CacheDeleteError_Succeeds(t *testing.T) {
 
 // TC: each valid tone value is accepted at the service layer
 func TestUpdateLLMPrefs_WritingTone_AllValid(t *testing.T) {
+	t.Parallel()
 	validTones := []string{"formal", "technical", "concise", "persuasive", "neutral"}
 	for _, tone := range validTones {
 		t.Run(tone, func(t *testing.T) {
@@ -442,6 +468,7 @@ func TestUpdateLLMPrefs_WritingTone_AllValid(t *testing.T) {
 
 // TC: all valid urgency thresholds are accepted
 func TestReplaceNotifPrefs_AllUrgencyThresholds(t *testing.T) {
+	t.Parallel()
 	urgencies := []domain.UrgencyThreshold{
 		domain.UrgencyAny, domain.UrgencyNormal, domain.UrgencyHigh, domain.UrgencyCritical,
 	}
@@ -462,6 +489,7 @@ func TestReplaceNotifPrefs_AllUrgencyThresholds(t *testing.T) {
 
 // TC: replace with empty list deletes all preferences
 func TestReplaceNotifPrefs_EmptyList_DeletesAll(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	prefsRepo.NotifPrefs[userID] = []*domain.NotificationPreference{
@@ -476,6 +504,7 @@ func TestReplaceNotifPrefs_EmptyList_DeletesAll(t *testing.T) {
 
 // TC: event_type is open vocabulary (any string accepted)
 func TestReplaceNotifPrefs_OpenVocabularyEventType(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 	prefs := []*domain.NotificationPreference{
@@ -489,6 +518,7 @@ func TestReplaceNotifPrefs_OpenVocabularyEventType(t *testing.T) {
 
 // TC: idempotent replace (call twice with same data — second is a no-op)
 func TestReplaceNotifPrefs_Idempotent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 	prefs := []*domain.NotificationPreference{
@@ -504,6 +534,7 @@ func TestReplaceNotifPrefs_Idempotent(t *testing.T) {
 
 // TC: correct version for LLM prefs update succeeds
 func TestUpdateLLMPrefs_CorrectVersion_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	prefsRepo.LLMPrefs[userID] = &domain.LLMPreferences{

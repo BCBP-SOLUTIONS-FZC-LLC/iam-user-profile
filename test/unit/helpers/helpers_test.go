@@ -17,6 +17,7 @@ import (
 // ── cacheTTL via GetLLMContext (only caller) ──────────────────────────────────
 
 func TestCacheTTL_CalledByLLMContextService(t *testing.T) {
+	t.Parallel()
 	// GetLLMContext calls cacheTTL; verifying no panic and result is set.
 	tenantID, userID := uuid.New(), uuid.New()
 	prefsRepo := fixtures.NewFakePreferencesRepo()
@@ -42,6 +43,7 @@ func TestCacheTTL_CalledByLLMContextService(t *testing.T) {
 // ── decodeCachedUserProfile: unmarshal error ──────────────────────────────────
 
 func TestGetUser_CorruptCache_EvictsAndFallsThrough(t *testing.T) {
+	t.Parallel()
 	// Corrupt cache entry must be evicted; GetUser falls through to DB and
 	// returns the user without error (defensive decode — Issue 5 hardening).
 	tenantID, userID := uuid.New(), uuid.New()
@@ -62,6 +64,7 @@ func TestGetUser_CorruptCache_EvictsAndFallsThrough(t *testing.T) {
 // ── validateLocale: single-char locale ───────────────────────────────────────
 
 func TestUpdateUser_SingleCharLocale_Invalid(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := &minimalUserRepo{user: fixtures.NewUser(tenantID, userID)}
 	svc := service.NewUserService(
@@ -83,6 +86,7 @@ func TestUpdateUser_SingleCharLocale_Invalid(t *testing.T) {
 // When txCtx carries a RequestContext with a non-Nil UserID, the Actor on the
 // published event must equal that UserID — not the "iam-system" sentinel.
 func TestActorFromContext_ValidRC_ReturnsUserID(t *testing.T) {
+	t.Parallel()
 	tenantID, callerID, targetID := uuid.New(), uuid.New(), uuid.New()
 	repo := &minimalUserRepo{user: fixtures.NewUser(tenantID, targetID)}
 	pub := fixtures.NewMockContextEventPublisher()

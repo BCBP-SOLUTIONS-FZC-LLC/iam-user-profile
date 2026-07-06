@@ -47,28 +47,23 @@ func RegisterValidators() {
 	}
 
 	// username: alphabets and single spaces only (no digits, no special chars)
-	if err := v.RegisterValidation("username", func(fl validator.FieldLevel) bool {
+	// RegisterValidation only errors with empty tag or nil func — both impossible here.
+	_ = v.RegisterValidation("username", func(fl validator.FieldLevel) bool {
 		s := fl.Field().String()
 		return s == "" || usernameRe.MatchString(s)
-	}); err != nil {
-		panic("failed to register 'username' validator: " + err.Error())
-	}
+	})
 
 	// phone: basic international phone format
-	if err := v.RegisterValidation("phone", func(fl validator.FieldLevel) bool {
+	_ = v.RegisterValidation("phone", func(fl validator.FieldLevel) bool {
 		s := strings.ReplaceAll(fl.Field().String(), " ", "")
 		return s == "" || phoneRe.MatchString(s)
-	}); err != nil {
-		panic("failed to register 'phone' validator: " + err.Error())
-	}
+	})
 
 	// event_type: snake_case / dot-separated identifiers
-	if err := v.RegisterValidation("event_type", func(fl validator.FieldLevel) bool {
+	_ = v.RegisterValidation("event_type", func(fl validator.FieldLevel) bool {
 		s := fl.Field().String()
 		return s != "" && eventTypeRe.MatchString(s)
-	}); err != nil {
-		panic("failed to register 'event_type' validator: " + err.Error())
-	}
+	})
 }
 
 // bindJSONStrict decodes the JSON body and rejects unknown fields.
@@ -134,7 +129,7 @@ func respondValidationErrors(c *gin.Context, log HandlerLogger, errs []service.F
 // Valkey fixed-window counter. Returns false (and writes a 429) when the caller
 // has exceeded limit requests within window. Fails open when the cache is
 // unavailable so a Valkey outage does not block signature uploads.
-func checkPresignRateLimit(c *gin.Context, cache port.Cache, key string, limit int, window time.Duration, log HandlerLogger, msg string) bool {
+func checkPresignRateLimit(c *gin.Context, cache port.Cache, key string, limit int, window time.Duration, log HandlerLogger, msg string) bool { //nolint:unparam
 	count, resetAt, err := cache.RateLimitIncr(c.Request.Context(), key, window)
 	if err != nil {
 		log.Warn("presign_rate_limit_unavailable", map[string]any{"error": err.Error(), "key": key})

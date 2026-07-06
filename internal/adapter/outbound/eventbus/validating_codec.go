@@ -18,20 +18,30 @@ type ValidatingCodec struct {
 	schemas map[string]*jsonschema.Schema
 }
 
+// schemaEntry pairs an event-type name with its raw JSON schema bytes.
+type schemaEntry struct {
+	name string
+	src  []byte
+}
+
+// defaultSchemaEntries are the four event schemas embedded at build time.
+var defaultSchemaEntries = []schemaEntry{
+	{"user.provisioned", eventschema.UserProvisioned},
+	{"user.updated", eventschema.UserUpdated},
+	{"user.deleted", eventschema.UserDeleted},
+	{"user.availability.changed", eventschema.UserAvailabilityChanged},
+}
+
 // NewValidatingCodec compiles the four event schemas from the embedded JSON files
 // and returns a codec that validates payloads before delegating to inner.
 func NewValidatingCodec(inner Codec) (*ValidatingCodec, error) {
-	type entry struct {
-		name string
-		src  []byte
-	}
-	entries := []entry{
-		{"user.provisioned", eventschema.UserProvisioned},
-		{"user.updated", eventschema.UserUpdated},
-		{"user.deleted", eventschema.UserDeleted},
-		{"user.availability.changed", eventschema.UserAvailabilityChanged},
-	}
+	return newValidatingCodecFromEntries(inner, defaultSchemaEntries)
+}
 
+// newValidatingCodecFromEntries is the testable core of NewValidatingCodec.
+// It accepts an explicit list of schema entries so tests can inject bad JSON,
+// duplicate names, or invalid schemas to exercise error paths.
+func newValidatingCodecFromEntries(inner Codec, entries []schemaEntry) (*ValidatingCodec, error) {
 	c := jsonschema.NewCompiler()
 	compiled := make(map[string]*jsonschema.Schema, len(entries))
 	for _, e := range entries {

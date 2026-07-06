@@ -413,5 +413,196 @@ func TestMaintenanceSweeper_CleanOldRows_DeletesExpiredRows(t *testing.T) {
 	assert.Equal(t, int64(1), rlsDel)
 }
 
+// TestMaintenanceSweeper_CleanOldRows_TableMissing covers `return e` inside CleanOldRows
+// when the first DELETE (processed_events) fails due to the table not existing.
+// Dropping the table before the call forces the Exec to fail → error path covered.
+func TestMaintenanceSweeper_CleanOldRows_TableMissing(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	// Drop processed_events so the first DELETE inside CleanOldRows fails.
+	_, err := rawPool.Exec(ctx, `DROP TABLE IF EXISTS processed_events`)
+	require.NoError(t, err, "must be able to drop table for this test")
+
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(uuid.New(), uuid.New()))
+	sweeper := pgadapter.NewMaintenanceSweeper(pool)
+
+	_, _, err = sweeper.CleanOldRows(appCtx, 1*time.Hour, 1*time.Hour)
+	// DELETE on a non-existent table returns a DB error → `return e` branch covered.
+	require.Error(t, err)
+}
+
+// TestMaintenanceSweeper_CleanOldRows_SecondTableMissing covers the second `return e`
+// inside CleanOldRows when rls_violation_log DELETE fails (processed_events succeeds).
+func TestMaintenanceSweeper_CleanOldRows_SecondTableMissing(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	// Drop only rls_violation_log so the SECOND DELETE fails.
+	// processed_events still exists → first DELETE succeeds.
+	_, err := rawPool.Exec(ctx, `DROP TABLE IF EXISTS rls_violation_log CASCADE`)
+	require.NoError(t, err)
+
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(uuid.New(), uuid.New()))
+	sweeper := pgadapter.NewMaintenanceSweeper(pool)
+
+	_, _, err = sweeper.CleanOldRows(appCtx, 1*time.Hour, 1*time.Hour)
+	// First DELETE succeeds (processed_events exists); second fails → second `return e`.
+	require.Error(t, err)
+}
+
+// TestUserRepository_Upsert_ExecFailure covers the `return err` in Upsert
+// when the INSERT fails with a non-email unique violation.
+func TestUserRepository_Upsert_UsersTableMissing(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	// Drop users table so Upsert's Exec fails with a table-not-found error.
+	_, err := rawPool.Exec(ctx, `DROP TABLE IF EXISTS users CASCADE`)
+	require.NoError(t, err)
+
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := pgadapter.NewUserRepository(pool)
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+	email := "upsert-fail@example.com"
+	user := &domain.User{
+		ID:          userID,
+		TenantID:    tenantID,
+		Email:       &email,
+		DisplayName: "Test",
+		Status:      domain.UserStatusActive,
+		Credentials: map[string]string{},
+	}
+	err = repo.Upsert(appCtx, user)
+	require.Error(t, err, "must fail when users table does not exist")
+}
+
+// TestAvailabilityRepository_ResetExpiredOOO_TableMissing covers the
+// `if err != nil { return err }` in the fallback pool path (lines 128-130)
+// when tx.Query fails because user_availability table doesn't exist.
+func TestAvailabilityRepository_ResetExpiredOOO_TableMissing(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	// Drop user_availability so the fallback pool UPDATE query fails.
+	_, err := rawPool.Exec(ctx, `DROP TABLE IF EXISTS user_availability CASCADE`)
+	require.NoError(t, err)
+
+	// Use NewAvailabilityRepository (no sysPool) → uses fallback pool path.
+	repo := pgadapter.NewAvailabilityRepository(pool)
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(uuid.New(), uuid.New()))
+
+	_, err = repo.ResetExpiredOOO(appCtx)
+	require.Error(t, err, "must fail when user_availability table does not exist")
+}
+
+// TestPreferencesRepository_FindNotifPrefs_TableMissing covers the
+// `return err` when tx.Query fails in FindNotifPrefs.
+func TestPreferencesRepository_FindNotifPrefs_TableMissing(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	// Drop user_notification_preferences so the Query fails.
+	_, err := rawPool.Exec(ctx, `DROP TABLE IF EXISTS user_notification_preferences CASCADE`)
+	require.NoError(t, err)
+
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := pgadapter.NewPreferencesRepository(pool)
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	_, err = repo.FindNotifPrefs(appCtx, tenantID, userID)
+	require.Error(t, err, "must fail when table does not exist")
+}
+
+
+// TestAvailabilityRepository_ResetExpiredOOO_ScanError covers the `return nil, err`
+// inside the scanRows closure when rows.Scan fails on a non-UUID value.
+func TestAvailabilityRepository_ResetExpiredOOO_ScanError(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "scan-err@example.com")
+
+	// Seed an expired OOO row while the schema is intact.
+	past := time.Now().UTC().Add(-2 * time.Hour)
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until)
+		VALUES ($1, $2, 'ooo', $3, $4)`,
+		userID, tenantID, past.Add(-24*time.Hour), past)
+	require.NoError(t, err)
+
+	// Drop all FK constraints on user_availability so we can change the column type.
+	_, err = rawPool.Exec(ctx, `
+		DO $$
+		DECLARE r RECORD;
+		BEGIN
+			FOR r IN SELECT conname FROM pg_constraint
+			         WHERE conrelid = 'user_availability'::regclass AND contype = 'f'
+			LOOP
+				EXECUTE format('ALTER TABLE user_availability DROP CONSTRAINT %I', r.conname);
+			END LOOP;
+		END $$`)
+	require.NoError(t, err)
+
+	// Change user_id to TEXT so we can store a non-UUID value.
+	_, err = rawPool.Exec(ctx, `ALTER TABLE user_availability ALTER COLUMN user_id TYPE TEXT USING user_id::TEXT`)
+	require.NoError(t, err)
+
+	_, err = rawPool.Exec(ctx, `UPDATE user_availability SET user_id = 'not-a-valid-uuid' WHERE tenant_id = $1`, tenantID)
+	require.NoError(t, err)
+
+	repo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, rawPool)
+	_, err = repo.ResetExpiredOOO(ctx)
+	require.Error(t, err, "Scan into uuid.UUID must fail for a non-UUID text value")
+}
+
+// TestPreferencesRepository_FindNotifPrefs_ScanError covers the `return err`
+// inside the rows.Next() loop in FindNotifPrefs when Scan fails.
+// We drop the touch_row trigger + CHECK constraint, ALTER record_version to TEXT,
+// then INSERT a row with record_version = 'not-an-integer' so scanning into int64
+// fails.
+func TestPreferencesRepository_FindNotifPrefs_ScanError(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "notif-scan@example.com")
+
+	// Drop the trigger and CHECK constraint so we can alter record_version.
+	_, err := rawPool.Exec(ctx, `DROP TRIGGER IF EXISTS user_notification_preferences_touch_row ON user_notification_preferences`)
+	require.NoError(t, err)
+
+	_, err = rawPool.Exec(ctx, `ALTER TABLE user_notification_preferences DROP CONSTRAINT IF EXISTS user_notification_preferences_record_version_check`)
+	require.NoError(t, err)
+
+	// Change record_version from BIGINT to TEXT so we can store a non-integer.
+	// record_version is NOT in the WHERE clause, so the row is still returned by
+	// FindNotifPrefs (which filters only on user_id, tenant_id, deleted_at IS NULL).
+	_, err = rawPool.Exec(ctx, `ALTER TABLE user_notification_preferences ALTER COLUMN record_version TYPE TEXT USING record_version::TEXT`)
+	require.NoError(t, err)
+
+	// Insert a row with an invalid record_version.
+	_, err = rawPool.Exec(ctx, `
+		INSERT INTO user_notification_preferences
+		    (user_id, tenant_id, event_type, channels, urgency_threshold, record_version, updated_at)
+		VALUES ($1, $2, 'test.event', ARRAY['email'], 'any', 'not-an-integer', now())`,
+		userID, tenantID)
+	require.NoError(t, err)
+
+	repo := pgadapter.NewPreferencesRepository(pool)
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	_, err = repo.FindNotifPrefs(appCtx, tenantID, userID)
+	require.Error(t, err, "Scan into int64 must fail for a non-integer text value")
+}
+
 // Ensure errors import is used (suppress unused import if no test above references it).
 var _ = errors.New

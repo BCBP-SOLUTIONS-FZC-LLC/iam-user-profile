@@ -5,6 +5,7 @@ package s3_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -45,6 +47,7 @@ func (t *s3MockTransport) RoundTrip(_ *http.Request) (*http.Response, error) {
 	}, nil
 }
 
+//nolint:unparam
 func newMockS3Store(transport *s3MockTransport, bucket string) *s3adapter.ObjectStore {
 	cfg, _ := awsconfig.LoadDefaultConfig(context.Background(),
 		awsconfig.WithRegion("us-east-1"),
@@ -203,6 +206,44 @@ func TestPresignGet_ErrorPath_ReturnsDependencyUnavailable(t *testing.T) {
 	assert.NotEmpty(t, url)
 }
 
+// ── ComputeHash: body read error → "hash object" error ───────────────────────
+// Covers `return "", fmt.Errorf("hash object: %w", err)` when io.Copy fails.
+
+type errorBodyTransport struct{}
+
+func (t *errorBodyTransport) RoundTrip(_ *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       &errorBody{},
+		Header:     make(http.Header),
+	}, nil
+}
+
+type errorBody struct{ closed bool }
+
+func (e *errorBody) Read(_ []byte) (int, error) {
+	return 0, fmt.Errorf("simulated body read error")
+}
+
+func (e *errorBody) Close() error { e.closed = true; return nil }
+
+func TestComputeHash_BodyReadError_ReturnsHashObjectError(t *testing.T) {
+	cfg, _ := awsconfig.LoadDefaultConfig(context.Background(),
+		awsconfig.WithRegion("us-east-1"),
+		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test", "test", "")),
+		awsconfig.WithHTTPClient(&http.Client{Transport: &errorBodyTransport{}}),
+	)
+	client := awss3.NewFromConfig(cfg, func(o *awss3.Options) {
+		o.BaseEndpoint = aws.String("http://localhost:9999")
+		o.UsePathStyle = true
+	})
+	store := s3adapter.New(client, "test-bucket", 15*time.Minute)
+
+	_, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "hash object")
+}
+
 // ── wrapS3Err: tested indirectly via Delete ───────────────────────────────────
 
 func TestWrapS3Err_ContextCanceled_PassedThrough(t *testing.T) {
@@ -217,4 +258,23 @@ func TestWrapS3Err_ContextCanceled_PassedThrough(t *testing.T) {
 	err := store.Delete(ctx, "tenant/user/sig")
 	// Could be context.Canceled or a wrapped version; just verify it's an error.
 	require.Error(t, err)
+}
+
+// TestComputeHash_NoSuchKey_ReturnsNotFoundError covers the NoSuchKey branch inside
+// ComputeHash: when S3 returns a 404 with a NoSuchKey XML body the adapter must
+// unwrap the typed error and map it to domain.ErrUserNotFound.
+func TestComputeHash_NoSuchKey_ReturnsNotFoundError(t *testing.T) {
+	transport := &s3MockTransport{
+		statusCode: http.StatusNotFound,
+		body: `<?xml version="1.0" encoding="UTF-8"?>` +
+			`<Error><Code>NoSuchKey</Code>` +
+			`<Message>The specified key does not exist.</Message>` +
+			`<Key>tenant/user/signature</Key></Error>`,
+	}
+	store := newMockS3Store(transport, "test-bucket")
+
+	_, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrUserNotFound),
+		"NoSuchKey from S3 must map to domain.ErrUserNotFound, got: %v", err)
 }

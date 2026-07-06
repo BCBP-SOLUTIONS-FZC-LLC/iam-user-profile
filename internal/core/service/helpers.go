@@ -52,24 +52,36 @@ func cacheTTL(base time.Duration) time.Duration {
 	return base + jitter
 }
 
-// actorFromContext extracts the caller's user ID from the request context. Falls back
-// to ActorSystem for background workers and internal operations without an HTTP caller.
+// actorFromContext extracts the actor from the request context.
+// iam-system callers (internal endpoints) always produce system-attributed events.
+// Falls back to ActorSystem for background workers with no HTTP caller.
 func actorFromContext(ctx context.Context) string {
-	if rc, ok := requestctx.FromContext(ctx); ok && rc.UserID != uuid.Nil {
-		return rc.UserID.String()
+	if rc, ok := requestctx.FromContext(ctx); ok {
+		if rc.HasRole("iam-system") {
+			return domain.ActorSystem
+		}
+		if rc.UserID != uuid.Nil {
+			return rc.UserID.String()
+		}
 	}
 	return domain.ActorSystem
 }
 
+// ipAddressFromContext returns the client IP for user-initiated events only.
+// Absent for iam-system callers (internal endpoints) and background workers
+// (LLD §7.3 population rule).
 func ipAddressFromContext(ctx context.Context) string {
-	if rc, ok := requestctx.FromContext(ctx); ok {
+	if rc, ok := requestctx.FromContext(ctx); ok && !rc.HasRole("iam-system") {
 		return rc.ClientIP
 	}
 	return ""
 }
 
+// userAgentFromContext returns the User-Agent for user-initiated events only.
+// Absent for iam-system callers (internal endpoints) and background workers
+// (LLD §7.3 population rule).
 func userAgentFromContext(ctx context.Context) string {
-	if rc, ok := requestctx.FromContext(ctx); ok {
+	if rc, ok := requestctx.FromContext(ctx); ok && !rc.HasRole("iam-system") {
 		return rc.UserAgent
 	}
 	return ""

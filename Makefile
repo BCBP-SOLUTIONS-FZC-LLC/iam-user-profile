@@ -16,10 +16,18 @@ export GONOSUMDB  ?= github.com/BCBP-SOLUTIONS-FZC-LLC/*
 export APP_NAME APP_ENV BUILD_VERSION
 
 # Test package groups (explicit to handle per-group build tags cleanly)
-TEST_UNIT_PKGS     := ./test/unit/... ./internal/adapter/inbound/http/... ./internal/adapter/outbound/postgres/...
+TEST_UNIT_PKGS     := ./test/unit/...
 TEST_POSTGRES_PKGS := ./test/postgres/...
 TEST_INT_PKGS      := ./test/integration/...
 TEST_E2E_PKGS      := ./test/e2e/...
+
+# White-box (package-internal) tests that need no Docker.
+# Included in unit runs and coverage but kept separate so they build cleanly.
+TEST_INTERNAL_PKGS := ./internal/adapter/inbound/http/... \
+                      ./internal/adapter/outbound/eventbus/... \
+                      ./internal/adapter/outbound/postgres/... \
+                      ./internal/adapter/outbound/s3/... \
+                      ./internal/core/service/...
 
 # Source packages measured for coverage (excludes test helpers and cmd).
 # Uses tr+sed instead of paste -sd, because macOS BSD paste rejects combined flags.
@@ -77,6 +85,7 @@ help:
 # GO BASICS
 # -----------------------------
 
+
 .PHONY: tidy
 tidy:
 	$(GO) mod tidy
@@ -102,31 +111,70 @@ lint:
 # TESTS
 # -----------------------------
 
-.PHONY: test
-test:
-	$(GO) test $(TEST_UNIT_PKGS)     -count=1 -timeout 120s -v
-	$(GO) test $(TEST_POSTGRES_PKGS) -tags=integration -count=1 -timeout 300s -v
-	$(GO) test $(TEST_INT_PKGS)      -tags=integration -count=1 -timeout 300s -v
+# ── Private per-suite targets (run in parallel by test-ci / test) ────────────
+# Each writes its own coverage profile so profiles can be merged afterward.
 
-# test-ci: used by CI and release workflows; enables the race detector and coverage.
-.PHONY: test-ci
-test-ci:
-	$(GO) test $(TEST_UNIT_PKGS) \
+.PHONY: _test-unit
+_test-unit: | .coverage
+	$(GO) test $(TEST_UNIT_PKGS) $(TEST_INTERNAL_PKGS) \
 	  -race -count=1 -timeout 120s \
 	  -coverpkg=$(COVER_PKG_LIST) \
-	  -coverprofile=coverage.out
+	  -coverprofile=.coverage/unit.out
+
+.PHONY: _test-postgres
+_test-postgres: | .coverage
 	$(GO) test $(TEST_POSTGRES_PKGS) \
 	  -tags=integration -race -count=1 -timeout 300s \
 	  -coverpkg=$(COVER_PKG_LIST) \
-	  -coverprofile=coverage-postgres.out
+	  -coverprofile=.coverage/postgres.out
+
+.PHONY: _test-integration
+_test-integration: | .coverage
 	$(GO) test $(TEST_INT_PKGS) \
 	  -tags=integration -race -count=1 -timeout 300s \
 	  -coverpkg=$(COVER_PKG_LIST) \
-	  -coverprofile=coverage-int.out
+	  -coverprofile=.coverage/integration.out
 
+# Merge the three per-suite profiles into a single coverage.out.
+# Takes the MAX count per block so any suite covering a block is reflected.
+.PHONY: _merge-coverage
+_merge-coverage:
+	@python3 scripts/merge_coverage.py \
+	  .coverage/unit.out .coverage/postgres.out .coverage/integration.out \
+	  > coverage.out
+	@echo "==> coverage.out merged from all suites (max-count strategy)"
+
+# ── test: parallel run (verbose, no coverage) ─────────────────────────────────
+# Runs all three suites concurrently; wall-clock time ≈ slowest suite (~60 s).
+.PHONY: test
+test:
+	$(MAKE) -j3 _test-unit-plain _test-postgres-plain _test-integration-plain
+
+# Verbose, no-coverage variants — used by 'make test' above.
+.PHONY: _test-unit-plain _test-postgres-plain _test-integration-plain
+_test-unit-plain:
+	$(GO) test $(TEST_UNIT_PKGS) $(TEST_INTERNAL_PKGS) \
+	  -count=1 -timeout 120s -v
+_test-postgres-plain:
+	$(GO) test $(TEST_POSTGRES_PKGS) \
+	  -tags=integration -count=1 -timeout 300s -v
+_test-integration-plain:
+	$(GO) test $(TEST_INT_PKGS) \
+	  -tags=integration -count=1 -timeout 300s -v
+
+# ── test-ci: parallel + race + coverage (used by CI / 'make ci') ─────────────
+# All three suites run concurrently; profiles are merged into coverage.out.
+# Wall-clock: ~60 s (was ~120 s sequential).
+.PHONY: test-ci
+test-ci: | .coverage
+	$(MAKE) -j3 _test-unit _test-postgres _test-integration
+	$(MAKE) _merge-coverage
+
+# ── test-unit: unit + white-box internal tests (no Docker) ───────────────────
 .PHONY: test-unit
 test-unit:
-	$(GO) test $(TEST_UNIT_PKGS) -count=1 -timeout 60s -v
+	$(GO) test $(TEST_UNIT_PKGS) $(TEST_INTERNAL_PKGS) \
+	  -count=1 -timeout 60s -v
 
 .PHONY: test-postgres
 test-postgres:
@@ -205,36 +253,23 @@ ci: tidy vet lint test-ci build
 # COVERAGE
 # -----------------------------
 
+# cover / cover-func: parallel suites → merge → open report / print functions.
 .PHONY: cover
-cover:
-	$(GO) test \
-	  $(TEST_UNIT_PKGS) $(TEST_POSTGRES_PKGS) $(TEST_INT_PKGS) \
-	  -tags='integration' \
-	  -race -count=1 -timeout 300s \
-	  -coverpkg=$(COVER_PKG_LIST) \
-	  -coverprofile=coverage.out
+cover: test-ci
 	$(GO) tool cover -html=coverage.out
 
 .PHONY: cover-func
-cover-func:
-	$(GO) test \
-	  $(TEST_UNIT_PKGS) $(TEST_POSTGRES_PKGS) $(TEST_INT_PKGS) \
-	  -tags='integration' \
-	  -race -count=1 -timeout 300s \
-	  -coverpkg=$(COVER_PKG_LIST) \
-	  -coverprofile=coverage.out
+cover-func: test-ci
 	$(GO) tool cover -func=coverage.out
 
 # -----------------------------
 # DEBUG HELPERS
 # -----------------------------
 
+# race: quick parallel race-detector run without coverage overhead.
 .PHONY: race
 race:
-	$(GO) test \
-	  $(TEST_UNIT_PKGS) $(TEST_POSTGRES_PKGS) $(TEST_INT_PKGS) \
-	  -tags='integration' \
-	  -race -count=1 -timeout 300s
+	$(MAKE) -j3 _test-unit _test-postgres _test-integration
 
 # -----------------------------
 # SWAGGER
@@ -384,7 +419,11 @@ vuln-check:
 # CLEAN
 # -----------------------------
 
+# Directory for per-suite coverage profiles (created on demand).
+.coverage:
+	@mkdir -p .coverage
+
 .PHONY: clean
 clean:
-	rm -rf bin
+	rm -rf bin .coverage
 	rm -f coverage.out coverage-postgres.out coverage-int.out coverage.html

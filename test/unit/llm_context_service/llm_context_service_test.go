@@ -49,6 +49,7 @@ func (r *fakeUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { ret
 // ── tests ─────────────────────────────────────────────────────────────────────
 
 func TestGetLLMContext_FromDB(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
 		userID: {ID: userID, TenantID: tenantID, DisplayName: "Alice", JobTitle: "Eng",
@@ -65,6 +66,7 @@ func TestGetLLMContext_FromDB(t *testing.T) {
 }
 
 func TestGetLLMContext_CacheHit(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	cache := fixtures.NewMockCache()
 	svc := service.NewLLMContextService(
@@ -85,6 +87,7 @@ func TestGetLLMContext_CacheHit(t *testing.T) {
 }
 
 func TestGetLLMContext_UserNotFound(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	svc := newSvc(&fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
 
@@ -94,6 +97,7 @@ func TestGetLLMContext_UserNotFound(t *testing.T) {
 }
 
 func TestGetLLMContext_UserRepoError(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	repoErr := errors.New("db connection lost")
 	svc := newSvc(&fakeUserRepo{users: make(map[uuid.UUID]*domain.User), err: repoErr})
@@ -104,6 +108,7 @@ func TestGetLLMContext_UserRepoError(t *testing.T) {
 }
 
 func TestGetLLMContext_AvailabilityRepoError(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availErr := errors.New("avail db error")
 	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
@@ -117,6 +122,7 @@ func TestGetLLMContext_AvailabilityRepoError(t *testing.T) {
 }
 
 func TestGetLLMContext_PrefsRepoError(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	prefsErr := errors.New("prefs db error")
 	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
@@ -130,6 +136,7 @@ func TestGetLLMContext_PrefsRepoError(t *testing.T) {
 }
 
 func TestGetLLMContext_CopiesPreferences(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	prefsRepo.LLMPrefs[userID] = &domain.LLMPreferences{
@@ -183,6 +190,7 @@ func (r *errorPrefsRepo) ReplaceNotifPrefs(_ context.Context, _, _ uuid.UUID, _ 
 // ── GetLLMContext: cache.Set failure is non-fatal ─────────────────────────────
 
 func TestGetLLMContext_CacheSetError_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
 		userID: {ID: userID, TenantID: tenantID, Status: domain.UserStatusActive, Credentials: map[string]string{}},
@@ -200,6 +208,7 @@ func TestGetLLMContext_CacheSetError_Succeeds(t *testing.T) {
 }
 
 func TestGetLLMContext_AvailabilityStatus(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	availRepo.Avails[userID] = &domain.Availability{
@@ -218,6 +227,7 @@ func TestGetLLMContext_AvailabilityStatus(t *testing.T) {
 // ── GetLLMContext: corrupt cache bytes (decode fails, eviction succeeds) ──────
 
 func TestGetLLMContext_CorruptCacheBytes_FallsThrough(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	cache := fixtures.NewMockCache()
 	_ = cache.Set(context.Background(), cache.LLMContextKey(tenantID, userID), []byte("not-valid-json"), time.Minute)
@@ -235,6 +245,7 @@ func TestGetLLMContext_CorruptCacheBytes_FallsThrough(t *testing.T) {
 
 // TC LC-02: When no prefs row exists the defaults (nil slices) are returned safely
 func TestGetLLMContext_DefaultsWhenNoPrefsRow(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
 		userID: {ID: userID, TenantID: tenantID, Status: domain.UserStatusActive,
@@ -253,6 +264,7 @@ func TestGetLLMContext_DefaultsWhenNoPrefsRow(t *testing.T) {
 
 // TC LC-05: Soft-deleted user is not found (fake repo simulates the real DB behaviour)
 func TestGetLLMContext_SoftDeletedUser_NotFound(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	// Simulate the real DB behaviour: FindByID filters WHERE status != 'deleted',
 	// so a deleted user is indistinguishable from a non-existent user.
@@ -265,6 +277,7 @@ func TestGetLLMContext_SoftDeletedUser_NotFound(t *testing.T) {
 
 // TC: locale and timezone are included in the LLM context response
 func TestGetLLMContext_LocaleAndTimezoneIncluded(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
 		userID: {
@@ -284,6 +297,7 @@ func TestGetLLMContext_LocaleAndTimezoneIncluded(t *testing.T) {
 // ── GetLLMContext: corrupt cache bytes + eviction error ───────────────────────
 
 func TestGetLLMContext_CorruptCacheBytes_EvictionError(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	cache := fixtures.NewFailingOnDeleteMockCache(errors.New("delete failed"))
 	_ = cache.Set(context.Background(), cache.LLMContextKey(tenantID, userID), []byte("not-valid-json"), time.Minute)

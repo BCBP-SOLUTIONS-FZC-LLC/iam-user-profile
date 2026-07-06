@@ -17,6 +17,7 @@ import (
 // ── GetUser: FindByID error after cache miss ──────────────────────────────────
 
 func TestGetUser_DBError_Propagated(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	dbErr := errors.New("network timeout")
 	repo := &alwaysErrorRepo{err: dbErr}
@@ -30,6 +31,7 @@ func TestGetUser_DBError_Propagated(t *testing.T) {
 // ── GetUser: avail error propagated ──────────────────────────────────────────
 
 func TestGetUser_AvailError_Propagated(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -46,6 +48,7 @@ func TestGetUser_AvailError_Propagated(t *testing.T) {
 // ── BatchGetUsers: FindManyByIDs error ────────────────────────────────────────
 
 func TestBatchGetUsers_FindManyError_Propagated(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	dbErr := errors.New("batch query failed")
 	repo := &alwaysErrorRepo{err: dbErr}
@@ -59,6 +62,7 @@ func TestBatchGetUsers_FindManyError_Propagated(t *testing.T) {
 // ── UpdateUser: RunInTx / Update error ───────────────────────────────────────
 
 func TestUpdateUser_UpdateTxError_Propagated(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	updateErr := errors.New("update tx failed")
 	repo := &errorOnUpdateRepoWithUsers{
@@ -77,6 +81,7 @@ func TestUpdateUser_UpdateTxError_Propagated(t *testing.T) {
 // ── ClearSignature: Update error ─────────────────────────────────────────────
 
 func TestClearSignature_UpdateError_Propagated(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	updateErr := errors.New("update failed")
 	repo := &errorOnUpdateRepoWithUsers{
@@ -93,6 +98,7 @@ func TestClearSignature_UpdateError_Propagated(t *testing.T) {
 // ── EnsureSelfProvisioned: Upsert error ──────────────────────────────────────
 
 func TestEnsureSelfProvisioned_UpsertFails(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	upsertErr := errors.New("upsert failed")
 	repo := &errorOnUpsertRepo{err: upsertErr}
@@ -107,6 +113,7 @@ func TestEnsureSelfProvisioned_UpsertFails(t *testing.T) {
 // ── GetUser: cache.Set failure is non-fatal ───────────────────────────────────
 
 func TestGetUser_CacheSetError_ReturnsUser(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -124,6 +131,7 @@ func TestGetUser_CacheSetError_ReturnsUser(t *testing.T) {
 // ── BatchGetUsers: cache.Set failure is non-fatal ─────────────────────────────
 
 func TestBatchGetUsers_CacheSetError_ReturnsUsers(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -142,6 +150,7 @@ func TestBatchGetUsers_CacheSetError_ReturnsUsers(t *testing.T) {
 // ── EnsureSelfProvisioned: avail.Upsert error inside RunInTx ─────────────────
 
 func TestEnsureSelfProvisioned_AvailUpsertFails(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availErr := errors.New("avail upsert failed")
 	// repo: FindByID returns ErrUserNotFound (triggers provisioning path), Upsert succeeds
@@ -158,6 +167,7 @@ func TestEnsureSelfProvisioned_AvailUpsertFails(t *testing.T) {
 // ── EnsureSelfProvisioned: prefs.UpsertLLMPrefs error inside RunInTx ──────────
 
 func TestEnsureSelfProvisioned_PrefsUpsertFails(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	prefsErr := errors.New("prefs upsert failed")
 	// repo: FindByID returns ErrUserNotFound, Upsert succeeds
@@ -174,6 +184,7 @@ func TestEnsureSelfProvisioned_PrefsUpsertFails(t *testing.T) {
 // ── EnsureSelfProvisioned: cache.Delete failure is non-fatal ─────────────────
 
 func TestEnsureSelfProvisioned_CacheDeleteError_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	svc := service.NewUserService(
@@ -276,6 +287,7 @@ func (r *errorOnUpsertLLMPrefsRepo) UpsertLLMPrefs(_ context.Context, _ *domain.
 // ── GetUser: corrupt cache bytes (decode fails, eviction succeeds) ────────────
 
 func TestGetUser_CorruptCacheBytes_FallsThrough(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -291,6 +303,7 @@ func TestGetUser_CorruptCacheBytes_FallsThrough(t *testing.T) {
 // ── GetUser: corrupt cache bytes + eviction error ─────────────────────────────
 
 func TestGetUser_CorruptCacheBytes_EvictionError(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -306,6 +319,7 @@ func TestGetUser_CorruptCacheBytes_EvictionError(t *testing.T) {
 // ── BatchGetUsers: corrupt cache bytes + eviction error ───────────────────────
 
 func TestBatchGetUsers_CorruptCacheBytes_EvictionError(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -322,6 +336,7 @@ func TestBatchGetUsers_CorruptCacheBytes_EvictionError(t *testing.T) {
 // ── UpdateUser: user with nil Credentials (line 182-184) ─────────────────────
 
 func TestUpdateUser_NilCredentials_InitializesMap(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -341,6 +356,7 @@ func TestUpdateUser_NilCredentials_InitializesMap(t *testing.T) {
 // When SetNX returns an error (cache down), EnsureSelfProvisioned proceeds without
 // the distributed lock. This covers the `lockErr != nil` branch.
 func TestEnsureSelfProvisioned_SetNXError_ProceedsWithoutLock(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	// Cache that fails on SetNX (simulates Valkey unavailable)
@@ -361,6 +377,7 @@ func TestEnsureSelfProvisioned_SetNXError_ProceedsWithoutLock(t *testing.T) {
 // The user must NOT exist on the first FindByID call but MUST appear on the second call
 // (simulating the winner having provisioned between the two reads).
 func TestEnsureSelfProvisioned_LockNotAcquired_ReadsExistingRow(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 
 	// Repo that returns ErrUserNotFound on the first FindByID call, then

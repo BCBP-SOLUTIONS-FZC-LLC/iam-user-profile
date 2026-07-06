@@ -28,6 +28,7 @@ func newCodec(t *testing.T) (*eventbus.ValidatingCodec, *noopInner) {
 }
 
 func TestValidatingCodec_ValidPayload_PassesThrough(t *testing.T) {
+	t.Parallel()
 	vc, inner := newCodec(t)
 	payload := []byte(`{"user_id":"550e8400-e29b-41d4-a716-446655440000","email":"alice@example.com","source":"local","created_at":"2024-01-01T00:00:00Z"}`)
 
@@ -44,6 +45,7 @@ func TestValidatingCodec_ValidPayload_PassesThrough(t *testing.T) {
 }
 
 func TestValidatingCodec_MissingRequiredField_ReturnsError(t *testing.T) {
+	t.Parallel()
 	vc, inner := newCodec(t)
 	// user.provisioned requires user_id, email, source, created_at
 	payload := []byte(`{"user_id":"550e8400-e29b-41d4-a716-446655440000"}`)
@@ -58,6 +60,7 @@ func TestValidatingCodec_MissingRequiredField_ReturnsError(t *testing.T) {
 }
 
 func TestValidatingCodec_UnknownSchema_ReturnsError(t *testing.T) {
+	t.Parallel()
 	// ValidatingCodec is fail-closed: an unregistered event type is rejected
 	// rather than passed through. This prevents a new event type added to
 	// domain/events.go from being silently published without a schema.
@@ -74,6 +77,7 @@ func TestValidatingCodec_UnknownSchema_ReturnsError(t *testing.T) {
 }
 
 func TestValidatingCodec_InvalidJSON_ReturnsError(t *testing.T) {
+	t.Parallel()
 	vc, _ := newCodec(t)
 	payload := []byte(`not-json`)
 
@@ -84,6 +88,7 @@ func TestValidatingCodec_InvalidJSON_ReturnsError(t *testing.T) {
 }
 
 func TestValidatingCodec_AdditionalProperties_AllowedForEvolution(t *testing.T) {
+	t.Parallel()
 	vc, inner := newCodec(t)
 	// Schemas use additionalProperties: true so new fields can be added without
 	// breaking the ValidatingCodec during schema evolution (consumers ignore unknown fields).

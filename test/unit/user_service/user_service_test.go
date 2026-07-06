@@ -79,6 +79,7 @@ func newSvc(repo *fakeUserRepo) *service.UserService {
 // ── GetUser ───────────────────────────────────────────────────────────────────
 
 func TestGetUser_CacheHit(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -97,6 +98,7 @@ func TestGetUser_CacheHit(t *testing.T) {
 }
 
 func TestGetUser_NotFound(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	svc := newSvc(newFakeUserRepo())
 	_, _, err := svc.GetUser(context.Background(), tenantID, uuid.New())
@@ -107,6 +109,7 @@ func TestGetUser_NotFound(t *testing.T) {
 // ── BatchGetUsers ─────────────────────────────────────────────────────────────
 
 func TestBatchGetUsers_AllFromDB(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
 	repo := newFakeUserRepo()
@@ -120,6 +123,7 @@ func TestBatchGetUsers_AllFromDB(t *testing.T) {
 }
 
 func TestBatchGetUsers_AllFromCache(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	ids := []uuid.UUID{uuid.New(), uuid.New()}
 	repo := newFakeUserRepo()
@@ -143,6 +147,7 @@ func TestBatchGetUsers_AllFromCache(t *testing.T) {
 }
 
 func TestBatchGetUsers_PartialCacheMiss(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	id1, id2, id3 := uuid.New(), uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
@@ -163,6 +168,7 @@ func TestBatchGetUsers_PartialCacheMiss(t *testing.T) {
 }
 
 func TestBatchGetUsers_PreservesRequestOrder(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
 	repo := newFakeUserRepo()
@@ -181,6 +187,7 @@ func TestBatchGetUsers_PreservesRequestOrder(t *testing.T) {
 // ── UpdateUser ────────────────────────────────────────────────────────────────
 
 func TestUpdateUser_DisplayName(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -194,6 +201,7 @@ func TestUpdateUser_DisplayName(t *testing.T) {
 }
 
 func TestUpdateUser_VersionConflict(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -211,6 +219,7 @@ func TestUpdateUser_VersionConflict(t *testing.T) {
 }
 
 func TestUpdateUser_LastWriterWins_NoVersion(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -226,6 +235,7 @@ func TestUpdateUser_LastWriterWins_NoVersion(t *testing.T) {
 }
 
 func TestUpdateUser_InvalidTimezone(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -239,6 +249,7 @@ func TestUpdateUser_InvalidTimezone(t *testing.T) {
 }
 
 func TestUpdateUser_ValidTimezone(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -252,6 +263,7 @@ func TestUpdateUser_ValidTimezone(t *testing.T) {
 }
 
 func TestUpdateUser_InvalidLocale(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -265,6 +277,7 @@ func TestUpdateUser_InvalidLocale(t *testing.T) {
 }
 
 func TestUpdateUser_ValidLocale(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -278,6 +291,7 @@ func TestUpdateUser_ValidLocale(t *testing.T) {
 }
 
 func TestUpdateUser_NoChanges_ReturnsCurrentUser(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	original := fixtures.NewUser(tenantID, userID)
@@ -290,6 +304,7 @@ func TestUpdateUser_NoChanges_ReturnsCurrentUser(t *testing.T) {
 }
 
 func TestUpdateUser_AllOptionalFields(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -311,6 +326,7 @@ func TestUpdateUser_AllOptionalFields(t *testing.T) {
 }
 
 func TestUpdateUser_UserNotFound(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	svc := newSvc(newFakeUserRepo())
 	_, err := svc.UpdateUser(context.Background(), tenantID, uuid.New(), service.UpdateUserInput{
@@ -323,6 +339,7 @@ func TestUpdateUser_UserNotFound(t *testing.T) {
 // ── EnsureSelfProvisioned ─────────────────────────────────────────────────────
 
 func TestEnsureSelfProvisioned_CreatesProvisionalRow(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(newFakeUserRepo())
 	rc := &requestctx.RequestContext{UserID: userID, TenantID: tenantID}
@@ -335,6 +352,7 @@ func TestEnsureSelfProvisioned_CreatesProvisionalRow(t *testing.T) {
 }
 
 func TestEnsureSelfProvisioned_PublishesUserProvisionedEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 
 	pub := fixtures.NewMockContextEventPublisher()
@@ -358,6 +376,7 @@ func TestEnsureSelfProvisioned_PublishesUserProvisionedEvent(t *testing.T) {
 }
 
 func TestEnsureSelfProvisioned_ReturnsExistingUser(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	existing := fixtures.NewUser(tenantID, userID)
@@ -377,6 +396,7 @@ func ptr[T any](v T) *T { return &v }
 
 // TC P-26: Update job_title
 func TestUpdateUser_JobTitle(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -391,6 +411,7 @@ func TestUpdateUser_JobTitle(t *testing.T) {
 
 // TC P-04, P-28: Update phone (valid E.164), and remove phone by empty string
 func TestUpdateUser_Phone_SetAndClear(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -411,6 +432,7 @@ func TestUpdateUser_Phone_SetAndClear(t *testing.T) {
 
 // TC P-07, P-30: Add credentials and merge with existing
 func TestUpdateUser_Credentials_AddAndMerge(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -428,6 +450,7 @@ func TestUpdateUser_Credentials_AddAndMerge(t *testing.T) {
 
 // TC P-08, P-31: Delete credentials including non-existent key (no-op)
 func TestUpdateUser_DeleteCredentials(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -446,6 +469,7 @@ func TestUpdateUser_DeleteCredentials(t *testing.T) {
 
 // TC P-29: Update multiple fields simultaneously
 func TestUpdateUser_MultipleFields_AtOnce(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -468,6 +492,7 @@ func TestUpdateUser_MultipleFields_AtOnce(t *testing.T) {
 
 // TC P-06, P-27: Set display_name_overridden and job_title_overridden flags
 func TestUpdateUser_OverrideFlags(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -490,6 +515,7 @@ func TestUpdateUser_OverrideFlags(t *testing.T) {
 
 // TC TC-NEW-02: After override flag reset to false, subsequent PatchIdentity CAN overwrite
 func TestUpdateUser_ResetOverrideFlagToFalse(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -508,6 +534,7 @@ func TestUpdateUser_ResetOverrideFlagToFalse(t *testing.T) {
 
 // TC P-09: Update with correct expected_version succeeds
 func TestUpdateUser_CorrectExpectedVersion_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -526,6 +553,7 @@ func TestUpdateUser_CorrectExpectedVersion_Succeeds(t *testing.T) {
 
 // TC P-25: display_name exactly 255 characters (boundary — must pass at service layer)
 func TestUpdateUser_DisplayName_Exactly255Chars(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -541,6 +569,7 @@ func TestUpdateUser_DisplayName_Exactly255Chars(t *testing.T) {
 
 // TC: UpdateUser publishes UserUpdated event with changed_fields
 func TestUpdateUser_PublishesUserUpdatedEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -565,6 +594,7 @@ func TestUpdateUser_PublishesUserUpdatedEvent(t *testing.T) {
 
 // UpdateUser with no changes must not publish any event (skip write)
 func TestUpdateUser_NoChanges_NoEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -584,6 +614,7 @@ func TestUpdateUser_NoChanges_NoEvent(t *testing.T) {
 
 // TC: unknown IDs are simply absent from the result (not an error)
 func TestBatchGetUsers_UnknownIDs_AbsentFromResult(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	knownID := uuid.New()
 	unknownID := uuid.New()
@@ -599,6 +630,7 @@ func TestBatchGetUsers_UnknownIDs_AbsentFromResult(t *testing.T) {
 
 // TC: empty IDs slice returns empty result, no error
 func TestBatchGetUsers_EmptyIDs_ReturnsEmpty(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	svc := newSvc(newFakeUserRepo())
 
@@ -610,6 +642,7 @@ func TestBatchGetUsers_EmptyIDs_ReturnsEmpty(t *testing.T) {
 // ── BatchGetUsers: exceeds max ID limit ───────────────────────────────────────
 
 func TestBatchGetUsers_ExceedsMaxIDs_Error(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	ids := make([]uuid.UUID, 201) // > batchGetMaxIDs (200)
 	for i := range ids {
@@ -627,6 +660,7 @@ func TestBatchGetUsers_ExceedsMaxIDs_Error(t *testing.T) {
 // LLD §5.4 #2: "Soft-deleted users are returned, not omitted: a status='deleted'
 // row comes back with its scrubbed fields and status:'deleted'."
 func TestBatchGetUsers_SoftDeletedUserReturnedWithDeletedStatus(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	activeID := uuid.New()
 	deletedID := uuid.New()
@@ -656,6 +690,7 @@ func TestBatchGetUsers_SoftDeletedUserReturnedWithDeletedStatus(t *testing.T) {
 // ── UpdateUser: cache.Delete failure is non-fatal ─────────────────────────────
 
 func TestUpdateUser_CacheDeleteError_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)

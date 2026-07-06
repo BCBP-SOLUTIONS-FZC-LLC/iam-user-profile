@@ -24,6 +24,7 @@ import (
 // Verifies that the domain event type strings are exactly what is defined in
 // api/asyncapi.yaml (bindings.sns.messageAttributes.event_type).
 func TestEventTypeConstants_MatchAsyncAPISpec(t *testing.T) {
+	t.Parallel()
 	assert.Equal(t, "user.provisioned",         domain.EventUserProvisioned)
 	assert.Equal(t, "user.updated",             domain.EventUserUpdated)
 	assert.Equal(t, "user.availability.changed", domain.EventUserAvailabilityChanged)
@@ -33,6 +34,7 @@ func TestEventTypeConstants_MatchAsyncAPISpec(t *testing.T) {
 // ── EVT-02: SQS queue name constants match AsyncAPI fan-out table ─────────────
 // Verifies queue names match the fan-out registry in api/asyncapi.yaml §channels.
 func TestQueueNameConstants_MatchAsyncAPIFanOut(t *testing.T) {
+	t.Parallel()
 	assert.Equal(t, "user-audit-q", domain.QueueAuditLog)
 	assert.Equal(t, "user-authz-q", domain.QueueAuthZ)
 	assert.Equal(t, "user-wf-q",   domain.QueueWorkflow)
@@ -48,6 +50,7 @@ func TestQueueNameConstants_MatchAsyncAPIFanOut(t *testing.T) {
 // This test documents the contract; actual SNS filter enforcement is validated
 // by TestE2E_SNSFilterPolicies_QueueRouting (e2e build tag, requires Docker).
 func TestSNSFilterRouting_AuditQueue_ReceivesAllEventTypes(t *testing.T) {
+	t.Parallel()
 	allEventTypes := []string{
 		domain.EventUserProvisioned,
 		domain.EventUserUpdated,
@@ -61,6 +64,7 @@ func TestSNSFilterRouting_AuditQueue_ReceivesAllEventTypes(t *testing.T) {
 }
 
 func TestSNSFilterRouting_AuthZQueue_ExcludesUserProvisioned(t *testing.T) {
+	t.Parallel()
 	// AuthZ filter: user.updated, user.availability.changed, user.deleted
 	authzFiltered := []string{
 		domain.EventUserUpdated,
@@ -74,6 +78,7 @@ func TestSNSFilterRouting_AuthZQueue_ExcludesUserProvisioned(t *testing.T) {
 }
 
 func TestSNSFilterRouting_WorkflowQueue_ExcludesProvisionedAndUpdated(t *testing.T) {
+	t.Parallel()
 	// Workflow filter: user.availability.changed, user.deleted ONLY
 	wfFiltered := []string{
 		domain.EventUserAvailabilityChanged,
@@ -89,6 +94,7 @@ func TestSNSFilterRouting_WorkflowQueue_ExcludesProvisionedAndUpdated(t *testing
 
 // ── EVT-04: Provision → publishes user.provisioned with correct type ──────────
 func TestProvision_PublishesUserProvisioned_CorrectType(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewProvisioningService(
@@ -112,6 +118,7 @@ func TestProvision_PublishesUserProvisioned_CorrectType(t *testing.T) {
 
 // ── EVT-05: Provision → payload has required fields (user_id, email, source, created_at) ──
 func TestProvision_UserProvisionedPayload_RequiredFields(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewProvisioningService(
@@ -138,6 +145,7 @@ func TestProvision_UserProvisionedPayload_RequiredFields(t *testing.T) {
 
 // ── EVT-06: UpdateUser display_name → user.updated with changed_fields=["display_name"] ──
 func TestUpdateUser_PatchDisplayName_PublishesUserUpdated_WithDisplayNameField(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -168,6 +176,7 @@ func TestUpdateUser_PatchDisplayName_PublishesUserUpdated_WithDisplayNameField(t
 // AsyncAPI spec: email is only present in user.updated payload when email is in changed_fields.
 // AuthZ Enrichment subscribes specifically to receive the email field on email change.
 func TestPatchIdentity_Email_PublishesUserUpdated_WithEmailInPayload(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -199,6 +208,7 @@ func TestPatchIdentity_Email_PublishesUserUpdated_WithEmailInPayload(t *testing.
 // ── EVT-08: user.updated without email change → email absent from payload ─────
 // AsyncAPI: email is present ONLY when email is in changed_fields.
 func TestUpdateUser_NonEmailChange_NoEmailInPayload(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -227,6 +237,7 @@ func TestUpdateUser_NonEmailChange_NoEmailInPayload(t *testing.T) {
 
 // ── EVT-09: UpdateUser multiple fields → changed_fields contains all changed fields ──
 func TestUpdateUser_MultipleFields_AllInChangedFields(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -257,6 +268,7 @@ func TestUpdateUser_MultipleFields_AllInChangedFields(t *testing.T) {
 
 // ── EVT-10: SetAvailability → publishes user.availability.changed ─────────────
 func TestSetAvailability_PublishesUserAvailabilityChanged(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	userRepo := newFakeUserRepo()
@@ -281,6 +293,7 @@ func TestSetAvailability_PublishesUserAvailabilityChanged(t *testing.T) {
 // ── EVT-11: user.availability.changed payload with status=ooo includes OOO fields ──
 // AsyncAPI: ooo_from, ooo_until, delegate_user_id present ONLY when status=ooo.
 func TestSetAvailability_OOO_PayloadIncludesOOOFields(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	userRepo := newFakeUserRepo()
@@ -310,6 +323,7 @@ func TestSetAvailability_OOO_PayloadIncludesOOOFields(t *testing.T) {
 
 // ── EVT-12: user.availability.changed with status=available → no OOO fields ───
 func TestSetAvailability_Available_PayloadHasNoOOOFields(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	userRepo := newFakeUserRepo()
@@ -336,6 +350,7 @@ func TestSetAvailability_Available_PayloadHasNoOOOFields(t *testing.T) {
 
 // ── EVT-13: SoftDelete → publishes user.deleted with user_id + deleted_at ─────
 func TestSoftDelete_PublishesUserDeleted_WithRequiredPayloadFields(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -362,6 +377,7 @@ func TestSoftDelete_PublishesUserDeleted_WithRequiredPayloadFields(t *testing.T)
 // AsyncAPI: user.provisioned is "emitted exactly once per user; never re-emitted on re-provision."
 // Same semantics for user.deleted — a second delete on an already-deleted user must be a no-op.
 func TestSoftDelete_AlreadyDeleted_NoSecondUserDeletedEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	u := fixtures.NewUser(tenantID, userID)
@@ -382,6 +398,7 @@ func TestSoftDelete_AlreadyDeleted_NoSecondUserDeletedEvent(t *testing.T) {
 
 // ── EVT-15: UpdateLLMPrefs → user.updated with preferred_model in changed_fields ──
 func TestUpdateLLMPrefs_PublishesUserUpdated_WithPreferredModelField(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 
 	pub := fixtures.NewMockContextEventPublisher()
@@ -408,6 +425,7 @@ func TestUpdateLLMPrefs_PublishesUserUpdated_WithPreferredModelField(t *testing.
 
 // ── EVT-16: ReplaceNotifPrefs → user.updated with notification_preferences in changed_fields ──
 func TestReplaceNotifPrefs_PublishesUserUpdated_WithNotifPrefsField(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 
 	pub := fixtures.NewMockContextEventPublisher()
@@ -434,6 +452,7 @@ func TestReplaceNotifPrefs_PublishesUserUpdated_WithNotifPrefsField(t *testing.T
 
 // ── EVT-17: UpdateLLMPrefs writing_tone → changed_fields contains writing_tone ──
 func TestUpdateLLMPrefs_WritingTone_ChangedFieldsContainsTone(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 
 	pub := fixtures.NewMockContextEventPublisher()
@@ -458,6 +477,7 @@ func TestUpdateLLMPrefs_WritingTone_ChangedFieldsContainsTone(t *testing.T) {
 
 // ── EVT-18: user.updated event includes correct tenant_id and user_id ──────────
 func TestUserUpdated_EnvelopeFields_CorrectTenantAndUser(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -489,6 +509,7 @@ func TestUserUpdated_EnvelopeFields_CorrectTenantAndUser(t *testing.T) {
 
 // ── EVT-21: user.availability.changed with delegate → delegate_user_id in payload ──
 func TestSetAvailability_OOO_WithDelegate_PayloadIncludesDelegateID(t *testing.T) {
+	t.Parallel()
 	tenantID, userID, delegateID := uuid.New(), uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	userRepo := newFakeUserRepo()
@@ -520,6 +541,7 @@ func TestSetAvailability_OOO_WithDelegate_PayloadIncludesDelegateID(t *testing.T
 
 // ── EVT-22: No event published when UpdateUser called with no changes ──────────
 func TestUpdateUser_NoChanges_NoEventPublished(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -538,6 +560,7 @@ func TestUpdateUser_NoChanges_NoEventPublished(t *testing.T) {
 
 // ── EVT-23: PatchIdentity username → changed_fields contains username ──────────
 func TestPatchIdentity_Username_ChangedFieldsContainsUsername(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -563,6 +586,7 @@ func TestPatchIdentity_Username_ChangedFieldsContainsUsername(t *testing.T) {
 
 // ── EVT-24: PatchIdentity status disabled → changed_fields contains status ─────
 func TestPatchIdentity_StatusDisabled_ChangedFieldsContainsStatus(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)

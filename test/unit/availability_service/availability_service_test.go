@@ -53,9 +53,12 @@ func (r *fakeUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error      
 // ── GetAvailability ───────────────────────────────────────────────────────────
 
 func TestGetAvailability_DefaultsToAvailable(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
-	svc := newSvc(availRepo, &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID) // user must exist; GetAvailability now guards
+	svc := newSvc(availRepo, userRepo)
 
 	a, err := svc.GetAvailability(context.Background(), tenantID, userID)
 	require.NoError(t, err)
@@ -63,12 +66,15 @@ func TestGetAvailability_DefaultsToAvailable(t *testing.T) {
 }
 
 func TestGetAvailability_ReturnsStored(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	availRepo.Avails[userID] = &domain.Availability{
 		UserID: userID, TenantID: tenantID, Status: domain.AvailabilityBusy,
 	}
-	svc := newSvc(availRepo, &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)})
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(availRepo, userRepo)
 
 	a, err := svc.GetAvailability(context.Background(), tenantID, userID)
 	require.NoError(t, err)
@@ -78,6 +84,7 @@ func TestGetAvailability_ReturnsStored(t *testing.T) {
 // ── SetAvailability ───────────────────────────────────────────────────────────
 
 func TestSetAvailability_Available(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID)
@@ -91,6 +98,7 @@ func TestSetAvailability_Available(t *testing.T) {
 }
 
 func TestSetAvailability_OOO_ValidWindow(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID)
@@ -108,6 +116,7 @@ func TestSetAvailability_OOO_ValidWindow(t *testing.T) {
 }
 
 func TestSetAvailability_OOO_InvalidWindow(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID)
@@ -125,6 +134,7 @@ func TestSetAvailability_OOO_InvalidWindow(t *testing.T) {
 }
 
 func TestSetAvailability_OOO_EqualTimesInvalid(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID)
@@ -141,6 +151,7 @@ func TestSetAvailability_OOO_EqualTimesInvalid(t *testing.T) {
 }
 
 func TestSetAvailability_DelegateNotFound(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	delegateID := uuid.New() // not in user repo
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
@@ -160,6 +171,7 @@ func TestSetAvailability_DelegateNotFound(t *testing.T) {
 }
 
 func TestSetAvailability_DelegateInactive(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	delegateID := uuid.New()
 	userRepo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
@@ -181,6 +193,7 @@ func TestSetAvailability_DelegateInactive(t *testing.T) {
 }
 
 func TestSetAvailability_DelegateActive_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	delegateID := uuid.New()
 	userRepo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
@@ -203,6 +216,7 @@ func TestSetAvailability_DelegateActive_Succeeds(t *testing.T) {
 }
 
 func TestSetAvailability_VersionConflict(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	availRepo.Avails[userID] = &domain.Availability{
@@ -224,6 +238,7 @@ func TestSetAvailability_VersionConflict(t *testing.T) {
 // ── SetAvailability: EventPublisher branch ──────────────────────────────────
 
 func TestSetAvailability_PublishesAvailabilityChangedEvent(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
@@ -247,6 +262,7 @@ func TestSetAvailability_PublishesAvailabilityChangedEvent(t *testing.T) {
 // ── validateOOOWindow: nil from or until ──────────────────────────────────────
 
 func TestSetAvailability_OOO_NilWindow_Error(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID)
@@ -263,6 +279,7 @@ func TestSetAvailability_OOO_NilWindow_Error(t *testing.T) {
 // ── validateOOOWindow: window exceeds 180 days ────────────────────────────────
 
 func TestSetAvailability_OOO_ExceedsMaxDays_Error(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID)
@@ -282,6 +299,7 @@ func TestSetAvailability_OOO_ExceedsMaxDays_Error(t *testing.T) {
 // ── SetAvailability: target user not found ───────────────────────────────────
 
 func TestSetAvailability_TargetUserNotFound(t *testing.T) {
+	t.Parallel()
 	// Do NOT seed the target user — the service must reject the call before
 	// attempting any availability write.
 	tenantID, userID := uuid.New(), uuid.New()
@@ -299,6 +317,7 @@ func TestSetAvailability_TargetUserNotFound(t *testing.T) {
 
 // TC: Set busy status (not OOO — no window validation required)
 func TestSetAvailability_Busy(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID)
@@ -315,6 +334,7 @@ func TestSetAvailability_Busy(t *testing.T) {
 
 // TC P-09 / availability: matching expected_version allows the upsert
 func TestSetAvailability_CorrectExpectedVersion_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	availRepo.Avails[userID] = &domain.Availability{
@@ -336,6 +356,7 @@ func TestSetAvailability_CorrectExpectedVersion_Succeeds(t *testing.T) {
 // ── SetAvailability: note field is preserved ──────────────────────────────────
 
 func TestSetAvailability_NotePreserved(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID)
@@ -352,6 +373,7 @@ func TestSetAvailability_NotePreserved(t *testing.T) {
 // ── SetAvailability: setting back to available after OOO ─────────────────────
 
 func TestSetAvailability_BackToAvailableAfterOOO(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	from := time.Now().UTC()
 	until := from.Add(48 * time.Hour)
@@ -380,6 +402,7 @@ func TestSetAvailability_BackToAvailableAfterOOO(t *testing.T) {
 // ── SetAvailability: delegate same as user is rejected ───────────────────────
 
 func TestSetAvailability_DelegateSameAsUser_Rejected(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID)
@@ -400,6 +423,7 @@ func TestSetAvailability_DelegateSameAsUser_Rejected(t *testing.T) {
 // ── GetAvailability: result after a write ────────────────────────────────────
 
 func TestGetAvailability_AfterSet_ReturnsUpdatedStatus(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
@@ -419,6 +443,7 @@ func TestGetAvailability_AfterSet_ReturnsUpdatedStatus(t *testing.T) {
 // ── SetAvailability: cache.Delete failure is non-fatal ────────────────────────
 
 func TestSetAvailability_CacheDeleteError_Succeeds(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}

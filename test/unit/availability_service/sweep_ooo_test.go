@@ -75,6 +75,7 @@ func newSweepSvc(availRepo *expiredOOORepo, txRunner service.TxRunner) *service.
 // ── TestSweepExpiredOOO_NoExpiredRows ─────────────────────────────────────────
 
 func TestSweepExpiredOOO_NoExpiredRows(t *testing.T) {
+	t.Parallel()
 	repo := &expiredOOORepo{FakeAvailabilityRepo: fixtures.NewFakeAvailabilityRepo()}
 	svc := newSweepSvc(repo, &fixtures.FakeTxRunner{})
 
@@ -86,6 +87,7 @@ func TestSweepExpiredOOO_NoExpiredRows(t *testing.T) {
 // ── TestSweepExpiredOOO_ResetError_Propagated ─────────────────────────────────
 
 func TestSweepExpiredOOO_ResetError_Propagated(t *testing.T) {
+	t.Parallel()
 	resetErr := errors.New("db down")
 	repo := &expiredOOORepo{
 		FakeAvailabilityRepo: fixtures.NewFakeAvailabilityRepo(),
@@ -101,6 +103,7 @@ func TestSweepExpiredOOO_ResetError_Propagated(t *testing.T) {
 // ── TestSweepExpiredOOO_WithExpiredRows_EmitsEvents ───────────────────────────
 
 func TestSweepExpiredOOO_WithExpiredRows_EmitsEvents(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	id1, id2 := uuid.New(), uuid.New()
 	repo := &expiredOOORepo{
@@ -128,6 +131,7 @@ func TestSweepExpiredOOO_WithExpiredRows_EmitsEvents(t *testing.T) {
 // the inner fn returns nil, rows are still counted.
 
 func TestSweepExpiredOOO_NoPublisher_CountsRows(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	repo := &expiredOOORepo{
 		FakeAvailabilityRepo: fixtures.NewFakeAvailabilityRepo(),
@@ -146,6 +150,7 @@ func TestSweepExpiredOOO_NoPublisher_CountsRows(t *testing.T) {
 // ── TestSweepExpiredOOO_EmitError_RecordsFirstError ───────────────────────────
 
 func TestSweepExpiredOOO_EmitError_RecordsFirstError(t *testing.T) {
+	t.Parallel()
 	emitErr := errors.New("outbox full")
 	repo := &expiredOOORepo{
 		FakeAvailabilityRepo: fixtures.NewFakeAvailabilityRepo(),
@@ -165,6 +170,7 @@ func TestSweepExpiredOOO_EmitError_RecordsFirstError(t *testing.T) {
 // returns nil). firstErr is captured from the first failure only.
 
 func TestSweepExpiredOOO_MultipleRows_FirstEmitError_OthersSucceed(t *testing.T) {
+	t.Parallel()
 	firstErr := errors.New("first emit failed")
 	tenantID := uuid.New()
 	repo := &expiredOOORepo{
@@ -188,6 +194,7 @@ func TestSweepExpiredOOO_MultipleRows_FirstEmitError_OthersSucceed(t *testing.T)
 // When the event is published but the subsequent cache.Delete fails,
 // the error is recorded as firstErr and returned.
 func TestSweepExpiredOOO_CacheDeleteError_ReturnedAsFirstErr(t *testing.T) {
+	t.Parallel()
 	tenantID := uuid.New()
 	userID := uuid.New()
 	repo := &expiredOOORepo{

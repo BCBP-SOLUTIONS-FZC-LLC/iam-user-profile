@@ -17,6 +17,7 @@ import (
 // ── UpdateLLMPrefs: UpsertLLMPrefs error ─────────────────────────────────────
 
 func TestUpdateLLMPrefs_UpsertError_Propagated(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	upsertErr := errors.New("upsert failed")
 	prefsRepo := &errorOnUpsertPrefsRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), err: upsertErr}
@@ -34,6 +35,7 @@ func TestUpdateLLMPrefs_UpsertError_Propagated(t *testing.T) {
 // ── ReplaceNotifPrefs: repo error ─────────────────────────────────────────────
 
 func TestReplaceNotifPrefs_RepoError_Propagated(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	replaceErr := errors.New("replace failed")
 	prefsRepo := &errorOnReplaceRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), err: replaceErr}
@@ -51,6 +53,7 @@ func TestReplaceNotifPrefs_RepoError_Propagated(t *testing.T) {
 // ── GetLLMPrefs: FindLLMPrefs error ──────────────────────────────────────────
 
 func TestGetLLMPrefs_FindError_Propagated(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	findErr := errors.New("find failed")
 	prefsRepo := &errorOnFindLLMPrefsRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), err: findErr}
@@ -65,6 +68,7 @@ func TestGetLLMPrefs_FindError_Propagated(t *testing.T) {
 // ── UpdateLLMPrefs: FindLLMPrefs error ───────────────────────────────────────
 
 func TestUpdateLLMPrefs_FindLLMPrefsError(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	findErr := errors.New("find prefs failed")
 	prefsRepo := &errorOnFindLLMPrefsRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), err: findErr}
@@ -82,6 +86,7 @@ func TestUpdateLLMPrefs_FindLLMPrefsError(t *testing.T) {
 // ── GetNotifPrefs: FindNotifPrefs error ───────────────────────────────────────
 
 func TestGetNotifPrefs_FindError_Propagated(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	findErr := errors.New("notif find failed")
 	prefsRepo := &errorOnFindNotifRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), err: findErr}
@@ -134,6 +139,7 @@ func (r *errorOnFindNotifRepo) FindNotifPrefs(_ context.Context, _, _ uuid.UUID)
 // ── GetLLMPrefs: corrupt cache bytes (decode fails, eviction succeeds) ─────────
 
 func TestGetLLMPrefs_CorruptCacheBytes_FallsThrough(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	cache := fixtures.NewMockCache()
 	// Plant corrupt bytes — Get returns them, json.Unmarshal fails, Delete succeeds, DB is hit.
@@ -149,6 +155,7 @@ func TestGetLLMPrefs_CorruptCacheBytes_FallsThrough(t *testing.T) {
 // ── GetLLMPrefs: corrupt cache bytes + eviction error ────────────────────────
 
 func TestGetLLMPrefs_CorruptCacheBytes_EvictionError(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	cache := fixtures.NewFailingOnDeleteMockCache(errors.New("delete failed"))
 	_ = cache.Set(context.Background(), cache.LLMPrefsKey(tenantID, userID), []byte("not-valid-json"), time.Minute)
@@ -163,6 +170,7 @@ func TestGetLLMPrefs_CorruptCacheBytes_EvictionError(t *testing.T) {
 // ── GetNotifPrefs: corrupt cache bytes (decode fails, eviction succeeds) ───────
 
 func TestGetNotifPrefs_CorruptCacheBytes_FallsThrough(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	cache := fixtures.NewMockCache()
 	_ = cache.Set(context.Background(), cache.NotifPrefsKey(tenantID, userID), []byte("not-valid-json"), time.Minute)
@@ -177,6 +185,7 @@ func TestGetNotifPrefs_CorruptCacheBytes_FallsThrough(t *testing.T) {
 // ── GetNotifPrefs: corrupt cache bytes + eviction error ──────────────────────
 
 func TestGetNotifPrefs_CorruptCacheBytes_EvictionError(t *testing.T) {
+	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	cache := fixtures.NewFailingOnDeleteMockCache(errors.New("delete failed"))
 	_ = cache.Set(context.Background(), cache.NotifPrefsKey(tenantID, userID), []byte("not-valid-json"), time.Minute)

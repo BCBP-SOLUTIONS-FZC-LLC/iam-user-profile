@@ -77,7 +77,7 @@ func fe(field, code, msg string) FieldError {
 	return FieldError{Field: field, Code: code, Message: msg}
 }
 
-// ValidateDisplayName checks v is 1-200 chars with no control characters.
+// ValidateDisplayName checks v is 1-200 chars with no control characters (LLD §5.1).
 func ValidateDisplayName(field, v string) []FieldError {
 	if v == "" {
 		return []FieldError{fe(field, "required", "must not be empty")}
@@ -331,11 +331,9 @@ func ValidateNotificationChannel(field, v string) []FieldError {
 	return nil
 }
 
-// ValidateNotificationChannels validates a 1–4 element slice of channel strings.
+// ValidateNotificationChannels validates a 0–4 element slice of channel strings.
+// An empty slice is valid and means the user has muted this event type (LLD §4.2, §5.4 #9).
 func ValidateNotificationChannels(field string, vs []string) []FieldError {
-	if len(vs) == 0 {
-		return []FieldError{fe(field, "required", "at least one channel is required")}
-	}
 	if len(vs) > 4 {
 		return []FieldError{fe(field, "too_many_channels", "at most 4 channels are allowed")}
 	}

@@ -59,6 +59,17 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		return
 	}
 
+	// Content-Type guard: provisioning endpoint only accepts application/json.
+	// Gin's ShouldBindBodyWithJSON does not enforce Content-Type on its own;
+	// this check closes that gap (LLD §5.1, HTTP spec).
+	if ct := c.ContentType(); ct != "application/json" {
+		c.JSON(http.StatusBadRequest, ErrorResponse{
+			Code:    "invalid_content_type",
+			Message: "Content-Type must be application/json",
+		})
+		return
+	}
+
 	// Idempotency: atomic set-if-not-exists prevents two concurrent requests with
 	// the same key from both executing the provision and hitting a 409 unique conflict.
 	// First caller acquires the lock (SetNX succeeds); second caller gets the cached
@@ -297,6 +308,11 @@ func (h *InternalHandler) DeleteUser(c *gin.Context) {
 	}
 
 	if err := h.prov.SoftDelete(ctx, rc.TenantID, userID); err != nil {
+		// user_not_found → 204: SoftDelete is idempotent; a missing or
+		// already-deleted user is treated as success so the Event Consumer
+		// can safely retry without side-effects (LLD §5.4 #17, §8.7).
+		// Note: in production SoftDelete converts ErrUserNotFound → nil,
+		// so this branch is reached only via direct error injection tests.
 		if de, ok := unwrapDomainError(err); ok && de.Code == "user_not_found" {
 			c.Status(http.StatusNoContent)
 			return

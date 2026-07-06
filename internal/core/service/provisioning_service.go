@@ -60,6 +60,13 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 	if err != nil && !errors.Is(err, domain.ErrUserNotFound) {
 		return nil, err
 	}
+	// GDPR guard: never resurrect a soft-deleted user with the same UUID.
+	// The real DB enforces this via WHERE deleted_at IS NULL in the conflict
+	// clause (LLD §5.4 #15). The service layer mirrors it so unit tests and
+	// any call path that bypasses RLS see the same behaviour.
+	if existing != nil && existing.Status == domain.UserStatusDeleted {
+		return nil, domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
 	// Idempotent replay: fully-provisioned record already exists — return it
 	// without writing. Emitting a duplicate UserProvisioned event would confuse
 	// downstream consumers that treat it as "new user" signal.

@@ -29,6 +29,7 @@ issues:
       linters:
         - revive
         - unparam
+        - noctx
     - path: '^cmd/'
       linters:
         - revive
@@ -36,3 +37,12 @@ issues:
       linters:
         - revive
         - unparam
+        - noctx
+    - path: 'test/'
+      linters:
+        - unparam
+        - noctx
+    - path: '.*_test\.go'
+      linters:
+        - unparam
+        - noctx
