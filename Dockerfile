@@ -15,18 +15,21 @@ ARG BUILD_VERSION=dev
 ARG SOURCE_DATE_EPOCH=0
 
 COPY go.mod go.sum ./
-COPY . .
 
 RUN --mount=type=secret,id=go_private_token \
     TOKEN=$(cat /run/secrets/go_private_token 2>/dev/null || true) && \
     if [ -z "$TOKEN" ]; then echo "ERROR: go_private_token secret is missing or empty — pass --secret id=go_private_token,src=<token-file>"; exit 1; fi && \
     git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "https://github.com/" && \
-    CGO_ENABLED=0 GOOS=linux \
+    go mod download && \
+    git config --global --unset url."https://x-access-token:${TOKEN}@github.com/".insteadOf
+
+COPY --link . .
+
+RUN CGO_ENABLED=0 GOOS=linux \
     SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     go build -trimpath \
     -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION}" \
-    -o bin/iam-user-profile ./cmd/server && \
-    git config --global --unset url."https://x-access-token:${TOKEN}@github.com/".insteadOf
+    -o bin/iam-user-profile ./cmd/server
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:d093aa3e30dbadd3efe1310db061a14da60299baff8450a17fe0ccc514a16639
 
