@@ -38,11 +38,13 @@ jobs:
   validate-test:
     name: Validate / Test
     uses: ./.github/workflows/validate-test.yml
+    secrets: inherit
 
   # ── runs in parallel with validate-test + lint-dockerfile + build-image ───
   validate-quality:
     name: Validate / Quality
     uses: ./.github/workflows/validate-quality.yml
+    secrets: inherit
 
   # ── runs in parallel with validate-test + build-image ────────────────────
   lint-dockerfile:
