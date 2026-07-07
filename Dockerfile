@@ -18,15 +18,15 @@ COPY go.mod go.sum ./
 COPY . .
 
 RUN --mount=type=secret,id=go_private_token \
-    git config --global credential.helper store && \
-    echo "https://x-access-token:$(cat /run/secrets/go_private_token)@github.com" > ~/.git-credentials && \
+    echo "machine github.com login x-access-token password $(cat /run/secrets/go_private_token)" > ~/.netrc && \
+    chmod 600 ~/.netrc && \
     go mod download && \
     CGO_ENABLED=0 GOOS=linux \
     SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     go build -trimpath \
     -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION}" \
     -o bin/iam-user-profile ./cmd/server && \
-    rm -f ~/.git-credentials
+    rm -f ~/.netrc
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:d093aa3e30dbadd3efe1310db061a14da60299baff8450a17fe0ccc514a16639
 
