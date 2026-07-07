@@ -38,17 +38,11 @@ jobs:
             go.sum
             go.mod
 
-      # Write credentials to git's credential store so go mod download can fetch
-      # private BCBP-SOLUTIONS-FZC-LLC modules. Using the store helper avoids
-      # libcurl/netrc lookup issues seen with url.insteadOf on ubuntu runners.
+      # Rewrite HTTPS → authenticated HTTPS so go mod download can access private
+      # BCBP-SOLUTIONS-FZC-LLC modules. GOPRIVATE bypasses the GOSUM proxy for them.
       - name: Configure private module access
-        env:
-          GH_MODULES_TOKEN: ${{ secrets.GH_MODULES_TOKEN }}
         run: |
-          git config --global credential.helper store
-          echo "https://x-access-token:${GH_MODULES_TOKEN}@github.com" > "${HOME}/.git-credentials"
-          echo "https://${GH_MODULES_TOKEN}:x-oauth-basic@github.com" >> "${HOME}/.git-credentials"
-          chmod 600 "${HOME}/.git-credentials"
+          git config --global url."https://x-access-token:${{ secrets.GH_MODULES_TOKEN }}@github.com/".insteadOf "https://github.com/"
 
       - name: Download modules
         env:
