@@ -15,6 +15,7 @@ name: Release
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: release-${{ github.workflow }}-${{ github.ref }}
