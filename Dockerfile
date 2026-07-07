@@ -18,9 +18,8 @@ COPY go.mod go.sum ./
 COPY . .
 
 RUN --mount=type=secret,id=go_private_token \
-    TOKEN=$(cat /run/secrets/go_private_token) && \
-    if [ -z "$TOKEN" ]; then echo "ERROR: go_private_token secret is empty"; exit 1; fi && \
-    echo "Token length: ${#TOKEN} (first 4 chars: ${TOKEN%${TOKEN#????}})" && \
+    TOKEN=$(cat /run/secrets/go_private_token 2>/dev/null || true) && \
+    if [ -z "$TOKEN" ]; then echo "ERROR: go_private_token secret is missing or empty — pass --secret id=go_private_token,src=<token-file>"; exit 1; fi && \
     git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "https://github.com/" && \
     go mod download && \
     CGO_ENABLED=0 GOOS=linux \
