@@ -155,15 +155,15 @@ type ConfirmSignatureRequest struct {
 // saml_attributes is forwarded by the Event Consumer from federated IdP assertions;
 // it is accepted and silently ignored (LLD §5.4 #15: "passed through for traceability only").
 type ProvisionRequest struct {
-	UserID          uuid.UUID         `json:"user_id"          binding:"required" format:"uuid"               example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
-	TenantID        uuid.UUID         `json:"tenant_id"        binding:"required" format:"uuid"               example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
-	Email           string            `json:"email"            binding:"required,max=254"                     example:"alice.smith@acmecorp.com"`
-	Username        string            `json:"username"         binding:"omitempty,min=3,max=64"               example:"alice_smith"`
-	DisplayName     string            `json:"display_name"     binding:"omitempty,max=200"                    example:"Alice Smith"`
-	JobTitle        string            `json:"job_title"        binding:"omitempty,max=200"                    example:"Senior Engineer"`
-	Source          string            `json:"source"           binding:"omitempty"                            example:"local"`
-	Credentials     map[string]string `json:"credentials"      example:"department:Engineering,employee_id:E-1042,org:BCBP"`
-	SamlAttributes  map[string]string `json:"saml_attributes"` // accepted and ignored (LLD §5.4 #15)
+	UserID         uuid.UUID         `json:"user_id"          binding:"required" format:"uuid"               example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	TenantID       uuid.UUID         `json:"tenant_id"        binding:"required" format:"uuid"               example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
+	Email          string            `json:"email"            binding:"required,max=254"                     example:"alice.smith@acmecorp.com"`
+	Username       string            `json:"username"         binding:"omitempty,min=3,max=64"               example:"alice_smith"`
+	DisplayName    string            `json:"display_name"     binding:"omitempty,max=200"                    example:"Alice Smith"`
+	JobTitle       string            `json:"job_title"        binding:"omitempty,max=200"                    example:"Senior Engineer"`
+	Source         string            `json:"source"           binding:"omitempty"                            example:"local"`
+	Credentials    map[string]string `json:"credentials"      example:"department:Engineering,employee_id:E-1042,org:BCBP"`
+	SamlAttributes map[string]string `json:"saml_attributes"` // accepted and ignored (LLD §5.4 #15)
 }
 
 // PatchIdentityRequest updates Keycloak-sourced identity fields on an existing profile.

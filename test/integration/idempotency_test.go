@@ -28,9 +28,9 @@ func TestProcessedEvents_Idempotency_E2E12(t *testing.T) {
 	pool := rawPool
 	defer cleanup()
 
-	eventID   := "test-event-" + t.Name()
-	consumer  := "user-audit-q"
-	now       := time.Now().UTC()
+	eventID := "test-event-" + t.Name()
+	consumer := "user-audit-q"
+	now := time.Now().UTC()
 
 	// ── First delivery: INSERT must succeed ───────────────────────────────────
 	_, err := pool.Exec(ctx,
@@ -77,7 +77,7 @@ func TestProcessedEvents_Idempotency_DifferentEvents(t *testing.T) {
 	defer cleanup()
 
 	consumer := "user-audit-q"
-	now      := time.Now().UTC()
+	now := time.Now().UTC()
 
 	for i, eventID := range []string{"event-alpha", "event-beta", "event-gamma"} {
 		_, err := pool.Exec(ctx,

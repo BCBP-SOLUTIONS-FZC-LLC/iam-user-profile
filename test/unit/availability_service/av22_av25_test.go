@@ -50,7 +50,7 @@ func TestSetAvailability_AV22_DelegateBusy_Succeeds(t *testing.T) {
 
 	svc := newSvc(availRepo, userRepo)
 
-	from  := time.Now().UTC()
+	from := time.Now().UTC()
 	until := from.Add(24 * time.Hour)
 	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
 		Status:     domain.AvailabilityOOO,
@@ -82,7 +82,7 @@ func TestSetAvailability_AV25_DelegateFutureOOOOverlap_Succeeds(t *testing.T) {
 
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	// Delegate has a future OOO window — User Profile must NOT reject this
-	futureFrom  := time.Now().UTC().Add(48 * time.Hour)
+	futureFrom := time.Now().UTC().Add(48 * time.Hour)
 	futureUntil := futureFrom.Add(7 * 24 * time.Hour)
 	availRepo.Avails[delegateID] = &domain.Availability{
 		UserID:   delegateID,
@@ -95,7 +95,7 @@ func TestSetAvailability_AV25_DelegateFutureOOOOverlap_Succeeds(t *testing.T) {
 	svc := newSvc(availRepo, userRepo)
 
 	// Caller's OOO period overlaps with delegate's future OOO — still accepted
-	from  := time.Now().UTC()
+	from := time.Now().UTC()
 	until := from.Add(10 * 24 * time.Hour) // overlaps delegate's future OOO window
 	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
 		Status:     domain.AvailabilityOOO,

@@ -228,7 +228,7 @@ func TestGlueCodec_StartRefresher_ExitsOnContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	codec.StartRefresher(ctx, time.Hour) // very long interval
 	cancel()                             // should cause goroutine to exit
-	time.Sleep(20 * time.Millisecond)   // wait for goroutine cleanup
+	time.Sleep(20 * time.Millisecond)    // wait for goroutine cleanup
 }
 
 // ── fetchVersionID: nil SchemaVersionId from API ─────────────────────────────

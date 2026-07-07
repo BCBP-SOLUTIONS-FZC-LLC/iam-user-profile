@@ -519,7 +519,6 @@ func TestPreferencesRepository_FindNotifPrefs_TableMissing(t *testing.T) {
 	require.Error(t, err, "must fail when table does not exist")
 }
 
-
 // TestAvailabilityRepository_ResetExpiredOOO_ScanError covers the `return nil, err`
 // inside the scanRows closure when rows.Scan fails on a non-UUID value.
 func TestAvailabilityRepository_ResetExpiredOOO_ScanError(t *testing.T) {

@@ -29,11 +29,11 @@ type limiterEntry struct {
 // evicted lazily when the map grows past batchLimiterMaxSize and periodically
 // by a time-based background goroutine started via Start.
 type perUserLimiter struct {
-	mu           sync.Mutex
-	entries      map[uuid.UUID]*limiterEntry
-	rateLimit    rate.Limit
-	burst        int
-	sweepTick    time.Duration // zero → use batchLimiterIdleTTL (production default)
+	mu        sync.Mutex
+	entries   map[uuid.UUID]*limiterEntry
+	rateLimit rate.Limit
+	burst     int
+	sweepTick time.Duration // zero → use batchLimiterIdleTTL (production default)
 }
 
 func newPerUserLimiter() *perUserLimiter {

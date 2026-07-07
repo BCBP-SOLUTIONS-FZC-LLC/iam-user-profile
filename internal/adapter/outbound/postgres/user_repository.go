@@ -44,7 +44,6 @@ func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUI
 	return &u, nil
 }
 
-
 func (r *UserRepository) FindManyByIDs(ctx context.Context, tenantID uuid.UUID, ids []uuid.UUID) ([]*domain.User, error) {
 	if len(ids) == 0 {
 		return []*domain.User{}, nil

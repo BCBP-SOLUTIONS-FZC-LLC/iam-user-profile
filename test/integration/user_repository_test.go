@@ -543,4 +543,3 @@ func seedUser(ctx context.Context, t *testing.T, rawPool *pgxpool.Pool, tenantID
 	)
 	require.NoError(t, err)
 }
-

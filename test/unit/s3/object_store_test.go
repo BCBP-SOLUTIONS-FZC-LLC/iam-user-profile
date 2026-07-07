@@ -74,7 +74,7 @@ func TestS3_SHA256Hash_IsLowercaseHex64Chars(t *testing.T) {
 // The PresignPut key format is "{tenantID}/{userID}/signature".
 func TestS3_ObjectKey_IsTenantScoped(t *testing.T) {
 	tenantID := "11111111-1111-1111-1111-111111111111"
-	userID   := "22222222-2222-2222-2222-222222222222"
+	userID := "22222222-2222-2222-2222-222222222222"
 
 	// Key must start with tenant prefix to pass ValidateSignatureKey check
 	key := tenantID + "/" + userID + "/signature"
@@ -86,7 +86,7 @@ func TestS3_ObjectKey_IsTenantScoped(t *testing.T) {
 // LLD §5.4 (11): PresignPut binds the key to the caller's tenant.
 // A client cannot use a presigned URL to write under a different tenant prefix.
 func TestS3_ObjectKey_CrossTenantPrefix_IsDetectable(t *testing.T) {
-	callerTenantID  := "11111111-1111-1111-1111-111111111111"
+	callerTenantID := "11111111-1111-1111-1111-111111111111"
 	foreignTenantID := "99999999-9999-9999-9999-999999999999"
 
 	foreignKey := foreignTenantID + "/user-id/signature"

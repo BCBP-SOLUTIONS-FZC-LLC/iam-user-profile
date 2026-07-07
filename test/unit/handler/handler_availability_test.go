@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
-	"net/url"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"

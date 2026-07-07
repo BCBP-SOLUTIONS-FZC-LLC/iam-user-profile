@@ -239,18 +239,20 @@ func TestRLSOnAvailability_CrossTenantPUT(t *testing.T) {
 // noopCache satisfies port.Cache for RLS tests (no caching needed).
 type noopCache struct{}
 
-func (noopCache) Get(_ context.Context, _ string) ([]byte, error)                             { return nil, nil }
-func (noopCache) MGet(_ context.Context, _ []string) ([][]byte, error)                        { return nil, nil }
-func (noopCache) Set(_ context.Context, _ string, _ []byte, _ time.Duration) error            { return nil }
-func (noopCache) SetNX(_ context.Context, _ string, _ []byte, _ time.Duration) (bool, error)  { return false, nil }
-func (noopCache) Delete(_ context.Context, _ ...string) error                                  { return nil }
+func (noopCache) Get(_ context.Context, _ string) ([]byte, error)                  { return nil, nil }
+func (noopCache) MGet(_ context.Context, _ []string) ([][]byte, error)             { return nil, nil }
+func (noopCache) Set(_ context.Context, _ string, _ []byte, _ time.Duration) error { return nil }
+func (noopCache) SetNX(_ context.Context, _ string, _ []byte, _ time.Duration) (bool, error) {
+	return false, nil
+}
+func (noopCache) Delete(_ context.Context, _ ...string) error { return nil }
 func (noopCache) RateLimitIncr(_ context.Context, _ string, _ time.Duration) (int64, time.Time, error) {
 	return 0, time.Time{}, nil
 }
-func (noopCache) Health(_ context.Context) error                       { return nil }
-func (noopCache) UserKey(_, _ uuid.UUID) string                        { return "" }
-func (noopCache) LLMContextKey(_, _ uuid.UUID) string                  { return "" }
-func (noopCache) LLMPrefsKey(_, _ uuid.UUID) string                    { return "" }
-func (noopCache) SignatureKey(_, _ uuid.UUID) string                   { return "" }
-func (noopCache) NotifPrefsKey(_, _ uuid.UUID) string                  { return "" }
-func (noopCache) PresignRateLimitKey(_, _ uuid.UUID) string            { return "" }
+func (noopCache) Health(_ context.Context) error            { return nil }
+func (noopCache) UserKey(_, _ uuid.UUID) string             { return "" }
+func (noopCache) LLMContextKey(_, _ uuid.UUID) string       { return "" }
+func (noopCache) LLMPrefsKey(_, _ uuid.UUID) string         { return "" }
+func (noopCache) SignatureKey(_, _ uuid.UUID) string        { return "" }
+func (noopCache) NotifPrefsKey(_, _ uuid.UUID) string       { return "" }
+func (noopCache) PresignRateLimitKey(_, _ uuid.UUID) string { return "" }

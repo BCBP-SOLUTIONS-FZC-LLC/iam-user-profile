@@ -25,10 +25,10 @@ import (
 // api/asyncapi.yaml (bindings.sns.messageAttributes.event_type).
 func TestEventTypeConstants_MatchAsyncAPISpec(t *testing.T) {
 	t.Parallel()
-	assert.Equal(t, "user.provisioned",         domain.EventUserProvisioned)
-	assert.Equal(t, "user.updated",             domain.EventUserUpdated)
+	assert.Equal(t, "user.provisioned", domain.EventUserProvisioned)
+	assert.Equal(t, "user.updated", domain.EventUserUpdated)
 	assert.Equal(t, "user.availability.changed", domain.EventUserAvailabilityChanged)
-	assert.Equal(t, "user.deleted",             domain.EventUserDeleted)
+	assert.Equal(t, "user.deleted", domain.EventUserDeleted)
 }
 
 // ── EVT-02: SQS queue name constants match AsyncAPI fan-out table ─────────────
@@ -37,7 +37,7 @@ func TestQueueNameConstants_MatchAsyncAPIFanOut(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, "user-audit-q", domain.QueueAuditLog)
 	assert.Equal(t, "user-authz-q", domain.QueueAuthZ)
-	assert.Equal(t, "user-wf-q",   domain.QueueWorkflow)
+	assert.Equal(t, "user-wf-q", domain.QueueWorkflow)
 }
 
 // ── EVT-03: SNS filter routing — which queues receive each event type ──────────
@@ -317,7 +317,7 @@ func TestSetAvailability_OOO_PayloadIncludesOOOFields(t *testing.T) {
 	payload, ok := events[0].Data.(domain.UserAvailabilityChangedPayload)
 	require.True(t, ok)
 	assert.Equal(t, domain.AvailabilityOOO, payload.Status)
-	assert.NotNil(t, payload.OooFrom,  "ooo_from must be present in payload when status=ooo")
+	assert.NotNil(t, payload.OooFrom, "ooo_from must be present in payload when status=ooo")
 	assert.NotNil(t, payload.OooUntil, "ooo_until must be present in payload when status=ooo")
 }
 
@@ -343,7 +343,7 @@ func TestSetAvailability_Available_PayloadHasNoOOOFields(t *testing.T) {
 	payload, ok := events[0].Data.(domain.UserAvailabilityChangedPayload)
 	require.True(t, ok)
 	assert.Equal(t, domain.AvailabilityAvailable, payload.Status)
-	assert.Nil(t, payload.OooFrom,  "ooo_from must be absent when status=available")
+	assert.Nil(t, payload.OooFrom, "ooo_from must be absent when status=available")
 	assert.Nil(t, payload.OooUntil, "ooo_until must be absent when status=available")
 	assert.Nil(t, payload.DelegateUserID, "delegate_user_id must be absent when status=available")
 }

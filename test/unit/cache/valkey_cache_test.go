@@ -17,7 +17,7 @@ import (
 // LLD §6.1: key = "up:user:{tenant}:{user}"
 func TestValkeyCache_UserKey_Format(t *testing.T) {
 	tenantID := uuid.MustParse("11111111-1111-1111-1111-111111111111")
-	userID   := uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	userID := uuid.MustParse("22222222-2222-2222-2222-222222222222")
 
 	expected := fmt.Sprintf("up:user:%s:%s", tenantID, userID)
 	// Verify format using the fixture MockCache which uses the same scheme
@@ -29,7 +29,7 @@ func TestValkeyCache_UserKey_Format(t *testing.T) {
 // ── CACHE-02: LLMContextKey format — matches LLD §6.1 key scheme ─────────────
 func TestValkeyCache_LLMContextKey_Format(t *testing.T) {
 	tenantID := uuid.MustParse("11111111-1111-1111-1111-111111111111")
-	userID   := uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	userID := uuid.MustParse("22222222-2222-2222-2222-222222222222")
 
 	expected := fmt.Sprintf("up:llmctx:%s:%s", tenantID, userID)
 	key := llmContextKey(tenantID, userID)
@@ -40,7 +40,7 @@ func TestValkeyCache_LLMContextKey_Format(t *testing.T) {
 // ── CACHE-03: LLMPrefsKey format ──────────────────────────────────────────────
 func TestValkeyCache_LLMPrefsKey_Format(t *testing.T) {
 	tenantID := uuid.New()
-	userID   := uuid.New()
+	userID := uuid.New()
 	key := llmPrefsKey(tenantID, userID)
 	assert.True(t, strings.HasPrefix(key, "up:llmprefs:"), "LLMPrefsKey must have up:llmprefs: prefix")
 	assert.Contains(t, key, tenantID.String())
@@ -50,7 +50,7 @@ func TestValkeyCache_LLMPrefsKey_Format(t *testing.T) {
 // ── CACHE-04: SignatureKey format ─────────────────────────────────────────────
 func TestValkeyCache_SignatureKey_Format(t *testing.T) {
 	tenantID := uuid.New()
-	userID   := uuid.New()
+	userID := uuid.New()
 	key := signatureKey(tenantID, userID)
 	assert.True(t, strings.HasPrefix(key, "up:sig:"), "SignatureKey must have up:sig: prefix")
 	assert.Contains(t, key, tenantID.String())
@@ -60,7 +60,7 @@ func TestValkeyCache_SignatureKey_Format(t *testing.T) {
 // ── CACHE-05: NotifPrefsKey format ────────────────────────────────────────────
 func TestValkeyCache_NotifPrefsKey_Format(t *testing.T) {
 	tenantID := uuid.New()
-	userID   := uuid.New()
+	userID := uuid.New()
 	key := notifPrefsKey(tenantID, userID)
 	assert.True(t, strings.HasPrefix(key, "up:notif:"), "NotifPrefsKey must have up:notif: prefix")
 	assert.Contains(t, key, tenantID.String())
@@ -73,7 +73,7 @@ func TestValkeyCache_NotifPrefsKey_Format(t *testing.T) {
 func TestValkeyCache_AllKeys_AreTenantPrefixed(t *testing.T) {
 	tenant1 := uuid.New()
 	tenant2 := uuid.New()
-	userID  := uuid.New() // same user UUID in both tenants
+	userID := uuid.New() // same user UUID in both tenants
 
 	// Same user in different tenants must produce different cache keys
 	key1 := userKey(tenant1, userID)
@@ -86,7 +86,7 @@ func TestValkeyCache_AllKeys_AreTenantPrefixed(t *testing.T) {
 // ── CACHE-07: Different key types for same user produce different keys ─────────
 func TestValkeyCache_DifferentKeyTypes_AreUnique(t *testing.T) {
 	tenantID := uuid.New()
-	userID   := uuid.New()
+	userID := uuid.New()
 
 	keys := []string{
 		userKey(tenantID, userID),
@@ -107,7 +107,7 @@ func TestValkeyCache_DifferentKeyTypes_AreUnique(t *testing.T) {
 // ── CACHE-08: Key format is deterministic (same inputs → same key) ─────────────
 func TestValkeyCache_KeyFormat_IsDeterministic(t *testing.T) {
 	tenantID := uuid.New()
-	userID   := uuid.New()
+	userID := uuid.New()
 
 	k1 := userKey(tenantID, userID)
 	k2 := userKey(tenantID, userID)

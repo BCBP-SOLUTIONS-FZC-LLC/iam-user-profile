@@ -46,9 +46,11 @@ func (r *fakeUserRepo) Upsert(_ context.Context, u *domain.User) error {
 	r.users[u.ID] = u
 	return nil
 }
-func (r *fakeUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error             { return nil }
-func (r *fakeUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error { return nil }
-func (r *fakeUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error                   { return nil }
+func (r *fakeUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error { return nil }
+func (r *fakeUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
+	return nil
+}
+func (r *fakeUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
 
 // ── GetAvailability ───────────────────────────────────────────────────────────
 

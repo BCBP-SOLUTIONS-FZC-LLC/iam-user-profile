@@ -59,18 +59,18 @@ var (
 )
 
 const (
-	oooMaxDays     = 180
-	emailMaxLen    = 254 // RFC 5321 §4.5.3
-	usernameMinLen = 3
-	usernameMaxLen = 64
-	credItemMaxLen = 64
-	credMaxKeys    = 32
-	credKeyMaxLen  = 64
-	noteMaxLen          = 500
-	ctxDocsMax          = 10
-	ctxDocItemMaxLen    = 1000
-	templatesMax        = 20
-	templateItemMaxLen  = 500
+	oooMaxDays         = 180
+	emailMaxLen        = 254 // RFC 5321 §4.5.3
+	usernameMinLen     = 3
+	usernameMaxLen     = 64
+	credItemMaxLen     = 64
+	credMaxKeys        = 32
+	credKeyMaxLen      = 64
+	noteMaxLen         = 500
+	ctxDocsMax         = 10
+	ctxDocItemMaxLen   = 1000
+	templatesMax       = 20
+	templateItemMaxLen = 500
 )
 
 func fe(field, code, msg string) FieldError {

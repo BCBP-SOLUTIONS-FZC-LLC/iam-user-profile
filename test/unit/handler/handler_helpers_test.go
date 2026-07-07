@@ -228,7 +228,10 @@ func (r *oneErrUserRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, ids []uui
 	}
 	return out, nil
 }
-func (r *oneErrUserRepo) Upsert(_ context.Context, u *domain.User) error { r.users[u.ID] = u; return nil }
+func (r *oneErrUserRepo) Upsert(_ context.Context, u *domain.User) error {
+	r.users[u.ID] = u
+	return nil
+}
 func (r *oneErrUserRepo) Update(_ context.Context, _ *domain.User, _ *int64) error {
 	return r.updateErr
 }
@@ -249,7 +252,7 @@ func (r *alwaysErrProvRepo) FindByID(_ context.Context, _, _ uuid.UUID) (*domain
 func (r *alwaysErrProvRepo) FindManyByIDs(_ context.Context, _ uuid.UUID, _ []uuid.UUID) ([]*domain.User, error) {
 	return nil, r.err
 }
-func (r *alwaysErrProvRepo) Upsert(_ context.Context, _ *domain.User) error        { return r.err }
+func (r *alwaysErrProvRepo) Upsert(_ context.Context, _ *domain.User) error           { return r.err }
 func (r *alwaysErrProvRepo) Update(_ context.Context, _ *domain.User, _ *int64) error { return r.err }
 func (r *alwaysErrProvRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return r.err
@@ -740,6 +743,7 @@ func newSignatureHandlerTestHarness(t *testing.T) (
 
 // buildProvisionHandler creates a fresh InternalHandler wired to a new
 // in-memory repo/cache so each test is completely isolated.
+//
 //nolint:unparam
 func buildProvisionHandler(t *testing.T) (*inboundhttp.InternalHandler, *fixtures.MockCache, *fakeUserRepo) {
 	t.Helper()

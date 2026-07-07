@@ -248,8 +248,8 @@ func TestReplaceNotifPrefs_TooManyChannels_Error(t *testing.T) {
 	_, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID,
 		[]*domain.NotificationPreference{
 			{
-				EventType: "x",
-				Channels:  []domain.NotificationChannel{domain.ChannelEmail, domain.ChannelSMS, domain.ChannelInApp, domain.ChannelPush, domain.ChannelEmail},
+				EventType:        "x",
+				Channels:         []domain.NotificationChannel{domain.ChannelEmail, domain.ChannelSMS, domain.ChannelInApp, domain.ChannelPush, domain.ChannelEmail},
 				UrgencyThreshold: domain.UrgencyAny,
 			},
 		})

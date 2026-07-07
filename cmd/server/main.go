@@ -742,9 +742,9 @@ func validateRequiredEnv(appEnv string) {
 
 func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, runner *outbox.Runner, processedEventsTTL time.Duration, log consumer.Logger) {
 	const (
-		interval          = 24 * time.Hour
-		rlsLogTTL         = 30 * 24 * time.Hour
-		outboxPruneLimit  = 1000 // rows per call; keeps lock hold time bounded
+		interval         = 24 * time.Hour
+		rlsLogTTL        = 30 * 24 * time.Hour
+		outboxPruneLimit = 1000 // rows per call; keeps lock hold time bounded
 	)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
