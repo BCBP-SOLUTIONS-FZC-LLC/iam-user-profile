@@ -147,7 +147,7 @@ jobs:
             --output   /tmp/schema-prune-metrics.json
 
       - name: Assess event usage
-        if: vars.USAGE_METRIC_NAMESPACE != ''
+        if: "vars.USAGE_METRIC_NAMESPACE != ''"
         run: |
           docker run --rm \
             -v "${{ github.workspace }}":/workspace \
@@ -165,7 +165,7 @@ jobs:
             --output      /tmp/schema-usage-metrics.json
 
       - name: Enforce usage → lifecycle
-        if: vars.USAGE_METRIC_NAMESPACE != ''
+        if: "vars.USAGE_METRIC_NAMESPACE != ''"
         run: |
           docker run --rm \
             -v "${{ github.workspace }}":/workspace \
@@ -402,7 +402,7 @@ jobs:
             --output   /tmp/schema-prune-metrics.json
 
       - name: Assess event usage
-        if: vars.USAGE_METRIC_NAMESPACE != ''
+        if: "vars.USAGE_METRIC_NAMESPACE != ''"
         run: |
           docker run --rm \
             -v "${{ github.workspace }}":/workspace \
@@ -420,7 +420,7 @@ jobs:
             --output      /tmp/schema-usage-metrics.json
 
       - name: Enforce usage → lifecycle
-        if: vars.USAGE_METRIC_NAMESPACE != ''
+        if: "vars.USAGE_METRIC_NAMESPACE != ''"
         run: |
           docker run --rm \
             -v "${{ github.workspace }}":/workspace \
