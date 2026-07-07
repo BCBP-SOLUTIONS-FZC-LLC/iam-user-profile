@@ -28,9 +28,20 @@ import (
 const testSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 const (
-	sigImagesDir = "/Users/sharmila/bcbp-solutions/XpertPMS/User_Profile/Testing/signature_images"
-	maxSigBytes  = 1 * 1024 * 1024
+	maxSigBytes = 1 * 1024 * 1024
 )
+
+// mustWriteSigImage creates a file of the given size in t.TempDir() and returns
+// its path. Used by SIG-12 tests to exercise the file-size limit without
+// depending on any external filesystem layout.
+func mustWriteSigImage(t *testing.T, name string, sizeBytes int) string {
+	t.Helper()
+	path := t.TempDir() + "/" + name
+	if err := os.WriteFile(path, make([]byte, sizeBytes), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
 
 // ── SignatureHandler.PresignSignature ─────────────────────────────────────────
 
@@ -1463,9 +1474,9 @@ func TestGetSignatureURL_GetUserError_Returns5xx(t *testing.T) {
 
 func TestConfirmSignature_SIG12_OversizeFile_Returns413(t *testing.T) {
 	t.Parallel()
-	oversizePath := sigImagesDir + "/test_oversize.jpeg"
+	oversizePath := mustWriteSigImage(t, "test_oversize.jpeg", maxSigBytes+1)
 	info, err := os.Stat(oversizePath)
-	require.NoError(t, err, "test_oversize.jpeg must exist in %s", sigImagesDir)
+	require.NoError(t, err)
 	require.Greater(t, info.Size(), int64(maxSigBytes),
 		"test_oversize.jpeg (%d bytes) must exceed the 1 MB limit (%d bytes)",
 		info.Size(), maxSigBytes)
@@ -1499,9 +1510,9 @@ func TestConfirmSignature_SIG12_OversizeFile_Returns413(t *testing.T) {
 
 func TestConfirmSignature_SIG12_SmallFile_Passes200(t *testing.T) {
 	t.Parallel()
-	smallPath := sigImagesDir + "/test_small.jpeg"
+	smallPath := mustWriteSigImage(t, "test_small.jpeg", 1024)
 	info, err := os.Stat(smallPath)
-	require.NoError(t, err, "test_small.jpeg must exist in %s", sigImagesDir)
+	require.NoError(t, err)
 	require.Less(t, info.Size(), int64(maxSigBytes),
 		"test_small.jpeg (%d bytes) must be under 1 MB", info.Size())
 
