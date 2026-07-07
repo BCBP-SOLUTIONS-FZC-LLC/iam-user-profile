@@ -10,6 +10,7 @@
 # Development tooling and docs
 .claude/
 docs/
+!docs/swagger/
 deploy/
 scripts/
 *.md
