@@ -42,7 +42,7 @@ jobs:
       # BCBP-SOLUTIONS-FZC-LLC modules. GOPRIVATE bypasses the GOSUM proxy for them.
       - name: Configure private module access
         run: |
-          git config --global url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${{ secrets.GO_PRIVATE_TOKEN }}@github.com/".insteadOf "https://github.com/"
 
       - name: Download modules
         env:
