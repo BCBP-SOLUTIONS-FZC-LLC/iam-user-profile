@@ -1,3 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+SDE=$(git log -1 --format=%ct)
+echo "SOURCE_DATE_EPOCH=${SDE}" >> "$GITHUB_ENV"
+echo "SOURCE_DATE_EPOCH=${SDE}" >> "$GITHUB_OUTPUT"

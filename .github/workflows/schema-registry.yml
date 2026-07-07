@@ -42,8 +42,10 @@
 # Optional variables:
 #   SCHEMA_FREEZE, METRICS_NAMESPACE, ORPHAN_ALERT_THRESHOLD,
 #   REGISTRATIONS_SPIKE_THRESHOLD, SCHEMA_VERSIONS_ALERT_THRESHOLD,
-#   USAGE_METRIC_NAMESPACE, USAGE_METRIC_NAME, USAGE_METRIC_DIMENSION,
+#   USAGE_METRIC_NAME, USAGE_METRIC_DIMENSION,
 #   USAGE_LOOKBACK_DAYS, USAGE_COLD_THRESHOLD_DAYS, UNUSED_EVENTS_ALERT_THRESHOLD
+#   PROMETHEUS_URL       — Prometheus base URL for event usage classification (--source prometheus)
+#                          if unset, usage-check runs with --source disabled and lifecycle enforcement is skipped
 name: Glue Schema Registry
 
 "on":
@@ -79,7 +81,7 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
-  SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.3.0
+  SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:0.4
 
 jobs:
   # ── Staging ─────────────────────────────────────────────────────────────────
@@ -154,9 +156,18 @@ jobs:
             --env      staging \
             --output   /tmp/schema-prune-metrics.json
 
+      # Source selection (v0.4+):
+      #   PROMETHEUS_URL set → --source prometheus  (no AWS needed)
+      #   not set            → --source disabled   (enforce-lifecycle no-ops)
       - name: Assess event usage
-        if: "vars.USAGE_METRIC_NAMESPACE != ''"
+        env:
+          PROMETHEUS_URL: ${{ vars.PROMETHEUS_URL }}
         run: |
+          if [ -n "${PROMETHEUS_URL}" ]; then
+            SOURCE_FLAGS="--source prometheus --prometheus-url ${PROMETHEUS_URL}"
+          else
+            SOURCE_FLAGS="--source disabled"
+          fi
           docker run --rm \
             -v "${{ github.workspace }}":/workspace \
             -v "${{ runner.temp }}":/tmp \
@@ -165,7 +176,7 @@ jobs:
             -e GITHUB_ACTIONS \
             "${{ env.SCHEMA_GOV_IMAGE }}" usage-check \
             --schema-dir  internal/eventschema \
-            --namespace   "${{ vars.USAGE_METRIC_NAMESPACE }}" \
+            ${SOURCE_FLAGS} \
             --metric-name "${{ vars.USAGE_METRIC_NAME || 'EventsPublished' }}" \
             --dimension   "${{ vars.USAGE_METRIC_DIMENSION || 'EventType' }}" \
             --lookback    "${{ vars.USAGE_LOOKBACK_DAYS || '30' }}" \
@@ -173,7 +184,6 @@ jobs:
             --output      /tmp/schema-usage-metrics.json
 
       - name: Enforce usage → lifecycle
-        if: "vars.USAGE_METRIC_NAMESPACE != ''"
         run: |
           docker run --rm \
             -v "${{ github.workspace }}":/workspace \
@@ -191,7 +201,6 @@ jobs:
           REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
           AWS_REGION: ${{ vars.AWS_REGION }}
           ENVIRONMENT: staging
-          METRICS_NAMESPACE: ${{ vars.METRICS_NAMESPACE }}
         run: |
           TEMP_DIR=$(mktemp -d)
           trap 'rm -rf "$TEMP_DIR"' EXIT
@@ -256,13 +265,6 @@ jobs:
 
           printf '{"breaking_count":%d}\n' "$BREAKING_COUNT" \
             > "${{ runner.temp }}/schema-diff-metrics.json" 2>/dev/null || true
-
-          aws cloudwatch put-metric-data \
-            --namespace "${METRICS_NAMESPACE:-BCBP/SchemaRegistry}" \
-            --metric-name BreakingChangesBlocked --value "${BREAKING_COUNT}" --unit Count \
-            --dimensions "Name=Environment,Value=${ENVIRONMENT}" \
-                         "Name=RegistryName,Value=${REGISTRY_NAME}" \
-            --region "${AWS_REGION}" 2>/dev/null || true
 
           if [ "$BREAKING_COUNT" -gt 0 ]; then
             for SCHEMA_NAME in "${BREAKING_SCHEMAS[@]}"; do
@@ -416,9 +418,18 @@ jobs:
             --env      production \
             --output   /tmp/schema-prune-metrics.json
 
+      # Source selection (v0.4+):
+      #   PROMETHEUS_URL set → --source prometheus  (no AWS needed)
+      #   not set            → --source disabled   (enforce-lifecycle no-ops)
       - name: Assess event usage
-        if: "vars.USAGE_METRIC_NAMESPACE != ''"
+        env:
+          PROMETHEUS_URL: ${{ vars.PROMETHEUS_URL }}
         run: |
+          if [ -n "${PROMETHEUS_URL}" ]; then
+            SOURCE_FLAGS="--source prometheus --prometheus-url ${PROMETHEUS_URL}"
+          else
+            SOURCE_FLAGS="--source disabled"
+          fi
           docker run --rm \
             -v "${{ github.workspace }}":/workspace \
             -v "${{ runner.temp }}":/tmp \
@@ -427,7 +438,7 @@ jobs:
             -e GITHUB_ACTIONS \
             "${{ env.SCHEMA_GOV_IMAGE }}" usage-check \
             --schema-dir  internal/eventschema \
-            --namespace   "${{ vars.USAGE_METRIC_NAMESPACE }}" \
+            ${SOURCE_FLAGS} \
             --metric-name "${{ vars.USAGE_METRIC_NAME || 'EventsPublished' }}" \
             --dimension   "${{ vars.USAGE_METRIC_DIMENSION || 'EventType' }}" \
             --lookback    "${{ vars.USAGE_LOOKBACK_DAYS || '30' }}" \
@@ -435,7 +446,6 @@ jobs:
             --output      /tmp/schema-usage-metrics.json
 
       - name: Enforce usage → lifecycle
-        if: "vars.USAGE_METRIC_NAMESPACE != ''"
         run: |
           docker run --rm \
             -v "${{ github.workspace }}":/workspace \
@@ -450,7 +460,6 @@ jobs:
           REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
           AWS_REGION: ${{ vars.AWS_REGION }}
           ENVIRONMENT: production
-          METRICS_NAMESPACE: ${{ vars.METRICS_NAMESPACE }}
         run: |
           TEMP_DIR=$(mktemp -d)
           trap 'rm -rf "$TEMP_DIR"' EXIT
@@ -515,13 +524,6 @@ jobs:
 
           printf '{"breaking_count":%d}\n' "$BREAKING_COUNT" \
             > "${{ runner.temp }}/schema-diff-metrics.json" 2>/dev/null || true
-
-          aws cloudwatch put-metric-data \
-            --namespace "${METRICS_NAMESPACE:-BCBP/SchemaRegistry}" \
-            --metric-name BreakingChangesBlocked --value "${BREAKING_COUNT}" --unit Count \
-            --dimensions "Name=Environment,Value=${ENVIRONMENT}" \
-                         "Name=RegistryName,Value=${REGISTRY_NAME}" \
-            --region "${AWS_REGION}" 2>/dev/null || true
 
           if [ "$BREAKING_COUNT" -gt 0 ]; then
             for SCHEMA_NAME in "${BREAKING_SCHEMAS[@]}"; do
@@ -652,7 +654,6 @@ jobs:
           REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
           AWS_REGION: ${{ vars.AWS_REGION }}
           ENVIRONMENT: staging
-          METRICS_NAMESPACE: ${{ vars.METRICS_NAMESPACE }}
         run: |
           TEMP_DIR=$(mktemp -d)
           trap 'rm -rf "$TEMP_DIR"' EXIT
@@ -717,13 +718,6 @@ jobs:
 
           printf '{"breaking_count":%d}\n' "$BREAKING_COUNT" \
             > "${{ runner.temp }}/schema-diff-metrics.json" 2>/dev/null || true
-
-          aws cloudwatch put-metric-data \
-            --namespace "${METRICS_NAMESPACE:-BCBP/SchemaRegistry}" \
-            --metric-name BreakingChangesBlocked --value "${BREAKING_COUNT}" --unit Count \
-            --dimensions "Name=Environment,Value=${ENVIRONMENT}" \
-                         "Name=RegistryName,Value=${REGISTRY_NAME}" \
-            --region "${AWS_REGION}" 2>/dev/null || true
 
           if [ "$BREAKING_COUNT" -gt 0 ]; then
             for SCHEMA_NAME in "${BREAKING_SCHEMAS[@]}"; do

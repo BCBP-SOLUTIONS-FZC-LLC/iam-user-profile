@@ -211,7 +211,7 @@ automatically from the runner environment after `configure-aws-credentials` runs
 
 ```yaml
 env:
-  SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.2.0
+  SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:0.4
 ```
 
 ```bash
@@ -230,10 +230,16 @@ docker run --rm \
 |---|---|---|
 | `validate --asyncapi F --schema-dir D` | Yes | No — omit credential env vars |
 | `diff --current F --proposed F --schema-name N` | Yes | No |
-| `usage-check --namespace NS ...` | No (always exits 0) | Yes |
+| `usage-check --source prometheus --prometheus-url URL ...` | No (always exits 0) | No |
+| `usage-check --source cloudwatch --namespace NS ...` | No (always exits 0) | Yes |
+| `usage-check --source disabled` | No (always exits 0) | No |
 | `enforce-lifecycle --usage-file F --asyncapi F` | Yes | No |
 | `register --registry R --schema-dir D` | Yes | Yes |
 | `metrics --registry R --env E ...` | No (always exits 0) | Yes |
+
+`usage-check` source selection (v0.4+): set `PROMETHEUS_URL` variable to use Prometheus
+(preferred — no AWS credentials needed); set `USAGE_METRIC_NAMESPACE` to use CloudWatch;
+set neither to use `--source disabled` (lifecycle enforcement is skipped).
 
 The image is built and published from `platform-schemagov` CI. Pin to a digest for
 production stability; use `:latest` for development.
