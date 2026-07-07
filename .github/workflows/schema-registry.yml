@@ -40,9 +40,8 @@
 #   AWS_REGION, GLUE_REGISTRY_NAME
 #
 # Optional variables:
-#   SCHEMA_FREEZE, METRICS_NAMESPACE, ORPHAN_ALERT_THRESHOLD,
-#   REGISTRATIONS_SPIKE_THRESHOLD, SCHEMA_VERSIONS_ALERT_THRESHOLD,
-#   USAGE_METRIC_NAME, USAGE_METRIC_DIMENSION,
+#   SCHEMA_FREEZE, ORPHAN_ALERT_THRESHOLD, REGISTRATIONS_SPIKE_THRESHOLD,
+#   SCHEMA_VERSIONS_ALERT_THRESHOLD, USAGE_METRIC_NAME, USAGE_METRIC_DIMENSION,
 #   USAGE_LOOKBACK_DAYS, USAGE_COLD_THRESHOLD_DAYS, UNUSED_EVENTS_ALERT_THRESHOLD
 #   PROMETHEUS_URL       — Prometheus base URL for event usage classification (--source prometheus)
 #                          if unset, usage-check runs with --source disabled and lifecycle enforcement is skipped
@@ -341,7 +340,6 @@ jobs:
             --registry         "${{ vars.GLUE_REGISTRY_NAME }}" \
             --env              staging \
             --job-status       "${{ job.status }}" \
-            --namespace        "${{ vars.METRICS_NAMESPACE }}" \
             --pushgateway-url  "${{ secrets.PUSHGATEWAY_URL }}" \
             --alarm-sns-arn    "${{ secrets.ALARM_SNS_ARN }}" \
             --orphan-threshold "${{ vars.ORPHAN_ALERT_THRESHOLD || '5' }}" \
@@ -601,7 +599,6 @@ jobs:
             --registry         "${{ vars.GLUE_REGISTRY_NAME }}" \
             --env              production \
             --job-status       "${{ job.status }}" \
-            --namespace        "${{ vars.METRICS_NAMESPACE }}" \
             --pushgateway-url  "${{ secrets.PUSHGATEWAY_URL }}" \
             --alarm-sns-arn    "${{ secrets.ALARM_SNS_ARN }}" \
             --orphan-threshold "${{ vars.ORPHAN_ALERT_THRESHOLD || '5' }}" \
@@ -739,7 +736,6 @@ jobs:
             --registry         "${{ vars.GLUE_REGISTRY_NAME }}" \
             --env              staging \
             --job-status       "${{ job.status }}" \
-            --namespace        "${{ vars.METRICS_NAMESPACE }}" \
             --pushgateway-url  "${{ secrets.PUSHGATEWAY_URL }}" \
             --alarm-sns-arn    "${{ secrets.ALARM_SNS_ARN }}" \
             --orphan-threshold "${{ vars.ORPHAN_ALERT_THRESHOLD || '5' }}" \
