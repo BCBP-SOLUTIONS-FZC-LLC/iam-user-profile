@@ -44,6 +44,7 @@ jobs:
         run: |
           git config --global credential.helper store
           echo "https://x-access-token:${GH_MODULES_TOKEN}@github.com" > "${HOME}/.git-credentials"
+          echo "https://${GH_MODULES_TOKEN}:x-oauth-basic@github.com" >> "${HOME}/.git-credentials"
           chmod 600 "${HOME}/.git-credentials"
 
       - name: Download modules
