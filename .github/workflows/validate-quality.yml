@@ -99,7 +99,7 @@ jobs:
       # `make pin-base-images` (requires docker) to update the pinned digests.
       - name: Dockerfile base image digest check
         run: |
-          if grep -E '^FROM [^ ]+:[^ @]+( AS .+)?$' Dockerfile; then
+          if grep -E '^FROM [^ @]+:[^ @]+( AS .+)?$' Dockerfile; then
             echo "::error file=Dockerfile,title=Unpinned base image::Dockerfile FROM lines must use digest-pinned references (e.g. golang:1.26.4-alpine@sha256:...). Run 'make pin-base-images' to update."
             exit 1
           fi
