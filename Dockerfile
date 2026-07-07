@@ -11,23 +11,22 @@ ENV GONOSUMDB="github.com/BCBP-SOLUTIONS-FZC-LLC/*"
 # hadolint ignore=DL3018
 RUN apk add --no-cache git
 
+ARG BUILD_VERSION=dev
+ARG SOURCE_DATE_EPOCH=0
+
 COPY go.mod go.sum ./
+COPY . .
+
 RUN --mount=type=secret,id=go_private_token \
     git config --global credential.helper store && \
     echo "https://x-access-token:$(cat /run/secrets/go_private_token)@github.com" > ~/.git-credentials && \
     go mod download && \
-    rm -f ~/.git-credentials
-
-ARG BUILD_VERSION=dev
-ARG SOURCE_DATE_EPOCH=0
-
-COPY . .
-RUN CGO_ENABLED=0 GOOS=linux \
+    CGO_ENABLED=0 GOOS=linux \
     SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
-    GOFLAGS="-mod=readonly" \
     go build -trimpath \
     -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION}" \
-    -o bin/iam-user-profile ./cmd/server
+    -o bin/iam-user-profile ./cmd/server && \
+    rm -f ~/.git-credentials
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:d093aa3e30dbadd3efe1310db061a14da60299baff8450a17fe0ccc514a16639
 
