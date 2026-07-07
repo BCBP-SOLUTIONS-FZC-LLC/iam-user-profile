@@ -99,7 +99,7 @@ jobs:
           fetch-depth: 2    # HEAD~1 needed for Pass 3 enum semantic drift check
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3.4.0
+        uses: docker/login-action@v4.2.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -365,7 +365,7 @@ jobs:
           fetch-depth: 2
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3.4.0
+        uses: docker/login-action@v4.2.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -622,7 +622,7 @@ jobs:
           fetch-depth: 2
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3.4.0
+        uses: docker/login-action@v4.2.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
