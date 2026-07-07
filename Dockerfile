@@ -6,7 +6,13 @@ FROM golang:1.26.4-alpine@sha256:3ad57304ad93bbec8548a0437ad9e06a455660655d9af01
 WORKDIR /build
 
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=secret,id=go_private_token \
+    git config --global credential.helper store && \
+    echo "https://x-access-token:$(cat /run/secrets/go_private_token)@github.com" > ~/.git-credentials && \
+    GOPRIVATE=github.com/BCBP-SOLUTIONS-FZC-LLC/* \
+    GONOSUMDB=github.com/BCBP-SOLUTIONS-FZC-LLC/* \
+    go mod download && \
+    rm -f ~/.git-credentials
 
 ARG BUILD_VERSION=dev
 ARG SOURCE_DATE_EPOCH=0

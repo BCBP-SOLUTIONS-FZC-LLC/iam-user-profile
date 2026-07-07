@@ -111,6 +111,8 @@ jobs:
           build-args: |
             BUILD_VERSION=${{ github.sha }}
             SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
+          secrets: |
+            go_private_token=${{ secrets.GO_PRIVATE_TOKEN }}
 
   # ── gates on validate-test + lint-dockerfile + build-image ───────────────
   coverage:
@@ -206,6 +208,8 @@ jobs:
           tags: iam-user-profile-ci-test
           cache-from: type=gha
           build-args: BUILD_VERSION=${{ github.sha }}
+          secrets: |
+            go_private_token=${{ secrets.GO_PRIVATE_TOKEN }}
 
       - name: Cache Trivy DB
         uses: actions/cache@v6.0.0
@@ -285,6 +289,8 @@ jobs:
           tags: iam-user-profile-ci-test
           cache-from: type=gha
           build-args: BUILD_VERSION=${{ github.sha }}
+          secrets: |
+            go_private_token=${{ secrets.GO_PRIVATE_TOKEN }}
 
       - name: Smoke tests
         run: bash .github/scripts/smoke-tests.sh
@@ -363,6 +369,8 @@ jobs:
           build-args: |
             BUILD_VERSION=${{ github.sha }}
             SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
+          secrets: |
+            go_private_token=${{ secrets.GO_PRIVATE_TOKEN }}
           cache-from: |
             type=gha
             type=registry,ref=${{ env.IMAGE_NAME }}:buildcache
