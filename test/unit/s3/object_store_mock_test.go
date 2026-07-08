@@ -155,6 +155,33 @@ func TestComputeHash_ObjectTooLarge_ReturnsError(t *testing.T) {
 	assert.Contains(t, err.Error(), "limit")
 }
 
+// Boundary positive control: an object that is *exactly* MaxSignatureSizeBytes
+// must still be accepted. Pairs with TestComputeHash_ObjectTooLarge_ReturnsError
+// to pin both sides of the size check.
+func TestComputeHash_ObjectExactlyAtLimit_ReturnsHex(t *testing.T) {
+	body := strings.Repeat("x", int(s3adapter.MaxSignatureSizeBytes))
+	transport := &s3MockTransport{statusCode: http.StatusOK, body: body}
+	store := newMockS3Store(transport, "test-bucket")
+
+	hash, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	require.NoError(t, err, "exactly MaxSignatureSizeBytes must pass the size check")
+	assert.Len(t, hash, 64, "SHA-256 hex must still be 64 chars for boundary input")
+}
+
+// Documents current behavior: no minimum size is enforced. A zero-byte upload
+// hashes to the well-known SHA-256 of empty input. If a min-size rule is added
+// later, flip this to require.Error and update the assertion.
+func TestComputeHash_ZeroByteObject_ReturnsEmptyHash(t *testing.T) {
+	transport := &s3MockTransport{statusCode: http.StatusOK, body: ""}
+	store := newMockS3Store(transport, "test-bucket")
+
+	hash, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	require.NoError(t, err, "no minimum size is enforced today — zero bytes must pass")
+	assert.Equal(t,
+		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		hash, "SHA-256 of empty input must match the well-known constant")
+}
+
 func TestComputeHash_S3ServerError_ReturnsDependencyUnavailable(t *testing.T) {
 	transport := &s3MockTransport{statusCode: http.StatusInternalServerError, body: `<Error><Code>InternalError</Code></Error>`}
 	store := newMockS3Store(transport, "test-bucket")

@@ -112,6 +112,63 @@ func TestActorFromContext_ValidRC_ReturnsUserID(t *testing.T) {
 		"actor must be the caller's UserID when RequestContext is present in context")
 }
 
+// When the RC carries the iam-system role, actorFromContext returns the
+// ActorSystem sentinel instead of the caller's UserID. This exercises the
+// early-return branch at helpers.go:61.
+func TestActorFromContext_IamSystemRole_ReturnsActorSystem(t *testing.T) {
+	t.Parallel()
+	tenantID, callerID, targetID := uuid.New(), uuid.New(), uuid.New()
+	repo := &minimalUserRepo{user: fixtures.NewUser(tenantID, targetID)}
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewUserService(
+		repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(),
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	callerCtx := requestctx.WithContext(context.Background(), &requestctx.RequestContext{
+		UserID:   callerID,
+		TenantID: tenantID,
+		Roles:    []string{"iam-system"},
+	})
+	displayName := "Updated"
+	_, err := svc.UpdateUser(callerCtx, tenantID, targetID, service.UpdateUserInput{
+		DisplayName: &displayName,
+	})
+	require.NoError(t, err)
+
+	events := pub.Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, domain.ActorSystem, events[0].Actor,
+		"iam-system role must produce ActorSystem-attributed events, not the caller's UserID")
+}
+
+// actorFromContext falls back to ActorSystem when there is no RequestContext
+// in the context (background worker path). Covers the final `return
+// domain.ActorSystem` statement that TestActorFromContext_ValidRC does not
+// reach because that test always supplies a RC.
+func TestActorFromContext_NoRC_FallsBackToActorSystem(t *testing.T) {
+	t.Parallel()
+	tenantID, targetID := uuid.New(), uuid.New()
+	repo := &minimalUserRepo{user: fixtures.NewUser(tenantID, targetID)}
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewUserService(
+		repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(),
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	// context.Background() has NO RequestContext — mimics a background worker.
+	displayName := "Updated"
+	_, err := svc.UpdateUser(context.Background(), tenantID, targetID, service.UpdateUserInput{
+		DisplayName: &displayName,
+	})
+	require.NoError(t, err)
+
+	events := pub.Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, domain.ActorSystem, events[0].Actor,
+		"actor must fall back to ActorSystem when no RequestContext is present")
+}
+
 // ── helper ────────────────────────────────────────────────────────────────────
 
 type minimalUserRepo struct {

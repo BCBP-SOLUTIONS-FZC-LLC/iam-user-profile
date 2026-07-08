@@ -691,6 +691,31 @@ func TestSignatureContentType_RejectsEmpty(t *testing.T) {
 	assert.True(t, hasErr(errs, "content_type", "invalid_content_type"))
 }
 
+// The allowlist is exactly {"image/png", "image/jpeg"}. These cases pin the
+// contract for MIME types clients might reasonably try but which must be
+// rejected. Grouped as a table so future additions are one-liners.
+func TestSignatureContentType_RejectsOtherFormats(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		contentType string
+	}{
+		{"WEBP", "image/webp"},
+		{"BMP", "image/bmp"},
+		{"TIFF", "image/tiff"},
+		{"jpg misspelling", "image/jpg"},
+		{"PDF", "application/pdf"},
+		{"plain text", "text/plain"},
+		{"uppercase PNG (case-sensitive lookup)", "image/PNG"},
+		{"uppercase JPEG (case-sensitive lookup)", "IMAGE/JPEG"},
+	}
+	for _, c := range cases {
+		errs := service.ValidateSignatureContentType("content_type", c.contentType)
+		assert.True(t, hasErr(errs, "content_type", "invalid_content_type"),
+			"%s (%q) must be rejected", c.name, c.contentType)
+	}
+}
+
 // ── ValidateAvailabilityStatus ───────────────────────────────────────────────
 
 func TestAvailabilityStatus_Valid(t *testing.T) {

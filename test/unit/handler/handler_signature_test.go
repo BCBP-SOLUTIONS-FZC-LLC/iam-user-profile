@@ -185,6 +185,45 @@ func TestPresignSignature_SIG22_MissingContentType_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
+// Handler-level pin for content-types the validator rejects. These map
+// invalid_content_type through respondValidationErrors → HTTP 422.
+// Complements the validator-level table in TestSignatureContentType_RejectsOtherFormats.
+func TestPresignSignature_RejectsOtherFormats_Returns422(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		contentType string
+	}{
+		{"WEBP", "image/webp"},
+		{"BMP", "image/bmp"},
+		{"PDF", "application/pdf"},
+		{"plain text", "text/plain"},
+		{"uppercase PNG (case-sensitive)", "image/PNG"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			tenantID, userID, userRepo, _, _, h := newSignatureHandlerTestHarness(t)
+			userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+			body, _ := json.Marshal(map[string]any{"content_type": c.contentType})
+			w := serveHTTP(
+				http.MethodPost,
+				fmt.Sprintf("/users/%s/signature/presign", userID),
+				"/users/:id/signature/presign",
+				[]gin.HandlerFunc{withRC(userID, tenantID, "tenant_user")},
+				h.PresignSignature,
+				body, "application/json",
+			)
+			assert.Equal(t, http.StatusUnprocessableEntity, w.Code,
+				"%s (%q) must be rejected at handler → 422", c.name, c.contentType)
+			var resp map[string]any
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+			assert.Equal(t, "validation_failed", resp["code"])
+		})
+	}
+}
+
 // TC-NEW-06: image/svg+xml specifically rejected at presign → 422.
 func TestPresignSignature_TCNEW06_SVGRejected_Returns422(t *testing.T) {
 	t.Parallel()
