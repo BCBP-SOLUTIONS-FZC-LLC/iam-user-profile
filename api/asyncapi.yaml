@@ -276,7 +276,7 @@ servers:
       SQS queue for the AuthZ Enrichment consumer.
       Queue: user-authz-q  |  DLQ: user-authz-q-dlq  (maxReceiveCount=5)
       Owned and managed by: AuthZ Enrichment Service
-      SNS subscription filter: event_type IN [user.updated, user.availability.changed, user.deleted]
+      SNS subscription filter: EventType IN [user.updated, user.availability.changed, user.deleted]
         (AuthZ reacts to email changes, OOO/delegate changes, and deletions)
     security:
       - $ref: '#/components/securitySchemes/iamRole'
@@ -288,7 +288,7 @@ servers:
       SQS queue for the Workflow Service consumer.
       Queue: user-wf-q  |  DLQ: user-wf-q-dlq  (maxReceiveCount=5)
       Owned and managed by: Workflow Service
-      SNS subscription filter: event_type IN [user.availability.changed, user.deleted]
+      SNS subscription filter: EventType IN [user.availability.changed, user.deleted]
         (Workflow reacts to OOO changes for task-reassignment hints and UserDeleted
          as a safety-net guard — see HLD §9.4 and §8.9)
     security:
@@ -299,8 +299,10 @@ channels:
     address: "iam-user-events"
     description: |
       Single SNS topic for all IAM user lifecycle events.
-      Consumers subscribe with an SNS filter policy on the event_type MessageAttribute
-      to receive only the event types they care about.
+      Consumers subscribe with an SNS filter policy on the EventType MessageAttribute
+      to receive only the event types they care about. Full set of attributes emitted
+      per message: EventType, TenantID, Source, EventID, and Subject (all PascalCase,
+      set by platform-events v1.3.0 — see LLD §7.3).
 
       Ordering: standard SNS does not guarantee delivery order. Messages for the same
       user may arrive out of sequence (e.g. UserUpdated before UserProvisioned). Consumers
@@ -388,7 +390,7 @@ channels:
       its consuming service; this service publishes to the SNS topic only.
       Queue naming convention: <topic-short>-<consumer-short>-q
 
-      Consumer          Queue             DLQ                   Filter (event_type)
+      Consumer          Queue             DLQ                   Filter (EventType MessageAttribute)
       ──────────────────────────────────────────────────────────────────────────────
       Audit Log         user-audit-q      user-audit-q-dlq      (all event types)
       AuthZ Enrichment  user-authz-q      user-authz-q-dlq      UserUpdated, UserAvailabilityChanged, UserDeleted
@@ -476,7 +478,7 @@ channels:
       (UserAvailabilityChanged — delegate pointer affects authorization decisions),
       and evicts the user entry entirely on UserDeleted (HLD §9.4).
       SNS subscription filter policy:
-        { "event_type": ["user.updated", "user.availability.changed", "user.deleted"] }
+        { "EventType": ["user.updated", "user.availability.changed", "user.deleted"] }
     messages:
       UserUpdated:
         $ref: '#/components/messages/UserUpdated'
@@ -509,7 +511,7 @@ channels:
       flow, Workflow auto-pauses affected workflow instances and pages on-call
       (HLD §8.9 safety-net).
       SNS subscription filter policy:
-        { "event_type": ["user.availability.changed", "user.deleted"] }
+        { "EventType": ["user.availability.changed", "user.deleted"] }
     messages:
       UserAvailabilityChanged:
         $ref: '#/components/messages/UserAvailabilityChanged'
@@ -715,7 +717,7 @@ operations:
     description: |
       Consumer: AuthZ Enrichment Service
       Queue   : user-authz-q  |  DLQ: user-authz-q-dlq
-      Filter  : event_type IN [user.updated, user.availability.changed, user.deleted]
+      Filter  : EventType IN [user.updated, user.availability.changed, user.deleted]
 
       On UserUpdated: inspect changed_fields; if "email" is present, invalidate
         the Valkey decision-cache entry for the user (key pattern authz:{tenant}:{user}).
@@ -741,7 +743,7 @@ operations:
     description: |
       Consumer: Workflow Service
       Queue   : user-wf-q  |  DLQ: user-wf-q-dlq
-      Filter  : event_type IN [user.availability.changed, user.deleted]
+      Filter  : EventType IN [user.availability.changed, user.deleted]
 
       On UserAvailabilityChanged: update the OOO warning surface on the task
         override screen — "Bob is OOO, delegate: Carol" (HLD §10.5, §8.6 step 1).
@@ -790,15 +792,23 @@ components:
       bindings:
         sns:
           messageAttributes:
-            event_type:
+            EventType:
               dataType: String
               value: user.provisioned
-            tenant_id:
+              description: Dot-notation event type. Set by platform-events v1.3.0 from envelope.type. Attribute name is PascalCase per LLD §7.3.
+            TenantID:
               dataType: String
               description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
-            specversion:
+            Source:
               dataType: String
-              description: Always "1" — the message format semantic version. Set from envelope.specversion at publish time.
+              value: iam-user-profile
+              description: Publishing service identifier. Set by platform-events v1.3.0 from envelope.source.
+            EventID:
+              dataType: String
+              description: Dynamic — RFC 4122 UUID v7 echoed from envelope.id. Enables filter policies scoped to a specific event without parsing the body.
+            Subject:
+              dataType: String
+              description: Dynamic — set from envelope.subject at publish time (the user_id this event is about). Enables per-subject SNS filter policies (v1.3.0 addition).
 
     UserUpdated:
       name: UserUpdated
@@ -820,15 +830,23 @@ components:
       bindings:
         sns:
           messageAttributes:
-            event_type:
+            EventType:
               dataType: String
               value: user.updated
-            tenant_id:
+              description: Dot-notation event type. Set by platform-events v1.3.0 from envelope.type. Attribute name is PascalCase per LLD §7.3.
+            TenantID:
               dataType: String
               description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
-            specversion:
+            Source:
               dataType: String
-              description: Always "1" — the message format semantic version. Set from envelope.specversion at publish time.
+              value: iam-user-profile
+              description: Publishing service identifier. Set by platform-events v1.3.0 from envelope.source.
+            EventID:
+              dataType: String
+              description: Dynamic — RFC 4122 UUID v7 echoed from envelope.id. Enables filter policies scoped to a specific event without parsing the body.
+            Subject:
+              dataType: String
+              description: Dynamic — set from envelope.subject at publish time (the user_id this event is about). Enables per-subject SNS filter policies (v1.3.0 addition).
 
     UserAvailabilityChanged:
       name: UserAvailabilityChanged
@@ -849,15 +867,23 @@ components:
       bindings:
         sns:
           messageAttributes:
-            event_type:
+            EventType:
               dataType: String
               value: user.availability.changed
-            tenant_id:
+              description: Dot-notation event type. Set by platform-events v1.3.0 from envelope.type. Attribute name is PascalCase per LLD §7.3.
+            TenantID:
               dataType: String
               description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
-            specversion:
+            Source:
               dataType: String
-              description: Always "1" — the message format semantic version. Set from envelope.specversion at publish time.
+              value: iam-user-profile
+              description: Publishing service identifier. Set by platform-events v1.3.0 from envelope.source.
+            EventID:
+              dataType: String
+              description: Dynamic — RFC 4122 UUID v7 echoed from envelope.id. Enables filter policies scoped to a specific event without parsing the body.
+            Subject:
+              dataType: String
+              description: Dynamic — set from envelope.subject at publish time (the user_id this event is about). Enables per-subject SNS filter policies (v1.3.0 addition).
 
     UserDeleted:
       name: UserDeleted
@@ -879,15 +905,23 @@ components:
       bindings:
         sns:
           messageAttributes:
-            event_type:
+            EventType:
               dataType: String
               value: user.deleted
-            tenant_id:
+              description: Dot-notation event type. Set by platform-events v1.3.0 from envelope.type. Attribute name is PascalCase per LLD §7.3.
+            TenantID:
               dataType: String
               description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
-            specversion:
+            Source:
               dataType: String
-              description: Always "1" — the message format semantic version. Set from envelope.specversion at publish time.
+              value: iam-user-profile
+              description: Publishing service identifier. Set by platform-events v1.3.0 from envelope.source.
+            EventID:
+              dataType: String
+              description: Dynamic — RFC 4122 UUID v7 echoed from envelope.id. Enables filter policies scoped to a specific event without parsing the body.
+            Subject:
+              dataType: String
+              description: Dynamic — set from envelope.subject at publish time (the user_id this event is about). Enables per-subject SNS filter policies (v1.3.0 addition).
 
   schemas:
     # ── Shared envelope base ─────────────────────────────────────────────────
