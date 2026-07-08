@@ -40,6 +40,9 @@ COVER_PKG_LIST := $(shell $(GO) list ./internal/... ./pkg/... | tr '\n' ',' | se
 .PHONY: setup
 setup:
 	@test -f .env || cp .env-example .env
+	@mkdir -p .git/hooks
+	@cp .githooks/pre-commit .git/hooks/pre-commit
+	@chmod +x .git/hooks/pre-commit
 	@echo "Environment ready (.env)"
 
 .PHONY: help
@@ -70,7 +73,8 @@ help:
 	@echo "  make vuln-check      - govulncheck on internal and pkg packages"
 	@echo "  make extract-schemas  - derive internal/eventschema/*.json from api/asyncapi.yaml"
 	@echo "  make swag             - generate Swagger docs from annotations (output: docs/swagger/)"
-	@echo "  make swag-check       - fail if committed Swagger artifacts are stale"
+	@echo "  make swag-check       - fail if Swagger regeneration changes docs/swagger/"
+	@echo "  make install-hooks    - install local git hooks (.githooks → .git/hooks)"
 	@echo "  make godoc            - serve docs locally via pkgsite (http://localhost:8080)"
 	@echo "  make clean            - remove build artefacts"
 	@echo "  make pin-base-images  - fetch SHA digests and pin Dockerfile base images"
@@ -307,6 +311,13 @@ swag:
 .PHONY: swag-check
 swag-check:
 	bash .github/scripts/check-swagger-stale.sh
+
+.PHONY: install-hooks
+install-hooks:
+	@mkdir -p .git/hooks
+	@cp .githooks/pre-commit .git/hooks/pre-commit
+	@chmod +x .git/hooks/pre-commit
+	@echo "Installed git hooks"
 
 # -----------------------------
 # GODOC

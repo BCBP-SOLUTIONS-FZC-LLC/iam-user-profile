@@ -271,6 +271,8 @@ def patch_docs_go(path: Path) -> None:
         f'    {anchor}\n{ext_fragment}',
         1,
     )
+    if not patched.endswith("\n"):
+        patched += "\n"
     path.write_text(patched)
     print(f"  patched {path.relative_to(ROOT)}")
 
