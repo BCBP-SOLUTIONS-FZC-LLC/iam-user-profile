@@ -3,7 +3,7 @@ sequenceDiagram
     participant TX as pgcommon.RunInTx
     participant DB as PostgreSQL (business table)
     participant OB as outbox_events table
-    participant Codec as GlueCodec (prod) · NoopCodec (dev)
+    participant Codec as ValidatingCodec wrapping GlueCodec (prod) · NoopCodec (dev)
     participant Runner as OutboxRunner (goroutine)
     participant SNS as AWS SNS  iam-user-events
     participant SQS as AWS SQS (subscriber)
@@ -17,14 +17,21 @@ sequenceDiagram
 
     TX ->>+ SVC: pub.EnqueueCtx(txCtx, domainEvent)
     SVC ->> Codec: Encode(ctx, event.Type, jsonPayload)
-    Note over Codec: GlueCodec: prepend 18-byte Glue header\n[0x03][0x00][16-byte schema version UUID (big-endian)]\nschemaVersionID fetched from GLUE_REGISTRY_NAME at startup\nNoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
-    Codec -->> SVC: (encoded bytes, schemaVersionID)
-    SVC ->>+ OB: INSERT outbox_events(\n  id        UUID v7,\n  type      VARCHAR,\n  tenant_id UUID,\n  user_id   UUID,\n  payload   JSONB  — Glue-encoded bytes,\n  created_at TIMESTAMPTZ,\n  published_at NULL\n)
-    OB -->>- SVC: inserted
+    Note over Codec: ValidatingCodec validates jsonPayload against the event's\nregistered JSON Schema (draft-07) BEFORE delegating — fail-closed:\nan invalid payload or unregistered event type returns an error here\nand nothing is written to the outbox (whole TX rolls back).
+    alt schema validation fails
+        Codec -->> SVC: error
+        SVC -->>- TX: error
+        TX ->> DB: ROLLBACK (business row change discarded too)
+    else validation passes
+        Note over Codec: GlueCodec: prepend 18-byte Glue header\n[0x03][0x00][16-byte schema version UUID (big-endian)]\nschemaVersionID fetched from GLUE_REGISTRY_NAME at startup\nNoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
+        Codec -->> SVC: (encoded bytes, schemaVersionID)
+        SVC ->>+ OB: INSERT outbox_events(\n  id        UUID v7,\n  type      VARCHAR,\n  tenant_id UUID,\n  user_id   UUID,\n  payload   JSONB  — Glue-encoded bytes,\n  created_at TIMESTAMPTZ,\n  published_at NULL\n)
+        OB -->>- SVC: inserted
 
-    TX ->>+ DB: COMMIT
-    DB -->>- TX: committed — both rows durable
-    TX -->>- SVC: nil
+        TX ->>+ DB: COMMIT
+        DB -->>- TX: committed — both rows durable
+        TX -->>- SVC: nil
+    end
 
     Note over Runner,Consumer: Phase 2 — Outbox polling and SNS publish (at-least-once)
 

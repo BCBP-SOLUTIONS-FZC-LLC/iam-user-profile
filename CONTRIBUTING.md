@@ -4,7 +4,7 @@ This is an internal IAM microservice for the XpertPMS platform. This guide cover
 
 ## Prerequisites
 
-- Go 1.26.4+ (matches `go.mod`)
+- Go 1.26.5+ (matches `go.mod`)
 - Docker (required for PostgreSQL + Valkey integration tests via `testcontainers-go`)
 - `golangci-lint` and `swag` are managed as Go tools — no separate install needed
 - `GOPRIVATE=github.com/BCBP-SOLUTIONS-FZC-LLC/*` (private module access)
@@ -14,7 +14,7 @@ This is an internal IAM microservice for the XpertPMS platform. This guide cover
 ```bash
 git clone https://github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile
 cd iam-user-profile
-make setup      # copies .env-example → .env
+make setup      # copies .env-example → .env and installs .githooks/pre-commit
 make tidy       # go mod tidy
 make docker-up  # start PostgreSQL + PgBouncer + Valkey + LocalStack
 make lint       # verify linter passes
@@ -27,6 +27,8 @@ To run only unit tests (no Docker required):
 ```bash
 make test-unit
 ```
+
+`make setup` installs `.githooks/pre-commit`, which runs `make tidy`, `fmt-check`, `lint`, and `swag-check` before every commit. Re-run `make install-hooks` any time `.githooks/pre-commit` changes.
 
 ## Project layout
 
@@ -194,9 +196,9 @@ fix(eventbus): pre-serialise JSONB payload for PgBouncer simple protocol
 This service is deployed as a containerised microservice (3–10 replicas, HPA on RPS). Releases are handled via the CI/CD pipeline:
 
 **On push to `main`:**
-1. `validate-test` and `validate-quality` jobs run in parallel.
+1. `validate-test` (race detector + coverage gate ≥ 95%) and `validate-quality` jobs run in parallel.
 2. Docker image is built (multi-platform, `linux/amd64` + `linux/arm64`) with layers cached in GHA + GHCR registry cache.
-3. Coverage gate (≥ 95%) and Trivy CVE scan run in parallel.
+3. Trivy CVE scan and smoke tests run in parallel, gated on `validate-test` + `build-image`.
 4. On success the image is pushed to GHCR and signed with Cosign keyless signing.
 5. The Helm chart in `deploy/helm/` is applied by the platform CD pipeline.
 

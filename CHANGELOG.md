@@ -89,6 +89,72 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `scripts/diff-glue-schemas.py` → `schema-gov diff`
 - `scripts/register-glue-schemas.sh` → `schema-gov register`
 - `scripts/emit-schema-metrics.sh` → `schema-gov metrics`
-- `internal/adapter/outbound/eventbus/validating_codec.go` — runtime validation removed;
-  moved to `schema-gov extract --check` in CI.
-- `test/unit/events/` — contract tests removed alongside `validating_codec.go`.
+
+### Added (post-v0.2.0)
+
+- **`ValidatingCodec`** (`internal/adapter/outbound/eventbus/validating_codec.go`) —
+  wraps the inner `GlueCodec`/`NoopCodec` and validates every event payload against its
+  registered draft-07 JSON Schema before encoding. Fail-closed: an invalid payload or an
+  unregistered event type is rejected before anything reaches the outbox, so the whole
+  transaction (business row + event) rolls back together. Covered by
+  `test/unit/events/event_contract_test.go`.
+- **`.githooks/pre-commit`** + `make install-hooks` — local commit gate running `make tidy`,
+  `fmt-check`, `lint`, and `swag-check`; installed automatically by `make setup`.
+- **`.github/scripts/check-swagger-stale.sh`** — swagger-staleness check extracted from an
+  inline `validate-test.yml` script into its own file; backs the new `make swag-check`
+  Makefile target.
+
+### Changed (post-v0.2.0)
+
+- **Coverage gate raised from ≥70% to ≥95%** (combined unit + postgres + integration
+  statement coverage).
+- **`platform-schemagov` bumped `v0.3.0` → `0.4`** across `schema-registry.yml`,
+  `validate-test.yml`, and the Makefile; inline CloudWatch usage-check support removed —
+  `usage-check` now only supports `--source prometheus` (via `PROMETHEUS_URL`) or
+  `--source disabled`.
+- **CI: redundant `coverage` job removed from `ci.yml`** — it re-ran the entire
+  `make test-ci` suite a second time after `validate-test.yml` already ran it with `-race`
+  and gated on coverage. The gate, `coverage.out` artifact upload, and the `pct` output
+  consumed by `pr-summary` now live in `validate-test.yml`'s `test` job; `pr-summary` and
+  `push` depend on `validate-test` directly.
+- **CI: `build-image`** now builds `linux/amd64` only on PRs (multi-arch build is
+  unnecessary there) and keeps `linux/amd64` + `linux/arm64` on push/manual runs; job
+  timeout raised 15m → 25m.
+- **`internal/eventschema/*.json` renamed** from dot-notation (`user.provisioned.json`) to
+  underscore-notation (`user_provisioned.json`) to match `schema-gov validate`'s Pass 7
+  (AsyncAPI↔schema coverage) file-naming convention.
+- **`api/asyncapi.yaml`** — `user.updated`'s `changed_fields` enum gained `status` (already
+  emitted by `provisioning_service.go` and already present in the JSON schema, just
+  undocumented in the contract); `additionalProperties: true` now declared explicitly on
+  all four payload schemas; `minItems: 1` / `uniqueItems: true` added to `changed_fields`
+  now that the publisher guarantees it's never empty (see Fixed).
+
+### Fixed (post-v0.2.0)
+
+- **`UpdateUser` could publish `user.updated` with an empty `changed_fields`** — the event
+  publish was guarded by a broader `changed` flag that included internal-only fields
+  (`DisplayNameOverridden`, `JobTitleOverridden`); an override-flag-only PATCH would
+  enqueue an event with `changed_fields: []`. Now guarded by `len(changedFields) > 0`,
+  matching the equivalent `PatchIdentity` path. The DB write still happens; only the
+  now-pointless event publish is skipped.
+- **`scripts/patch-swagger-extensions.py`** — `patch_docs_go()` dropped the trailing
+  newline from `docs/swagger/docs.go` on every run (unlike the JSON/YAML patchers), making
+  `make swag`/`swag-check` non-idempotent.
+- **Go 1.26.4 → 1.26.5** — resolves CVE-2026-39822 (root escape via symlink + trailing
+  slash in `os`) and CVE-2026-42505 (ECH privacy leak in `crypto/tls`), flagged by Trivy in
+  the built binary. Dockerfile builder image re-pinned to the matching digest.
+- **`aws-sdk-go-v2/service/s3` bumped to v1.97.3** to resolve a `govulncheck` finding.
+- **`.go-arch-lint.yml`** schema corrected and a Clean Architecture violation in the
+  signature flow closed.
+- **`schema-registry.yml`**: `--namespace` removed from the `schema-gov metrics` call — a
+  missing `AWS_REGION` in that step's context was producing an invalid CloudWatch endpoint
+  (`https://monitoring..amazonaws.com`) and failing the job.
+- Various CI/Docker hardening: private-module auth (`GO_PRIVATE_TOKEN` + credential store),
+  BuildKit secret layering (separate module download from build), digest-pinned base image
+  checks, and reusable-workflow `packages: read`/`secrets: inherit` wiring.
+
+### Previously removed (v0.2.0 batch, corrected)
+
+- `internal/adapter/outbound/eventbus/validating_codec.go` and `test/unit/events/` were
+  never actually removed — the prior entry describing their removal was incorrect.
+  `ValidatingCodec` was added afterward (see Added, above) and both are active.

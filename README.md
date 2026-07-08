@@ -3,7 +3,7 @@
 Application-side user record for the XpertPMS platform — everything about a user that Keycloak does not own.
 
 **Repository:** `github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`  
-**Module:** Go 1.26.4+ · private module · deployed as a containerised microservice (3–10 replicas, HPA on RPS)
+**Module:** Go 1.26.5+ · private module · deployed as a containerised microservice (3–10 replicas, HPA on RPS)
 
 ---
 
@@ -512,14 +512,14 @@ A `429 Too Many Requests` response includes `X-RateLimit-Limit`, `X-RateLimit-Re
 
 ### Prerequisites
 
-- Go 1.26.4+
+- Go 1.26.5+
 - Docker (for PostgreSQL, Valkey, and LocalStack)
 - `GOPRIVATE=github.com/BCBP-SOLUTIONS-FZC-LLC/*` (private modules)
 
 ### Setup
 
 ```bash
-make setup    # copies .env-example → .env (run once before anything else)
+make setup    # copies .env-example → .env and installs .githooks/pre-commit (run once before anything else)
 make tidy     # go mod tidy
 make docker-up  # start PostgreSQL + Valkey via docker-compose
 ```
@@ -528,7 +528,7 @@ make docker-up  # start PostgreSQL + Valkey via docker-compose
 
 | Command | Description |
 |---------|-------------|
-| `make setup` | Copy `.env-example` → `.env` |
+| `make setup` | Copy `.env-example` → `.env` and install `.githooks/pre-commit` |
 | `make tidy` | `go mod tidy` |
 | `make fmt` | `go fmt ./...` |
 | `make fmt-check` | Verify formatting without modifying files (mirrors CI) |
@@ -547,12 +547,14 @@ make docker-up  # start PostgreSQL + Valkey via docker-compose
 | `make cover` | Coverage HTML report (`./internal/...`, `./pkg/...`) |
 | `make cover-func` | Per-function coverage summary (terminal) |
 | `make swag` | Regenerate Swagger docs from handler annotations → `docs/swagger/` |
+| `make swag-check` | Fail if regenerating Swagger docs would change `docs/swagger/` |
+| `make install-hooks` | Install local git hooks (`.githooks/` → `.git/hooks/`); also run by `make setup` |
 | `make ci` | `tidy` + `vet` + `lint` + `test-ci` + `build` (full pipeline) |
 | `make docker-up` | Start PostgreSQL + Valkey + LocalStack |
 | `make docker-down` | Stop containers |
 | `make clean` | Remove `bin/` artefacts |
 | `make extract-schemas` | Derive `internal/eventschema/*.json` from `api/asyncapi.yaml` (runs Docker) |
-| `make schema-pull` | Pull the `platform-schemagov` Docker image (`v0.3.0`) |
+| `make schema-pull` | Pull the `platform-schemagov` Docker image (`0.4`) |
 | `make schema-validate` | Validate AsyncAPI + event schemas — 8 passes, no AWS credentials needed |
 | `make schema-diff CURRENT=… PROPOSED=…` | Show compatibility diff between two schema files |
 | `make schema-register` | Register event schemas to Glue (requires `GLUE_REGISTRY_NAME`) |
@@ -951,12 +953,12 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 
 GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 
-**`validate-test` job:**
-1. Race detector — unit + postgres + integration with `-race`
-2. Architecture lint — `go-arch-lint` (binary cached) enforces Clean Architecture dependency rules
-3. Swagger staleness check — `make swag` + assert `docs/swagger/` is up to date
-4. Event schema sync — `schema-gov extract --check` verifies `internal/eventschema/*.json` matches `api/asyncapi.yaml`
-5. Schema validation — 8-pass `schema-gov validate` (no AWS credentials needed)
+**`validate-test` job** (single job — every step below runs in sequence, so a race-detector failure or a coverage-gate failure both block everything downstream):
+1. Race detector + coverage — unit + postgres + integration with `-race`, then merge coverage profiles
+2. Coverage gate — combined statement coverage must be **≥ 95%**; uploads `coverage.out` as an artifact and emits a `pct` output consumed by the PR summary
+3. Architecture lint — `go-arch-lint` (binary cached) enforces Clean Architecture dependency rules
+4. Swagger staleness check — `make swag` + assert `docs/swagger/` is up to date
+5. Event schema sync — `schema-gov extract --check` verifies `internal/eventschema/*.json` matches `api/asyncapi.yaml`
 
 **`validate-quality` job:**
 6. Format — `gofmt`
@@ -968,12 +970,11 @@ GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 
 **Additional CI jobs:**
 - `lint-dockerfile` — Hadolint best-practice check
-- `build-image` — Docker Buildx multi-platform build cached to GHA + GHCR registry cache (fork-safe)
+- `build-image` — Docker Buildx build cached to GHA + GHCR registry cache (fork-safe); `linux/amd64` only on PRs, `linux/amd64` + `linux/arm64` on push/manual runs
 - `changelog-check` — fails the PR if `CHANGELOG.md` is not updated when files under `internal/`, `api/`, `deploy/`, or `cmd/` change
-- `coverage` — combined unit + postgres + integration coverage with gate **≥ 70%**; emits `pct` output consumed by PR summary
 - `trivy` — CVE scan (CRITICAL/HIGH/UNKNOWN); SARIF uploaded to Security tab; CycloneDX SBOM artifact retained 90 days
 - `smoke` — smoke tests against the cached image
-- `pr-summary` — posts or updates a single Markdown status table on every PR push, including live coverage %
+- `pr-summary` — posts or updates a single Markdown status table on every PR push, including live coverage % (read from `validate-test`'s `pct` output)
 
 **Push to `main`** — `push` job: builds and pushes a multi-platform image (`linux/amd64` + `linux/arm64`) to GHCR, signs it with Cosign keyless signing (Sigstore OIDC), and self-verifies the signature.
 

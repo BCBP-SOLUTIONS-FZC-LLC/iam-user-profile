@@ -79,7 +79,7 @@ help:
 	@echo "  make clean            - remove build artefacts"
 	@echo "  make pin-base-images  - fetch SHA digests and pin Dockerfile base images"
 	@echo ""
-	@echo "Schema governance (platform-schemagov v0.3.0):"
+	@echo "Schema governance (platform-schemagov 0.4):"
 	@echo "  make schema-pull      - pull the schema-gov Docker image"
 	@echo "  make schema-validate  - validate AsyncAPI + event schemas — 8 passes (no AWS required)"
 	@echo "  make schema-diff      - diff two schema files: CURRENT=<path> PROPOSED=<path>"
@@ -333,7 +333,7 @@ godoc:
 # -----------------------------
 # SCHEMA GOVERNANCE
 # -----------------------------
-SCHEMA_GOV_IMAGE ?= ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.3.0
+SCHEMA_GOV_IMAGE ?= ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:0.4
 
 # schema-pull: pull the platform-schemagov Docker image.
 .PHONY: schema-pull

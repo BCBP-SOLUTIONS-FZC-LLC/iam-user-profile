@@ -49,8 +49,8 @@ the script.
 ### Service tooling — not schema governance, keep as-is
 
 `scripts/init-localstack.sh`, `scripts/init-db.sql`,
-`scripts/patch-swagger-extensions.py` are local dev and build tooling,
-not governance logic. They are not subject to this migration.
+`scripts/patch-swagger-extensions.py`, `scripts/merge_coverage.py` are local dev and
+build tooling, not governance logic. They are not subject to this migration.
 
 ---
 
@@ -231,15 +231,16 @@ docker run --rm \
 | `validate --asyncapi F --schema-dir D` | Yes | No — omit credential env vars |
 | `diff --current F --proposed F --schema-name N` | Yes | No |
 | `usage-check --source prometheus --prometheus-url URL ...` | No (always exits 0) | No |
-| `usage-check --source cloudwatch --namespace NS ...` | No (always exits 0) | Yes |
 | `usage-check --source disabled` | No (always exits 0) | No |
 | `enforce-lifecycle --usage-file F --asyncapi F` | Yes | No |
 | `register --registry R --schema-dir D` | Yes | Yes |
 | `metrics --registry R --env E ...` | No (always exits 0) | Yes |
 
-`usage-check` source selection (v0.4+): set `PROMETHEUS_URL` variable to use Prometheus
-(preferred — no AWS credentials needed); set `USAGE_METRIC_NAMESPACE` to use CloudWatch;
-set neither to use `--source disabled` (lifecycle enforcement is skipped).
+`usage-check` source selection: set `PROMETHEUS_URL` variable to use Prometheus (no AWS
+credentials needed); leave it unset to use `--source disabled` (lifecycle enforcement is
+skipped). CloudWatch (`--source cloudwatch --namespace NS ...`) is a supported `schema-gov`
+flag but is deliberately not wired into this repo's workflow — CloudWatch usage metrics and
+the `USAGE_METRIC_NAMESPACE` variable were dropped in favor of Prometheus-only.
 
 The image is built and published from `platform-schemagov` CI. Pin to a digest for
 production stability; use `:latest` for development.

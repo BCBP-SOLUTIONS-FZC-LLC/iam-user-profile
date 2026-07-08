@@ -35,7 +35,7 @@ pgcommon.NewPool(ctx, pgcommon.Config{
 
 **Migrations:** forward-only, additive where possible. Column drops split across two releases. Run via `platform-pgcommon`'s `migrate.Runner` with `lock_timeout=30s` for rolling-deploy safety.
 
-**Migrations (000001–000017):**
+**Migrations (000001–000018):**
 
 | # | Name | Purpose |
 |---|------|---------|
@@ -56,6 +56,7 @@ pgcommon.NewPool(ctx, pgcommon.Config{
 | 015 | `rls_violation_logging` | `rls_violation_log` table for sampled GUC mismatch events |
 | 016 | `touch_row_when_guard` | Add `WHEN (OLD.* IS DISTINCT FROM NEW.*)` guard to `touch_row()` trigger — prevents spurious `record_version` bumps on no-op UPDATEs |
 | 017 | `llm_prefs_array_checks` | `CHECK` constraints: `chk_context_documents_max_10`, `chk_context_documents_no_nulls`, `chk_templates_max_20`, `chk_templates_no_nulls` on `user_llm_preferences` |
+| 018 | `writing_tone_nullable` | Make `user_llm_preferences.writing_tone` nullable (drops `NOT NULL DEFAULT 'neutral'`) — `NULL` now means "preference not set", distinguishable from an explicit choice |
 
 **Triggers:**
 - `touch_row()` — maintains `updated_at` and `record_version` (monotonic counter, not timestamp) on every genuine UPDATE. Has a `WHEN (OLD.* IS DISTINCT FROM NEW.*)` guard (migration 016) to prevent spurious version bumps when no column actually changed.

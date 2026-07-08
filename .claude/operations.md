@@ -116,12 +116,12 @@ See `.env-example` for full list.
 
 GitHub Actions (`.github/workflows/`):
 
-1. **validate-test.yml** — on push/PR:
-   - Race detector: unit + postgres + integration with `-race`
+1. **validate-test.yml** — on push/PR (single `test` job, steps run in sequence):
+   - Race detector + coverage: unit + postgres + integration with `-race`, merges coverage profiles
+   - Coverage gate: combined statement coverage ≥ 95%; uploads `coverage.out` artifact, emits `pct` output for `pr-summary`
    - Architecture lint: `go-arch-lint` enforces Clean Architecture rules
    - Swagger staleness: `make swag` + diff
    - Schema sync: `schema-gov extract --check`
-   - Schema validation: `schema-gov validate` (8 passes, no AWS needed)
 
 2. **validate-quality.yml** — on push/PR:
    - `gofmt` check
@@ -133,9 +133,8 @@ GitHub Actions (`.github/workflows/`):
 
 3. **Additional jobs:**
    - `lint-dockerfile` — Hadolint
-   - `build-image` — Docker Buildx multi-platform + GHCR cache
+   - `build-image` — Docker Buildx build + GHCR cache; `linux/amd64` only on PRs, `linux/amd64` + `linux/arm64` on push/manual runs
    - `changelog-check` — fails if CHANGELOG.md not updated when source changes
-   - `coverage` — ≥ 70% gate (unit + postgres + integration combined)
    - `trivy` — CVE scan (CRITICAL/HIGH); SARIF + CycloneDX SBOM
    - `smoke` — smoke tests against cached image
    - `pr-summary` — posts Markdown status table on every PR push

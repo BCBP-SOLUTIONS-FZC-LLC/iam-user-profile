@@ -2,7 +2,7 @@
 
 This document describes the internal structure, dependency rules, and runtime data flows of `iam-user-profile`.
 
-`iam-user-profile` is a **private Go service** (`github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`, Go 1.26.4+) deployed as a containerised microservice (3–10 replicas, HPA on RPS). It owns the application-side user record — everything Keycloak does not own.
+`iam-user-profile` is a **private Go service** (`github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`, Go 1.26.5+) deployed as a containerised microservice (3–10 replicas, HPA on RPS). It owns the application-side user record — everything Keycloak does not own.
 
 ---
 
@@ -793,7 +793,7 @@ x-lifecycle:
 
 When a breaking change is required:
 
-1. **Create** `user.updated.v2` in `api/asyncapi.yaml`; run `make extract-schemas` to derive `internal/eventschema/user.updated.v2.json` and commit it
+1. **Create** `user.updated.v2` in `api/asyncapi.yaml`; run `make extract-schemas` to derive `internal/eventschema/user_updated.v2.json` and commit it
 2. **Mark** the old message `status: deprecated`, add `deprecated-by: user.updated.v2`, and set a
    `retire-after` date (minimum 90 days to allow all consumer teams to migrate)
 3. **Notify** consumers; link to the `x-forward-compatibility` block in asyncapi.yaml for per-language
