@@ -106,9 +106,10 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          # PRs only need amd64 for downstream trivy/smoke load steps.
-          # Push/manual runs keep multi-arch cache warm for release builds.
-          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          # This cache job only feeds downstream trivy/smoke, which load amd64 images.
+          # Keep it single-arch to avoid long QEMU emulation on push runs (main branch timeouts).
+          # Multi-arch publish still happens in the final "push" job below.
+          platforms: linux/amd64
           push: false
           load: false
           # Pull fresh base image on push/manual runs; skip on PRs for speed.
