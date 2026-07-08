@@ -1,6 +1,6 @@
 module github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile
 
-go 1.26.4
+go 1.26.5
 
 require (
 	github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events v1.3.0
