@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
-	s3pkg "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/gin-gonic/gin"
@@ -100,7 +100,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 		UploadURL:        result.URL,
 		ObjectKey:        result.ObjectKey,
 		ExpiresIn:        300,
-		MaxFileSizeBytes: s3pkg.MaxSignatureSizeBytes,
+		MaxFileSizeBytes: domain.MaxSignatureSizeBytes,
 	})
 }
 

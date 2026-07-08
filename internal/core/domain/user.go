@@ -18,6 +18,11 @@ const (
 	UserStatusDeleted  UserStatus = "deleted"
 )
 
+// MaxSignatureSizeBytes is the enforced upper bound for uploaded signature
+// images. Emitted to clients in PresignResponse.max_file_size_bytes and used
+// by the S3 adapter to reject oversized objects before hashing.
+const MaxSignatureSizeBytes = 1 * 1024 * 1024 // 1 MB
+
 // UserSource mirrors the user_source PostgreSQL ENUM.
 type UserSource string
 

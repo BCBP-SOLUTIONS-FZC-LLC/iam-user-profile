@@ -75,12 +75,8 @@ func (s *ObjectStore) Delete(ctx context.Context, objectKey string) error {
 	return wrapS3Err(err)
 }
 
-// MaxSignatureSizeBytes is the enforced upper bound for signature images.
-// Clients are told this value upfront via PresignResponse.MaxFileSizeBytes.
-// ComputeHash rejects objects that exceed it before they exhaust memory.
-const MaxSignatureSizeBytes = 1 * 1024 * 1024 // 1 MB
-
-// ComputeHash downloads the object (up to 10 MB) and returns its SHA-256 hex digest.
+// ComputeHash downloads the object (up to domain.MaxSignatureSizeBytes) and
+// returns its SHA-256 hex digest.
 func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string, error) {
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
@@ -96,13 +92,13 @@ func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string
 	defer out.Body.Close() //nolint:errcheck
 
 	h := sha256.New()
-	limited := io.LimitReader(out.Body, MaxSignatureSizeBytes+1)
+	limited := io.LimitReader(out.Body, domain.MaxSignatureSizeBytes+1)
 	n, err := io.Copy(h, limited)
 	if err != nil {
 		return "", fmt.Errorf("hash object: %w", err)
 	}
-	if n > MaxSignatureSizeBytes {
-		return "", domain.NewError(domain.ErrInvalidSize, fmt.Sprintf("signature image exceeds the %d byte limit", MaxSignatureSizeBytes))
+	if n > domain.MaxSignatureSizeBytes {
+		return "", domain.NewError(domain.ErrInvalidSize, fmt.Sprintf("signature image exceeds the %d byte limit", domain.MaxSignatureSizeBytes))
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

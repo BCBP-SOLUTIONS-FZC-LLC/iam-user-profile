@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -19,7 +19,7 @@ import (
 // LLD §5.4 (10): "size ≤ 1 MB" — the constant enforces the contract.
 func TestS3_MaxSignatureSizeBytes_Is1MB(t *testing.T) {
 	const oneMB = 1 * 1024 * 1024
-	assert.Equal(t, int64(oneMB), int64(s3adapter.MaxSignatureSizeBytes),
+	assert.Equal(t, int64(oneMB), int64(domain.MaxSignatureSizeBytes),
 		"MaxSignatureSizeBytes must be exactly 1 MB (1,048,576 bytes)")
 }
 
@@ -27,7 +27,7 @@ func TestS3_MaxSignatureSizeBytes_Is1MB(t *testing.T) {
 // The presign handler returns this constant to the client so it knows the limit.
 func TestS3_MaxSignatureSizeBytes_MatchesPresignResponse(t *testing.T) {
 	// MaxSignatureSizeBytes is an untyped const — cast to int for comparison
-	maxBytes := int(s3adapter.MaxSignatureSizeBytes)
+	maxBytes := int(domain.MaxSignatureSizeBytes)
 	assert.Greater(t, maxBytes, 0,
 		"MaxSignatureSizeBytes must be a positive value")
 	assert.LessOrEqual(t, maxBytes, 10*1024*1024,
@@ -133,7 +133,7 @@ func TestS3_PresignTTL_IsDocumented(t *testing.T) {
 // ComputeHash uses LimitReader(body, MaxSignatureSizeBytes+1) to detect oversized objects.
 func TestS3_ComputeHash_SizeLimitLogic(t *testing.T) {
 	// MaxSignatureSizeBytes is an untyped constant — compare as the same type
-	const maxSize = s3adapter.MaxSignatureSizeBytes
+	const maxSize = domain.MaxSignatureSizeBytes
 
 	// Exactly max size must be accepted (n <= maxSize)
 	assert.LessOrEqual(t, maxSize, maxSize, "exactly max size must be accepted")

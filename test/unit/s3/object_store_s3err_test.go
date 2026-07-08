@@ -9,6 +9,7 @@ import (
 	"time"
 
 	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/assert"
@@ -34,7 +35,7 @@ func TestNew_ReturnsNonNil(t *testing.T) {
 // constant via a different assertion style, keeping the two test files independent.
 func TestMaxSignatureSizeBytes_IsExactlyOneMegabyte(t *testing.T) {
 	const oneMB = int64(1 * 1024 * 1024) // 1,048,576 bytes
-	assert.Equal(t, oneMB, int64(s3adapter.MaxSignatureSizeBytes),
+	assert.Equal(t, oneMB, int64(domain.MaxSignatureSizeBytes),
 		"MaxSignatureSizeBytes must be exactly 1 MB (1,048,576 bytes)")
 }
 
@@ -42,7 +43,7 @@ func TestMaxSignatureSizeBytes_IsExactlyOneMegabyte(t *testing.T) {
 // ComputeHash uses MaxSignatureSizeBytes as a limit for signature image data
 // only; the SNS envelope holds the hash (64 hex chars), not the raw bytes.
 func TestMaxSignatureSizeBytes_IsPositive(t *testing.T) {
-	assert.Greater(t, int(s3adapter.MaxSignatureSizeBytes), 0,
+	assert.Greater(t, int(domain.MaxSignatureSizeBytes), 0,
 		"MaxSignatureSizeBytes must be a positive value")
 }
 

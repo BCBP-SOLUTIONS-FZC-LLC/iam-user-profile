@@ -146,7 +146,7 @@ func TestComputeHash_SmallObject_ReturnsHex(t *testing.T) {
 
 func TestComputeHash_ObjectTooLarge_ReturnsError(t *testing.T) {
 	// 1MB + 1 byte of data — exceeds MaxSignatureSizeBytes.
-	largeBody := strings.Repeat("x", int(s3adapter.MaxSignatureSizeBytes)+1)
+	largeBody := strings.Repeat("x", int(domain.MaxSignatureSizeBytes)+1)
 	transport := &s3MockTransport{statusCode: http.StatusOK, body: largeBody}
 	store := newMockS3Store(transport, "test-bucket")
 
@@ -159,7 +159,7 @@ func TestComputeHash_ObjectTooLarge_ReturnsError(t *testing.T) {
 // must still be accepted. Pairs with TestComputeHash_ObjectTooLarge_ReturnsError
 // to pin both sides of the size check.
 func TestComputeHash_ObjectExactlyAtLimit_ReturnsHex(t *testing.T) {
-	body := strings.Repeat("x", int(s3adapter.MaxSignatureSizeBytes))
+	body := strings.Repeat("x", int(domain.MaxSignatureSizeBytes))
 	transport := &s3MockTransport{statusCode: http.StatusOK, body: body}
 	store := newMockS3Store(transport, "test-bucket")
 
