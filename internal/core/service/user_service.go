@@ -206,7 +206,7 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 		if err := s.users.Update(txCtx, user, input.ExpectedVersion); err != nil {
 			return err
 		}
-		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+		if pub, ok := port.EventPublisherFromContext(txCtx); ok && len(changedFields) > 0 {
 			return pub.EnqueueCtx(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields))
 		}
 		return nil

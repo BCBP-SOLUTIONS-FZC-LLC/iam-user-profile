@@ -1154,6 +1154,8 @@ components:
           format: uuid
         changed_fields:
           type: array
+          minItems: 1
+          uniqueItems: true
           items:
             type: string
             enum:
@@ -1172,6 +1174,7 @@ components:
               - templates
               - context_documents
               - notification_preferences
+              - status
             x-enum-descriptions:
               display_name: "User's full display name as shown in the UI."
               job_title: "User's job title or professional role description."
@@ -1188,12 +1191,15 @@ components:
               templates: "User's saved LLM prompt template set. Consumed by the Generation Service for quick-prompt selection."
               context_documents: "S3 keys or metadata for documents uploaded as personal LLM context. Consumed by the RAG Service."
               notification_preferences: "User's per-event-type notification channel and urgency threshold map. Consumed by the Notification Service."
+              status: "User's account status (active | disabled). Changed via the internal PatchUser endpoint."
           description: |
             Names of the user fields that changed. Each value is one of the
             well-known field constants defined above; consumers can switch on
             them without fragile string matching.
-            May be empty when only internal flags (display_name_overridden,
-            job_title_overridden) changed and no consumer-visible field was affected.
+            Never empty — a user.updated event is only published when at least
+            one consumer-visible field changed. Internal-only flag changes
+            (display_name_overridden, job_title_overridden) do not by
+            themselves trigger an event.
           example:
             - display_name
             - timezone

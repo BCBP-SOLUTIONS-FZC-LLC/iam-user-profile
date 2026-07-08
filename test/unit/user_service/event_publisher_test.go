@@ -34,6 +34,28 @@ func TestUpdateUser_WithEventPublisher_EnqueuesEvent(t *testing.T) {
 	assert.Equal(t, 1, mockPub.calls, "event must be enqueued via EventPublisher when present in context")
 }
 
+// TestUpdateUser_OverrideFlagOnly_DoesNotEnqueueEvent covers the case where only an
+// internal override flag changes (no consumer-visible field). changed_fields must
+// never be empty on the wire (asyncapi.yaml: minItems: 1), so no event may be
+// published — the DB write still happens, but the publish is skipped.
+func TestUpdateUser_OverrideFlagOnly_DoesNotEnqueueEvent(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	mockPub := &mockContextPublisher{}
+	txRunner := &publisherInjectingTxRunner{pub: mockPub}
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), txRunner)
+
+	updated, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
+		DisplayNameOverridden: ptr(true),
+	})
+	require.NoError(t, err)
+	assert.True(t, updated.DisplayNameOverridden, "override flag must still be persisted")
+	assert.Equal(t, 0, mockPub.calls, "no event may be published when changed_fields would be empty")
+}
+
 // TestBatchGetUsers_CorruptCachePartial covers the decode-error-fallback branch
 // inside BatchGetUsers (corrupt JSON in cache → append to missIDs).
 func TestBatchGetUsers_CorruptCachePartial(t *testing.T) {
