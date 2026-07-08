@@ -2,14 +2,14 @@ package eventschema
 
 import _ "embed"
 
-//go:embed user.provisioned.json
+//go:embed user_provisioned.json
 var UserProvisioned []byte
 
-//go:embed user.updated.json
+//go:embed user_updated.json
 var UserUpdated []byte
 
-//go:embed user.deleted.json
+//go:embed user_deleted.json
 var UserDeleted []byte
 
-//go:embed user.availability.changed.json
+//go:embed user_availability_changed.json
 var UserAvailabilityChanged []byte

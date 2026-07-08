@@ -14,10 +14,10 @@ echo "Bucket user-profile-signatures created"
 SCHEMA_DIR="/etc/localstack/init/schemas"
 if awslocal glue create-registry --registry-name iam-events 2>/dev/null; then
   echo "Glue registry iam-events created"
-  for SCHEMA_FILE in "${SCHEMA_DIR}"/user.provisioned.json \
-                     "${SCHEMA_DIR}"/user.updated.json \
-                     "${SCHEMA_DIR}"/user.availability.changed.json \
-                     "${SCHEMA_DIR}"/user.deleted.json; do
+  for SCHEMA_FILE in "${SCHEMA_DIR}"/user_provisioned.json \
+                     "${SCHEMA_DIR}"/user_updated.json \
+                     "${SCHEMA_DIR}"/user_availability_changed.json \
+                     "${SCHEMA_DIR}"/user_deleted.json; do
     SCHEMA_NAME=$(basename "$SCHEMA_FILE" .json)
     SCHEMA_DEF=$(cat "$SCHEMA_FILE")
     awslocal glue create-schema \

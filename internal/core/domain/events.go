@@ -42,7 +42,7 @@ const (
 	FieldContextDocuments        = "context_documents"
 	FieldNotificationPreferences = "notification_preferences"
 	// FieldSource is reserved for future use; it is intentionally absent from the
-	// UserUpdatedPayload.ChangedFields validate tag and user.updated.json enum because
+	// UserUpdatedPayload.ChangedFields validate tag and user_updated.json enum because
 	// source is immutable after provisioning and never updated via PatchIdentity.
 	FieldSource = "source"
 	FieldStatus = "status"

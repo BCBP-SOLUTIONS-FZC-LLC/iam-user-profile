@@ -802,7 +802,7 @@ When a breaking change is required:
 5. **At retire-after**: confirm all consumers have migrated, move `status` to `retired`
 6. **Cleanup** (within one sprint of marking `retired` — CI will fail until done):
    - Delete from Glue: `aws glue delete-schema --schema-id 'RegistryName=<REG>,SchemaName=user.updated'`
-   - Remove the file: `git rm internal/eventschema/user.updated.json`
+   - Remove the file: `git rm internal/eventschema/user_updated.json`
    - Remove the `UserUpdated` message entry from `api/asyncapi.yaml`
    - Stop dual-publish in the producer
 
