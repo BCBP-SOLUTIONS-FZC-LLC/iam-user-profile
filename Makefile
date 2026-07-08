@@ -70,6 +70,7 @@ help:
 	@echo "  make vuln-check      - govulncheck on internal and pkg packages"
 	@echo "  make extract-schemas  - derive internal/eventschema/*.json from api/asyncapi.yaml"
 	@echo "  make swag             - generate Swagger docs from annotations (output: docs/swagger/)"
+	@echo "  make swag-check       - fail if committed Swagger artifacts are stale"
 	@echo "  make godoc            - serve docs locally via pkgsite (http://localhost:8080)"
 	@echo "  make clean            - remove build artefacts"
 	@echo "  make pin-base-images  - fetch SHA digests and pin Dockerfile base images"
@@ -302,6 +303,10 @@ swag:
 	  --parseInternal
 	@echo "Swagger docs written to docs/swagger/"
 	@python3 scripts/patch-swagger-extensions.py
+
+.PHONY: swag-check
+swag-check:
+	bash .github/scripts/check-swagger-stale.sh
 
 # -----------------------------
 # GODOC

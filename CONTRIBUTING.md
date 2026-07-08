@@ -171,7 +171,7 @@ When your change touches a public contract or internal data flow, update the fol
 - [ ] **`make race` passes with zero data races detected** — CI blocks merging if any race is found
 - [ ] New exported symbols have godoc comments
 - [ ] New behaviour is covered by tests in the appropriate layer (`test/unit/`, `test/postgres/`, `test/integration/`)
-- [ ] `make swag` run and `docs/swagger/` committed if any handler annotation changed
+- [ ] `make swag-check` passes (or `make swag` run and `docs/swagger/` committed) if any handler annotation changed
 - [ ] `CHANGELOG.md` `[Unreleased]` section updated
 - [ ] Documentation update checklist above reviewed — relevant docs updated
 - [ ] No new cross-tenant data paths — RLS policy tests added or updated in `test/postgres/rls_test.go` if applicable

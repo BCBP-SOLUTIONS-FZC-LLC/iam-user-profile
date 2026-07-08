@@ -921,7 +921,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Replaces the user's LLM preferences. Users may only update their own preferences unless they hold the admin role. Supports optimistic locking via expected_version. writing_tone must be one of: formal, casual, technical, conversational.",
+                "description": "Replaces the user's LLM preferences. Users may only update their own preferences unless they hold the admin role. Supports optimistic locking via expected_version. writing_tone must be one of: formal, technical, concise, persuasive, neutral.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1129,7 +1129,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix. Content-Type enforcement is handled by S3 at upload time (see PresignSignature); this endpoint re-reads the object to compute the hash, so any content that reached S3 has already passed the MIME check.",
+                "description": "Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. Returns 201 on first upload, 200 on replace. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix. Content-Type enforcement is handled by S3 at upload time (see PresignSignature); this endpoint re-reads the object to compute the hash, so any content that reached S3 has already passed the MIME check.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1161,7 +1161,13 @@ const docTemplate = `{
                 ],
                 "responses": {
                     "200": {
-                        "description": "OK",
+                        "description": "signature replaced",
+                        "schema": {
+                            "$ref": "#/definitions/http.SignatureConfirmResponse"
+                        }
+                    },
+                    "201": {
+                        "description": "signature created (first upload)",
                         "schema": {
                             "$ref": "#/definitions/http.SignatureConfirmResponse"
                         }
@@ -1207,7 +1213,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. The presigned URL is signed for the exact Content-Type supplied — the PUT request to S3 must include that same Content-Type header or S3 will reject the upload with 403 SignatureDoesNotMatch (MIME spoofing is prevented at the S3 layer). Maximum upload size: 1 MB (1,048,576 bytes) — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited to 10 requests per burst per user. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
+                "description": "Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. The presigned URL is signed for the exact Content-Type supplied — the PUT request to S3 must include that same Content-Type header or S3 will reject the upload with 403 SignatureDoesNotMatch (MIME spoofing is prevented at the S3 layer). Maximum upload size: 1 MB (1,048,576 bytes) — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited to 10 requests per minute per user, enforced via a shared Valkey counter so the limit is consistent across all replicas. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1553,6 +1559,12 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "credentials": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
                 "display_name": {
                     "type": "string",
                     "example": "Alice Smith"
@@ -1746,7 +1758,7 @@ const docTemplate = `{
                 },
                 "display_name": {
                     "type": "string",
-                    "maxLength": 255,
+                    "maxLength": 200,
                     "example": "Alice Smith"
                 },
                 "email": {
@@ -1756,7 +1768,7 @@ const docTemplate = `{
                 },
                 "job_title": {
                     "type": "string",
-                    "maxLength": 255,
+                    "maxLength": 200,
                     "example": "Staff Engineer"
                 },
                 "status": {
@@ -1796,7 +1808,7 @@ const docTemplate = `{
                 },
                 "display_name": {
                     "type": "string",
-                    "maxLength": 255,
+                    "maxLength": 200,
                     "example": "Alice Smith"
                 },
                 "display_name_overridden": {
@@ -1810,7 +1822,7 @@ const docTemplate = `{
                 },
                 "job_title": {
                     "type": "string",
-                    "maxLength": 255,
+                    "maxLength": 200,
                     "example": "Staff Engineer"
                 },
                 "job_title_overridden": {
@@ -1893,7 +1905,7 @@ const docTemplate = `{
                 },
                 "display_name": {
                     "type": "string",
-                    "maxLength": 255,
+                    "maxLength": 200,
                     "example": "Alice Smith"
                 },
                 "email": {
@@ -1903,8 +1915,15 @@ const docTemplate = `{
                 },
                 "job_title": {
                     "type": "string",
-                    "maxLength": 255,
+                    "maxLength": 200,
                     "example": "Senior Engineer"
+                },
+                "saml_attributes": {
+                    "description": "accepted and ignored (LLD §5.4 #15)",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
                 },
                 "source": {
                     "type": "string",
@@ -2188,7 +2207,7 @@ const docTemplate = `{
                 },
                 "message": {
                     "type": "string",
-                    "example": "must be 255 characters or fewer"
+                    "example": "must be 200 characters or fewer"
                 }
             }
         },

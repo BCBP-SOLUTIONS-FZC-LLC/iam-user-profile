@@ -85,14 +85,7 @@ jobs:
       # Regenerates Swagger docs from handler annotations and fails if the
       # committed artefacts (docs/swagger/) are stale.
       - name: Swagger staleness check
-        run: |
-          echo "::group::Regenerate Swagger docs"
-          make swag
-          echo "::endgroup::"
-          if ! git diff --exit-code docs/swagger/; then
-            echo "::error file=docs/swagger/swagger.yaml,title=Swagger stale::Swagger docs are out of date — run 'make swag' and commit docs/swagger/."
-            exit 1
-          fi
+        run: bash .github/scripts/check-swagger-stale.sh
 
       # api/asyncapi.yaml is the single source of truth for event payload schemas.
       # internal/eventschema/*.json are derived from it and read by the
