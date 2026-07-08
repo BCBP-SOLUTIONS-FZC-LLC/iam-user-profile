@@ -1,0 +1,127 @@
+services:
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      APP_ENV: dev
+      APP_PORT: "8080"
+      APP_NAME: iam-user-profile
+      PG_HOST: pgbouncer
+      PG_PORT: "5432"
+      PG_USER: user_profile_app
+      PG_PASSWORD: devpassword
+      PG_DBNAME: user_profile
+      PG_SSLMODE: disable
+      PG_MAX_CONNS: "10"
+      PG_MIN_CONNS: "0"
+      PG_BOUNCER_MODE: "true"
+      MIGRATION_DATABASE_URL: postgres://user_profile_app:devpassword@postgres:5432/user_profile?sslmode=disable
+      VALKEY_URL: redis:6379
+      SNS_TOPIC_ARN: arn:aws:sns:ap-south-1:000000000000:iam-user-events
+      SQS_QUEUE_URL: ""
+      AWS_REGION: ap-south-1
+      AWS_ACCESS_KEY_ID: localstack
+      AWS_SECRET_ACCESS_KEY: localstack
+      AWS_ENDPOINT_URL: http://localstack:4566
+      S3_BUCKET: user-profile-signatures
+      S3_PRESIGN_EXPIRY_SECONDS: "300"
+      OUTBOX_POLL_INTERVAL: 500ms
+      OUTBOX_BATCH_SIZE: "50"
+      OUTBOX_MAX_ATTEMPTS: "5"
+      OUTBOX_DRAIN_TIMEOUT: 30s
+      OUTBOX_PUBLISH_CONCURRENCY: "4"
+      OUTBOX_PUBLISH_TIMEOUT: 10s
+      OUTBOX_STARTUP_JITTER: 2s
+      OOO_SWEEP_INTERVAL_SECONDS: "60"
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: user_profile_app
+      POSTGRES_PASSWORD: devpassword
+      POSTGRES_DB: user_profile
+    ports:
+      - "5434:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user_profile_app -d user_profile"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: valkey/valkey:8-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    ports:
+      - "5433:5432"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: user_profile_app
+      DB_PASSWORD: devpassword
+      DB_NAME: user_profile
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 100
+      DEFAULT_POOL_SIZE: 5
+      AUTH_TYPE: scram-sha-256
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits
+      SERVER_TLS_SSLMODE: disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -p 5432 -U user_profile_app || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  localstack:
+    # Community edition — supports S3, SNS, SQS. No licence required.
+    # Glue Schema Registry and KMS are Pro-only; the service starts with NoopCodec
+    # when GLUE_REGISTRY_NAME is unset (the default for local dev).
+    # Pro opt-in: docker compose -f docker-compose.yml -f docker-compose.pro.yml up
+    image: localstack/localstack:4.4.0
+    ports:
+      - "4566:4566"
+    environment:
+      SERVICES: s3,sns,sqs
+      DEBUG: 0
+      AWS_DEFAULT_REGION: ap-south-1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - localstack_data:/var/lib/localstack
+      - ./scripts/init-localstack.sh:/etc/localstack/init/ready.d/init-localstack.sh
+    healthcheck:
+      test: ["CMD", "awslocal", "s3", "ls"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres_data:
+  localstack_data:

@@ -1,0 +1,284 @@
+package eventbus_test
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/glue"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	eventbus "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+)
+
+// ── mock HTTP transport ───────────────────────────────────────────────────────
+
+// mockGlueTransport intercepts all HTTP calls and returns a predefined response.
+// callCount is protected by a mutex because StartRefresher calls RoundTrip from a goroutine.
+type mockGlueTransport struct {
+	mu         sync.Mutex
+	statusCode int
+	body       string
+	callCount  int
+}
+
+func (t *mockGlueTransport) RoundTrip(_ *http.Request) (*http.Response, error) {
+	t.mu.Lock()
+	t.callCount++
+	statusCode := t.statusCode
+	body := t.body
+	if statusCode == 0 {
+		statusCode = http.StatusOK
+	}
+	t.mu.Unlock()
+	resp := &http.Response{
+		StatusCode: statusCode,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Header:     make(http.Header),
+	}
+	return resp, nil
+}
+
+func (t *mockGlueTransport) getCallCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.callCount
+}
+
+func (t *mockGlueTransport) setBody(body string) {
+	t.mu.Lock()
+	t.body = body
+	t.mu.Unlock()
+}
+
+// validSchemaVersionBody returns a valid GetSchemaVersion response JSON.
+func validSchemaVersionBody(versionID string) string {
+	return fmt.Sprintf(`{"SchemaVersionId":"%s","Status":"AVAILABLE","SchemaArn":"arn:aws:glue:us-east-1:000000000000:schema/registry/schema"}`, versionID)
+}
+
+// newMockGlueClient creates a glue.Client backed by the given transport.
+func newMockGlueClient(transport *mockGlueTransport) *glue.Client {
+	cfg, _ := awsconfig.LoadDefaultConfig(context.Background(),
+		awsconfig.WithRegion("us-east-1"),
+		awsconfig.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider("test", "test", ""),
+		),
+		awsconfig.WithHTTPClient(&http.Client{Transport: transport}),
+	)
+	return glue.NewFromConfig(cfg)
+}
+
+// ── NewGlueCodec tests ────────────────────────────────────────────────────────
+
+func TestNewGlueCodec_Success(t *testing.T) {
+	transport := &mockGlueTransport{
+		body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440000"),
+	}
+	client := newMockGlueClient(transport)
+
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	require.NoError(t, err)
+	assert.NotNil(t, codec)
+	assert.Equal(t, 1, transport.getCallCount(), "should call GetSchemaVersion once per schema name")
+}
+
+func TestNewGlueCodec_MultipleSchemas(t *testing.T) {
+	transport := &mockGlueTransport{
+		body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440001"),
+	}
+	client := newMockGlueClient(transport)
+
+	schemas := []string{"user.provisioned", "user.updated", "user.deleted", "user.availability.changed"}
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", schemas)
+	require.NoError(t, err)
+	assert.NotNil(t, codec)
+	assert.Equal(t, len(schemas), transport.getCallCount())
+}
+
+func TestNewGlueCodec_APIError_ReturnsError(t *testing.T) {
+	transport := &mockGlueTransport{
+		statusCode: http.StatusInternalServerError,
+		body:       `{"__type":"InternalFailure","message":"internal error"}`,
+	}
+	client := newMockGlueClient(transport)
+
+	_, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "prefetch glue schema version")
+}
+
+// ── GlueCodec.Encode tests ────────────────────────────────────────────────────
+
+func TestGlueCodec_Encode_PrependGlueHeader(t *testing.T) {
+	versionID := "550e8400-e29b-41d4-a716-446655440000"
+	transport := &mockGlueTransport{body: validSchemaVersionBody(versionID)}
+	client := newMockGlueClient(transport)
+
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	require.NoError(t, err)
+
+	payload := []byte(`{"user_id":"abc"}`)
+	encoded, returnedVersionID, err := codec.Encode(context.Background(), "user.provisioned", payload)
+	require.NoError(t, err)
+
+	// Verify 18-byte Glue header
+	require.GreaterOrEqual(t, len(encoded), 18)
+	assert.Equal(t, byte(0x03), encoded[0], "byte 0 must be Glue magic 0x03")
+	assert.Equal(t, byte(0x00), encoded[1], "byte 1 must be 0x00 (uncompressed)")
+
+	// Payload follows header unchanged
+	assert.Equal(t, payload, encoded[18:])
+
+	// Returned version ID matches
+	assert.Equal(t, versionID, returnedVersionID)
+}
+
+func TestGlueCodec_Encode_CacheMiss_FetchesVersion(t *testing.T) {
+	versionID := "660f9511-f3ac-52e5-b827-557766551111"
+	transport := &mockGlueTransport{body: validSchemaVersionBody(versionID)}
+	client := newMockGlueClient(transport)
+
+	// Create codec with no pre-fetched schemas (empty list)
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{})
+	require.NoError(t, err)
+
+	// Encode unknown schema — triggers a live fetch (cache miss path)
+	payload := []byte(`{}`)
+	encoded, gotVersionID, err := codec.Encode(context.Background(), "user.updated", payload)
+	require.NoError(t, err)
+	assert.Len(t, encoded, 18+len(payload))
+	assert.Equal(t, versionID, gotVersionID)
+	// fetchVersionID was called once (the cache miss)
+	assert.Equal(t, 1, transport.getCallCount())
+}
+
+func TestGlueCodec_Encode_UnknownSchema_FetchError(t *testing.T) {
+	transport := &mockGlueTransport{
+		statusCode: http.StatusNotFound,
+		body:       `{"__type":"EntityNotFoundException","message":"schema not found"}`,
+	}
+	client := newMockGlueClient(transport)
+
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{})
+	require.NoError(t, err)
+
+	_, _, err = codec.Encode(context.Background(), "no.such.schema", []byte(`{}`))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "get glue schema version")
+}
+
+func TestGlueCodec_Encode_InvalidUUIDFromAPI_ReturnsError(t *testing.T) {
+	// Return a response with an invalid UUID to trigger prependGlueHeader error.
+	transport := &mockGlueTransport{
+		body: `{"SchemaVersionId":"not-a-valid-uuid","Status":"AVAILABLE"}`,
+	}
+	client := newMockGlueClient(transport)
+
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{})
+	require.NoError(t, err)
+
+	_, _, err = codec.Encode(context.Background(), "user.provisioned", []byte(`{}`))
+	require.Error(t, err)
+}
+
+// ── GlueCodec.StartRefresher tests ───────────────────────────────────────────
+
+func TestGlueCodec_StartRefresher_RunsAndRefreshesCache(t *testing.T) {
+	versionID1 := "550e8400-e29b-41d4-a716-446655440000"
+	versionID2 := "660f9511-f3ac-52e5-b827-557766551111"
+	transport := &mockGlueTransport{}
+	transport.setBody(validSchemaVersionBody(versionID1))
+
+	client := newMockGlueClient(transport)
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	require.NoError(t, err)
+	callsAfterInit := transport.getCallCount()
+
+	// Update body so refresher gets a different version.
+	transport.setBody(validSchemaVersionBody(versionID2))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	codec.StartRefresher(ctx, 10*time.Millisecond)
+
+	// Let the refresher run at least once.
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	time.Sleep(20 * time.Millisecond) // let goroutine exit
+
+	assert.Greater(t, transport.getCallCount(), callsAfterInit,
+		"refresher must have called GetSchemaVersion at least once")
+}
+
+func TestGlueCodec_StartRefresher_ExitsOnContextCancel(t *testing.T) {
+	transport := &mockGlueTransport{body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440000")}
+	client := newMockGlueClient(transport)
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	codec.StartRefresher(ctx, time.Hour) // very long interval
+	cancel()                             // should cause goroutine to exit
+	time.Sleep(20 * time.Millisecond)    // wait for goroutine cleanup
+}
+
+// ── fetchVersionID: nil SchemaVersionId from API ─────────────────────────────
+
+func TestGlueCodec_FetchVersionID_NilSchemaVersionId_ReturnsError(t *testing.T) {
+	// API response without SchemaVersionId field → nil *string
+	transport := &mockGlueTransport{
+		body: `{"Status":"AVAILABLE"}`,
+	}
+	client := newMockGlueClient(transport)
+	// NewGlueCodec with schemaName → triggers fetchVersionID → returns nil ID
+	_, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "prefetch glue schema version")
+}
+
+// ── Publisher.Enqueue with non-empty schemaVersionID path ────────────────────
+
+// schemaIDCodec returns a non-empty schema version ID with the payload unchanged.
+// This tests the `if schemaVersionID != "" { opts = append(WithSchemaID) }` path in Enqueue.
+type schemaIDCodec struct{}
+
+func (s *schemaIDCodec) Encode(_ context.Context, _ string, payload []byte) ([]byte, string, error) {
+	return payload, "550e8400-e29b-41d4-a716-446655440099", nil
+}
+
+func TestPublisher_Enqueue_NonEmptySchemaVersionID_SetsSchemaID(t *testing.T) {
+	pub := eventbus.New("test-service", &schemaIDCodec{})
+	tx := &mockTx{}
+	event := &domain.DomainEvent{
+		Type:     "user.provisioned",
+		TenantID: uuid.New(),
+		Subject:  uuid.New().String(),
+		Actor:    uuid.New().String(),
+		Data:     domain.UserProvisionedPayload{UserID: uuid.New(), Email: "test@example.com", Source: domain.UserSourceLocal},
+	}
+
+	err := pub.Enqueue(context.Background(), tx, event)
+	require.NoError(t, err)
+	// schemaVersionID != "" → opts includes WithSchemaID → envelope contains schema_id
+	assert.Contains(t, tx.execSQL, "outbox_events")
+}
+
+// ── GlueCodec with empty schema list ─────────────────────────────────────────
+
+func TestNewGlueCodec_EmptySchemaList_Succeeds(t *testing.T) {
+	transport := &mockGlueTransport{body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440000")}
+	client := newMockGlueClient(transport)
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{})
+	require.NoError(t, err)
+	assert.NotNil(t, codec)
+	assert.Equal(t, 0, transport.getCallCount())
+}

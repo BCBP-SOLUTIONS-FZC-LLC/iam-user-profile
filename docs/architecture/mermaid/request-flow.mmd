@@ -1,0 +1,59 @@
+sequenceDiagram
+    participant Client
+    participant GW as API Gateway
+    participant OBS as ObservabilityMiddlewares
+    participant AUTH as RequireAuth + GUCBridge
+    participant H as Gin Handler
+    participant VAL as service/validator.go
+    participant Cache as Valkey Cache
+    participant SVC as core/service
+    participant DB as PostgreSQL (RLS)
+
+    Client ->>+ GW: HTTP request
+    GW ->>+ OBS: inject x-user-id, x-tenant-id, x-tenant-roles
+    Note over OBS: PanicRecovery · RequestID · Tracing<br/>CorrelationHeaders · Metrics · Logging
+
+    OBS ->>+ AUTH: c.Next()
+    Note over AUTH: RequireAuth — 401 if headers absent/invalid<br/>ContextMiddleware — build RequestContext{UserID,TenantID,Roles}<br/>GUCBridgeMiddleware — set pgcommon.GUCSet for RLS injection
+
+    AUTH ->>+ H: c.Next()
+    Note over H: parse :id path param (uuid.Parse)<br/>authZ check — 403 if not self or admin
+
+    H ->>+ VAL: Validate*(field, value)
+    Note over VAL: collect ALL errors before responding<br/>pure functions — no I/O
+
+    alt validation errors present
+        VAL -->> H: []FieldError
+        H -->> Client: 422 {"errors":[{field,code,message},...]}
+        Note over H: WARN log — field + code only, no PII
+    else validation passes
+        VAL -->> H: nil
+    end
+    deactivate VAL
+
+    H ->>+ Cache: Get(up:user:{tenant}:{user})
+
+    alt cache hit
+        Cache -->> H: JSON profile bytes
+        Note over H: decode → return 200 immediately
+    else cache miss
+        Cache -->> H: nil
+
+        H ->>+ SVC: GetUser / UpdateUser / etc.
+        SVC ->>+ DB: SELECT / UPDATE
+        Note over DB: RLS enforces tenant isolation via app.* GUCs<br/>missing GUC → empty result (fail closed)
+        DB -->>- SVC: rows
+
+        opt write operation
+            Note over SVC,DB: RunInTx{ UPDATE business_row + INSERT outbox_events }<br/>cache DEL after commit
+        end
+
+        SVC -->>- H: entity or DomainError
+    end
+    deactivate Cache
+
+    H -->>- AUTH: response (200/201/204/4xx/5xx)
+    AUTH -->>- OBS: return
+    OBS -->>- GW: return
+    Note over OBS: http_request log written · metrics observed · OTel span ended
+    GW -->>- Client: HTTP response + X-Trace-ID + X-Request-ID

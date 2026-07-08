@@ -1,0 +1,52 @@
+sequenceDiagram
+    participant User
+    participant OM as Org & Membership
+    participant UPAvail as PUT /internal/users/:id/availability
+    participant AvailSVC as AvailabilityService
+    participant UserSVC as UserService (delegate check)
+    participant DB as PostgreSQL
+    participant OB as outbox_events
+    participant Cache as Valkey
+
+    User ->>+ OM: POST /delegations\n{delegate_id, ooo_from, ooo_until}
+    Note over OM: pre-flight: load delegate user\nverify active + same tenant
+
+    alt delegate invalid (not found / inactive / wrong tenant)
+        OM -->> User: 422 invalid_delegate
+    else delegate valid
+
+        OM ->>+ UPAvail: PUT /api/v1/internal/users/:id/availability\n{status:ooo, ooo_from, ooo_until, delegate_id, ...}\nx-tenant-roles: iam-system
+        Note over UPAvail: validate OOO window (until>from, max 180 days)
+
+        UPAvail ->>+ AvailSVC: SetAvailability(ctx, tenantID, userID, input)
+
+        AvailSVC ->>+ UserSVC: FindByID(tenantID, delegate_id)
+        Note over UserSVC: defence-in-depth re-validation\nguards against race condition between\nOrg & Membership pre-flight and this write
+
+        alt delegate raced to inactive/deleted
+            UserSVC -->> AvailSVC: not found or deleted
+            AvailSVC -->> UPAvail: ErrInvalidDelegate
+            UPAvail -->> OM: 422 invalid_delegate
+            OM -->> User: 422 (delegate no longer valid)
+        else delegate still active
+
+            UserSVC -->>- AvailSVC: *domain.User (active)
+
+            AvailSVC ->>+ DB: RunInTx{\n  UPSERT user_availability (status=ooo, ...)\n  INSERT outbox_events(user.availability.changed)\n}
+            Note over DB: atomic — if either fails, both roll back
+            DB -->>- AvailSVC: committed
+
+            AvailSVC ->>+ Cache: DEL up:user:{tenant}:{user}
+            Cache -->>- AvailSVC: ok
+
+            AvailSVC -->>- UPAvail: *domain.Availability
+            UPAvail -->>- OM: 200 AvailabilityResponse
+
+            Note over OM: ONLY commits delegation row AFTER User Profile succeeds<br/>guarantees no DelegationStarted without matching availability record
+
+            OM ->>+ DB: RunInTx{\n  INSERT delegations(...)\n  INSERT outbox_events(DelegationStarted)\n}
+            DB -->>- OM: committed
+
+            OM -->>- User: 201 DelegationResponse
+        end
+    end

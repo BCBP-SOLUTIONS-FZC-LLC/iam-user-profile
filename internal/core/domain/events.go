@@ -1,0 +1,92 @@
+package domain
+
+import "time"
+
+const (
+	EventUserProvisioned         = "user.provisioned"
+	EventUserUpdated             = "user.updated"
+	EventUserAvailabilityChanged = "user.availability.changed"
+	EventUserDeleted             = "user.deleted"
+)
+
+// ActorSystem is the actor value used for events emitted by background workers,
+// provisioning pipelines, or any operation without an authenticated human caller.
+const ActorSystem = "iam-system"
+
+// DownstreamQueue constants document the SQS queue names defined in api/asyncapi.yaml.
+// These queues are owned by their respective consuming services; this service publishes
+// to the SNS topic only. Constants are informational — used in documentation and tests.
+const (
+	QueueAuditLog = "user-audit-q" // Audit Log Service — all four event types
+	QueueAuthZ    = "user-authz-q" // AuthZ Enrichment — user.updated, user.availability.changed, user.deleted
+	QueueWorkflow = "user-wf-q"    // Workflow Service — user.availability.changed, user.deleted
+)
+
+// ChangedField constants are the canonical values for UserUpdatedPayload.ChangedFields.
+// Using constants instead of raw strings keeps the event contract in one place and
+// avoids typos that silently produce values outside the AsyncAPI enum.
+const (
+	FieldDisplayName             = "display_name"
+	FieldJobTitle                = "job_title"
+	FieldTimezone                = "timezone"
+	FieldLocale                  = "locale"
+	FieldPhone                   = "phone"
+	FieldCredentials             = "credentials"
+	FieldEmail                   = "email"
+	FieldUsername                = "username"
+	FieldSignatureKey            = "signature_key"
+	FieldSignatureImageHash      = "signature_image_hash"
+	FieldPreferredModel          = "preferred_model"
+	FieldWritingTone             = "writing_tone"
+	FieldTemplates               = "templates"
+	FieldContextDocuments        = "context_documents"
+	FieldNotificationPreferences = "notification_preferences"
+	// FieldSource is reserved for future use; it is intentionally absent from the
+	// UserUpdatedPayload.ChangedFields validate tag and user_updated.json enum because
+	// source is immutable after provisioning and never updated via PatchIdentity.
+	FieldSource = "source"
+	FieldStatus = "status"
+)
+
+type DomainEvent struct {
+	ID         string
+	Type       string
+	Subject    string // canonical entity ID (user_id.String()); maps to the CloudEvents subject attribute
+	Actor      string // principal that triggered the event; ActorSystem for background workers
+	TenantID   TenantID
+	UserID     UserID
+	OccurredAt time.Time
+	Data       any
+	IPAddress  string // client IP from the originating HTTP request; empty for background events
+	UserAgent  string // HTTP User-Agent from the originating request; empty for background events
+}
+
+// tenant_id is carried by DomainEvent.TenantID (and the envelope's tenant_id field);
+// it is intentionally absent from payload structs to avoid mismatch risk.
+
+type UserProvisionedPayload struct {
+	UserID    UserID     `json:"user_id"            validate:"required"`
+	Email     string     `json:"email"              validate:"required,email"`
+	Username  string     `json:"username,omitempty" validate:"omitempty,min=1,max=255"`
+	Source    UserSource `json:"source"             validate:"required,oneof=local federated"`
+	CreatedAt time.Time  `json:"created_at"         validate:"required"`
+}
+
+type UserUpdatedPayload struct {
+	UserID        UserID   `json:"user_id"        validate:"required"`
+	ChangedFields []string `json:"changed_fields" validate:"dive,oneof=display_name job_title timezone locale phone credentials email username signature_key signature_image_hash preferred_model writing_tone templates context_documents notification_preferences status"`
+	Email         *string  `json:"email,omitempty" validate:"omitempty,email"`
+}
+
+type UserAvailabilityChangedPayload struct {
+	UserID         UserID             `json:"user_id"                    validate:"required"`
+	Status         AvailabilityStatus `json:"status"                     validate:"required,oneof=available busy ooo"`
+	OooFrom        *time.Time         `json:"ooo_from,omitempty"         validate:"omitempty"`
+	OooUntil       *time.Time         `json:"ooo_until,omitempty"        validate:"omitempty"`
+	DelegateUserID *UserID            `json:"delegate_user_id,omitempty" validate:"omitempty"`
+}
+
+type UserDeletedPayload struct {
+	UserID    UserID    `json:"user_id"    validate:"required"`
+	DeletedAt time.Time `json:"deleted_at" validate:"required"`
+}

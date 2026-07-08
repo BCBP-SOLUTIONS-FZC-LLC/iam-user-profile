@@ -1,0 +1,123 @@
+version: 3
+workdir: .
+
+allow:
+  depOnAnyVendor: true
+  # Deep-scan follows method calls through the composition root and flags every
+  # DI wire (e.g. cmd passing an outbound adapter to a service constructor) as
+  # a cross-layer dependency. That's how Clean Architecture is supposed to work
+  # in main.go — keep import-level checks only.
+  deepScan: false
+
+# Tests, generated Swagger, and dev tooling are not part of the runtime
+# architecture. Excluding them keeps the linter focused on production code.
+exclude:
+  - test
+  - scripts
+  - deploy
+
+excludeFiles:
+  - '.*_test\.go$'
+
+components:
+  domain:
+    in: internal/core/domain
+
+  port:
+    in: internal/core/port
+
+  service:
+    in: internal/core/service
+
+  requestctx:
+    in: pkg/requestctx
+
+  # Embedded JSON schemas for domain events (used by eventbus validating codec).
+  eventschema:
+    in: internal/eventschema
+
+  # Cross-cutting Prometheus counters/histograms. Not a business adapter —
+  # instrumentation is imported by both handlers and the composition root.
+  observability:
+    in: internal/adapter/outbound/metrics
+
+  adapters_inbound:
+    in:
+      - internal/adapter/inbound/http
+      - internal/adapter/inbound/consumer
+
+  adapters_outbound:
+    in:
+      - internal/adapter/outbound/postgres
+      - internal/adapter/outbound/valkey
+      - internal/adapter/outbound/eventbus
+      - internal/adapter/outbound/s3
+
+  # Swaggo-generated docs. main.go imports this with a blank identifier so the
+  # OpenAPI spec is registered at startup — not a code dependency.
+  docs_swagger:
+    in: docs/swagger
+
+  cmd:
+    in: cmd/server
+
+deps:
+  # domain: no internal imports at all — pure value types only
+  domain:
+    anyVendorDeps: true
+
+  # port: only domain
+  port:
+    mayDependOn:
+      - domain
+
+  # service: domain + port + requestctx
+  service:
+    mayDependOn:
+      - domain
+      - port
+      - requestctx
+
+  # requestctx: no internal deps
+  requestctx:
+    anyVendorDeps: true
+
+  # eventschema: pure embedded assets, no internal deps
+  eventschema:
+    anyVendorDeps: true
+
+  # observability: instrumentation only
+  observability:
+    anyVendorDeps: true
+
+  # inbound adapters: service + port + domain + requestctx + observability
+  # (never business outbound adapters; observability is cross-cutting)
+  adapters_inbound:
+    mayDependOn:
+      - service
+      - port
+      - domain
+      - requestctx
+      - observability
+
+  # outbound adapters: port + domain + eventschema + observability
+  # (never service, never inbound)
+  adapters_outbound:
+    mayDependOn:
+      - port
+      - domain
+      - eventschema
+      - observability
+
+  # composition root: wires everything together — may import all layers
+  cmd:
+    mayDependOn:
+      - domain
+      - port
+      - service
+      - requestctx
+      - eventschema
+      - observability
+      - adapters_inbound
+      - adapters_outbound
+      - docs_swagger

@@ -1,0 +1,909 @@
+# Architecture
+
+This document describes the internal structure, dependency rules, and runtime data flows of `iam-user-profile`.
+
+`iam-user-profile` is a **private Go service** (`github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`, Go 1.26.5+) deployed as a containerised microservice (3–10 replicas, HPA on RPS). It owns the application-side user record — everything Keycloak does not own.
+
+---
+
+## Layer model
+
+The service is organised in concentric Clean Architecture layers. Inner layers have **zero knowledge** of outer layers; dependencies always point inward.
+
+> Source: [`docs/architecture/mermaid/layer-model.mmd`](docs/architecture/mermaid/layer-model.mmd)
+
+```mermaid
+graph TD
+    subgraph cmd["Composition Root  —  cmd/server/"]
+        main["main.go\nwire all dependencies · pool setup\ngraceful shutdown · router registration"]
+        swagger_info["swagger_info.go\nSwaggo API metadata annotations"]
+    end
+
+    subgraph adapters_in["Inbound Adapters  —  internal/adapter/inbound/"]
+        http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — HandlerLogger · RegisterValidators · respondValidationErrors\ndto.go — request/response DTOs · ValidationErrorsResponse"]
+        consumer["consumer/\nUserEventConsumer\n(wired, empty subscription at MVP)"]
+    end
+
+    subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
+        postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository\nmigrations/ (golang-migrate SQL)"]
+        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only)"]
+        eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec · ValidatingCodec\n(fail-closed: unknown schema → error)"]
+        s3["s3/\nObjectStore — PresignPut · PresignGet\nComputeHash · Delete"]
+    end
+
+    subgraph core["Core  —  internal/core/"]
+        service["service/\nUserService · AvailabilityService\nPreferencesService · LLMContextService\nProvisioningService\nvalidator.go — ValidateEmail · ValidatePhone\nValidateUsername · ValidateDisplayName\nValidateTimezone · ValidateLocale\nValidateCredentials · ValidateOOOWindow\nValidateLLMTone · ValidateSignatureHash · ValidateSignatureKey"]
+        port["port/\nUserRepository · AvailabilityRepository\nPreferencesRepository · Cache\nObjectStore · EventPublisher"]
+        domain["domain/\nUser · Availability · LLMPreferences\nNotificationPreference · LLMContext\nDomainEvent · DomainError\nUserStatus · AvailabilityStatus\nUserProvisioned · UserUpdated\nUserAvailabilityChanged · UserDeleted"]
+    end
+
+    subgraph pkg["Shared Packages  —  pkg/"]
+        requestctx["requestctx/\nRequestContext{UserID,TenantID,Roles}\nWithContext · FromContext · IsAdmin"]
+    end
+
+    main        --> http_h
+    main        --> consumer
+    main        --> postgres
+    main        --> valkey
+    main        --> eventbus
+    main        --> s3
+    http_h      --> service
+    http_h      --> port
+    http_h      --> requestctx
+    service     --> port
+    service     --> domain
+    service     --> requestctx
+    postgres    --> port
+    valkey      --> port
+    eventbus    --> port
+    s3          --> port
+    port        --> domain
+```
+
+**Rule:** `domain` ← `port` ← `service` ← `adapter` ← `cmd`. Nothing in `core/` imports `adapter/`. Tests import service and domain packages but are not part of the production dependency chain. Enforced in CI by `go-arch-lint`.
+
+---
+
+## Package dependency graph
+
+Arrows represent Go `import` relationships (module-internal only).
+
+> Source: [`docs/architecture/mermaid/package-dependencies.mmd`](docs/architecture/mermaid/package-dependencies.mmd)
+
+```mermaid
+graph LR
+    main(["cmd/server/main.go"])
+    http_h(["adapter/inbound/http"])
+    postgres(["adapter/outbound/postgres"])
+    valkey(["adapter/outbound/valkey"])
+    eventbus(["adapter/outbound/eventbus"])
+    s3(["adapter/outbound/s3"])
+    user_svc(["core/service — UserService"])
+    avail_svc(["core/service — AvailabilityService"])
+    prefs_svc(["core/service — PreferencesService"])
+    llm_svc(["core/service — LLMContextService"])
+    prov_svc(["core/service — ProvisioningService"])
+    validator(["core/service — validator.go"])
+    port(["core/port"])
+    domain(["core/domain"])
+    requestctx(["pkg/requestctx"])
+
+    main     --> http_h
+    main     --> postgres
+    main     --> valkey
+    main     --> eventbus
+    main     --> s3
+    main     --> user_svc & avail_svc & prefs_svc & llm_svc & prov_svc
+    http_h   --> user_svc & avail_svc & prefs_svc & llm_svc & prov_svc
+    http_h   --> validator & port & domain & requestctx
+    user_svc & avail_svc & prefs_svc & llm_svc & prov_svc --> port
+    user_svc & avail_svc & prefs_svc & llm_svc & prov_svc --> domain
+    validator --> domain
+    postgres & valkey & eventbus & s3 --> port
+    port     --> domain
+```
+
+`core/domain` is the dependency sink — it imports nothing from this module. `core/port` imports only `core/domain`.
+
+---
+
+## Request flow
+
+Every HTTP request passes through the full middleware stack before reaching a handler. Each deferred action runs in reverse as the call stack unwinds.
+
+> Source: [`docs/architecture/mermaid/request-flow.mmd`](docs/architecture/mermaid/request-flow.mmd)
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant GW as Envoy Gateway / API Gateway
+    participant OBS as ObservabilityMiddlewares
+    participant AUTH as RequireAuth + GUCBridge
+    participant H as Gin Handler
+    participant VAL as service/validator.go
+    participant Cache as Valkey Cache
+    participant SVC as core/service
+    participant DB as PostgreSQL (RLS)
+
+    Client ->>+ GW: HTTP request
+    GW ->>+ OBS: inject x-user-id, x-tenant-id, x-tenant-roles
+    Note over OBS: PanicRecovery · RequestID · Tracing<br/>CorrelationHeaders · Metrics · Logging
+
+    OBS ->>+ AUTH: c.Next()
+    Note over AUTH: RequireAuth — 401 if headers absent/invalid<br/>ContextMiddleware — build RequestContext{UserID,TenantID,Roles}<br/>GUCBridgeMiddleware — set pgcommon.GUCSet for RLS injection
+
+    AUTH ->>+ H: c.Next()
+    Note over H: parse :id path param (uuid.Parse)<br/>authZ check — 403 if not self or admin
+
+    H ->>+ VAL: Validate*(field, value)
+    Note over VAL: collect ALL errors before responding<br/>pure functions — no I/O
+
+    alt validation errors present
+        VAL -->> H: []FieldError
+        H -->> Client: 422 {"errors":[{field,code,message},...]}
+        Note over H: WARN log — field + code only, no PII
+    else validation passes
+        VAL -->> H: nil
+    end
+    deactivate VAL
+
+    H ->>+ Cache: Get(up:user:{tenant}:{user})
+
+    alt cache hit
+        Cache -->> H: JSON profile bytes
+        Note over H: decode → return 200 immediately
+    else cache miss
+        Cache -->> H: nil
+
+        H ->>+ SVC: GetUser / UpdateUser / etc.
+        SVC ->>+ DB: SELECT / UPDATE
+        Note over DB: RLS enforces tenant isolation via app.* GUCs<br/>missing GUC → empty result (fail closed)
+        DB -->>- SVC: rows
+
+        opt write operation
+            Note over SVC,DB: RunInTx{ UPDATE business_row + INSERT outbox_events }<br/>cache DEL after commit
+        end
+
+        SVC -->>- H: entity or DomainError
+    end
+    deactivate Cache
+
+    H -->>- AUTH: response (200/201/204/4xx/5xx)
+    AUTH -->>- OBS: return
+    OBS -->>- GW: return
+    Note over OBS: http_request log written · metrics observed · OTel span ended
+    GW -->>- Client: HTTP response + X-Trace-ID + X-Request-ID
+```
+
+**Middleware execution model (deferred reverse order):**
+```
+PanicRecovery.defer ─────────────────────────── (6) catches panic from all below
+  RequestID                                       (1) set/echo request ID
+    Tracing.defer ──────────────────────────────  (5) finalise span attributes + status
+      Metrics.defer ──────────────────────────── (4) observe duration, sizes, status class
+        Logging.defer ──────────────────────────  (3) write http_request log after response
+          RequireAuth                              (2a) 401 if headers absent/invalid
+            GUCBridgeMiddleware                    (2b) inject RLS GUC into pgx context
+              Handler ← executes here
+```
+
+---
+
+## Write flow and transactional outbox
+
+Every mutating operation writes the business row and the domain event in the **same transaction** — no dual-write risk.
+
+> Source: [`docs/architecture/mermaid/write-flow.mmd`](docs/architecture/mermaid/write-flow.mmd)
+
+```mermaid
+sequenceDiagram
+    participant H as Handler
+    participant SVC as service (e.g. UserService)
+    participant TX as pgcommon.RunInTx
+    participant DB as PostgreSQL
+    participant PUB as eventbus.Publisher
+    participant OB as outbox_events table
+    participant Cache as Valkey
+    participant Runner as OutboxRunner
+    participant SNS as AWS SNS
+
+    H ->>+ SVC: UpdateUser(ctx, tenantID, userID, input)
+    SVC ->>+ TX: RunInTx(ctx, func)
+    TX ->>+ DB: UPDATE users SET ... WHERE id=$1 AND record_version=$2
+    alt record_version mismatch
+        DB -->> TX: 0 rows affected
+        TX -->> H: 409 version_conflict
+    else update succeeds
+        DB -->>- TX: 1 row updated
+        TX ->>+ PUB: Enqueue(ctx, tx, DomainEvent)
+        Note over PUB: json.Marshal(payload)<br/>codec.Encode() — Glue header if GLUE_REGISTRY_NAME set, noop otherwise<br/>events.NewEnvelope(...)
+        PUB ->>+ OB: insertEnvelope — INSERT outbox_events(id UUID-v7, type, payload JSONB)
+        OB -->>- PUB: inserted (same transaction)
+        PUB -->>- TX: nil
+        TX ->>+ DB: COMMIT
+        DB -->>- TX: both rows durable
+    end
+    TX -->>- SVC: nil
+    SVC ->>+ Cache: DEL up:user:{tenant}:{user}
+    Cache -->>- SVC: ok (best-effort)
+    SVC -->>- H: updated entity
+
+    loop every 500ms
+        Runner ->>+ OB: SELECT ... WHERE published_at IS NULL LIMIT 50 FOR UPDATE SKIP LOCKED
+        OB -->>- Runner: batch
+        Runner ->>+ SNS: Publish(topicARN, event JSON)
+        SNS -->>- Runner: MessageID
+        Runner ->>+ OB: UPDATE SET published_at = now()
+        OB -->>- Runner: marked published
+    end
+```
+
+---
+
+## Provisioning flow
+
+New users are provisioned when Keycloak fires a `user.created` webhook. The flow is idempotent — safe to replay.
+
+> Source: [`docs/architecture/mermaid/provisioning-flow.mmd`](docs/architecture/mermaid/provisioning-flow.mmd)
+
+```mermaid
+sequenceDiagram
+    participant KC as Keycloak
+    participant EC as Inbound Consumer
+    participant API as POST /internal/users
+    participant VAL as service/validator.go
+    participant PROV as ProvisioningService
+    participant DB as PostgreSQL
+    participant OB as outbox_events
+
+    KC ->>+ EC: user.created webhook (HMAC signed)
+    Note over EC: verify HMAC · dedup via processed_events · extract fields
+    EC ->>+ API: POST /api/v1/internal/users\n{user_id, tenant_id, email, username, display_name, ...}
+    API ->>+ VAL: ValidateEmail · ValidateDisplayName · ValidateUsername
+    alt validation fails
+        VAL -->> API: []FieldError
+        API -->> EC: 422 → NACK / retry
+    else passes
+        VAL -->>- API: nil
+        API ->>+ PROV: Provision(ctx, input)
+        PROV ->>+ DB: INSERT users ... ON CONFLICT (id) DO UPDATE\nclears provisional=true · respects _overridden flags
+        DB -->>- PROV: upserted
+        PROV ->>+ DB: INSERT user_llm_preferences (defaults) ON CONFLICT DO NOTHING
+        PROV ->>+ DB: INSERT user_availability (available) ON CONFLICT DO NOTHING
+        PROV ->>+ OB: INSERT outbox_events(user.provisioned) — same TX
+        OB -->>- PROV: inserted
+        PROV -->>- API: *domain.User
+        API -->>- EC: 201 UserResponse{provisional: false}
+        EC ->>+ DB: INSERT processed_events (idempotency key)
+        EC -->>- KC: ACK
+    end
+```
+
+**Lazy self-provision:** If a user calls `GET /users/:id` (self) before the inbound consumer has run, the handler creates a minimal provisional row from the trusted identity headers and seeds defaults. The inbound consumer's later `POST /internal/users` enriches it via `ON CONFLICT DO UPDATE`.
+
+---
+
+## OOO with delegation
+
+Setting OOO with a delegate is a **two-service, ordered write** coordinated by Org & Membership. User Profile is written first — this ordering guarantees no `DelegationStarted` event without a matching availability record.
+
+> Source: [`docs/architecture/mermaid/ooo-delegate-flow.mmd`](docs/architecture/mermaid/ooo-delegate-flow.mmd)
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant OM as Org & Membership
+    participant UPAvail as PUT /internal/users/:id/availability
+    participant AvailSVC as AvailabilityService
+    participant UserSVC as UserService (delegate check)
+    participant DB as PostgreSQL
+
+    User ->>+ OM: POST /delegations {delegate_id, ooo_from, ooo_until}
+    Note over OM: pre-flight: validate delegate active + same tenant
+
+    alt delegate invalid
+        OM -->> User: 422 invalid_delegate
+    else valid
+        OM ->>+ UPAvail: PUT /internal/users/:id/availability\n{status:ooo, ooo_from, ooo_until, delegate_id}
+        UPAvail ->>+ AvailSVC: SetAvailability(...)
+        AvailSVC ->>+ UserSVC: FindByID(delegate_id) — defence-in-depth re-validation
+        alt delegate raced to inactive
+            UserSVC -->> OM: 422 invalid_delegate
+            OM -->> User: 422
+        else still active
+            UserSVC -->>- AvailSVC: *domain.User (active)
+            AvailSVC ->>+ DB: RunInTx{ UPSERT user_availability · INSERT outbox_events(user.availability.changed) }
+            DB -->>- AvailSVC: committed
+            AvailSVC -->>- UPAvail: *domain.Availability
+            UPAvail -->>- OM: 200 AvailabilityResponse
+            Note over OM: ONLY now commits delegation row
+            OM ->>+ DB: RunInTx{ INSERT delegations · INSERT outbox_events(DelegationStarted) }
+            DB -->>- OM: committed
+            OM -->>- User: 201 DelegationResponse
+        end
+    end
+```
+
+---
+
+## Signature flow
+
+Signature upload uses a three-phase flow: the client uploads directly to S3 (no proxying through this service), and the service performs server-side SHA-256 verification before persisting the object key.
+
+> Source: [`docs/architecture/mermaid/signature-flow.mmd`](docs/architecture/mermaid/signature-flow.mmd)
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API1 as POST /users/:id/signature
+    participant S3 as AWS S3
+    participant API2 as PUT /users/:id/signature
+    participant VAL as service/validator.go
+    participant SVC as UserService
+    participant DB as PostgreSQL
+
+    Note over Client,S3: Phase 1 — Request presigned upload URL
+    Client ->>+ API1: POST {content_type: "image/png"}
+    Note over API1: rate limit 10/burst · authZ: self or admin
+    API1 ->>+ S3: CreatePresignedPutObjectRequest (TTL 300s)
+    S3 -->>- API1: presigned URL
+    API1 -->>- Client: {upload_url, object_key, expires_in_seconds: 300}
+
+    Note over Client,S3: Phase 2 — Direct S3 upload (no proxy)
+    Client ->>+ S3: HTTP PUT {upload_url}  body: image bytes
+    S3 -->>- Client: 200 OK
+
+    Note over Client,DB: Phase 3 — Confirm and store
+    Client ->>+ API2: PUT {object_key, signature_image_hash, expected_version}
+    API2 ->>+ VAL: ValidateSignatureHash — 64 lowercase hex chars
+    API2 ->>+ VAL: ValidateSignatureKey  — must start with {tenantID}/
+    alt validation fails
+        VAL -->> Client: 422 {"errors":[...]}
+    else passes
+        API2 ->>+ S3: GetObject(object_key) → stream SHA-256
+        S3 -->>- API2: serverHash
+        alt serverHash ≠ clientHash
+            API2 -->> Client: 422 hash_mismatch
+        else hashes match
+            API2 ->>+ SVC: GetUserForSignatureUpdate(objectKey, hash)
+            SVC ->>+ DB: UPDATE users SET signature_key, signature_image_hash
+            DB -->>- SVC: updated
+            SVC -->>- API2: *domain.User
+            API2 -->>- Client: 200 {user_id, signature_key, signature_image_hash}
+        end
+    end
+```
+
+---
+
+## Cache strategy
+
+All reads go through Valkey first. Write paths invalidate after commit. Short TTLs with jitter prevent thundering-herd cache stampedes.
+
+> Source: [`docs/architecture/mermaid/cache-strategy.mmd`](docs/architecture/mermaid/cache-strategy.mmd)
+
+```mermaid
+flowchart TD
+    subgraph keys["Cache Key Namespace (Valkey)"]
+        k1["up:user:{tenant}:{user}  →  Profile + Availability JSON  TTL: 300s ± 30s"]
+        k2["up:llmctx:{tenant}:{user}  →  LLM context projection  TTL: 300s ± 30s"]
+        k3["up:llmprefs:{tenant}:{user}  →  LLMPreferences JSON  TTL: 300s ± 30s"]
+        k4["up:notif:{tenant}:{user}  →  NotifPrefs array  TTL: 300s ± 30s"]
+        k5["up:sig:{tenant}:{user}  →  invalidation-only\n(signature in k1; DEL on write to pre-evict if ever cached)"]
+    end
+
+    subgraph read["Read Path"]
+        R1([GET /users/:id]) --> R2{Cache hit?}
+        R2 -- yes --> R3[Return from cache]
+        R2 -- no  --> R4[SELECT from DB — RLS scoped]
+        R4 --> R5[Back-fill cache with jitter]
+        R5 --> R6[Return entity]
+    end
+
+    subgraph batch["Batch Read  POST /users/batch\n(20 req/s · burst 5 per caller)"]
+        B1([MGET all N keys — 1 round-trip]) --> B2{Any misses?}
+        B2 -- no  --> B3[Return all from cache]
+        B2 -- yes --> B4[SELECT WHERE id = ANY misses — 1 query]
+        B4 --> B5[Back-fill misses · Return in request order]
+    end
+
+    subgraph write["Write / Invalidation"]
+        W1([PATCH/PUT]) --> W2[RunInTx — UPDATE + outbox INSERT]
+        W2 --> W3{Committed?}
+        W3 -- no  --> W4[No cache op — error returned]
+        W3 -- yes --> W5[DEL cache keys — best-effort]
+        W5 --> W6[Next read repopulates]
+    end
+```
+
+**Key invariants:**
+- Tenant is part of every cache key — no cross-tenant data accessible via cache
+- Cache unavailability degrades latency, not correctness — all reads fall back to DB
+- Jitter (±30 s) prevents cache stampede on deployment restarts
+
+---
+
+## Event and outbox flow
+
+Events are published via a **transactional outbox** — the event row is written in the same database transaction as the business row, eliminating dual-write risk. An in-process goroutine polls the outbox and publishes to SNS with at-least-once delivery.
+
+> Source: [`docs/architecture/mermaid/event-outbox-flow.mmd`](docs/architecture/mermaid/event-outbox-flow.mmd)
+
+```mermaid
+sequenceDiagram
+    participant SVC as core/service
+    participant TX as pgcommon.RunInTx
+    participant Codec as GlueCodec (prod) · NoopCodec (dev)
+    participant OB as outbox_events table
+    participant Runner as OutboxRunner (goroutine)
+    participant SNS as AWS SNS  iam-user-events
+    participant SQS as AWS SQS (subscriber)
+    participant Consumer as Downstream Consumer
+
+    SVC ->>+ TX: RunInTx(ctx, func)
+    TX ->>+ OB: UPDATE / INSERT business row — same transaction
+    OB -->>- TX: row affected
+    SVC ->> Codec: Encode(ctx, event.Type, jsonPayload)
+    Note over Codec: ValidatingCodec: validate payload against JSON Schema (fail-closed — unknown type → error)<br/>GlueCodec: prepend 18-byte Glue header [0x03][0x00][16-byte schema version UUID]<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
+    Codec -->> SVC: (encoded bytes, schemaVersionID)
+    TX ->>+ OB: INSERT outbox_events(id UUID-v7, type, payload JSONB)\n— Glue-encoded, same transaction as business UPDATE
+    OB -->>- TX: inserted
+    TX ->>+ OB: COMMIT — both rows durable
+    OB -->>- TX: committed
+    TX -->>- SVC: nil
+
+    loop every 500ms
+        Runner ->>+ OB: SELECT ... WHERE published_at IS NULL LIMIT 50\nFOR UPDATE SKIP LOCKED
+        OB -->>- Runner: batch
+        Runner ->>+ SNS: Publish(TopicArn, Message, MessageAttributes{event_type})
+        SNS -->>- Runner: MessageID
+        Runner ->>+ OB: UPDATE SET published_at = now()
+        OB -->>- Runner: marked published
+    end
+
+    SNS ->>+ SQS: fan-out (filtered by event_type)
+    SQS -->>- Consumer: SQS message
+
+    Consumer ->>+ OB: INSERT processed_events(id, consumer) ON CONFLICT DO NOTHING
+    Note over Consumer: idempotency guard — UUID v7 id is the dedup key
+    Consumer ->>+ SQS: DeleteMessage (ACK)
+```
+
+**Published event types:**
+
+`tenant_id` is carried by the envelope, **not** the data. `data.tenant_id` never appears — use `envelope.tenant_id` as the authoritative tenant identifier.
+
+| Type | Data key fields | Key consumers |
+|------|--------------------|---------------|
+| `user.provisioned` | `user_id, email, username` | Audit, AuthZ cache warmup |
+| `user.updated` | `user_id, changed_fields[], email?` | Audit, AuthZ enrichment |
+| `user.availability.changed` | `user_id, status, delegate_user_id?` | Workflow Service, AuthZ |
+| `user.deleted` | `user_id` | Audit, AuthZ, Workflow safety-net |
+
+**Consumer contract — events are informational, not authorization grants**
+
+Events describe what happened in this service at the time they were published. They are **not** an authorization mechanism and must not be treated as one.
+
+> **Do not make irreversible access-control decisions based solely on an event payload.** Events are delivered at-least-once, may arrive out of order, and reflect a point-in-time snapshot that can be superseded by subsequent writes before the event is consumed. A consumer that revokes a user's access or grants a privilege purely on the basis of an event — without re-reading authoritative state — is vulnerable to race conditions and replay attacks.
+
+Concrete guidance for common event types:
+
+| Event | Safe consumer pattern | Anti-pattern |
+|-------|----------------------|--------------|
+| `user.deleted` | Flag user as pending-deletion in local cache; re-verify deletion status via `GET /internal/users/:id` before revoking hard access | Hard-delete the user's local record and ACL entries on receipt |
+| `user.availability.changed` | Update a soft availability hint in local cache; re-read availability for SLA-critical routing decisions | Gate a workflow approval step on `delegate_user_id` from the event without re-verifying the current delegation in User Profile |
+| `user.updated` | Invalidate enrichment cache for changed fields; re-fetch from User Profile before using the updated value in a decision | Promote `changed_fields` values directly into an access-control policy without re-reading the authoritative record |
+| `user.provisioned` | Warm an identity cache entry; do not bootstrap permissions from event data alone | Create role assignments or grants from `email` / `username` in the event data |
+
+The event outbox guarantees **delivery** (at-least-once). Consumers own the responsibility of **verifying current state** before acting on event data in any decision-critical path.
+
+---
+
+## Observability stack
+
+Two observability concerns run per request: Prometheus metrics (synchronous, in-process) and OpenTelemetry spans (async, OTLP export). Structured logs are written after each response. All three include `trace_id` and `request_id` for cross-signal correlation.
+
+> Source: [`docs/architecture/mermaid/observability-stack.mmd`](docs/architecture/mermaid/observability-stack.mmd)
+
+```mermaid
+graph LR
+    subgraph request["Per-request middleware"]
+        panic["PanicRecovery\n· defer recover()\n· log panic + stack\n· OTel error annotation\n· http_panic_total\n· return 500 JSON"]
+        reqid["RequestID\n· read or generate UUID\n· echo X-Request-ID"]
+        trace["Tracing\n· extract W3C traceparent\n· start OTel HTTP span\n· echo X-Trace-ID"]
+        metrics["Metrics\n· http_active_requests +1\n· defer: duration, sizes, status class"]
+        logging["Logging\n· defer: http_request log\n· sanitize headers (≤256 bytes)"]
+    end
+
+    subgraph prom["Prometheus  →  /metrics"]
+        p1["http_requests_total"]
+        p2["http_request_duration_seconds"]
+        p3["http_request/response_size_bytes"]
+        p4["http_active_requests"]
+        p5["http_panic_total"]
+        p6["build_info{service,version} = 1"]
+    end
+
+    subgraph otel["OpenTelemetry  →  Tempo"]
+        ot1["HTTP server span\n· service.name = iam-user-profile\n· attributes: method, route,\n  status_code, user_id, tenant_id"]
+        ot2["OTLP/gRPC → OTel Collector → Tempo"]
+    end
+
+    subgraph logs["Structured Logs  →  Loki"]
+        l1["http_request\nInfo(2xx) · Warn(4xx) · Error(5xx)\nfields: method, route, status,\nduration_ms, trace_id, request_id"]
+        l2["input_validation_failed\nWarn — field, code, user_id, tenant_id, trace_id\nNO PII values"]
+        l3["panic recovered\nError — stack, route, trace_id, duration_ms"]
+    end
+
+    metrics --> p1 & p2 & p3 & p4
+    panic   --> p5
+    trace   --> ot1 --> ot2
+    logging --> l1
+    panic   --> l3
+```
+
+**Validation log invariant:** `input_validation_failed` log entries contain only `field` and `code` — never the submitted value. This prevents PII (phone numbers, email addresses, display names) from appearing in log aggregators.
+
+---
+
+## Row-Level Security (RLS) and GUC injection
+
+Every SQL query runs with `app.user_id` and `app.tenant_id` GUC parameters injected by the pgx pool. PostgreSQL RLS policies use these parameters to enforce tenant isolation at the database layer — a missing or wrong GUC fails closed (empty result, not error).
+
+> Source: [`docs/architecture/mermaid/rls-guc-flow.mmd`](docs/architecture/mermaid/rls-guc-flow.mmd)
+
+```mermaid
+sequenceDiagram
+    participant MW as GUCBridgeMiddleware
+    participant RC as requestctx.RequestContext
+    participant GUC as pgcommon.GUCSet
+    participant Pool as pgx Pool
+    participant DB as PostgreSQL (RLS)
+
+    MW ->>+ RC: requestctx.FromContext(ctx)
+    RC -->>- MW: {UserID, TenantID, Roles}
+    MW ->> GUC: g.UserID = rc.UserID.String()
+    MW ->> GUC: g.TenantID = rc.TenantID.String()
+    MW ->> GUC: pgcommon.WithGUCSet(ctx, g)
+
+    Note over Pool,DB: On every SQL query
+
+    Pool ->>+ DB: SET LOCAL app.user_id   = '{userID}'
+    Pool ->>+ DB: SET LOCAL app.tenant_id = '{tenantID}'
+    Pool ->>+ DB: SELECT / UPDATE / INSERT (your query)
+    Note over DB: RLS POLICY USING\n(tenant_id = current_setting('app.tenant_id')::uuid)\nenforces tenant isolation at DB layer\nfails closed — missing GUC → empty result
+    DB -->>- Pool: rows (tenant-scoped)
+```
+
+**RLS policies on all tables:**
+```sql
+-- users table (example)
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation ON users
+    USING (tenant_id = current_setting('app.tenant_id', true)::uuid);
+```
+
+No cross-tenant data leakage is possible even if application code omits a `WHERE tenant_id = ?` clause.
+
+**GUC integrity guardrail**
+
+Missing GUC is silent at the database layer — RLS fails closed (empty result, not error). Any code path that bypasses `GUCBridgeMiddleware` (SQS consumer, background jobs, scheduled tasks) must inject the GUC set manually before calling tenant-scoped repository methods:
+
+```go
+// Required before any tenant-scoped repository call outside HTTP middleware
+if _, ok := pgcommon.GUCSetFromContext(ctx); !ok {
+    return domain.NewError(domain.ErrForbidden, "missing security context")
+}
+```
+
+> **Note:** `pgcommon.HasGUC` does not exist. The correct idiom is `pgcommon.GUCSetFromContext(ctx)` which returns `(GUCSet, bool)` — the boolean is `false` when no GUCSet was placed on the context.
+
+Intentional exception: `AvailabilityRepository.ResetExpiredOOO` uses `sysPool` (`*pgxpool.Pool`, not `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — it deliberately bypasses RLS. This is the **only** sanctioned bypass in the codebase. All other repository methods must go through the GUC-injecting `pgcommon.Pool`. The service-layer method `SweepExpiredOOO` wraps this repo call and emits a `user.availability.changed` event for each expired row; `runOOOSweep` in `main.go` calls `availSvc.SweepExpiredOOO(ctx)`.
+
+---
+
+## Concurrency and optimistic locking
+
+All mutable responses include `record_version` (monotonic counter, not a timestamp). Writers must pass back the version they last read as `expected_version`. A mismatch returns `409 version_conflict` with the current version so the caller can re-read and retry.
+
+```sql
+-- All mutable tables use a DB trigger to increment record_version on UPDATE
+UPDATE users
+   SET display_name = $1, record_version = record_version + 1
+ WHERE id = $2 AND record_version = $3;
+-- 0 rows affected → application returns 409 version_conflict
+```
+
+**When to use optimistic locking:**
+
+| Scenario | Recommended |
+|----------|------------|
+| User editing their own profile (profile form) | Pass `expected_version` — prevents silent overwrites on double-submit |
+| System/event-driven updates (IdP sync) | Omit `expected_version` — last-writer-wins acceptable |
+| OOO window with delegate | Pass version — concurrent OOO updates must be serialised |
+| Notification preferences (low contention) | Omit — last-writer-wins acceptable |
+
+---
+
+## Failure domains
+
+| Component | Failure mode | Impact | Fallback |
+|-----------|-------------|--------|----------|
+| **Valkey cache** | Unreachable | Read latency increases; write DEL skipped | All reads fall through to PostgreSQL; short TTL self-heals |
+| **SNS / outbox runner** | SNS unreachable | Events queued in `outbox_events`, not published | Retry up to `OUTBOX_MAX_ATTEMPTS`; DLQ alert after max |
+| **Outbox runner (in-process)** | API traffic spike starves runner goroutine | Event publishing backlog grows; `outbox_events` rows accumulate but are not lost | `outbox_events` is durable — events publish when CPU recovers; alert on `published_at IS NULL AND created_at < now() - interval '2m'` |
+| **Outbox runner (in-process)** | SNS latency spike starves request handlers | Handler p99 latency increases while outbox goroutine holds CPU during blocking SNS calls | `OUTBOX_BATCH_SIZE` caps per-cycle work; long-term mitigation: extract runner to a separate worker deployment |
+| **S3** | Unreachable on presign | Handler returns 5xx | Client retries; presigned URL generation is stateless |
+| **S3** | Unreachable on hash compute | 500 on confirm | Client retries PUT /signature after S3 recovers |
+| **OTel Collector** | Unreachable | Spans not exported to Tempo | Traces get valid IDs but are not persisted; metrics and logs unaffected |
+| **PostgreSQL** | Unreachable | All handlers return 5xx | HPA + pod readiness probe; `/readyz` returns 503 to shed load |
+| **Panic in handler** | Any panic | `PanicRecovery` returns 500 JSON | Recorded in metrics and log; other in-flight requests unaffected |
+| **Valkey cache (corrupt entry)** | Mismatched schema version or truncated write leaves an undecodable entry | Without defensive eviction: `GetUser` would return 500 instead of falling back to DB | All cache-read paths evict the corrupt key on decode failure and fall through to PostgreSQL; `slog.Warn` emitted for observability |
+| **Maintenance sweep** | Daily background job fails | `processed_events` and `rls_violation_log` accumulate; outbox published rows grow | Log alert on `maintenance sweep error`; tables self-limit via partial indexes; no correctness impact |
+
+**Outbox runner deployment options** (in order of operational complexity):
+
+1. **Current — in-process goroutine:** simplest; shares CPU with HTTP handlers. Acceptable at low-to-moderate traffic. Risk: mutual starvation under sustained load or SNS latency spikes.
+2. **Separate worker deployment:** run the outbox runner as a second container (or a dedicated Deployment) pointing at the same PostgreSQL instance. Eliminates CPU contention entirely; preferred for high-throughput tenants or SLA-sensitive event latency.
+3. **Circuit breaker on SNS:** wrap SNS `Publish` calls with a circuit breaker (e.g. `gobreaker`). Opens after N consecutive SNS timeouts, letting the runner back off without blocking on every call. Prevents a slow SNS endpoint from creating a head-of-line block in the runner loop.
+
+The `outbox_events` table is the durability backstop for all three options — events are never lost regardless of runner availability.
+
+---
+
+## Key invariants
+
+| Invariant | Where enforced |
+|-----------|---------------|
+| No cross-tenant data access | PostgreSQL RLS policy on every table; GUCBridgeMiddleware on every request |
+| Event atomicity (no dual-write) | Business row + outbox row committed in the same `pgcommon.RunInTx` |
+| Cache never serves stale data across tenants | Tenant UUID is part of every cache key |
+| Validation errors never log PII | `respondValidationErrors` logs `field` and `code` only — message field excluded from log |
+| Signature tenant scope | `ValidateSignatureKey` enforces `{tenantID}/` prefix before any S3 call |
+| Username always lowercase | Handler normalises with `strings.ToLower` before `ValidateUsername` runs |
+| Idempotent provisioning | `INSERT ... ON CONFLICT (id) DO UPDATE` — safe to replay Keycloak webhooks |
+| OOO delegate ordering | User Profile write succeeds before Org & Membership commits delegation — no orphan `DelegationStarted` |
+| Presigned URL not cached | Approver service must fetch a fresh URL per render — TTL 300 s |
+| Optimistic lock version is monotonic | DB trigger increments `record_version`; application never sets it directly |
+| `payload.tenant_id` never present in events | `domain/events.go` comment + AsyncAPI `components/schemas` note; `envelope.tenant_id` is authoritative — payload structs intentionally omit it to eliminate mismatch risk |
+| GUC context required for tenant-scoped repository calls | All code paths outside `GUCBridgeMiddleware` (SQS consumer, cron) must check `pgcommon.GUCSetFromContext(ctx)` before calling tenant-scoped repos; `ResetExpiredOOO` is the only sanctioned bypass (uses `sysPool`) |
+| Batch rate limiting is per caller, not per process | `perUserLimiter` in `user_handler.go` — `get(userID)` returns an independent `*rate.Limiter` per `x-user-id`; idle entries are evicted after 1 hour when the map exceeds 10 000 entries. User A exhausting their bucket has zero effect on user B |
+| Events are informational, not authorization grants | Consumers must re-read authoritative state from User Profile (or their own storage) before making decision-critical access-control changes; event payloads are at-least-once, point-in-time snapshots |
+| ValidatingCodec is fail-closed | `ValidatingCodec.Encode` returns an error for any event type not registered at startup — inner codec is never called, event is never enqueued. Prevents silent publishing of schema-less events. |
+| SoftDelete is idempotent | `ProvisioningService.SoftDelete` returns `nil` when the user is not found — Keycloak may retry `user.deleted` events after the row is already gone; treating not-found as success prevents event-processing loops. |
+| Soft-deleted users are visible via FindByID and FindManyByIDs | `user_repository.go` — no `status != 'deleted'` filter; callers receive `status: "deleted"` rows (LLD §5.4) |
+| `touch_row()` only bumps `record_version` when data actually changes | Migration 016 WHEN guard — no-op UPDATE leaves `record_version` unchanged; prevents spurious event publishing on idempotent writes |
+
+---
+
+## Consumer conformance checklist
+
+Before a downstream service subscribes to `iam-user-events`, verify the following. This checklist is referenced from `api/asyncapi.yaml § Consumer Conformance`.
+
+**Decoding**
+- [ ] Strip the 18-byte Glue header before deserialising the `EventEnvelope` JSON
+- [ ] Use the 16-byte header UUID (bytes 2–17) with `glue:GetSchemaVersion` for schema lookup — `envelope.specversion` is always `"1"` (the message format semantic version); `envelope.dataschema` is the 16-byte Glue schema version UUID (absent in dev/NoopCodec)
+- [ ] Handle unknown `event_type` values gracefully (log + skip, not error) — new types may be added in future releases
+- [ ] Ignore unknown JSON fields in the payload — backward-compatible updates add fields without bumping `event_type`
+
+**Forward-compatibility (required per-language settings)**
+
+Non-breaking schema updates (added fields, widened enums, optional→ required relaxed) are
+deployed to producers before every consumer is updated. Consumers **must** be forward-compatible
+or they will fail when the producer starts emitting the new fields.
+
+| Language / Framework | Required setting | Incorrect default |
+|---|---|---|
+| **Go** `encoding/json` | _no `DisallowUnknownFields()`_ on the decoder | `json.Decoder.DisallowUnknownFields()` panics on new fields |
+| **Go** `github.com/bytedance/sonic` | _no `ConfigStrict`_ | `sonic.ConfigStrict` treats extra fields as errors |
+| **Java** Jackson | `mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)` | `@JsonIgnoreProperties(ignoreUnknown = true)` must be present |
+| **Python** Pydantic v2 | `model_config = ConfigDict(extra='ignore')` | `extra='forbid'` (strict mode) raises `ValidationError` |
+| **Python** dataclasses-json | `@dataclass_json` with no extra-field config | default behaviour raises on unknown fields in some versions |
+| **Kotlin** kotlinx.serialization | `Json { ignoreUnknownKeys = true }` | default rejects unknown keys |
+| **TypeScript** `class-validator` | no `@Exclude()` on payload class unless paired with `skipMissingProperties: true` | strict whitelist classes silently drop new fields |
+
+**Enum safety**
+
+- [ ] All `switch`/`match`/`when` on enum values MUST include a `default`/`else`/`otherwise` branch — enum widening (a new value added) is a backward-compatible change and will be deployed without a consumer migration cycle
+- [ ] `changed_fields` items: iterate the array for known values rather than asserting a fixed set; future field names will appear in `changed_fields` before the consumer handles the new field
+
+**Rollout sequence for non-breaking schema changes**
+
+When `schema-gov diff` emits `⚠` consumer-impact warnings, the deploy order matters:
+
+```
+1. Merge the schema PR  →  Glue schema registered with new UUID
+2. Deploy ALL consumers  →  running with forward-compatible code (ignore unknown fields)
+3. Deploy the producer   →  starts emitting payloads with new fields / wider enums
+```
+
+Reversing steps 2 and 3 is safe ONLY if every consumer already satisfies all items above.
+If in doubt: consumers first.
+
+A consumer that fails to ignore unknown fields will crash or silently drop messages when the
+producer deploys. Monitor DLQ depth in the 30 minutes following a producer rollout.
+
+**Idempotency**
+- [ ] Record `(id, consumer_name)` in a unique-constrained table **before** committing any side-effect
+- [ ] Use `ON CONFLICT DO NOTHING` on the idempotency table — do not return an error on duplicate delivery
+
+**Ordering**
+- [ ] Do not assume SNS preserves delivery order — `time` is an ordering hint, not a guarantee
+- [ ] Handle `user.updated` arriving before `user.provisioned` gracefully (e.g. upsert, not insert-only)
+
+**Authorization safety**
+- [ ] Do not treat event payload fields as authorization grants — re-read authoritative state from User Profile for any decision-critical access-control change
+- [ ] `envelope.tenant_id` is authoritative; `data.tenant_id` is never present
+
+**Infrastructure**
+- [ ] Configure a DLQ on the SQS subscription queue; set `maxReceiveCount` ≤ 5
+- [ ] Set `visibilityTimeout` ≥ (p99 handler processing time × 2) to prevent duplicate in-flight delivery during slow consumers or retries
+- [ ] Enforce `aws:SourceArn == <SNS_TOPIC_ARN>` in the SQS queue resource policy
+
+**Observability**
+- [ ] Emit a metric or alert on DLQ delivery
+- [ ] Log `id` and `type` on every processed message for end-to-end traceability
+
+---
+
+## Schema lifecycle
+
+Every breaking schema change requires a new versioned event type (e.g. `user.updated.v2`). Without
+explicit lifecycle tracking these old versions accumulate in the Glue Schema Registry indefinitely —
+**schema explosion**. The `x-lifecycle` annotation in `api/asyncapi.yaml` and the
+`schema-gov validate` CI check (Pass 4) enforce a four-state lifecycle machine for every
+registered event type.
+
+### States
+
+```
+  active ──→ deprecated ──→ retired ──→ (deleted from repo + Glue)
+```
+
+| State | Meaning | CI behaviour |
+|-------|---------|-------------|
+| `active` | Current version. Producers and consumers should use this. | Pass |
+| `deprecated` | A replacement exists; consumers must migrate by `retire-after`. | Warn as deadline approaches (≤ 30 days); **fail** if deadline has passed |
+| `retired` | Producers have stopped emitting; Glue schema must be deleted. | **Fail** — prints `aws glue delete-schema` + `git rm` cleanup commands |
+| *(removed)* | Entry removed from asyncapi.yaml and internal/eventschema/. | No check — lifecycle is clean |
+
+### Annotation format
+
+In `api/asyncapi.yaml`, under `components/messages/<MessageName>`:
+
+```yaml
+# Active schema — no additional fields required.
+x-lifecycle:
+  status: active
+
+# Deprecated schema — replacement pointer and deadline are required.
+x-lifecycle:
+  status: deprecated
+  deprecated-by: user.updated.v2   # required: name of the replacement event type
+  retire-after: "2026-12-01"       # recommended: ISO-8601 deadline for consumer migration
+                                   # CI warns within 30 days and fails if passed
+
+# Retired schema — CI fails immediately with cleanup commands.
+x-lifecycle:
+  status: retired
+```
+
+### Typical migration protocol
+
+When a breaking change is required:
+
+1. **Create** `user.updated.v2` in `api/asyncapi.yaml`; run `make extract-schemas` to derive `internal/eventschema/user_updated.v2.json` and commit it
+2. **Mark** the old message `status: deprecated`, add `deprecated-by: user.updated.v2`, and set a
+   `retire-after` date (minimum 90 days to allow all consumer teams to migrate)
+3. **Notify** consumers; link to the `x-forward-compatibility` block in asyncapi.yaml for per-language
+   settings required to handle the transition safely
+4. **Deploy producer** in dual-publish mode: emit both `user.updated` and `user.updated.v2`
+5. **At retire-after**: confirm all consumers have migrated, move `status` to `retired`
+6. **Cleanup** (within one sprint of marking `retired` — CI will fail until done):
+   - Delete from Glue: `aws glue delete-schema --schema-id 'RegistryName=<REG>,SchemaName=user.updated'`
+   - Remove the file: `git rm internal/eventschema/user_updated.json`
+   - Remove the `UserUpdated` message entry from `api/asyncapi.yaml`
+   - Stop dual-publish in the producer
+
+### Enforcement layers
+
+| Layer | What it catches |
+|-------|----------------|
+| `schema-gov validate` Pass 4 | Missing annotation, deprecated without pointer, overdue deadline, `retired` not yet cleaned up |
+| `schema-gov validate` Pass 3 | Enum description changes that indicate a semantic break requiring a version bump |
+| `schema-gov validate` Pass 7 | AsyncAPI message without a matching `*.json` schema file (coverage gap) |
+| `schema-gov diff` | Structural breaking changes (field removal, type change, enum narrowing) that require a `.v2` |
+| `schema-gov prune` (dry-run) | Glue schema still registered after repo file is removed (post-cleanup verification) — warns, never deletes in CI |
+
+The first four checks are pre-upload and run via `docker run schema-gov` before AWS credentials
+are configured, so violations fail the PR before any Glue state is modified.
+`schema-gov prune` dry-run runs after credentials are configured (reads Glue registry state)
+but never deletes — deletions require an explicit `schema-gov prune --execute` via `schema-prune.yml`.
+
+---
+
+## Threat model
+
+STRIDE analysis of `iam-user-profile`. Threats marked **External** are dependencies on platform-level controls outside this service.
+
+| STRIDE | Threat | Component | Mitigation |
+|--------|--------|-----------|------------|
+| **Spoofing** | Forged SQS message bypasses tenant scope | SQS consumer | `aws:SourceArn` condition on SQS resource policy; SNS Signature V1 for HTTP/S endpoints |
+| **Spoofing** | Caller impersonates another tenant via crafted identity header | HTTP inbound | `GUCBridgeMiddleware` extracts identity from Keycloak-validated JWT claims via `gincommon`; raw headers are never used as identity |
+| **Tampering** | Direct PostgreSQL write bypasses RLS and tenant isolation | PostgreSQL | DB access restricted to service VPC; per-role credentials; RLS `FORCE` policies (only `SUPERUSER` can bypass, and the app role is not a superuser) |
+| **Tampering** | Corrupt or type-confused Valkey entry causes wrong data to be served | Valkey cache | Defensive decode: corrupt entries are evicted on unmarshal failure and re-read from DB; `slog.Warn` emitted for observability |
+| **Repudiation** | Write mutation with no auditable actor | All write paths | `actor` field (caller UUID or `"iam-system"` for background workers) in every `DomainEvent` via `platform-events v1.3.0 WithActor`; outbox provides an immutable per-tenant event log |
+| **Information Disclosure** | Cross-tenant row read | PostgreSQL | RLS `tenant_isolation` policy on every table; GUC injection on every pool connection |
+| **Information Disclosure** | PII leaked through validation error logs | HTTP handlers | `respondValidationErrors` logs `field` + `code` only; the submitted value is never logged |
+| **Information Disclosure** | Presigned S3 URL intercepted | Signature workflow | URL TTL 300 s; URL not persisted in DB or cache; HTTPS enforced at the S3 bucket level |
+| **Denial of Service** | Outbox runner goroutine starves API handlers under CPU spike | In-process runner | `OUTBOX_BATCH_SIZE` caps per-cycle work; HPA scales replicas on RPS; escalation: extract runner to a separate worker deployment |
+| **Denial of Service** | Valkey unavailability cascades to DB overload | Cache layer | Cache failure is non-fatal; all reads fall through to PostgreSQL; short TTL self-heals on recovery |
+| **Elevation of Privilege** | Non-HTTP code path (SQS consumer, cron) calls tenant-scoped repo without GUC context | Background workers | `pgcommon.GUCSetFromContext` guardrail check before any tenant-scoped repo call; `ResetExpiredOOO` (repo) is the only sanctioned bypass (uses `sysPool`); service-layer `SweepExpiredOOO` wraps it |
+| **Elevation of Privilege** | Consumer treats event payload as authorization grant | Downstream consumers | Consumer contract (see § above): events are informational; consumers must re-read authoritative state before decision-critical access changes |
+
+**Out of scope (platform controls):**
+- JWT issuance, MFA, Keycloak session management — owned by `iam-keycloakclient`
+- Delegation grants and role assignments — owned by Org & Membership Service
+- AWS account-level IAM, VPC, and SNS topic policies — owned by platform infrastructure
+
+---
+
+## Developer tools
+
+Two API documentation viewers are registered in `cmd/server/main.go` when `APP_ENV != "production"`. Both use the BCBP Solutions brand theme (purple→magenta→red gradient, Poppins font, dark/light mode toggle). Neither viewer imports from `core/` — they are pure inbound adapters.
+
+| Handler | File | Route | Purpose |
+|---------|------|-------|---------|
+| `AsyncAPIHandler` | `asyncapi.go` | `GET /asyncapi` | Server-side HTML renderer for `api/asyncapi.yaml`. Parses the AsyncAPI 3.0 spec at request time, renders sorted message and schema cards with: real-time search, expand/collapse, required-field row highlights, `$ref` clickable links, example values, copy-to-clipboard, active sidebar link, deep-linking via `#schema-X.fieldName`. |
+| `SwaggerThemeHandler` | `swagger_theme.go` | (intercepted at `/swagger/index.css`) | Serves BCBP brand CSS overrides injected into Swagger UI by a wrapper closure in `main.go` that intercepts the `index.css` subrequest from `gin-swagger`'s wildcard handler. |
+| `SwaggerInitializerHandler` | `swagger_initializer.go` | (intercepted at `/swagger/swagger-initializer.js`) | Serves a custom `swagger-initializer.js` that includes `KeepModelTogglePlugin` — preserves model collapse toggles after expand for array-type nested schemas. |
+
+**CSS injection approach for Swagger UI:** `gin-swagger` v1.6.1 does not expose `UIConfig`. The wrapper closure in `main.go` intercepts `index.css` and `swagger-initializer.js` subrequests and short-circuits them to the theme/initializer handlers before the standard handler runs. No fork of `gin-swagger` is required.
+
+**AsyncAPI viewer design notes:**
+- No external JS/CSS runtime dependencies (CDN blocked by strict CSP in some environments). Google Fonts is the only external resource — used for Poppins.
+- `api/asyncapi.yaml` is read from disk on every request (no caching needed for a dev-only tool).
+- Property ordering is lexicographic (`sortedKeys[T]`) to eliminate random map-iteration noise across page loads.
+- Deep-link format: `#schema-UserProvisionedPayload.email` — hash contains `.` to signal field-level linking; HTML `id` uses `--` separator (`field--UserProvisionedPayload--email`) because `.` is invalid in element IDs.
+- Dark/light preference is persisted to `localStorage` under the key `asyncapi-theme`.
+- The environment badge (DEV / STAGING / PROD) is driven by the `ENV` environment variable, independent of `APP_ENV`.
+
+---
+
+## Documentation assets
+
+Architecture diagrams live as standalone Mermaid source files under `docs/architecture/mermaid/` and are embedded into this document as fenced code blocks. Each section carries a `> Source:` link.
+
+> Source: [`docs/architecture/README.md`](docs/architecture/README.md)
+
+```mermaid
+graph LR
+    subgraph sources["Documentation sources"]
+        mmd["docs/architecture/mermaid/\n11 × .mmd source diagrams"]
+        arch["ARCHITECTURE.md\nembeds mermaid blocks + prose"]
+        claude[".claude/CLAUDE.md\ncommands · architecture · API · tests"]
+        readme["README.md\nquick start · integration guide · ops"]
+        asyncapi_yaml["api/asyncapi.yaml\nAsyncAPI 3.0 — iam-user-events SNS contract"]
+        swagger_yaml["docs/swagger/swagger.yaml\nOpenAPI 3.0 — REST API contract (auto-generated by make swag)"]
+    end
+
+    subgraph rendered["Rendered by"]
+        github["GitHub\nMarkdown + Mermaid preview"]
+        ide["IDE\nMermaid Preview plugin"]
+        live["mermaid.live\nonline renderer"]
+        claude_ai["Claude Code\ncontext-aware assistance"]
+        asyncapi_viewer["GET /asyncapi\nBCBP-branded server-side viewer\n(non-production only)"]
+        swagger_ui["GET /swagger/*any\nBCBP-themed Swagger UI\n(non-production only)"]
+    end
+
+    mmd  -->|"embedded as\nfenced blocks"| arch
+    arch --> github & ide
+    mmd  --> live & ide
+    claude --> claude_ai
+    readme --> github
+    asyncapi_yaml --> asyncapi_viewer
+    swagger_yaml  --> swagger_ui
+```
+
+Render a diagram locally: open any `.mmd` file in VS Code with the [Mermaid Preview](https://marketplace.visualstudio.com/items?itemName=bierner.markdown-mermaid) extension, or paste into [mermaid.live](https://mermaid.live).

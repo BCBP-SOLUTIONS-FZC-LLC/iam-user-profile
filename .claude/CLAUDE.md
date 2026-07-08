@@ -1,0 +1,220 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code when working with the **User Profile Service** (`iam-user-profile`), a Go microservice in the IAM subsystem.
+
+## What This Repo Is
+
+`iam-user-profile` is a **private Go service** (module: `github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`, Go 1.26.5+) that owns the application-side user record — everything about a user that Keycloak does not own. The service is deployed as a containerized microservice (3–10 replicas, HPA on RPS).
+
+**Key responsibilities:**
+- Display identity (name, job title, credentials, timezone, locale)
+- Signature reference (S3 object key for approver signatures)
+- Availability & OOO status with optional delegate pointer
+- LLM preferences (model, writing tone, templates, context documents)
+- Notification preferences (channel + urgency per event type)
+
+**Does NOT own:** credentials, JWT issuance, MFA, tenant/department/roles (Keycloak), delegation grants (Org & Membership), audit logs.
+
+**Source of truth for:** `signature_key` (bare S3 object key used by Approver workflow); `GET /users/:id/llm-context` (consumed by RAG & Generation Service for personalized system prompts).
+
+## Common Commands
+
+```bash
+make setup           # Copy .env-example → .env (run once before anything else)
+make tidy            # go mod tidy
+make fmt             # go fmt ./...
+make fmt-check       # Verify gofmt formatting without modifying files (mirrors CI)
+make vet             # go vet ./...
+make lint            # golangci-lint (via go tool golangci-lint)
+make mod-verify      # go mod verify (check module download integrity)
+make vuln-check      # govulncheck ./internal/... ./pkg/...
+make test            # All tests (unit + postgres + integration, requires Docker)
+make test-ci         # Unit + postgres + integration with -race + coverage (used in CI)
+make test-unit       # Unit tests only (no Docker required)
+make test-postgres   # Postgres + RLS integration tests (via testcontainers)
+make test-e2e        # End-to-end tests
+make test-smoke      # Smoke tests (requires live services)
+make race            # All tests with -race flag
+make run             # Run server locally (sources .env, kills port 8080 first)
+make build           # Compile to bin/iam-user-profile
+make cover           # Coverage HTML report (measures ./internal/... ./pkg/...)
+make cover-func      # Coverage summary by function (terminal)
+make ci              # tidy + vet + lint + test-ci + build (full CI pipeline)
+make swag            # Generate Swagger docs from handler annotations → docs/swagger/
+make godoc           # Serve package docs locally via pkgsite (http://localhost:8080)
+make docker-up       # Start PostgreSQL + PgBouncer + Valkey + LocalStack (Docker required)
+make docker-down     # Stop containers
+make clean           # Remove bin/ artefacts and coverage files
+```
+
+To run a single test:
+```bash
+go test ./test/unit/user_service/... -run TestUserUpdate -v
+go test ./test/postgres/... -run TestRLSPolicyEnforcement -v
+```
+
+**Coverage note:** tests live under `test/` (separate package tree). Always use `-coverpkg=./internal/...,./pkg/...` when measuring; `make cover` handles this correctly.
+
+**Testcontainers note:** Postgres and Valkey integration tests spin up real containers via `testcontainers-go`. Docker must be running. Pass `-short` to skip integration tests without Docker.
+
+**Tool directive note:** `golangci-lint` and `swag` are declared as `tool` entries in `go.mod` and invoked via `go tool <name>`. They do not need to be installed separately.
+
+## Architecture
+
+Clean Architecture — dependencies point inward; outer layers never import inner layers.
+
+```
+iam-user-profile/
+├── api/
+│   └── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas
+├── cmd/
+│   └── server/
+│       ├── main.go                    # composition root (wiring)
+│       └── swagger_info.go            # swaggo metadata (@title, @version, security definitions)
+├── internal/
+│   ├── core/
+│   │   ├── domain/                    # entities, value objects, domain errors (no external deps)
+│   │   │   ├── user.go                # User, UserStatus, UserID, TenantID
+│   │   │   ├── availability.go        # Availability, AvailabilityStatus
+│   │   │   ├── llm_preferences.go     # LLMPreferences
+│   │   │   ├── notification_prefs.go  # NotificationPreference, UrgencyThreshold
+│   │   │   ├── llm_context.go         # LLMContext (composed read model)
+│   │   │   ├── events.go              # DomainEvent payload types
+│   │   │   └── errors.go              # ErrUserNotFound, ErrConflict, DomainError, NewError
+│   │   ├── port/                      # interfaces required by the core
+│   │   │   ├── user_repository.go
+│   │   │   ├── availability_repository.go
+│   │   │   ├── preferences_repository.go
+│   │   │   ├── cache.go               # Valkey interface
+│   │   │   ├── object_store.go        # S3 signature put/presign
+│   │   │   ├── event_publisher.go
+│   │   │   └── event_publisher_context.go
+│   │   └── service/                   # use cases
+│   │       ├── user_service.go
+│   │       ├── availability_service.go
+│   │       ├── preferences_service.go
+│   │       ├── llm_context_service.go
+│   │       ├── provisioning_service.go
+│   │       ├── validator.go           # ValidateDisplayName, ValidatePhone, ValidateTone, etc.
+│   │       └── helpers.go
+│   └── adapter/
+│       ├── inbound/
+│       │   ├── http/                  # Gin handlers, DTOs, middleware
+│       │   │   ├── user_handler.go
+│       │   │   ├── availability_handler.go
+│       │   │   ├── preferences_handler.go
+│       │   │   ├── llm_context_handler.go
+│       │   │   ├── signature_handler.go
+│       │   │   ├── internal_handler.go    # /internal/users routes (provision, patch, delete, OOO)
+│       │   │   ├── middleware.go          # GUCBridgeMiddleware, handleError, domainErrorStatus
+│       │   │   ├── dto.go
+│       │   │   ├── errors.go              # ErrorResponse, ValidationErrorsResponse, unwrapDomainError
+│       │   │   ├── validation.go          # respondValidationErrors, mustRC
+│       │   │   └── ratelimit_test.go      # presign rate-limit tests (white-box, package http)
+│       │   └── consumer/              # SQS consumer (wired, empty subscription at MVP)
+│       │       └── user_event_consumer.go
+│       └── outbound/
+│           ├── eventbus/              # event publishing: validate → Glue encode → insertEnvelope (PgBouncer-safe JSONB)
+│           │   ├── codec.go           # Codec interface, GlueCodec (18-byte header), NoopCodec
+│           │   ├── validating_codec.go # ValidatingCodec — wraps inner codec; validates against JSON Schema; fail-closed
+│           │   └── publisher.go       # Publisher (implements port.EventPublisher)
+│           ├── postgres/              # repository impls + migrations/
+│           │   ├── user_repository.go
+│           │   ├── availability_repository.go
+│           │   ├── preferences_repository.go
+│           │   ├── outbox_publisher.go    # legacy EventPublisher impl (kept; superseded by eventbus/)
+│           │   ├── db.go                  # TxRunner, withPool helper, transaction utilities
+│           │   ├── migrate.go
+│           │   └── migrations/
+│           ├── valkey/                # cache impl (go-redis/v9)
+│           │   └── cache.go
+│           ├── s3/                    # signature object store (aws-sdk-go-v2)
+│           │   └── object_store.go
+│           └── metrics/               # custom Prometheus counters/histograms
+│               └── business.go
+├── pkg/
+│   └── requestctx/
+│       └── context.go                 # typed RequestContext (uuid.UUID IDs), IsAdmin()
+├── docs/
+│   ├── swagger/                       # generated by `make swag` — checked in to repo
+│   │   ├── docs.go
+│   │   ├── swagger.json
+│   │   └── swagger.yaml
+│   └── architecture/                  # mermaid diagrams (layer model, flows, etc.)
+├── scripts/
+│   ├── init-db.sql                    # local dev DB setup (roles, extensions)
+│   └── init-localstack.sh             # LocalStack S3 bucket + SNS topic bootstrap
+├── deploy/helm/                       # Helm chart + values.yaml
+│   └── templates/
+│       ├── httproute.yaml             # Gateway API HTTPRoute (ingress.type: HTTPRoute — Envoy Gateway)
+│       └── securitypolicy.yaml        # Envoy Gateway SecurityPolicy (CORS + gateway-level rate limit)
+├── test/
+│   ├── unit/                          # fast unit tests (mocks, no Docker)
+│   ├── postgres/                      # RLS + DB integration (testcontainers)
+│   ├── integration/                   # cross-layer tests
+│   ├── e2e/                           # end-to-end
+│   ├── smoke/                         # live services
+│   └── fixtures/                      # shared test helpers
+├── Dockerfile  docker-compose.yml  Makefile  go.mod  .golangci.yml
+├── ARCHITECTURE.md                    # detailed architecture documentation (~900 lines)
+└── README.md                          # onboarding + quick-start (~1300 lines)
+```
+
+### Shared library dependencies
+
+```go
+require (
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon  v1.2.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events     v1.3.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon   v1.1.1
+)
+```
+
+- `platform-gincommon` — HTTP middleware, logging (Zap), tracing (OTel OTLP)
+- `platform-pgcommon` — PostgreSQL pool (`pgx/v5`), RLS GUC injection, migrations, error helpers
+- `platform-events` — transactional outbox, SNS publisher, SQS consumer (forward-compat, empty subscription at MVP)
+
+**Not a dependency:** `iam-keycloakclient` (User Profile never calls Keycloak Admin API).
+
+### Dependency rules (enforced in CI via `go-arch-lint`)
+
+- `core/domain` imports nothing outside itself
+- `core/port` imports only `core/domain`
+- `core/service` imports only `core/domain` and `core/port`
+- `adapter/*` implements `core/port`; nothing in `core/` imports `adapter/`
+
+## Key Files to Know
+
+- **`cmd/server/main.go`** — wiring, pool setup, middleware config, graceful shutdown; `validateRequiredEnv`, `startModelFetcher`, `runOOOSweep`.
+- **`cmd/server/swagger_info.go`** — swaggo `@title`/`@version`/security definition annotations; entry point for `make swag`.
+- **`internal/core/domain/*.go`** — entities, value objects, `DomainError`; no external deps.
+- **`internal/core/service/validator.go`** — all field-level validation functions (`ValidateDisplayName`, `ValidatePhone`, `ValidateTimezone`, `ValidateLocale`, `ValidateLLMTone`, `ValidateCredentials`, `ValidateContextDocuments` ≤10×≤1000 chars, `ValidateTemplates` ≤20×≤500 chars).
+- **`internal/core/service/*.go`** — use cases, event building.
+- **`internal/adapter/inbound/http/middleware.go`** — `GUCBridgeMiddleware` (bridges gincommon identity headers → typed `RequestContext` + pgcommon `GUCSet`); `handleError`/`domainErrorStatus`.
+- **`internal/adapter/inbound/http/errors.go`** — `ErrorResponse`, `ValidationErrorsResponse`, `unwrapDomainError`.
+- **`internal/adapter/inbound/http/validation.go`** — `respondValidationErrors`, `mustRC` (extracts typed `RequestContext` or aborts with 401).
+- **`internal/adapter/inbound/http/internal_handler.go`** — internal-only routes: provision, patch, soft-delete, OOO delegation.
+- **`internal/adapter/outbound/postgres/user_repository.go`** — `Upsert`/`Update` pre-serialize `Credentials` via `json.Marshal` before passing to pgx (required for PgBouncer simple-protocol mode).
+- **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam-user-events`: channel, all four message types, Glue wire-format trait, per-event payload schemas.
+- **`internal/adapter/outbound/eventbus/codec.go`** — `Codec` interface; `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup); `NoopCodec` (dev/test).
+- **`internal/adapter/outbound/eventbus/validating_codec.go`** — `ValidatingCodec` wraps an inner `Codec`; validates the JSON payload against the registered JSON Schema before calling the inner codec. Returns an error for any unregistered event type (fail-closed). All 4 domain event types must be registered in `NewValidatingCodec`.
+- **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → Glue-encodes → `insertEnvelope` (PgBouncer-safe JSONB insert; bypasses `platform-events/outbox.Enqueue` which passes `[]byte` — invalid JSONB in simple-protocol mode).
+- **`internal/adapter/outbound/postgres/outbox_publisher.go`** — legacy `EventPublisher` impl; superseded by `eventbus/publisher.go` (kept for reference).
+- **`internal/adapter/outbound/valkey/cache.go`** — cache implementation (go-redis/v9).
+- **`pkg/requestctx/context.go`** — typed `RequestContext` (uuid.UUID IDs), `IsAdmin()`.
+- **`docs/swagger/`** — generated API spec (checked in); regenerate with `make swag`.
+- **`test/postgres/rls_test.go`** — RLS policy enforcement tests (canonical fail-closed cases).
+- **`test/fixtures/*.go`** — mock logger, mock cache, test DB bootstrap. Note: `db.go` uses `PGBouncerMode: false` (extended protocol) — tests pass binary JSONB encoding that would fail in production's `PGBouncerMode: true` (simple protocol).
+
+## See Also
+
+Detailed reference docs in `.claude/`:
+- [Database Schema](database.md) — tables, RLS, pool config, migrations, triggers
+- [API, Caching & Events](api-and-events.md) — endpoints, cache keys, event types
+- [Request Flows & Concurrency](flows-and-concurrency.md) — provisioning, OOO, GDPR, optimistic locking
+- [Operations](operations.md) — security, observability, configuration, CI/CD
+- [Development Guide](development-guide.md) — design decisions, extending, workflow, troubleshooting, error codes
+
+Supplementary docs in the repo root:
+- **`README.md`** — onboarding, prerequisites, quick-start, local dev setup
+- **`ARCHITECTURE.md`** — detailed architecture narrative with Mermaid diagrams

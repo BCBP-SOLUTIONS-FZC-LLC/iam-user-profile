@@ -27,6 +27,21 @@ go.work.sum
 # env file
 .env
 
+# macOS
+.DS_Store
+
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Claude Code agent worktrees (temporary, not project code)
+.claude/worktrees/
+
+# Build output
+bin/
+
+# root-level binary (go build ./cmd/server without -o)
+/server
+
+# local docker overrides
+docker-compose.override.yml
