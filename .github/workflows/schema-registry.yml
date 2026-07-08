@@ -611,6 +611,12 @@ jobs:
   # ── PR check (read-only) ─────────────────────────────────────────────────────
   # Validates and diffs against the staging registry before merge so developers
   # see breaking-change failures without waiting for a post-merge push to main.
+  # The AWS-dependent steps (credentials + registry diff) are individually
+  # skipped — not failed — when AWS credentials aren't configured for the
+  # staging environment (e.g. fork PRs, which don't receive repo/environment
+  # secrets, or repos where these secrets haven't been set up yet). GitHub
+  # Actions does not expose the `secrets` context in job-level `if:`, so the
+  # job itself always runs; schema validation (no AWS needed) always runs too.
   pr-check:
     name: Schema diff check (PR → staging)
     runs-on: ubuntu-latest
@@ -642,7 +648,23 @@ jobs:
             --asyncapi   api/asyncapi.yaml \
             --schema-dir internal/eventschema
 
+      # secrets.* cannot be referenced directly in `if:` conditions (GitHub Actions
+      # restriction) — pipe them into env here so later steps can branch on it.
+      - name: Check AWS credentials configured
+        id: aws_check
+        env:
+          HAS_KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          HAS_SECRET: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -n "$HAS_KEY" ] && [ -n "$HAS_SECRET" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=AWS credentials not configured::Skipping staging registry diff — AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY are not set for the staging environment (expected for fork PRs)."
+          fi
+
       - name: Configure AWS credentials
+        if: steps.aws_check.outputs.configured == 'true'
         uses: aws-actions/configure-aws-credentials@v4.3.1
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -650,6 +672,7 @@ jobs:
           aws-region: ${{ vars.AWS_REGION }}
 
       - name: Diff schemas against staging registry
+        if: steps.aws_check.outputs.configured == 'true'
         env:
           REGISTRY_NAME: ${{ vars.GLUE_REGISTRY_NAME }}
           AWS_REGION: ${{ vars.AWS_REGION }}
