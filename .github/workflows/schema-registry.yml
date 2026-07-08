@@ -17,7 +17,7 @@
 #   2. Check schema freeze     — blocks AWS steps when SCHEMA_FREEZE=true
 #   3. Configure credentials   — AWS IAM credentials for Glue / CloudWatch
 #   4. Detect orphaned schemas — warn on Glue schemas without a repo file (never deletes)
-#   5. Assess event usage      — CloudWatch per-event activity; classify ACTIVE/COLD/NEVER_SEEN
+#   5. Assess event usage      — Prometheus per-event activity (or skipped if PROMETHEUS_URL unset); classify ACTIVE/COLD/NEVER_SEEN
 #   6. Enforce usage→lifecycle — Rule 1: NEVER_SEEN+active→deprecated; Rule 2: NEVER_SEEN+deprecated→retired
 #   7. Diff vs. registry       — fail on breaking changes before any upload
 #   8. Register schemas        — idempotent create/update (registry ensured inside this step)
