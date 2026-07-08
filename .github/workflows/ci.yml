@@ -3,12 +3,12 @@
 # Parallel flow:
 #
 #   validate-test ──────┐
-#   lint-dockerfile ────┤──► coverage ──┐
-#   build-image ────────┤   trivy ──────┤──► pr-summary (PR events only)
-#                       └── smoke ──────┤──► push       (push events only, needs quality too)
+#   lint-dockerfile ────┤──► trivy ──────┐
+#   build-image ────────┤   smoke ───────┤──► pr-summary (PR events only)
+#                       └────────────────┤──► push       (push events only, needs quality too)
 #   validate-quality ───────────────────┘
 #
-# validate-test gates coverage/trivy/smoke (correctness).
+# validate-test runs the race+coverage gate and gates trivy/smoke (correctness).
 # validate-quality gates push/release only (style + lint).
 # pr-summary posts a status table on pull_request events (skipped if upstream jobs fail).
 #
@@ -117,75 +117,7 @@ jobs:
           secrets: |
             go_private_token=${{ secrets.GO_PRIVATE_TOKEN }}
 
-  # ── gates on validate-test + lint-dockerfile + build-image ───────────────
-  coverage:
-    name: Coverage
-    runs-on: ubuntu-latest
-    needs: [validate-test, lint-dockerfile, build-image]
-    timeout-minutes: 20
-    outputs:
-      pct: ${{ steps.gate.outputs.pct }}
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: user_profile_app
-          POSTGRES_PASSWORD: testpassword
-          POSTGRES_DB: user_profile
-        ports:
-          - 5432:5432
-        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
-      redis:
-        image: valkey/valkey:8-alpine
-        ports:
-          - 6379:6379
-        options: '--health-cmd "valkey-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.0
-
-      - name: Set up Go
-        uses: actions/setup-go@v6.5.0
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            go.mod
-
-      # -race is intentionally omitted here. Race detection is enforced by the
-      # mandatory "Race Detector" step in the validate/test job, which must pass
-      # before this job starts. Removing -race makes the coverage pass ~30% faster.
-      - name: Run tests with coverage
-        env:
-          PG_HOST: localhost
-          PG_PORT: '5432'
-          PG_USER: user_profile_app
-          PG_PASSWORD: testpassword
-          PG_DBNAME: user_profile
-          PG_SSLMODE: disable
-          MIGRATION_DATABASE_URL: postgres://user_profile_app:testpassword@localhost:5432/user_profile?sslmode=disable
-          VALKEY_URL: localhost:6379
-          TESTCONTAINERS_RYUK_DISABLED: 'true'
-          S3_BUCKET: test-signatures
-        run: make test-ci
-
-      - name: Coverage gate (≥ 95%)
-        id: gate
-        run: |
-          tail -n +2 coverage-postgres.out >> coverage.out
-          tail -n +2 coverage-int.out      >> coverage.out
-          bash .github/scripts/coverage-gate.sh
-
-      - name: Upload coverage report
-        uses: actions/upload-artifact@v7.0.1
-        if: always()
-        with:
-          name: coverage-report-${{ github.sha }}
-          path: coverage.out
-          if-no-files-found: ignore
-          retention-days: 30
-
-  # ── gates on build-image, runs in parallel with coverage + smoke ─────────
+  # ── gates on build-image, runs in parallel with smoke ─────────────────────
   trivy:
     name: Trivy CVE scan
     runs-on: ubuntu-latest
@@ -270,7 +202,7 @@ jobs:
           path: sbom.cyclonedx.json
           retention-days: 90
 
-  # ── gates on validate-test + build-image, runs in parallel with coverage + trivy
+  # ── gates on validate-test + build-image, runs in parallel with trivy
   smoke:
     name: Smoke tests
     runs-on: ubuntu-latest
@@ -305,7 +237,7 @@ jobs:
   pr-summary:
     name: PR summary
     runs-on: ubuntu-latest
-    needs: [validate-test, validate-quality, lint-dockerfile, build-image, coverage, trivy, smoke]
+    needs: [validate-test, validate-quality, lint-dockerfile, build-image, trivy, smoke]
     if: github.event_name == 'pull_request'
     timeout-minutes: 5
     permissions:
@@ -325,7 +257,7 @@ jobs:
   push:
     name: Push image → GHCR
     runs-on: ubuntu-latest
-    needs: [coverage, trivy, smoke, validate-quality]
+    needs: [validate-test, trivy, smoke, validate-quality]
     if: github.event_name == 'push'
     timeout-minutes: 10
     permissions:

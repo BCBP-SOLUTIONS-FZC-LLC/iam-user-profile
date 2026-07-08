@@ -1,7 +1,7 @@
 # Reusable workflow — test gate.
-# Race detector (unit · postgres · integration) + arch lint +
+# Race detector (unit · postgres · integration) + coverage + arch lint +
 # Swagger staleness + event schema sync.
-# Called by ci.yml and release.yml. Gates coverage, trivy, and smoke.
+# Called by ci.yml and release.yml. Gates trivy and smoke.
 name: Validate / Test
 
 "on":
@@ -12,6 +12,10 @@ name: Validate / Test
         type: string
         required: false
         default: ''
+    outputs:
+      pct:
+        description: 'Total statement coverage percentage'
+        value: ${{ jobs.test.outputs.pct }}
 
 permissions:
   contents: read
@@ -25,6 +29,8 @@ jobs:
     name: test
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      pct: ${{ steps.gate.outputs.pct }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.0
@@ -58,8 +64,8 @@ jobs:
         run: go mod verify
 
       # Mandatory blocking gate: runs the full test suite with -race and coverage.
-      # Any data race detected here blocks all downstream jobs (coverage,
-      # trivy, smoke, push, release). Do NOT remove or skip.
+      # Any data race detected here blocks all downstream jobs (trivy, smoke,
+      # push, release). Do NOT remove or skip.
       - name: Tests — unit · postgres · integration (race + coverage)
         env:
           TESTCONTAINERS_RYUK_DISABLED: 'true'
@@ -69,7 +75,17 @@ jobs:
       # via _merge-coverage. Assert the combined statement coverage meets 95%.
       # Do not lower this threshold.
       - name: Coverage threshold gate (≥ 95%)
+        id: gate
         run: bash .github/scripts/coverage-gate.sh
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: coverage-report-${{ github.sha }}
+          path: coverage.out
+          if-no-files-found: ignore
+          retention-days: 30
 
       # Enforces Clean Architecture dependency rules defined in .go-arch-lint.yml.
       # Prevents adapter code from being imported by core/domain or core/service.

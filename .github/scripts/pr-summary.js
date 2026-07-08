@@ -9,13 +9,13 @@ function icon(r) {
   return '❌';
 }
 
-const coveragePct = needs.coverage?.outputs?.pct;
+const coveragePct = needs['validate-test']?.outputs?.pct;
 
 const rows = [
   ['Tests & race detector', 'validate-test'],
   ['Dockerfile lint',        'lint-dockerfile'],
   ['Image build (cache)',    'build-image'],
-  ['Coverage ≥ 95%',         'coverage'],
+  ['Coverage ≥ 95%',         'validate-test'],
   ['Trivy CVE scan',         'trivy'],
   ['Smoke tests',            'smoke'],
   ['Code quality',           'validate-quality'],
@@ -26,7 +26,7 @@ const table = rows
     const label = row[0];
     const key   = row[1];
     const r     = needs[key]?.result || 'skipped';
-    const value = (key === 'coverage' && coveragePct)
+    const value = (label === 'Coverage ≥ 95%' && coveragePct)
       ? parseFloat(coveragePct).toFixed(1) + '%'
       : '`' + r + '`';
     return '| ' + icon(r) + ' | ' + label + ' | ' + value + ' |';
