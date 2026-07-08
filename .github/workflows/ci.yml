@@ -261,7 +261,12 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         with:
-          script-path: .github/scripts/pr-summary.js
+          script: |
+            const fs = require('fs')
+            const code = fs.readFileSync('.github/scripts/pr-summary.js', 'utf8')
+            const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+            const run = new AsyncFunction('github', 'context', 'core', 'require', 'process', code)
+            await run(github, context, core, require, process)
 
   # ── push to GHCR on merge to main ────────────────────────────────────────
   push:
