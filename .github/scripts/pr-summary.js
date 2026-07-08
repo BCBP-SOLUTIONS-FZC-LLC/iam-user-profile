@@ -54,7 +54,7 @@ const body = [
     context.repo.owner +
     '/' +
     context.repo.repo +
-    '/security/code-scanning)',
+    '/security)',
 ].join('\n');
 
 const { data: comments } = await github.rest.issues.listComments({
