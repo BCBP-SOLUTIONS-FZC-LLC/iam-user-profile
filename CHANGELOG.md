@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-07-08
+
+First tagged release.
+
 ### Added
 
 - **`platform-schemagov v0.3.0`** — `schema-gov prune` command available: identifies and
@@ -117,9 +121,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and gated on coverage. The gate, `coverage.out` artifact upload, and the `pct` output
   consumed by `pr-summary` now live in `validate-test.yml`'s `test` job; `pr-summary` and
   `push` depend on `validate-test` directly.
-- **CI: `build-image`** now builds `linux/amd64` only on PRs (multi-arch build is
-  unnecessary there) and keeps `linux/amd64` + `linux/arm64` on push/manual runs; job
-  timeout raised 15m → 25m.
+- **CI: `build-image`** now always builds `linux/amd64` only — it exists solely to warm
+  the cache for the `trivy`/`smoke` load steps, both of which use amd64, so building
+  arm64 there too paid for QEMU emulation with no consumer (a contributor to timeouts on
+  `main`). The real multi-arch (`amd64`+`arm64`) image is still built and published by the
+  separate `push` job. Job timeout raised 15m → 25m.
 - **`internal/eventschema/*.json` renamed** from dot-notation (`user.provisioned.json`) to
   underscore-notation (`user_provisioned.json`) to match `schema-gov validate`'s Pass 7
   (AsyncAPI↔schema coverage) file-naming convention.
@@ -158,3 +164,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `internal/adapter/outbound/eventbus/validating_codec.go` and `test/unit/events/` were
   never actually removed — the prior entry describing their removal was incorrect.
   `ValidatingCodec` was added afterward (see Added, above) and both are active.
+
+### Changed (pre-release hardening)
+
+- **GitHub Actions dependency bumps** (Dependabot): `docker/login-action` 4.2.0 → 4.4.0,
+  `docker/build-push-action` 7.2.0 → 7.3.0, `github/codeql-action` 4.36.2 → 4.37.0,
+  `azure/setup-helm` 4.2.0 → 5.0.1, `aws-actions/configure-aws-credentials` 4.3.1 → 6.2.2
+  (major version bump — verify behavior on the next `schema-prune`/`schema-health-quarterly`
+  run, both of which use this action).
+
+### Fixed (pre-release hardening)
+
+- **`ci.yml`'s `pr-summary` job had zero repo-read access** — its `permissions:` block
+  declared only `pull-requests: write`; once a job declares its own `permissions`,
+  everything unlisted defaults to `none`. `Checkout` failed with "repository not found"
+  regardless of any `CI_REPO_READ_TOKEN` fallback, since `GITHUB_TOKEN` itself had no
+  `contents` scope for that job. Every other job already declared `contents: read`
+  explicitly or inherited it from the workflow-level default. Added `contents: read`.
+- **`schema-registry.yml`'s `pr-check` job failed outright** when AWS credentials weren't
+  configured for the `staging` environment (e.g. repos where they haven't been set up
+  yet). The `Configure AWS credentials` and `Diff schemas against staging registry` steps
+  now check a preceding step's output and skip cleanly instead — `secrets.*` cannot be
+  referenced directly in `if:` conditions, so the secrets are piped into `env` first.
+  Schema validation (no AWS needed) still always runs.
+- **Dependabot couldn't resolve the Go module graph at all** — `git_dependencies_not_reachable`
+  on every `gomod` update, including unrelated public dependencies, because it had no
+  credentials for the private `platform-events`/`platform-gincommon`/`platform-pgcommon`
+  modules and Go module resolution needs the full build list to succeed. Added a `git`
+  registry entry to `.github/dependabot.yml` using a `GO_PRIVATE_TOKEN` secret — this must
+  be added under **Settings → Secrets and variables → Dependabot** (a separate store from
+  Actions secrets, even when reusing the same name/value).
