@@ -133,12 +133,12 @@ GitHub Actions (`.github/workflows/`):
 
 3. **Additional jobs:**
    - `lint-dockerfile` — Hadolint
-   - `build-image` — Docker Buildx build + GHCR cache; `linux/amd64` only on PRs, `linux/amd64` + `linux/arm64` on push/manual runs
+   - `build-image` — Docker Buildx build + GHCR cache; `linux/amd64` only
    - `changelog-check` — fails if CHANGELOG.md not updated when source changes
    - `trivy` — CVE scan (CRITICAL/HIGH); SARIF + CycloneDX SBOM
    - `smoke` — smoke tests against cached image
    - `pr-summary` — posts Markdown status table on every PR push
 
-4. **Push to `main`** — builds + pushes multi-platform image to GHCR; signs with Cosign keyless signing (Sigstore OIDC); self-verifies signature.
+4. **Push to `main`** — builds + pushes `linux/amd64` image to GHCR; signs with Cosign keyless signing (Sigstore OIDC); self-verifies signature.
 
 5. **Release (`v*` tags)** — validate → build → CVE scan → SBOM → Cosign sign+verify → **deploy-gate** (Helm upgrade + rollout verify + 2-min error-rate check; auto-rollback via `helm rollback`) → GitHub Release with semver tags, checksums, SBOM, SLSA provenance. Schema registry jobs register event schemas to Glue via `schema-gov register`.

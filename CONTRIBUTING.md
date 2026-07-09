@@ -197,7 +197,7 @@ This service is deployed as a containerised microservice (3–10 replicas, HPA o
 
 **On push to `main`:**
 1. `validate-test` (race detector + coverage gate ≥ 95%) and `validate-quality` jobs run in parallel.
-2. Docker image is built (multi-platform, `linux/amd64` + `linux/arm64`) with layers cached in GHA + GHCR registry cache.
+2. Docker image is built (`linux/amd64` only) with layers cached in GHA + GHCR registry cache.
 3. Trivy CVE scan and smoke tests run in parallel, gated on `validate-test` + `build-image`.
 4. On success the image is pushed to GHCR and signed with Cosign keyless signing.
 5. The Helm chart in `deploy/helm/` is applied by the platform CD pipeline.

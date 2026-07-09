@@ -970,13 +970,13 @@ GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 
 **Additional CI jobs:**
 - `lint-dockerfile` — Hadolint best-practice check
-- `build-image` — Docker Buildx build cached to GHA + GHCR registry cache (fork-safe); `linux/amd64` only on PRs, `linux/amd64` + `linux/arm64` on push/manual runs
+- `build-image` — Docker Buildx build cached to GHA + GHCR registry cache (fork-safe); `linux/amd64` only
 - `changelog-check` — fails the PR if `CHANGELOG.md` is not updated when files under `internal/`, `api/`, `deploy/`, or `cmd/` change
 - `trivy` — CVE scan (CRITICAL/HIGH/UNKNOWN); SARIF uploaded to Security tab; CycloneDX SBOM artifact retained 90 days
 - `smoke` — smoke tests against the cached image
 - `pr-summary` — posts or updates a single Markdown status table on every PR push, including live coverage % (read from `validate-test`'s `pct` output)
 
-**Push to `main`** — `push` job: builds and pushes a multi-platform image (`linux/amd64` + `linux/arm64`) to GHCR, signs it with Cosign keyless signing (Sigstore OIDC), and self-verifies the signature.
+**Push to `main`** — `push` job: builds and pushes a `linux/amd64` image to GHCR, signs it with Cosign keyless signing (Sigstore OIDC), and self-verifies the signature.
 
 **Release** (`v*` tags): validate → build → docker (CVE scan + SBOM + Cosign sign+verify) → **deploy-gate** (Helm upgrade + rollout verify + 2-min error-rate check; auto-rollback via `helm rollback` on failure) → GitHub Release with semver tags, `checksums.txt`, CycloneDX SBOM, and SLSA provenance. Schema registry jobs (`schema-registry.yml`) register event schemas to AWS Glue via `schema-gov register` and commit `docs/schema-changelog.md`.
 

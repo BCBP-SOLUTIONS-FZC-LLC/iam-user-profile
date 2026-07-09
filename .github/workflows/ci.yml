@@ -276,7 +276,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [validate-test, trivy, smoke, validate-quality]
     if: github.event_name == 'push'
-    # Multi-arch publish (amd64+arm64) with attestations can exceed 10 minutes.
+    # amd64-only publish with provenance/SBOM attestations can exceed 10 minutes.
     timeout-minutes: 25
     permissions:
       contents: read
@@ -318,7 +318,9 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
+          # amd64-only by design — release.yml's docker job is also amd64-only
+          # (no platforms: key there either, so it defaults to the runner's arch).
+          platforms: linux/amd64
           pull: true
           push: true
           provenance: true
