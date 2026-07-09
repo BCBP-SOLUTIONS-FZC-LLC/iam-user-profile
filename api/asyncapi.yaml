@@ -1072,18 +1072,29 @@ components:
         ip_address:
           type: string
           description: |
-            Client IP address at the time the event was triggered.
-            Available in platform-events via events.WithIPAddress — not set by
-            this service (GDPR: IP is PII that should not fan out to all consumers;
-            access logs at the API gateway layer are the correct audit source).
-            Absent on all events from this service.
+            Client IP address of the end-user request that triggered the event.
+            Sourced from the inbound X-Forwarded-For header via platform-gincommon
+            middleware and propagated to the envelope by platform-events
+            events.WithIPAddress at publish time.
+            Population rule (LLD §7.3):
+              • User-initiated endpoints (all /api/v1/users/* routes) — POPULATED.
+              • Machine-to-machine /api/v1/internal/* endpoints — ABSENT (null),
+                since the caller is another service, not an end-user request.
+              • Background workers (OOO expiry sweep §8.9, GDPR scrub) — ABSENT
+                (null), since no inbound HTTP request exists.
+          example: "203.0.113.42"
         user_agent:
           type: string
           description: |
-            HTTP User-Agent header value from the request that triggered the event.
-            Available in platform-events via events.WithUserAgent — not set by
-            this service (same GDPR rationale as ip_address).
-            Absent on all events from this service.
+            HTTP User-Agent header value from the end-user request that triggered
+            the event. Sourced from the inbound User-Agent header via
+            platform-gincommon middleware and propagated to the envelope by
+            platform-events events.WithUserAgent at publish time.
+            Population rule matches ip_address (LLD §7.3):
+              • User-initiated /api/v1/users/* routes — POPULATED.
+              • Machine-to-machine /api/v1/internal/* routes — ABSENT (null).
+              • Background workers — ABSENT (null).
+          example: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 
     # ── Per-event envelopes (base + typed data) ──────────────────────────────
     UserProvisionedEnvelope:
