@@ -1503,7 +1503,7 @@ const docTemplate = `{
             "type": "object",
             "required": [
                 "object_key",
-                "signature_image_hash"
+                "sha256"
             ],
             "properties": {
                 "expected_version": {
@@ -1517,7 +1517,7 @@ const docTemplate = `{
                     "minLength": 1,
                     "example": "f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"
                 },
-                "signature_image_hash": {
+                "sha256": {
                     "type": "string",
                     "example": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
                 }
@@ -1545,14 +1545,6 @@ const docTemplate = `{
         "http.LLMContextResponse": {
             "type": "object",
             "properties": {
-                "availability_status": {
-                    "allOf": [
-                        {
-                            "$ref": "#/definitions/http.AvailabilityStatus"
-                        }
-                    ],
-                    "example": "ooo"
-                },
                 "context_documents": {
                     "type": "array",
                     "items": {
@@ -1586,11 +1578,6 @@ const docTemplate = `{
                     "items": {
                         "type": "string"
                     }
-                },
-                "tenant_id": {
-                    "type": "string",
-                    "format": "uuid",
-                    "example": "f0e1d2c3-b4a5-6789-0fed-cba987654321"
                 },
                 "timezone": {
                     "type": "string",
@@ -1766,6 +1753,11 @@ const docTemplate = `{
                     "maxLength": 254,
                     "example": "alice.smith@acmecorp.com"
                 },
+                "event_time": {
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-06-01T12:00:00Z"
+                },
                 "job_title": {
                     "type": "string",
                     "maxLength": 200,
@@ -1850,9 +1842,16 @@ const docTemplate = `{
         "http.PresignRequest": {
             "type": "object",
             "required": [
+                "byte_size",
                 "content_type"
             ],
             "properties": {
+                "byte_size": {
+                    "type": "integer",
+                    "maximum": 1048576,
+                    "minimum": 1,
+                    "example": 48213
+                },
                 "content_type": {
                     "allOf": [
                         {
@@ -1866,13 +1865,9 @@ const docTemplate = `{
         "http.PresignResponse": {
             "type": "object",
             "properties": {
-                "expires_in_seconds": {
+                "expires_in": {
                     "type": "integer",
                     "example": 300
-                },
-                "max_file_size_bytes": {
-                    "type": "integer",
-                    "example": 1048576
                 },
                 "object_key": {
                     "type": "string",
@@ -2053,6 +2048,11 @@ const docTemplate = `{
                     "type": "string",
                     "example": "f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"
                 },
+                "updated_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-06-01T12:00:00Z"
+                },
                 "user_id": {
                     "type": "string",
                     "format": "uuid",
@@ -2074,17 +2074,23 @@ const docTemplate = `{
         "http.SignatureURLResponse": {
             "type": "object",
             "properties": {
-                "expires_in_seconds": {
-                    "type": "integer",
-                    "example": 300
-                },
                 "signature_image_hash": {
                     "type": "string",
                     "example": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
                 },
-                "url": {
+                "signature_url": {
                     "type": "string",
                     "example": "https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."
+                },
+                "updated_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-06-01T12:00:00Z"
+                },
+                "user_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "example": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
                 }
             }
         },
