@@ -38,7 +38,11 @@ func (m *mockScannerRow) Scan(dest ...any) error {
 		case 5:
 			*d.(*bool) = false // display_name_overridden
 		case 6:
-			*d.(*string) = "" // job_title
+			// job_title is nullable per migration 000031 (LLD §8.7 scrub semantics)
+			// — scanUser reads it as **string. Historic mocks used *string;
+			// updated to match the current column type.
+			jt := ""
+			*d.(**string) = &jt
 		case 7:
 			*d.(*bool) = false // job_title_overridden
 		case 8:
@@ -60,12 +64,16 @@ func (m *mockScannerRow) Scan(dest ...any) error {
 		case 16:
 			*d.(*[]byte) = m.credJSON // credentials (JSONB → []byte)
 		case 17:
-			*d.(*int64) = 1 // record_version
+			*d.(*bool) = false // signature_erasure_pending (LLD v10)
 		case 18:
-			*d.(*time.Time) = now // created_at
+			*d.(**time.Time) = nil // last_idp_sync_at (LLD v10)
 		case 19:
-			*d.(*time.Time) = now // updated_at
+			*d.(*int64) = 1 // record_version
 		case 20:
+			*d.(*time.Time) = now // created_at
+		case 21:
+			*d.(*time.Time) = now // updated_at
+		case 22:
 			*d.(**time.Time) = nil // deleted_at
 		}
 	}

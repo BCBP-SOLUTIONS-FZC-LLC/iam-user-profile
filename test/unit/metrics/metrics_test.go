@@ -104,6 +104,58 @@ func TestRegister_DevVersion_WhenBuildVersionUnset(t *testing.T) {
 	assert.NotNil(t, metrics.UsersProvisioned)
 }
 
+// ── LLD v10 §11.2 metrics ────────────────────────────────────────────────────
+
+// TestRegister_LLDv10_MetricsInitialized covers T-41 through T-45: verify each
+// LLD v10 metric is registered and non-nil after Register().
+//
+// NOTE: no t.Parallel — Register() writes to package-level vars, so parallel
+// invocations racing with sibling tests in this package trip the race
+// detector. All existing tests in this file also run serially.
+func TestRegister_LLDv10_MetricsInitialized(t *testing.T) {
+	func() {
+		defer func() { recover() }() //nolint:errcheck
+		metrics.Register()
+	}()
+	assert.NotNil(t, metrics.StaleIdpSyncSkipped, "iam_stale_idp_sync_skipped_total")
+	assert.NotNil(t, metrics.ProvisionalUsersStale, "iam_provisional_users_stale")
+	assert.NotNil(t, metrics.SignatureErasurePending, "iam_signature_erasure_pending")
+	assert.NotNil(t, metrics.SignatureErasureFailed, "iam_signature_erasure_failed_total")
+	assert.NotNil(t, metrics.RLSViolations, "iam_rls_violations_total")
+}
+
+// TestRegister_LLDv10_MetricsAreUsable covers T-46: increment / set each
+// LLD v10 metric to prove the label sets accepted by the code compile-match
+// the Prometheus registration. Runs serially — see note on the sibling test.
+func TestRegister_LLDv10_MetricsAreUsable(t *testing.T) {
+	func() {
+		defer func() { recover() }() //nolint:errcheck
+		metrics.Register()
+	}()
+	if metrics.StaleIdpSyncSkipped == nil {
+		t.Skip("metrics not initialised — duplicate-registration race")
+	}
+	assert.NotPanics(t, func() {
+		metrics.StaleIdpSyncSkipped.WithLabelValues("test").Inc()
+	})
+	assert.NotPanics(t, func() {
+		metrics.ProvisionalUsersStale.Set(5)
+	})
+	assert.NotPanics(t, func() {
+		metrics.SignatureErasurePending.Set(2)
+	})
+	assert.NotPanics(t, func() {
+		metrics.SignatureErasurePendingStale.Set(1)
+	})
+	assert.NotPanics(t, func() {
+		metrics.SignatureErasureFailed.WithLabelValues("test", "delete_primary").Inc()
+	})
+	assert.NotPanics(t, func() {
+		metrics.RLSViolations.WithLabelValues("cross_tenant_access").Inc()
+		metrics.RLSViolations.WithLabelValues("missing_or_invalid_guc").Inc()
+	})
+}
+
 // TestRegister_AvailabilityChanges_AllValidStatuses verifies the counter vec
 // accepts each of the three valid availability status labels.
 func TestRegister_AvailabilityChanges_AllValidStatuses(t *testing.T) {

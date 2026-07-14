@@ -9,30 +9,54 @@ import (
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// UserRepository is the postgres-backed implementation of port.UserRepository.
+//
+// It carries two pools:
+//   - pool     — the RLS-scoped app pool, used for every tenant-scoped operation.
+//   - sysPool  — an optional BYPASSRLS pool used only by the compliance /
+//     reconciler paths (LLD §4.4). When unset the same reads execute on the
+//     app pool and RLS filters them out; production wiring must supply a
+//     sysPool via WithSysPool so cross-tenant enumeration works.
 type UserRepository struct {
-	pool *pgcommon.Pool
+	pool    *pgcommon.Pool
+	sysPool *pgxpool.Pool
 }
 
 func NewUserRepository(pool *pgcommon.Pool) *UserRepository {
 	return &UserRepository{pool: pool}
 }
 
+// WithSysPool attaches a BYPASSRLS pool used by the erasure reconciler and the
+// compliance-metric exporters. Passing nil clears it.
+func (r *UserRepository) WithSysPool(sysPool *pgxpool.Pool) *UserRepository {
+	r.sysPool = sysPool
+	return r
+}
+
 func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, error) {
 	var u domain.User
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		// Filter out soft-deleted rows so callers never see a scrubbed
+		// user (LLD §8.7). SoftDelete flips status→'deleted' and sets
+		// deleted_at; either check is sufficient but both make the intent
+		// obvious and let the planner use whichever index is cheapest.
 		row := tx.QueryRow(ctx, `
 			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
 			       job_title, job_title_overridden, timezone, locale, phone,
 			       signature_key, signature_image_hash, status, source, provisional, credentials,
+			       signature_erasure_pending, last_idp_sync_at,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
-			WHERE id = $1 AND tenant_id = $2`, userID, tenantID)
+			WHERE id = $1 AND tenant_id = $2
+			  AND status <> 'deleted' AND deleted_at IS NULL`, userID, tenantID)
 		return scanUser(row, &u)
 	})
 	if err != nil {
@@ -63,9 +87,11 @@ func (r *UserRepository) FindManyByIDs(ctx context.Context, tenantID uuid.UUID, 
 			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
 			       job_title, job_title_overridden, timezone, locale, phone,
 			       signature_key, signature_image_hash, status, source, provisional, credentials,
+			       signature_erasure_pending, last_idp_sync_at,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
-			WHERE id = ANY($1::uuid[]) AND tenant_id = $2`, pgArrayLiteral, tenantID)
+			WHERE id = ANY($1::uuid[]) AND tenant_id = $2
+			  AND status <> 'deleted' AND deleted_at IS NULL`, pgArrayLiteral, tenantID)
 		if err != nil {
 			return err
 		}
@@ -108,9 +134,39 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 				timezone               = EXCLUDED.timezone,
 				locale                 = EXCLUDED.locale,
 				credentials            = EXCLUDED.credentials,
-				provisional            = EXCLUDED.provisional AND users.provisional,
+				-- LLD §5.4 #15: enrichment always clears provisional (a full
+				-- IdP payload has arrived). One-way flip: once cleared, a later
+				-- provisional=true replay must not re-set it.
+				provisional            = false,
+				-- LLD §5.4 #15: source is a one-way promotion — local rows
+				-- become federated when the IdP first sees them, never the
+				-- reverse. Preserve local unless upstream explicitly promotes.
+				source                 = CASE
+				                              WHEN users.source = 'local' AND EXCLUDED.source = 'federated' THEN 'federated'
+				                              ELSE users.source
+				                         END,
 				status                 = EXCLUDED.status
-			WHERE users.deleted_at IS NULL`,
+			-- LLD-mandated idempotency guard (§4.3, provisioning path):
+			--   • deleted_at IS NULL — do not resurrect soft-deleted users.
+			--   • Provisional row OR any incoming field differs — otherwise the
+			--     UPDATE is a true no-op so touch_row's WHEN clause keeps
+			--     updated_at / record_version stable across replayed events.
+			--   • Overridden fields skipped in the diff so a replayed IdP event
+			--     against a locally-overridden display_name/job_title does not
+			--     mark the row hot.
+			WHERE users.deleted_at IS NULL
+			  AND (
+			      users.provisional
+			   OR users.email                                                            IS DISTINCT FROM EXCLUDED.email
+			   OR users.username                                                         IS DISTINCT FROM EXCLUDED.username
+			   OR (NOT users.display_name_overridden AND users.display_name              IS DISTINCT FROM EXCLUDED.display_name)
+			   OR (NOT users.job_title_overridden    AND users.job_title                 IS DISTINCT FROM EXCLUDED.job_title)
+			   OR users.timezone                                                         IS DISTINCT FROM EXCLUDED.timezone
+			   OR users.locale                                                           IS DISTINCT FROM EXCLUDED.locale
+			   OR users.credentials                                                      IS DISTINCT FROM EXCLUDED.credentials
+			   OR users.status                                                           IS DISTINCT FROM EXCLUDED.status
+			   OR (users.source = 'local' AND EXCLUDED.source = 'federated')
+			)`,
 			user.ID, user.TenantID, user.Email, user.Username,
 			user.DisplayName, user.DisplayNameOverridden,
 			user.JobTitle, user.JobTitleOverridden,
@@ -226,22 +282,29 @@ func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.U
 		// job_title, timezone, locale, and the *_overridden flags are included
 		// because job title can identify an individual and the flags reveal that
 		// the user actively customised their profile.
+		// signature_erasure_pending: set true iff the row currently has a
+		// signature_key. The reconciler CronJob (§8.7 K2) is responsible for
+		// version-aware deletion in primary + CRR replica, then clears the flag.
 		_, err := tx.Exec(ctx, `
 			UPDATE users SET
-				status                  = 'deleted',
-				deleted_at              = $1,
-				email                   = 'deleted+' || id::text || '@invalid',
-				username                = NULL,
-				display_name            = 'Deleted user',
-				display_name_overridden = false,
-				job_title               = '',
-				job_title_overridden    = false,
-				timezone                = 'UTC',
-				locale                  = 'en-US',
-				credentials             = '{}',
-				signature_key           = NULL,
-				signature_image_hash    = NULL,
-				phone                   = NULL
+				status                    = 'deleted',
+				deleted_at                = $1,
+				email                     = 'deleted+' || id::text || '@invalid',
+				username                  = NULL,
+				display_name              = 'Deleted user',
+				display_name_overridden   = false,
+				-- LLD §8.7: job_title is scrubbed to NULL, not empty string —
+				-- an empty string would show up in dashboards' "job title" column
+				-- and blur the deleted-vs-empty distinction. NULL is unambiguous.
+				job_title                 = NULL,
+				job_title_overridden      = false,
+				timezone                  = 'UTC',
+				locale                    = 'en-US',
+				credentials               = '{}',
+				signature_erasure_pending = signature_key IS NOT NULL,
+				signature_key             = NULL,
+				signature_image_hash      = NULL,
+				phone                     = NULL
 			WHERE id = $2 AND tenant_id = $3`,
 			now, userID, tenantID,
 		)
@@ -265,19 +328,146 @@ func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.U
 	})
 }
 
+// TouchLastIdpSync updates users.last_idp_sync_at inside the caller's tx.
+// Trigger `touch_row` will bump updated_at + record_version as a side effect;
+// that's fine — the recency guard runs before any other writes so this is the
+// only write in the tx when nothing else changed.
+func (r *UserRepository) TouchLastIdpSync(ctx context.Context, tenantID, userID uuid.UUID, at time.Time) error {
+	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE users SET last_idp_sync_at = $1
+			WHERE id = $2 AND tenant_id = $3`,
+			at, userID, tenantID,
+		)
+		return err
+	})
+}
+
+// ListSignatureErasurePending returns rows waiting for S3 version-aware
+// deletion. Called by the erasure reconciler CronJob; runs on sysPool
+// (BYPASSRLS) so cross-tenant enumeration succeeds. When sysPool is unset the
+// call falls back to the app pool — RLS will then filter out every row and
+// this function returns an empty slice; the reconciler treats that as
+// "nothing to do", so a mis-wired deployment is silent but harmless.
+func (r *UserRepository) ListSignatureErasurePending(ctx context.Context, limit int) ([]port.PendingErasure, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if r.sysPool != nil {
+		rows, err := r.sysPool.Query(ctx, `
+			SELECT tenant_id, id, COALESCE(signature_key, '')
+			FROM users
+			WHERE signature_erasure_pending = true
+			LIMIT $1`, limit)
+		if err != nil {
+			return nil, wrapConnErr(err)
+		}
+		out, scanErr := scanPendingErasureRows(rows)
+		return out, wrapConnErr(scanErr)
+	}
+	var out []port.PendingErasure
+	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		var innerErr error
+		out, innerErr = queryAndDrain(
+			func() (scanRows, error) {
+				return tx.Query(ctx, `
+					SELECT tenant_id, id, COALESCE(signature_key, '')
+					FROM users
+					WHERE signature_erasure_pending = true
+					LIMIT $1`, limit)
+			},
+			scanPendingErasureRows,
+		)
+		return innerErr
+	})
+	return out, err
+}
+
+func (r *UserRepository) ClearSignatureErasurePending(ctx context.Context, tenantID, userID uuid.UUID) error {
+	// The reconciler runs cross-tenant; the app-pool UPDATE would be filtered
+	// out by RLS (no tenant GUC set). Prefer sysPool when available.
+	if r.sysPool != nil {
+		_, err := r.sysPool.Exec(ctx, `
+			UPDATE users SET signature_erasure_pending = false
+			WHERE id = $1 AND tenant_id = $2`,
+			userID, tenantID,
+		)
+		return wrapConnErr(err)
+	}
+	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE users SET signature_erasure_pending = false
+			WHERE id = $1 AND tenant_id = $2`,
+			userID, tenantID,
+		)
+		return err
+	})
+}
+
+// CountSignatureErasurePendingStale returns users whose erasure has been
+// pending longer than olderThan. Uses updated_at as the pending-since proxy
+// because SoftDelete sets it via touch_row when it flips
+// signature_erasure_pending → true; the value is not re-touched until the
+// reconciler clears the flag.
+func (r *UserRepository) CountSignatureErasurePendingStale(ctx context.Context, olderThan time.Duration) (int64, error) {
+	cutoff := time.Now().UTC().Add(-olderThan)
+	if r.sysPool != nil {
+		var n int64
+		err := r.sysPool.QueryRow(ctx, `
+			SELECT COUNT(*)::bigint
+			FROM users
+			WHERE signature_erasure_pending = true AND updated_at < $1`,
+			cutoff,
+		).Scan(&n)
+		return n, wrapConnErr(err)
+	}
+	var n int64
+	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT COUNT(*)::bigint
+			FROM users
+			WHERE signature_erasure_pending = true AND updated_at < $1`,
+			cutoff,
+		).Scan(&n)
+	})
+	return n, err
+}
+
+func (r *UserRepository) CountSignatureErasurePending(ctx context.Context) (int64, error) {
+	// Cross-tenant scalar count — prefer sysPool so RLS does not zero it.
+	if r.sysPool != nil {
+		var n int64
+		err := r.sysPool.QueryRow(ctx, `
+			SELECT COUNT(*)::bigint FROM users WHERE signature_erasure_pending = true`).Scan(&n)
+		return n, wrapConnErr(err)
+	}
+	var n int64
+	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT COUNT(*) FROM users WHERE signature_erasure_pending = true`).Scan(&n)
+	})
+	return n, err
+}
+
+// compile-time interface assertion
+var _ port.UserRepository = (*UserRepository)(nil)
+
 func scanUser(row interface {
 	Scan(...any) error
 }, u *domain.User) error {
 	// Nullable columns use *string so pgx can map SQL NULL → nil without error.
-	var email, username, phone, signatureKey, signatureImageHash *string
+	// job_title is nullable per migration 000031 (LLD §8.7 GDPR scrub sets NULL);
+	// non-scrubbed rows still hold '' by DEFAULT so live paths are unchanged.
+	var email, username, phone, signatureKey, signatureImageHash, jobTitle *string
 	var credJSON []byte
 	err := row.Scan(
 		&u.ID, &u.TenantID, &email, &username,
 		&u.DisplayName, &u.DisplayNameOverridden,
-		&u.JobTitle, &u.JobTitleOverridden,
+		&jobTitle, &u.JobTitleOverridden,
 		&u.Timezone, &u.Locale, &phone,
 		&signatureKey, &signatureImageHash,
 		&u.Status, &u.Source, &u.Provisional, &credJSON,
+		&u.SignatureErasurePending, &u.LastIdpSyncAt,
 		&u.RecordVersion, &u.CreatedAt, &u.UpdatedAt, &u.DeletedAt,
 	)
 	if err != nil {
@@ -286,6 +476,9 @@ func scanUser(row interface {
 	u.Email = email
 	if username != nil {
 		u.Username = *username
+	}
+	if jobTitle != nil {
+		u.JobTitle = *jobTitle
 	}
 	if phone != nil {
 		u.Phone = *phone

@@ -28,7 +28,7 @@ func TestE2E_UserLifecycle(t *testing.T) {
 	txRunner := pgadapter.NewTxRunner(pool, nil)
 	cache := fixtures.NewMockCache()
 
-	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	userSvc := service.NewUserService(userRepo, availRepo, prefsRepo, cache, txRunner)
 
 	tenantID := uuid.New()
@@ -94,8 +94,7 @@ func TestE2E_RLSCrossTenantIsolation(t *testing.T) {
 		pgadapter.NewUserRepository(pool),
 		pgadapter.NewAvailabilityRepository(pool),
 		pgadapter.NewPreferencesRepository(pool),
-		cache, txRunner,
-	)
+		cache, nil, txRunner)
 
 	tenantA, tenantB := uuid.New(), uuid.New()
 	userA1, userA2 := uuid.New(), uuid.New()
@@ -156,8 +155,7 @@ func TestE2E_PatchIdentity_OverrideFlags(t *testing.T) {
 		pgadapter.NewUserRepository(pool),
 		pgadapter.NewAvailabilityRepository(pool),
 		pgadapter.NewPreferencesRepository(pool),
-		cache, txRunner,
-	)
+		cache, nil, txRunner)
 	userSvc := service.NewUserService(
 		pgadapter.NewUserRepository(pool), pgadapter.NewAvailabilityRepository(pool),
 		pgadapter.NewPreferencesRepository(pool), cache, txRunner,

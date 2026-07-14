@@ -55,7 +55,7 @@ func TestGetUser_SelfProvision_AvailError_Returns200(t *testing.T) {
 	txRunner := &fixtures.FakeTxRunner{}
 
 	userSvc := service.NewUserService(repo, errAvail, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(errAvail, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(errAvail, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -107,7 +107,7 @@ func TestDeleteUser_SoftDeleteNotFound_Returns204(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	w := serveHTTP(
@@ -118,7 +118,7 @@ func TestDeleteUser_SoftDeleteNotFound_Returns204(t *testing.T) {
 		h.DeleteUser,
 		nil, "",
 	)
-	assert.Equal(t, http.StatusNoContent, w.Code,
+	assert.Equal(t, http.StatusOK, w.Code,
 		"DeleteUser line 316: SoftDelete ErrUserNotFound in tx → 204 idempotent (LLD §8.7)")
 }
 

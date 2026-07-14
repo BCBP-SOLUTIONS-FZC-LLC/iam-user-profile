@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"log/slog"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -34,9 +33,9 @@ func (s *PreferencesService) GetLLMPrefs(ctx context.Context, tenantID, userID u
 		if err := json.Unmarshal(raw, &p); err == nil {
 			return &p, nil
 		}
-		slog.Warn("cache decode failed, evicting key", "op", "get_llm_prefs", "key", cacheKey)
+		logCtx(ctx).Warn("cache decode failed, evicting key", "op", "get_llm_prefs", "key", cacheKey)
 		if err := s.cache.Delete(ctx, cacheKey); err != nil {
-			slog.Warn("cache eviction failed", "op", "get_llm_prefs", "error", err.Error())
+			logCtx(ctx).Warn("cache eviction failed", "op", "get_llm_prefs", "error", err.Error())
 		}
 	}
 
@@ -47,7 +46,7 @@ func (s *PreferencesService) GetLLMPrefs(ctx context.Context, tenantID, userID u
 
 	if raw, err := json.Marshal(prefs); err == nil {
 		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(CacheBaseTTL)); err != nil {
-			slog.Warn("cache set failed", "op", "get_llm_prefs", "error", err.Error())
+			logCtx(ctx).Warn("cache set failed", "op", "get_llm_prefs", "error", err.Error())
 		}
 	}
 	return prefs, nil
@@ -110,7 +109,7 @@ func (s *PreferencesService) UpdateLLMPrefs(ctx context.Context, tenantID, userI
 		s.cache.LLMPrefsKey(tenantID, userID),
 		s.cache.LLMContextKey(tenantID, userID),
 	); err != nil {
-		slog.Warn("cache invalidation failed", "op", "update_llm_prefs", "error", err.Error())
+		logCtx(ctx).Warn("cache invalidation failed", "op", "update_llm_prefs", "error", err.Error())
 	}
 	return s.prefs.FindLLMPrefs(ctx, tenantID, userID)
 }
@@ -122,9 +121,9 @@ func (s *PreferencesService) GetNotifPrefs(ctx context.Context, tenantID, userID
 		if err := json.Unmarshal(raw, &prefs); err == nil {
 			return prefs, nil
 		}
-		slog.Warn("cache decode failed, evicting key", "op", "get_notif_prefs", "key", cacheKey)
+		logCtx(ctx).Warn("cache decode failed, evicting key", "op", "get_notif_prefs", "key", cacheKey)
 		if err := s.cache.Delete(ctx, cacheKey); err != nil {
-			slog.Warn("cache eviction failed", "op", "get_notif_prefs", "error", err.Error())
+			logCtx(ctx).Warn("cache eviction failed", "op", "get_notif_prefs", "error", err.Error())
 		}
 	}
 
@@ -135,7 +134,7 @@ func (s *PreferencesService) GetNotifPrefs(ctx context.Context, tenantID, userID
 
 	if raw, err := json.Marshal(prefs); err == nil {
 		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(CacheBaseTTL)); err != nil {
-			slog.Warn("cache set failed", "op", "get_notif_prefs", "error", err.Error())
+			logCtx(ctx).Warn("cache set failed", "op", "get_notif_prefs", "error", err.Error())
 		}
 	}
 	return prefs, nil
@@ -143,9 +142,9 @@ func (s *PreferencesService) GetNotifPrefs(ctx context.Context, tenantID, userID
 
 func (s *PreferencesService) ReplaceNotifPrefs(ctx context.Context, tenantID, userID uuid.UUID, prefs []*domain.NotificationPreference) ([]*domain.NotificationPreference, error) {
 	for _, p := range prefs {
-		if len(p.Channels) == 0 {
-			return nil, domain.NewError(domain.ErrInvalidChannel, "at least one channel is required")
-		}
+		// LLD §4.2 / §5.4(9): an empty channels[] is explicitly permitted and
+		// means "muted for this event type" — do NOT reject it. Only enforce
+		// the upper bound and per-channel validity.
 		if len(p.Channels) > 4 {
 			return nil, domain.NewError(domain.ErrInvalidChannel, "at most 4 channels are allowed")
 		}
@@ -175,7 +174,7 @@ func (s *PreferencesService) ReplaceNotifPrefs(ctx context.Context, tenantID, us
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.NotifPrefsKey(tenantID, userID)); err != nil {
-		slog.Warn("cache invalidation failed", "op", "replace_notif_prefs", "error", err.Error())
+		logCtx(ctx).Warn("cache invalidation failed", "op", "replace_notif_prefs", "error", err.Error())
 	}
 	return s.prefs.FindNotifPrefs(ctx, tenantID, userID)
 }

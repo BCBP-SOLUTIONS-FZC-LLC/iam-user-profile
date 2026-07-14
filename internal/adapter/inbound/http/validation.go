@@ -77,6 +77,36 @@ func bindJSONStrict(c *gin.Context, v any) error {
 	return binding.Validator.ValidateStruct(v)
 }
 
+// safeBindErrMessage returns a client-safe message for a bindJSONStrict
+// error. Raw json.Decoder / validator errors can echo request-body values
+// (email addresses, phone numbers, credential values) back to the caller
+// verbatim — a PII leak in error responses. Handlers should call this before
+// putting the error message into an ErrorResponse. The full untruncated
+// error text is still available to the caller for structured logging.
+func safeBindErrMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	// Common decoder / validator error shapes we can safely surface.
+	switch {
+	case strings.Contains(msg, "unknown field"):
+		// Preserve the field name (which is a schema field, not user data).
+		return msg
+	case strings.Contains(msg, "cannot unmarshal"):
+		return "malformed JSON body: type mismatch"
+	case strings.Contains(msg, "invalid character"):
+		return "malformed JSON body: invalid syntax"
+	case strings.Contains(msg, "unexpected EOF"), strings.Contains(msg, "unexpected end"):
+		return "malformed JSON body: truncated"
+	case strings.Contains(msg, "Field validation"), strings.Contains(msg, "validation for"):
+		// go-playground/validator messages reference struct fields, not values.
+		return msg
+	default:
+		return "malformed JSON body"
+	}
+}
+
 // respondValidationErrors logs each field error at WARN level (without PII) and
 // writes a 422 Unprocessable Entity response. Returns true when errors were present
 // so the caller can do: if respondValidationErrors(...) { return }.
@@ -116,11 +146,7 @@ func respondValidationErrors(c *gin.Context, log HandlerLogger, errs []service.F
 	for i, e := range errs {
 		details[i] = ValidationError{Field: e.Field, Code: e.Code, Message: e.Message}
 	}
-	c.JSON(http.StatusUnprocessableEntity, ErrorResponse{
-		Code:    "validation_failed",
-		Message: "input validation failed",
-		Details: details,
-	})
+	c.JSON(http.StatusUnprocessableEntity, newErrorResponse(c, "validation_failed", "input validation failed", details))
 	c.Abort()
 	return true
 }
@@ -143,7 +169,7 @@ func checkPresignRateLimit(c *gin.Context, cache port.Cache, key string, limit i
 	c.Header("X-RateLimit-Remaining", strconv.Itoa(remaining))
 	c.Header("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
 	if count > int64(limit) {
-		c.AbortWithStatusJSON(http.StatusTooManyRequests, ErrorResponse{Code: "rate_limited", Message: msg})
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, newErrorResponse(c, "rate_limited", msg, nil))
 		return false
 	}
 	return true
@@ -164,7 +190,7 @@ func checkRateLimit(c *gin.Context, l *rate.Limiter, burstLimit int, msg string)
 		c.Header("X-RateLimit-Limit", strconv.Itoa(ratePerSec))
 		c.Header("X-RateLimit-Remaining", "0")
 		c.Header("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(d).Unix(), 10))
-		c.AbortWithStatusJSON(http.StatusTooManyRequests, ErrorResponse{Code: "rate_limited", Message: msg})
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, newErrorResponse(c, "rate_limited", msg, nil))
 		return false
 	}
 	remaining := max(int(l.Tokens()), 0)

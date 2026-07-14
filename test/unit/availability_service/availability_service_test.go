@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/google/uuid"
@@ -15,7 +16,7 @@ import (
 )
 
 func newSvc(availRepo *fixtures.FakeAvailabilityRepo, userRepo *fakeUserRepo) *service.AvailabilityService {
-	return service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+	return service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 }
 
 // seedUser inserts an active user into repo so SetAvailability's user-existence
@@ -51,6 +52,22 @@ func (r *fakeUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ s
 	return nil
 }
 func (r *fakeUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
+func (r *fakeUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *fakeUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *fakeUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *fakeUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *fakeUserRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
 
 // ── GetAvailability ───────────────────────────────────────────────────────────
 
@@ -247,7 +264,7 @@ func TestSetAvailability_PublishesAvailabilityChangedEvent(t *testing.T) {
 	seedUser(userRepo, tenantID, userID)
 
 	pub := fixtures.NewMockContextEventPublisher()
-	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub})
+	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
 
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
 		Status: domain.AvailabilityBusy,
@@ -451,7 +468,7 @@ func TestSetAvailability_CacheDeleteError_Succeeds(t *testing.T) {
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID)
 	cache := fixtures.NewFailingOnDeleteMockCache(errors.New("cache down"))
-	svc := service.NewAvailabilityService(availRepo, userRepo, cache, &fixtures.FakeTxRunner{})
+	svc := service.NewAvailabilityService(availRepo, userRepo, cache, nil, &fixtures.FakeTxRunner{})
 
 	// Cache delete failure must not propagate — service returns the availability.
 	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{

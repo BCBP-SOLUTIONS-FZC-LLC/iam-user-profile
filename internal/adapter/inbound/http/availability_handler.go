@@ -43,7 +43,7 @@ func (h *AvailabilityHandler) GetAvailability(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
@@ -84,20 +84,20 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
 	// iam-system callers (Org & Membership via internal route) bypass the
 	// self-or-admin check — they are already gated by RequireSystemRole middleware.
 	if userID != rc.UserID && !rc.IsAdmin() && !rc.HasRole("iam-system") {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "write requires admin role"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "write requires admin role", nil))
 		return
 	}
 
 	var req PutAvailabilityRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
 		return
 	}
 

@@ -92,6 +92,14 @@ func (r *AvailabilityRepository) Upsert(ctx context.Context, a *domain.Availabil
 	})
 }
 
+// ResetExpiredOOO is the legacy bulk-reset entry point. It commits all UPDATEs in
+// a single non-transactional pass with no event emission, so callers must emit
+// events separately — a crash between the two loses events. Prefer
+// ResetExpiredOOOAtomic for the transactional-outbox contract (LLD §8.9).
+//
+// Kept only for compatibility with any caller that does not require atomic
+// event emission (currently none in the codebase — SweepExpiredOOO uses the
+// atomic variant).
 func (r *AvailabilityRepository) ResetExpiredOOO(ctx context.Context) ([]*domain.Availability, error) {
 	const q = `
 		UPDATE user_availability
@@ -132,4 +140,136 @@ func (r *AvailabilityRepository) ResetExpiredOOO(ctx context.Context) ([]*domain
 		return err
 	})
 	return result, err
+}
+
+// ResetExpiredOOOAtomic implements LLD §8.9's transactional-outbox contract:
+// for each expired OOO row it opens an independent transaction, conditionally
+// UPDATEs the row, calls enqueueFn to enqueue the availability-changed event
+// inside the same transaction, and commits atomically. A crash between UPDATE
+// and event enqueue is impossible — either both persist or neither does.
+//
+// The candidate SELECT runs on the privileged sysPool (bypasses RLS so the
+// cross-tenant sweep sees all expired rows). Per-row transactions also run on
+// sysPool with the same rationale; RLS is not needed because the sweep is a
+// system-level operation with no per-tenant identity in context.
+//
+// enqueueFn receives the pgx.Tx that owns the UPDATE so it can INSERT into
+// outbox_events in the same transaction. If enqueueFn returns an error, the
+// transaction rolls back — the row remains OOO and will be retried on the
+// next sweep tick.
+//
+// Returns the number of successfully reset users and the first error encountered
+// (either from the candidate query, an UPDATE, or an enqueueFn callback). One
+// failing row does not abort processing of the remaining candidates.
+func (r *AvailabilityRepository) ResetExpiredOOOAtomic(
+	ctx context.Context,
+	enqueueFn func(ctx context.Context, tx pgx.Tx, avail *domain.Availability) error,
+) (int, error) {
+	if r.sysPool == nil {
+		return 0, errors.New("availability_repository: sysPool required for atomic OOO sweep")
+	}
+
+	const selectCandidates = `
+		SELECT user_id, tenant_id
+		FROM user_availability
+		WHERE status = 'ooo' AND ooo_until IS NOT NULL AND ooo_until < now()`
+	candidates, err := queryAndDrain(
+		func() (scanRows, error) { return r.sysPool.Query(ctx, selectCandidates) },
+		scanCandidatePairs,
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	// Per-row transaction: re-check expiry inside the UPDATE so a concurrent
+	// user PUT that flips the row back to 'available' between the candidate
+	// SELECT and the UPDATE does not double-emit an event. UPDATE ... RETURNING
+	// with the same WHERE predicate as the SELECT is our compare-and-swap.
+	const updateOne = `
+		UPDATE user_availability
+		SET status = 'available', ooo_from = NULL, ooo_until = NULL, delegate_id = NULL, note = ''
+		WHERE user_id = $1 AND tenant_id = $2
+		  AND status = 'ooo' AND ooo_until IS NOT NULL AND ooo_until < now()
+		RETURNING user_id, tenant_id`
+
+	beginTx := r.newBeginTxFn()
+	// Adapt the caller-supplied enqueueFn (which speaks pgx.Tx) so
+	// resetOneExpiredRow can invoke it via its own resetOneRowTx handle.
+	// The production beginTx above always returns a *pgxTxWrapper — the
+	// unconditional type assertion is a static invariant, not a runtime
+	// check. Tests that supply a fake beginTx invoke resetOneExpiredRow
+	// directly and never reach this adapter.
+	adaptedEnqueue := func(ctx context.Context, tx resetOneRowTx, a *availabilityPayload) error {
+		return enqueueFn(ctx, tx.(*pgxTxWrapper).inner, &domain.Availability{
+			UserID: a.UserID, TenantID: a.TenantID,
+			Status: domain.AvailabilityAvailable,
+		})
+	}
+	var (
+		count    int
+		firstErr error
+	)
+	for _, c := range candidates {
+		updated, txErr := resetOneExpiredRow(ctx, beginTx, updateOne, c, adaptedEnqueue)
+		if txErr != nil && firstErr == nil {
+			firstErr = txErr
+		}
+		if updated {
+			count++
+		}
+	}
+	return count, firstErr
+}
+
+// newBeginTxFn returns the per-row transaction opener used by
+// ResetExpiredOOOAtomic. Extracted as a method so tests can exercise the
+// BeginTx-error branch without racing an in-flight pool close. The default
+// closure calls r.sysPool.BeginTx and wraps the result.
+func (r *AvailabilityRepository) newBeginTxFn() func(context.Context) (resetOneRowTx, error) {
+	return func(ctx context.Context) (resetOneRowTx, error) {
+		tx, err := r.sysPool.BeginTx(ctx, pgx.TxOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return &pgxTxWrapper{inner: tx}, nil
+	}
+}
+
+// pgxTxWrapper adapts pgx.Tx to the resetOneRowTx interface. Only three
+// methods are exposed (QueryRow, Commit, Rollback) — the rest of pgx.Tx is
+// accessible via .inner for callers that need to reach through (e.g., the
+// enqueueFn callback which speaks the full pgx.Tx interface).
+type pgxTxWrapper struct{ inner pgx.Tx }
+
+func (w *pgxTxWrapper) QueryRow(ctx context.Context, sql string, args ...any) resetOneRow {
+	return w.inner.QueryRow(ctx, sql, args...)
+}
+func (w *pgxTxWrapper) Commit(ctx context.Context) error   { return w.inner.Commit(ctx) }
+func (w *pgxTxWrapper) Rollback(ctx context.Context) error { return w.inner.Rollback(ctx) }
+
+// ClearInboundDelegates clears every delegate_id pointer that targets
+// targetUserID within tenantID and returns the list of affected user_ids so
+// the caller (§8.7 / §8.8.16) can emit UserAvailabilityChanged per delegator
+// and invalidate their caches. The write uses the current tenant's RLS
+// context — the sweep runs on the caller's connection, so tenant scoping is
+// enforced by the policy in addition to the WHERE clause.
+func (r *AvailabilityRepository) ClearInboundDelegates(ctx context.Context, tenantID, targetUserID uuid.UUID) ([]uuid.UUID, error) {
+	var affected []uuid.UUID
+	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		var innerErr error
+		affected, innerErr = queryAndDrain(
+			func() (scanRows, error) {
+				return tx.Query(ctx, `
+					UPDATE user_availability
+					SET delegate_id = NULL
+					WHERE tenant_id = $1 AND delegate_id = $2
+					RETURNING user_id`,
+					tenantID, targetUserID,
+				)
+			},
+			scanUUIDRows,
+		)
+		return innerErr
+	})
+	return affected, err
 }

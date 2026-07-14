@@ -9,6 +9,37 @@ const (
 	EventUserDeleted             = "user.deleted"
 )
 
+// GlueSchemaName maps a domain event type to the PascalCase schema name
+// registered in the AWS Glue Schema Registry per LLD §7.3.1 (registry layout
+// table). Domain code carries the dot-notation form because AsyncAPI and the
+// SNS `EventType` MessageAttribute use that shape; Glue holds the same schemas
+// under PascalCase names.
+//
+// The mapping is explicit (switch, not a mechanical transform) so a new event
+// type will not silently register under a wrong name — a caller that forgets
+// to extend this switch surfaces the miss at the first publish attempt, when
+// GlueCodec.fetchVersionID errors out.
+//
+// The snake_case JSON *filenames* in internal/eventschema/ (per CHANGELOG.md)
+// are a separate concern — they satisfy schema-gov validate's coverage rule
+// and do not dictate the registered Glue schema name.
+func GlueSchemaName(eventType string) string {
+	switch eventType {
+	case EventUserProvisioned:
+		return "UserProvisioned"
+	case EventUserUpdated:
+		return "UserUpdated"
+	case EventUserAvailabilityChanged:
+		return "UserAvailabilityChanged"
+	case EventUserDeleted:
+		return "UserDeleted"
+	default:
+		// Pass through unmapped types unchanged so synthetic test event types
+		// still work with mock registries.
+		return eventType
+	}
+}
+
 // ActorSystem is the actor value used for events emitted by background workers,
 // provisioning pipelines, or any operation without an authenticated human caller.
 const ActorSystem = "iam-system"

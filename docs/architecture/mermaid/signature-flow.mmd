@@ -13,7 +13,7 @@ sequenceDiagram
     Note over Client,S3: Phase 1 — Request presigned upload URL
 
     Client ->>+ Presign: POST /api/v1/users/:id/signature\n{content_type: "image/png"}
-    Note over Presign: rate limit: 10 req/burst (Valkey token bucket in prod)\nauthZ: self or admin
+    Note over Presign: rate limit: 10 req / 60 s per user\n(Valkey fixed-window counter — RateLimitIncr, key up:rl:sig:{tenant}:{user})\nfails open on cache error\nauthZ: self or admin
 
     Presign ->>+ S3Store: PresignPut(ctx, tenantID, userID, contentType)
     Note over S3Store: key = {tenantID}/{userID}/sig-{uuid}.png\nTTL = 300s
@@ -73,3 +73,37 @@ sequenceDiagram
     S3Store -->>- Approver: 200 {url, signature_image_hash, expires_in_seconds:300}
 
     Note over Approver: verify hash client-side if tamper detection required\nfetch fresh URL per render — do not cache presigned URL
+
+    Note over Client,S3: Phase 5 — GDPR erasure (two-stage, reconciler-driven)
+
+    Client ->>+ SVC: DELETE /internal/users/:id  (or SoftDelete via provisioning)
+    SVC ->>+ DB: RunInTx{ UPDATE users SET status='deleted', signature_erasure_pending=(signature_key IS NOT NULL) · INSERT outbox_events(user.deleted) · sweepInboundDelegatesTx }
+    Note over DB: Stage 1 — synchronous soft-delete only flips the pending flag.<br/>No best-effort S3 delete inline (eliminates the previous race).<br/>Returns 200 OK per LLD §8.8.17 (was 204).
+    DB -->>- SVC: committed
+    SVC -->>- Client: 200 OK
+
+    Note over S3Store,S3: Stage 2 — asynchronous reconciler (cmd/reconciler/ CronJob, every 5 min).<br/>Uses sysPool (BYPASSRLS from SYSTEM_DATABASE_URL) for cross-tenant enumeration.
+    S3Store ->>+ DB: sysPool: SELECT id, signature_key FROM users WHERE signature_erasure_pending = true
+    DB -->>- S3Store: pending rows
+    loop for each pending row
+        S3Store ->>+ S3: ListObjectVersions(objectKey) — paginated, PRIMARY bucket
+        S3 -->>- S3Store: versions + delete markers
+        S3Store ->>+ S3: DeleteObjects(batch) — up to 1000 keys per call
+        S3 -->>- S3Store: deleted
+
+        alt S3_REPLICA_BUCKET is set (LLD §8.7 K2 — CRR erasure)
+            S3Store ->>+ S3: ListObjectVersions(objectKey) — REPLICA bucket
+            S3 -->>- S3Store: versions
+            S3Store ->>+ S3: DeleteObjects(batch) — REPLICA
+            S3 -->>- S3Store: deleted
+            Note over S3Store: replica failure wrapped with "replica bucket %q:" prefix →<br/>error_reason=delete_replica label on iam_signature_erasure_failed_total
+        end
+
+        alt all versions removed (both buckets)
+            S3Store ->>+ DB: sysPool: UPDATE users SET signature_erasure_pending=false WHERE id=?
+            DB -->>- S3Store: cleared
+        else S3 or DB failure
+            Note over S3Store: leave flag set for retry · iam_signature_erasure_failed_total{error_reason=list_error|delete_primary|delete_replica|clear_flag}++
+        end
+    end
+    Note over S3Store: iam_signature_erasure_pending gauge tracks backlog depth<br/>iam_signature_erasure_pending_stale fires when flag > 15 min old (stuck reconciler)<br/>Both gauges populated by runSignatureErasurePendingExporter in the long-running server (5-min tick)

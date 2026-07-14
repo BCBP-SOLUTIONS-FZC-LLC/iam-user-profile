@@ -48,20 +48,24 @@ func TestUserRepository_FindByID_NotFound(t *testing.T) {
 	assert.ErrorIs(t, err, domain.ErrUserNotFound)
 }
 
-func TestUserRepository_FindByID_ReturnsSoftDeletedUser(t *testing.T) {
+// LLD §8.7 (GDPR Art. 17): soft-deleted users must be invisible to normal
+// APIs. FindByID filters `status <> 'deleted' AND deleted_at IS NULL` so
+// callers cannot re-read scrubbed identities. The reconciler uses
+// ListSignatureErasurePending which reads directly and is unaffected.
+func TestUserRepository_FindByID_HidesSoftDeletedUser(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
 	defer cleanup()
 
 	tenantID, userID := uuid.New(), uuid.New()
 	seedUser(ctx, t, rawPool, tenantID, userID, "deleted@example.com")
-	_, err := rawPool.Exec(ctx, `UPDATE users SET status = 'deleted' WHERE id = $1`, userID)
+	_, err := rawPool.Exec(ctx, `UPDATE users SET status = 'deleted', deleted_at = now() WHERE id = $1`, userID)
 	require.NoError(t, err)
 
 	repo := pgadapter.NewUserRepository(pool)
-	u, err := repo.FindByID(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), tenantID, userID)
-	require.NoError(t, err)
-	assert.Equal(t, domain.UserStatusDeleted, u.Status, "FindByID must return soft-deleted users with status:deleted (LLD §5.4)")
+	_, err = repo.FindByID(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), tenantID, userID)
+	require.Error(t, err, "LLD §8.7: soft-deleted users must NOT be returned by FindByID")
+	assert.ErrorIs(t, err, domain.ErrUserNotFound)
 }
 
 func TestUserRepository_FindManyByIDs(t *testing.T) {
@@ -82,7 +86,12 @@ func TestUserRepository_FindManyByIDs(t *testing.T) {
 	assert.Len(t, users, 3)
 }
 
-func TestUserRepository_FindManyByIDs_IncludesSoftDeletedUser(t *testing.T) {
+// LLD §8.7 + §5.4(2): FindManyByIDs filters out soft-deleted users. The
+// batch endpoint places IDs that resolve to no visible row into the
+// `missing[]` response array (handler-layer), which is how callers see that
+// a previously-known ID is now scrubbed. The repo layer just enforces the
+// GDPR invisibility contract.
+func TestUserRepository_FindManyByIDs_HidesSoftDeletedUser(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
 	defer cleanup()
@@ -92,7 +101,7 @@ func TestUserRepository_FindManyByIDs_IncludesSoftDeletedUser(t *testing.T) {
 	deletedID := uuid.New()
 	seedUser(ctx, t, rawPool, tenantID, activeID, "active@example.com")
 	seedUser(ctx, t, rawPool, tenantID, deletedID, "deleted@example.com")
-	_, err := rawPool.Exec(ctx, `UPDATE users SET status = 'deleted' WHERE id = $1`, deletedID)
+	_, err := rawPool.Exec(ctx, `UPDATE users SET status = 'deleted', deleted_at = now() WHERE id = $1`, deletedID)
 	require.NoError(t, err)
 
 	repo := pgadapter.NewUserRepository(pool)
@@ -101,14 +110,9 @@ func TestUserRepository_FindManyByIDs_IncludesSoftDeletedUser(t *testing.T) {
 		tenantID, []uuid.UUID{activeID, deletedID},
 	)
 	require.NoError(t, err)
-	require.Len(t, users, 2, "batch must include soft-deleted users (callers need status:deleted, not a missing entry)")
-
-	byID := make(map[uuid.UUID]*domain.User, 2)
-	for _, u := range users {
-		byID[u.ID] = u
-	}
-	assert.Equal(t, domain.UserStatusActive, byID[activeID].Status)
-	assert.Equal(t, domain.UserStatusDeleted, byID[deletedID].Status)
+	require.Len(t, users, 1, "LLD §8.7: soft-deleted users must be hidden; handler surfaces them via missing[]")
+	assert.Equal(t, activeID, users[0].ID)
+	assert.Equal(t, domain.UserStatusActive, users[0].Status)
 }
 
 func TestUserRepository_FindManyByIDs_PartialMatch(t *testing.T) {
@@ -196,6 +200,11 @@ func TestUserRepository_Update_VersionConflict(t *testing.T) {
 	assert.ErrorIs(t, err, domain.ErrVersionConflict)
 }
 
+// LLD §8.7: SoftDelete scrubs PII and marks status='deleted'. Post-delete
+// reads must return ErrUserNotFound per the GDPR invisibility contract.
+// Verify the row IS scrubbed by reading it back through the raw sysPool
+// (which bypasses RLS + the deleted filter) — we want to confirm the write
+// happened, not that it's visible via FindByID.
 func TestUserRepository_SoftDelete(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
@@ -209,9 +218,22 @@ func TestUserRepository_SoftDelete(t *testing.T) {
 	err := repo.SoftDelete(appCtx, tenantID, userID)
 	require.NoError(t, err)
 
-	u, err := repo.FindByID(appCtx, tenantID, userID)
+	// FindByID must NOT return the scrubbed row (LLD §8.7 invisibility).
+	_, err = repo.FindByID(appCtx, tenantID, userID)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrUserNotFound)
+
+	// Verify the underlying row was actually scrubbed and marked deleted.
+	var status, email string
+	var deletedAt *time.Time
+	err = rawPool.QueryRow(ctx,
+		`SELECT status, email, deleted_at FROM users WHERE id = $1 AND tenant_id = $2`,
+		userID, tenantID,
+	).Scan(&status, &email, &deletedAt)
 	require.NoError(t, err)
-	assert.Equal(t, domain.UserStatusDeleted, u.Status, "soft-deleted user must be returned with status:deleted")
+	assert.Equal(t, "deleted", status)
+	assert.Contains(t, email, "deleted+", "email must be scrubbed to deleted+id@invalid form")
+	assert.NotNil(t, deletedAt)
 }
 
 // TestUserRepository_Update_BumpsRecordVersion verifies the touch_row DB trigger

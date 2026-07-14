@@ -1,0 +1,85 @@
+{{- if .Values.signatureErasure.enabled }}
+# Signature-erasure reconciler CronJob (LLD §8.7 K2, §13).
+#
+# Enumerates users with signature_erasure_pending=true, deletes every S3
+# version + delete marker of their signature object, and clears the flag.
+# When signatureErasure.replicaBucket is set the reconciler purges the CRR
+# replica bucket in the same run — S3 does NOT replicate version-specific
+# deletes, so a delete on the primary would otherwise leave replica versions
+# intact and break GDPR erasure.
+#
+# Schedule: default every 5 minutes so the erasure SLA (LLD §11.1) is met.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "iam-user-profile.fullname" . }}-signature-erasure
+  labels:
+    {{- include "iam-user-profile.labels" . | nindent 4 }}
+    app.kubernetes.io/component: signature-erasure-reconciler
+spec:
+  schedule: {{ .Values.signatureErasure.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 120
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      # activeDeadlineSeconds mirrors the client-side 5m context timeout in
+      # cmd/reconciler/main.go so a hung run cannot outlive its schedule.
+      activeDeadlineSeconds: {{ .Values.signatureErasure.activeDeadlineSeconds | default 360 }}
+      template:
+        metadata:
+          labels:
+            {{- include "iam-user-profile.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: signature-erasure-reconciler
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ if .Values.serviceAccount.create }}{{ include "iam-user-profile.fullname" . }}{{ else }}default{{ end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: reconciler
+              image: "{{ .Values.image.repository }}:{{ include "iam-user-profile.imageTag" . }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              # The image entrypoint is /iam-user-profile (server binary). The
+              # reconciler is a sibling binary at /reconciler in the same image.
+              command: ["/reconciler"]
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              env:
+                - name: BUILD_VERSION
+                  value: {{ include "iam-user-profile.imageTag" . | quote }}
+                - name: SIGNATURE_ERASURE_RECONCILE_BATCH
+                  value: {{ .Values.signatureErasure.batchSize | default 100 | quote }}
+                {{- if .Values.signatureErasure.replicaBucket }}
+                - name: S3_REPLICA_BUCKET
+                  value: {{ .Values.signatureErasure.replicaBucket | quote }}
+                {{- end }}
+                {{- if .Values.signatureErasure.replicaRegion }}
+                - name: S3_REPLICA_REGION
+                  value: {{ .Values.signatureErasure.replicaRegion | quote }}
+                {{- end }}
+                {{- range $key, $val := .Values.env }}
+                - name: {{ $key }}
+                  value: {{ $val | quote }}
+                {{- end }}
+                {{- $secretName := default (printf "%s-secrets" (include "iam-user-profile.fullname" .)) .Values.existingSecret }}
+                {{- range .Values.envFromSecret }}
+                - name: {{ . }}
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $secretName }}
+                      key: {{ . }}
+                {{- end }}
+              resources:
+                {{- toYaml (.Values.signatureErasure.resources | default .Values.resources) | nindent 16 }}
+{{- end }}

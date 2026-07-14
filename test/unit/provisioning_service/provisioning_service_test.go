@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/google/uuid"
@@ -60,15 +62,31 @@ func (r *fakeUserRepo) SoftDelete(_ context.Context, _, userID uuid.UUID) error 
 	return nil
 }
 
+func (r *fakeUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *fakeUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *fakeUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *fakeUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *fakeUserRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
+
 func newSvc(userRepo *fakeUserRepo) *service.ProvisioningService {
 	return service.NewProvisioningService(
 		userRepo,
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(),
+		fixtures.NewMockCache(), nil,
 
-		&fixtures.FakeTxRunner{},
-	)
+		&fixtures.FakeTxRunner{})
 }
 
 // ── Provision ─────────────────────────────────────────────────────────────────
@@ -174,12 +192,12 @@ func TestPatchIdentity_UpdatesEmail(t *testing.T) {
 	svc := newSvc(repo)
 
 	newEmail := "newemail@example.com"
-	u, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+	res, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
 		UserID: userID, TenantID: tenantID, Email: &newEmail,
 	})
 	require.NoError(t, err)
-	require.NotNil(t, u.Email)
-	assert.Equal(t, "newemail@example.com", *u.Email)
+	require.NotNil(t, res.User.Email)
+	assert.Equal(t, "newemail@example.com", *res.User.Email)
 }
 
 func TestPatchIdentity_RespectsDisplayNameOverrideFlag(t *testing.T) {
@@ -198,7 +216,7 @@ func TestPatchIdentity_RespectsDisplayNameOverrideFlag(t *testing.T) {
 	})
 	require.NoError(t, err)
 	// Overridden → IdP cannot change it
-	assert.Equal(t, "User Override", result.DisplayName)
+	assert.Equal(t, "User Override", result.User.DisplayName)
 }
 
 func TestPatchIdentity_UpdatesUsernameAndAttributes(t *testing.T) {
@@ -222,8 +240,8 @@ func TestPatchIdentity_UpdatesUsernameAndAttributes(t *testing.T) {
 		Credentials: newAttrs,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "newusername", result.Username)
-	assert.Equal(t, "Senior Tester", result.JobTitle)
+	assert.Equal(t, "newusername", result.User.Username)
+	assert.Equal(t, "Senior Tester", result.User.JobTitle)
 }
 
 // ── Provision error paths ─────────────────────────────────────────────────────
@@ -270,7 +288,7 @@ func TestPatchIdentity_UpdatesDisplayName_WhenNotOverridden(t *testing.T) {
 		UserID: userID, TenantID: tenantID, DisplayName: &idpName,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "IdP Name", result.DisplayName)
+	assert.Equal(t, "IdP Name", result.User.DisplayName)
 }
 
 func TestPatchIdentity_RespectsJobTitleOverrideFlag(t *testing.T) {
@@ -288,7 +306,7 @@ func TestPatchIdentity_RespectsJobTitleOverrideFlag(t *testing.T) {
 		UserID: userID, TenantID: tenantID, JobTitle: &idpTitle,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "My Custom Title", result.JobTitle)
+	assert.Equal(t, "My Custom Title", result.User.JobTitle)
 }
 
 func TestPatchIdentity_UserNotFound(t *testing.T) {
@@ -353,10 +371,9 @@ func TestProvision_PublishesEvent(t *testing.T) {
 		newFakeUserRepo(),
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(),
+		fixtures.NewMockCache(), nil,
 
-		&fixtures.FakeTxRunner{Publisher: pub},
-	)
+		&fixtures.FakeTxRunner{Publisher: pub})
 
 	_, err := svc.Provision(context.Background(), service.ProvisionInput{
 		UserID: userID, TenantID: tenantID, Email: "pub@example.com",
@@ -379,10 +396,9 @@ func TestProvision_CacheDeleteError_Succeeds(t *testing.T) {
 		newFakeUserRepo(),
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
-		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
+		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")), nil,
 
-		&fixtures.FakeTxRunner{},
-	)
+		&fixtures.FakeTxRunner{})
 
 	u, err := svc.Provision(context.Background(), service.ProvisionInput{
 		UserID: userID, TenantID: tenantID, Email: "cache-fail@example.com",
@@ -404,10 +420,9 @@ func TestPatchIdentity_PublishesEvent(t *testing.T) {
 		repo,
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(),
+		fixtures.NewMockCache(), nil,
 
-		&fixtures.FakeTxRunner{Publisher: pub},
-	)
+		&fixtures.FakeTxRunner{Publisher: pub})
 
 	email := "patched@example.com"
 	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
@@ -432,18 +447,17 @@ func TestPatchIdentity_CacheDeleteError_Succeeds(t *testing.T) {
 		repo,
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
-		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
+		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")), nil,
 
-		&fixtures.FakeTxRunner{},
-	)
+		&fixtures.FakeTxRunner{})
 
 	email := "patched@example.com"
-	u, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+	res, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
 		UserID: userID, TenantID: tenantID, Email: &email,
 	})
 	require.NoError(t, err)
-	require.NotNil(t, u.Email)
-	assert.Equal(t, "patched@example.com", *u.Email)
+	require.NotNil(t, res.User.Email)
+	assert.Equal(t, "patched@example.com", *res.User.Email)
 }
 
 // ── SoftDelete: EventPublisher branch ────────────────────────────────────────
@@ -459,10 +473,9 @@ func TestSoftDelete_PublishesEvent(t *testing.T) {
 		repo,
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(),
+		fixtures.NewMockCache(), nil,
 
-		&fixtures.FakeTxRunner{Publisher: pub},
-	)
+		&fixtures.FakeTxRunner{Publisher: pub})
 
 	err := svc.SoftDelete(context.Background(), tenantID, userID)
 	require.NoError(t, err)
@@ -483,7 +496,7 @@ func TestProvision_SeedsAllChildTablesAtomically(t *testing.T) {
 	userRepo := newFakeUserRepo()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	prefsRepo := fixtures.NewFakePreferencesRepo()
-	svc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+	svc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 
 	_, err := svc.Provision(context.Background(), service.ProvisionInput{
 		UserID:   userID,
@@ -548,11 +561,11 @@ func TestPatchIdentity_SetStatusDisabled(t *testing.T) {
 	svc := newSvc(repo)
 
 	status := domain.UserStatusDisabled
-	u, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+	res, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
 		UserID: userID, TenantID: tenantID, Status: &status,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, domain.UserStatusDisabled, u.Status)
+	assert.Equal(t, domain.UserStatusDisabled, res.User.Status)
 }
 
 // ── PatchIdentity: set status back to active ──────────────────────────────────
@@ -571,7 +584,7 @@ func TestPatchIdentity_SetStatusActive(t *testing.T) {
 		UserID: userID, TenantID: tenantID, Status: &status,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, domain.UserStatusActive, result.Status)
+	assert.Equal(t, domain.UserStatusActive, result.User.Status)
 }
 
 // ── PatchIdentity: delete credentials ────────────────────────────────────────
@@ -591,8 +604,8 @@ func TestPatchIdentity_DeleteCredentials(t *testing.T) {
 		DeleteCredentials: []string{"remove"},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "a", result.Credentials["keep"])
-	_, hasRemoved := result.Credentials["remove"]
+	assert.Equal(t, "a", result.User.Credentials["keep"])
+	_, hasRemoved := result.User.Credentials["remove"]
 	assert.False(t, hasRemoved, "deleted credential key must be gone")
 }
 
@@ -613,8 +626,8 @@ func TestPatchIdentity_MergeCredentials(t *testing.T) {
 		Credentials: map[string]string{"new_key": "new_value"},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "value", result.Credentials["existing"])
-	assert.Equal(t, "new_value", result.Credentials["new_key"])
+	assert.Equal(t, "value", result.User.Credentials["existing"])
+	assert.Equal(t, "new_value", result.User.Credentials["new_key"])
 }
 
 // ── SoftDelete: already deleted user — no second UserDeleted event ────────────
@@ -630,8 +643,7 @@ func TestSoftDelete_AlreadyDeleted_NoSecondEvent(t *testing.T) {
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewProvisioningService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
-	)
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
 
 	err := svc.SoftDelete(context.Background(), tenantID, userID)
 	require.NoError(t, err, "second delete must be a no-op")
@@ -679,7 +691,7 @@ func TestPatchIdentity_AfterOverrideFlagReset_IdPCanOverwrite(t *testing.T) {
 		DisplayName: &samlName,
 	})
 	require.NoError(t, err2)
-	assert.Equal(t, "New SAML Name", result.DisplayName,
+	assert.Equal(t, "New SAML Name", result.User.DisplayName,
 		"after flag reset to false, IdP value must overwrite display_name")
 }
 
@@ -694,10 +706,9 @@ func TestSoftDelete_CacheDeleteError_Succeeds(t *testing.T) {
 		repo,
 		fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(),
-		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
+		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")), nil,
 
-		&fixtures.FakeTxRunner{},
-	)
+		&fixtures.FakeTxRunner{})
 
 	err := svc.SoftDelete(context.Background(), tenantID, userID)
 	require.NoError(t, err)

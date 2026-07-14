@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/gin-gonic/gin"
@@ -64,12 +63,12 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
 	if userID != rc.UserID {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "signature upload is owner-only"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "signature upload is owner-only", nil))
 		return
 	}
 
@@ -82,7 +81,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 
 	var req PresignRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
 		return
 	}
 
@@ -90,17 +89,16 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 		return
 	}
 
-	result, err := h.store.PresignPut(ctx, rc.TenantID, userID, string(req.ContentType))
+	result, err := h.store.PresignPut(ctx, rc.TenantID, userID, string(req.ContentType), req.ByteSize)
 	if err != nil {
 		handleError(c, err, h.log)
 		return
 	}
 
 	c.JSON(http.StatusOK, PresignResponse{
-		UploadURL:        result.URL,
-		ObjectKey:        result.ObjectKey,
-		ExpiresIn:        300,
-		MaxFileSizeBytes: domain.MaxSignatureSizeBytes,
+		UploadURL: result.URL,
+		ObjectKey: result.ObjectKey,
+		ExpiresIn: 300,
 	})
 }
 
@@ -132,23 +130,23 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
 	if userID != rc.UserID {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "signature upload is owner-only"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "signature upload is owner-only", nil))
 		return
 	}
 
 	var req ConfirmSignatureRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
 		return
 	}
 
 	var errs []service.FieldError
-	errs = append(errs, service.ValidateSignatureHash("signature_image_hash", req.SignatureImageHash)...)
+	errs = append(errs, service.ValidateSignatureHash("sha256", req.SHA256)...)
 	errs = append(errs, service.ValidateSignatureKey("object_key", req.ObjectKey, rc.TenantID)...)
 	if respondValidationErrors(c, h.log, errs, rc) {
 		return
@@ -162,11 +160,8 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 		handleError(c, err, h.log)
 		return
 	}
-	if serverHash != req.SignatureImageHash {
-		c.JSON(http.StatusUnprocessableEntity, ErrorResponse{
-			Code:    "hash_mismatch",
-			Message: "SHA-256 hash does not match uploaded object",
-		})
+	if serverHash != req.SHA256 {
+		c.JSON(http.StatusUnprocessableEntity, newErrorResponse(c, "hash_mismatch", "SHA-256 hash does not match uploaded object", nil))
 		return
 	}
 
@@ -184,10 +179,11 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 	if isNew {
 		status = http.StatusCreated
 	}
-	c.JSON(status, gin.H{
-		"user_id":              user.ID,
-		"signature_key":        user.SignatureKey,
-		"signature_image_hash": user.SignatureImageHash,
+	c.JSON(status, SignatureConfirmResponse{
+		UserID:             user.ID,
+		SignatureKey:       user.SignatureKey,
+		SignatureImageHash: user.SignatureImageHash,
+		UpdatedAt:          user.UpdatedAt,
 	})
 }
 
@@ -215,12 +211,12 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
 	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "write requires admin role"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "write requires admin role", nil))
 		return
 	}
 
@@ -277,36 +273,39 @@ func (h *SignatureHandler) GetSignatureURL(c *gin.Context) {
 		return
 	}
 	if !rc.HasRole("iam-system") {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "internal endpoint requires iam-system role", nil))
 		return
 	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
-	user, _, err := h.users.GetUser(ctx, rc.TenantID, userID)
+	// up:sig cache serves this internal read path without touching the users
+	// projection; falls back to DB on miss and back-fills for subsequent calls.
+	ref, err := h.users.GetSignatureRef(ctx, rc.TenantID, userID)
 	if err != nil {
 		handleError(c, err, h.log)
 		return
 	}
 
-	if user.SignatureKey == "" {
-		c.JSON(http.StatusNotFound, ErrorResponse{Code: "signature_not_found", Message: "user has no signature"})
+	if ref.ObjectKey == "" {
+		c.JSON(http.StatusNotFound, newErrorResponse(c, "signature_not_found", "user has no signature", nil))
 		return
 	}
 
-	url, err := h.store.PresignGet(ctx, user.SignatureKey)
+	url, err := h.store.PresignGet(ctx, ref.ObjectKey)
 	if err != nil {
 		handleError(c, err, h.log)
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"url":                  url,
-		"signature_image_hash": user.SignatureImageHash,
-		"expires_in_seconds":   300,
+	c.JSON(http.StatusOK, SignatureURLResponse{
+		UserID:             userID,
+		SignatureURL:       url,
+		SignatureImageHash: ref.Hash,
+		UpdatedAt:          ref.UpdatedAt,
 	})
 }

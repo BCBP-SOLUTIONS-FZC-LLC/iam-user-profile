@@ -33,7 +33,6 @@ make test-ci         # Unit + postgres + integration with -race + coverage (used
 make test-unit       # Unit tests only (no Docker required)
 make test-postgres   # Postgres + RLS integration tests (via testcontainers)
 make test-e2e        # End-to-end tests
-make test-smoke      # Smoke tests (requires live services)
 make race            # All tests with -race flag
 make run             # Run server locally (sources .env, kills port 8080 first)
 make build           # Compile to bin/iam-user-profile
@@ -41,6 +40,7 @@ make cover           # Coverage HTML report (measures ./internal/... ./pkg/...)
 make cover-func      # Coverage summary by function (terminal)
 make ci              # tidy + vet + lint + test-ci + build (full CI pipeline)
 make swag            # Generate Swagger docs from handler annotations → docs/swagger/
+make schema-verify   # Pre-deploy check: verifies Glue registry schema names/versions match api/asyncapi.yaml (via schema-gov)
 make godoc           # Serve package docs locally via pkgsite (http://localhost:8080)
 make docker-up       # Start PostgreSQL + PgBouncer + Valkey + LocalStack (Docker required)
 make docker-down     # Stop containers
@@ -68,9 +68,11 @@ iam-user-profile/
 ├── api/
 │   └── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas
 ├── cmd/
-│   └── server/
-│       ├── main.go                    # composition root (wiring)
-│       └── swagger_info.go            # swaggo metadata (@title, @version, security definitions)
+│   ├── server/
+│   │   ├── main.go                    # composition root (wiring)
+│   │   └── swagger_info.go            # swaggo metadata (@title, @version, security definitions)
+│   └── reconciler/                    # signature-erasure reconciler (K8s CronJob entry point; LLD v10)
+│       └── main.go                    # scans users.signature_erasure_pending, deletes S3 versions, clears flag
 ├── internal/
 │   ├── core/
 │   │   ├── domain/                    # entities, value objects, domain errors (no external deps)
@@ -82,8 +84,8 @@ iam-user-profile/
 │   │   │   ├── events.go              # DomainEvent payload types
 │   │   │   └── errors.go              # ErrUserNotFound, ErrConflict, DomainError, NewError
 │   │   ├── port/                      # interfaces required by the core
-│   │   │   ├── user_repository.go
-│   │   │   ├── availability_repository.go
+│   │   │   ├── user_repository.go     # incl. LLD v10: TouchLastIdpSync, ListSignatureErasurePending, ClearSignatureErasurePending, CountSignatureErasurePending, CountSignatureErasurePendingStale, PendingErasure type
+│   │   │   ├── availability_repository.go # incl. LLD v10: ClearInboundDelegates
 │   │   │   ├── preferences_repository.go
 │   │   │   ├── cache.go               # Valkey interface
 │   │   │   ├── object_store.go        # S3 signature put/presign
@@ -95,6 +97,7 @@ iam-user-profile/
 │   │       ├── preferences_service.go
 │   │       ├── llm_context_service.go
 │   │       ├── provisioning_service.go
+│   │       ├── signature_erasure_service.go # LLD v10: scans pending flags, deletes S3 versions, clears flag (used by cmd/reconciler)
 │   │       ├── validator.go           # ValidateDisplayName, ValidatePhone, ValidateTone, etc.
 │   │       └── helpers.go
 │   └── adapter/
@@ -106,10 +109,15 @@ iam-user-profile/
 │       │   │   ├── llm_context_handler.go
 │       │   │   ├── signature_handler.go
 │       │   │   ├── internal_handler.go    # /internal/users routes (provision, patch, delete, OOO)
+│       │   │   ├── asyncapi.go            # /asyncapi.yaml handler (raw AsyncAPI spec)
+│       │   │   ├── swagger_initializer.go # /swagger/*any handler + swaggo entrypoint
+│       │   │   ├── swagger_theme.go       # custom Swagger UI CSS
+│       │   │   ├── enums.go               # HTTP-layer enum registrations for swaggo
 │       │   │   ├── middleware.go          # GUCBridgeMiddleware, handleError, domainErrorStatus
-│       │   │   ├── dto.go
-│       │   │   ├── errors.go              # ErrorResponse, ValidationErrorsResponse, unwrapDomainError
-│       │   │   ├── validation.go          # respondValidationErrors, mustRC
+│       │   │   ├── dto.go                 # ErrorResponse, ValidationError, request/response DTOs
+│       │   │   ├── errors.go              # mustRC, unwrapDomainError
+│       │   │   ├── validation.go          # respondValidationErrors, checkRateLimit, checkPresignRateLimit
+│       │   │   ├── asyncapi_test.go       # AsyncAPI handler tests
 │       │   │   └── ratelimit_test.go      # presign rate-limit tests (white-box, package http)
 │       │   └── consumer/              # SQS consumer (wired, empty subscription at MVP)
 │       │       └── user_event_consumer.go
@@ -124,6 +132,8 @@ iam-user-profile/
 │           │   ├── preferences_repository.go
 │           │   ├── outbox_publisher.go    # legacy EventPublisher impl (kept; superseded by eventbus/)
 │           │   ├── db.go                  # TxRunner, withPool helper, transaction utilities
+│           │   ├── maintenance.go         # MaintenanceSweeper (housekeeping DELETEs + CountProvisionalStale for compliance gauge)
+│           │   ├── db.go                  # DSNFromEnv, MigrationDSNFromEnv, SystemDSNFromEnv, TxRunner, withPool
 │           │   ├── migrate.go
 │           │   └── migrations/
 │           ├── valkey/                # cache impl (go-redis/v9)
@@ -134,26 +144,33 @@ iam-user-profile/
 │               └── business.go
 ├── pkg/
 │   └── requestctx/
-│       └── context.go                 # typed RequestContext (uuid.UUID IDs), IsAdmin()
+│       └── context.go                 # typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}, IsAdmin()
 ├── docs/
 │   ├── swagger/                       # generated by `make swag` — checked in to repo
 │   │   ├── docs.go
 │   │   ├── swagger.json
 │   │   └── swagger.yaml
-│   └── architecture/                  # mermaid diagrams (layer model, flows, etc.)
-├── scripts/
+│   ├── architecture/
+│   │   ├── README.md                  # index of mermaid diagrams
+│   │   └── mermaid/                   # .mmd source files (layer model, flows, etc.)
+│   └── runbook-schema-registry.md     # operator runbook for Glue registry drift, rollback, IAM (LLD v10)
+├── scripts/                           # local dev + build tooling (NO governance logic)
 │   ├── init-db.sql                    # local dev DB setup (roles, extensions)
-│   └── init-localstack.sh             # LocalStack S3 bucket + SNS topic bootstrap
-├── deploy/helm/                       # Helm chart + values.yaml
-│   └── templates/
-│       ├── httproute.yaml             # Gateway API HTTPRoute (ingress.type: HTTPRoute — Envoy Gateway)
-│       └── securitypolicy.yaml        # Envoy Gateway SecurityPolicy (CORS + gateway-level rate limit)
+│   ├── init-localstack.sh             # LocalStack S3 bucket + SNS topic bootstrap
+│   ├── patch-swagger-extensions.py    # post-processes docs/swagger during `make swag`
+│   └── merge_coverage.py              # merges per-suite coverage profiles for the CI gate
+├── deploy/
+│   ├── helm/                          # Helm chart + values.yaml
+│   │   └── templates/
+│   │       ├── httproute.yaml         # Gateway API HTTPRoute (ingress.type: HTTPRoute — Envoy Gateway)
+│   │       ├── securitypolicy.yaml    # Envoy Gateway SecurityPolicy (CORS + gateway-level rate limit)
+│   │       └── signature-erasure-cronjob.yaml # K8s CronJob for cmd/reconciler (every 5 min; LLD v10)
+│   └── iam/                           # reference IAM policy — v1.1 SIDs (s3:ListBucketVersions, s3:DeleteObjectVersion) required by the reconciler
 ├── test/
 │   ├── unit/                          # fast unit tests (mocks, no Docker)
 │   ├── postgres/                      # RLS + DB integration (testcontainers)
 │   ├── integration/                   # cross-layer tests
 │   ├── e2e/                           # end-to-end
-│   ├── smoke/                         # live services
 │   └── fixtures/                      # shared test helpers
 ├── Dockerfile  docker-compose.yml  Makefile  go.mod  .golangci.yml
 ├── ARCHITECTURE.md                    # detailed architecture documentation (~900 lines)
@@ -180,28 +197,31 @@ require (
 
 - `core/domain` imports nothing outside itself
 - `core/port` imports only `core/domain`
-- `core/service` imports only `core/domain` and `core/port`
+- `core/service` imports only `core/domain`, `core/port`, and `pkg/requestctx`
 - `adapter/*` implements `core/port`; nothing in `core/` imports `adapter/`
 
 ## Key Files to Know
 
-- **`cmd/server/main.go`** — wiring, pool setup, middleware config, graceful shutdown; `validateRequiredEnv`, `startModelFetcher`, `runOOOSweep`.
+- **`cmd/server/main.go`** — wiring, pool setup (`pool` + BYPASSRLS `sysPool` from `SYSTEM_DATABASE_URL`), middleware config (incl. `RequireJSONContentType`), graceful shutdown (HTTP → outbox.Stop → cancelBg → SQS → cache close). Background workers: `runOOOSweep`, `runMaintenanceSweep`, `runRLSViolationExporter`, `runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`. Also: `validateRequiredEnv`, `startModelFetcher`.
 - **`cmd/server/swagger_info.go`** — swaggo `@title`/`@version`/security definition annotations; entry point for `make swag`.
-- **`internal/core/domain/*.go`** — entities, value objects, `DomainError`; no external deps.
-- **`internal/core/service/validator.go`** — all field-level validation functions (`ValidateDisplayName`, `ValidatePhone`, `ValidateTimezone`, `ValidateLocale`, `ValidateLLMTone`, `ValidateCredentials`, `ValidateContextDocuments` ≤10×≤1000 chars, `ValidateTemplates` ≤20×≤500 chars).
-- **`internal/core/service/*.go`** — use cases, event building.
+- **`internal/core/domain/*.go`** — entities, value objects, `DomainError`; no external deps. Includes `domain.GlueSchemaName(eventType)` — an explicit `switch` mapping dot-notation event types (`user.provisioned`, `user.updated`, `user.availability.changed`, `user.deleted`) to their PascalCase Glue registry names (`UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted`) per LLD §7.3.1.
+- **`internal/core/service/validator.go`** — all field-level validation functions (`ValidateDisplayName` ≤200, `ValidateJobTitle`, `ValidatePhone`, `ValidateTimezone`, `ValidateLocale`, `ValidateLLMTone`, `ValidateCredentials`, `ValidateContextDocuments` ≤10×≤1000 chars, `ValidateTemplates` ≤20×≤500 chars, `ValidateAvailabilityStatus`, `ValidateNotificationChannel(s)`, `ValidateUrgencyThreshold`, `ValidateSignatureContentType`, `ValidateUserSource`, `ValidateUserStatus`, `ValidateNote`, `ValidateOOOWindow`).
+- **`internal/core/service/*.go`** — use cases, event building. `PatchIdentity` (in `user_service.go`) returns `PatchIdentityResult{User *domain.User, Skipped bool}` — `Skipped=true` signals a stale-IdP-sync recency guard rejected the patch (see `flows-and-concurrency.md`), which handlers surface as `metrics.StaleIdpSyncSkipped` rather than a 4xx error.
+- **`internal/core/service/signature_erasure_service.go`** — LLD v10 reconciler service: lists rows where `signature_erasure_pending=true`, deletes all S3 object versions for the user's signature key, clears the flag on success. Consumed by `cmd/reconciler/main.go` (CronJob); not wired into HTTP.
 - **`internal/adapter/inbound/http/middleware.go`** — `GUCBridgeMiddleware` (bridges gincommon identity headers → typed `RequestContext` + pgcommon `GUCSet`); `handleError`/`domainErrorStatus`.
-- **`internal/adapter/inbound/http/errors.go`** — `ErrorResponse`, `ValidationErrorsResponse`, `unwrapDomainError`.
-- **`internal/adapter/inbound/http/validation.go`** — `respondValidationErrors`, `mustRC` (extracts typed `RequestContext` or aborts with 401).
+- **`internal/adapter/inbound/http/dto.go`** — `ErrorResponse`, `ValidationError`, all request/response DTOs.
+- **`internal/adapter/inbound/http/errors.go`** — `mustRC` (extracts typed `RequestContext` or aborts with 401), `unwrapDomainError`.
+- **`internal/adapter/inbound/http/validation.go`** — `respondValidationErrors`, `checkRateLimit`, `checkPresignRateLimit`.
 - **`internal/adapter/inbound/http/internal_handler.go`** — internal-only routes: provision, patch, soft-delete, OOO delegation.
-- **`internal/adapter/outbound/postgres/user_repository.go`** — `Upsert`/`Update` pre-serialize `Credentials` via `json.Marshal` before passing to pgx (required for PgBouncer simple-protocol mode).
+- **`internal/adapter/outbound/postgres/user_repository.go`** — `Upsert`/`Update` pre-serialize `Credentials` via `json.Marshal` before passing to pgx (required for PgBouncer simple-protocol mode). `Upsert` `ON CONFLICT` clause includes: `provisional=false` on enrichment, one-way `source` promotion (`local→federated`), overridden-field gate in the diff, `WHERE users.deleted_at IS NULL` (prevents resurrection). `FindByID` / `FindManyByIDs` filter `status <> 'deleted' AND deleted_at IS NULL` (LLD §8.7 GDPR invisibility). `SoftDelete` scrubs `job_title = NULL` (migration 000031 dropped NOT NULL). Implements the LLD v10 additions to `port.UserRepository`: `TouchLastIdpSync`, `ListSignatureErasurePending` / `ClearSignatureErasurePending` / `CountSignatureErasurePending` / `CountSignatureErasurePendingStale`, and `WithSysPool()` — the last five prefer the BYPASSRLS pool when it's wired.
+- **`internal/adapter/outbound/postgres/availability_repository.go`** — implements `port.AvailabilityRepository.ClearInboundDelegates` (LLD v10): on soft-delete AND on status→disabled, clears every row where `delegate_id = $userID` so a deactivated user is never anyone's delegate.
 - **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam-user-events`: channel, all four message types, Glue wire-format trait, per-event payload schemas.
-- **`internal/adapter/outbound/eventbus/codec.go`** — `Codec` interface; `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup); `NoopCodec` (dev/test).
+- **`internal/adapter/outbound/eventbus/codec.go`** — `Codec` interface; `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup keyed by `domain.GlueSchemaName(eventType)` — PascalCase registry names per LLD §7.3.1); `NoopCodec` (dev/test).
 - **`internal/adapter/outbound/eventbus/validating_codec.go`** — `ValidatingCodec` wraps an inner `Codec`; validates the JSON payload against the registered JSON Schema before calling the inner codec. Returns an error for any unregistered event type (fail-closed). All 4 domain event types must be registered in `NewValidatingCodec`.
 - **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → Glue-encodes → `insertEnvelope` (PgBouncer-safe JSONB insert; bypasses `platform-events/outbox.Enqueue` which passes `[]byte` — invalid JSONB in simple-protocol mode).
 - **`internal/adapter/outbound/postgres/outbox_publisher.go`** — legacy `EventPublisher` impl; superseded by `eventbus/publisher.go` (kept for reference).
 - **`internal/adapter/outbound/valkey/cache.go`** — cache implementation (go-redis/v9).
-- **`pkg/requestctx/context.go`** — typed `RequestContext` (uuid.UUID IDs), `IsAdmin()`.
+- **`pkg/requestctx/context.go`** — typed `RequestContext{UserID, TenantID uuid.UUID; Roles []string; ClientIP, UserAgent string}`, `HasRole()`, `IsAdmin()`.
 - **`docs/swagger/`** — generated API spec (checked in); regenerate with `make swag`.
 - **`test/postgres/rls_test.go`** — RLS policy enforcement tests (canonical fail-closed cases).
 - **`test/fixtures/*.go`** — mock logger, mock cache, test DB bootstrap. Note: `db.go` uses `PGBouncerMode: false` (extended protocol) — tests pass binary JSONB encoding that would fail in production's `PGBouncerMode: true` (simple protocol).

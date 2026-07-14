@@ -3,6 +3,7 @@ sequenceDiagram
     participant SVC as service (e.g. UserService)
     participant TX as pgcommon.RunInTx
     participant DB as PostgreSQL
+    participant Codec as ValidatingCodec → GlueCodec/NoopCodec
     participant OB as outbox_events table
     participant Cache as Valkey
     participant Runner as OutboxRunner
@@ -24,8 +25,12 @@ sequenceDiagram
     else update succeeds
         DB -->>- TX: 1 row updated
 
-        TX ->>+ OB: INSERT outbox_events(id, type, tenant_id, payload, created_at)
-        Note over OB: ValidatingCodec validates JSON schema before insert (fail-closed)<br/>same transaction — atomicity guaranteed — no dual-write risk
+        TX ->>+ Codec: Encode(ctx, event.Type, jsonPayload)
+        Note over Codec: ValidatingCodec validates payload against registered JSON Schema (fail-closed).<br/>On invalid/unknown type → error → whole TX rolls back.<br/>GlueCodec prepends 18-byte header when GLUE_REGISTRY_NAME set;<br/>NoopCodec passes through for dev/test.
+        Codec -->>- TX: (encoded bytes, schemaVersionID)
+
+        TX ->>+ OB: INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)
+        Note over OB: envelope written as json.RawMessage (PgBouncer-safe JSONB — see publisher.go)
         OB -->>- TX: inserted
 
         TX ->>+ DB: COMMIT

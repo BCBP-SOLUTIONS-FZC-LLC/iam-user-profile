@@ -596,8 +596,10 @@ func TestPutNotifPrefs_NP18_MissingEventType_Returns422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 }
 
-// NP-19: Missing channel field → service rejects empty channels → 422.
-func TestPutNotifPrefs_NP19_MissingChannel_Returns422(t *testing.T) {
+// NP-19: Missing channels field → treated as explicit mute per LLD §4.2 / §5.4(9).
+// Handler accepts the empty slice (validator allows 0–4 channels); service
+// persists it. Expected: 200 OK.
+func TestPutNotifPrefs_NP19_MissingChannel_ReturnsOKAsMuted(t *testing.T) {
 	t.Parallel()
 	tenantID, userID, userRepo, _, _, _, h := newPrefsHandlerTestHarness(t)
 	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -616,7 +618,7 @@ func TestPutNotifPrefs_NP19_MissingChannel_Returns422(t *testing.T) {
 		h.PutNotifPrefs,
 		body, "application/json",
 	)
-	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 // NP-20: Missing urgency_threshold → service rejects empty value → 422.

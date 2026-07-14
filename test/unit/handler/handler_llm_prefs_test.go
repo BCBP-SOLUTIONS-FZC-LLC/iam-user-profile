@@ -958,7 +958,10 @@ func TestGetLLMContext_SystemCallerExistingUser_Returns200(t *testing.T) {
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, userID.String(), body["user_id"])
-	assert.Equal(t, tenantID.String(), body["tenant_id"])
+	// LLD §5.4 (13) no longer includes tenant_id in the response body — the
+	// caller already carries the tenant via the request context. Assert absent.
+	_ = tenantID
+	assert.NotContains(t, body, "tenant_id")
 }
 
 // HDL-UA-33: GetLLMContext — invalid UUID returns 400.
@@ -974,7 +977,7 @@ func TestGetLLMContext_InvalidUUID_Returns400(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "invalid_id", body["code"])
 }
@@ -995,7 +998,7 @@ func TestGetLLMContext_NonSystemRole_Returns403(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusForbidden, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "insufficient_permissions", body["code"])
 }
@@ -1018,8 +1021,13 @@ func TestGetLLMContext_TenantAdminRole_Returns403(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, w.Code)
 }
 
-// HDL-UA-36: GetLLMContext — user not found returns 404.
-func TestGetLLMContext_UserNotFound_Returns404(t *testing.T) {
+// HDL-UA-36: GetLLMContext — LLD contract requires "never 404" on this endpoint
+// so RAG & Generation always receives a system-prompt payload. When the user
+// record is missing (e.g. the target has been soft-deleted or the RLS scope
+// excluded it), the handler falls back to a defaults-populated context and
+// still returns 200 OK. The response body contains only the user_id plus
+// empty defaults for the remaining fields.
+func TestGetLLMContext_UserNotFound_ReturnsDefaultsAsOK(t *testing.T) {
 	t.Parallel()
 	tenantID := uuid.New()
 	missingID := uuid.New()
@@ -1033,10 +1041,10 @@ func TestGetLLMContext_UserNotFound_Returns404(t *testing.T) {
 		"/internal/users/"+missingID.String()+"/llm-context", nil)
 	w := doRequest(r, req)
 
-	assert.Equal(t, http.StatusNotFound, w.Code)
-	var body map[string]string
+	assert.Equal(t, http.StatusOK, w.Code, "LLD: llm-context must never 404")
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "user_not_found", body["code"])
+	assert.Equal(t, missingID.String(), body["user_id"])
 }
 
 // HDL-UA-37: GetLLMContext — missing RequestContext returns 401.
@@ -1077,10 +1085,13 @@ func TestGetLLMContext_ResponseShape(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	for _, key := range []string{"user_id", "tenant_id", "display_name", "job_title",
-		"timezone", "locale", "availability_status", "templates", "context_documents"} {
+	// LLD §5.4 (13): expected keys — tenant_id and availability_status removed.
+	for _, key := range []string{"user_id", "display_name", "job_title",
+		"timezone", "locale", "templates", "context_documents"} {
 		assert.Contains(t, body, key, "expected key %q in LLM context response", key)
 	}
+	assert.NotContains(t, body, "tenant_id")
+	assert.NotContains(t, body, "availability_status")
 	assert.Equal(t, "Context User", body["display_name"])
 	assert.Equal(t, "Data Scientist", body["job_title"])
 }
@@ -1100,13 +1111,18 @@ func TestGetLLMContext_LC10_NumericID_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code,
 		"LC-10: numeric '12345' is not a valid UUID → 400")
 
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "invalid_id", body["code"])
 }
 
-// LC-12: Cross-tenant access → 404.
-func TestGetLLMContext_LC12_CrossTenant_Returns404(t *testing.T) {
+// LC-12: Cross-tenant access — LLD contract requires 200 with defaults, not
+// 404. RLS still isolates the tenant (the underlying repo returns
+// ErrUserNotFound), but the handler surfaces a defaults-populated response so
+// RAG cannot be starved by cross-tenant probes. Any cross-tenant leak would
+// have to reveal fields the caller supplied itself, which the response body
+// does not.
+func TestGetLLMContext_LC12_CrossTenant_ReturnsDefaultsAsOK(t *testing.T) {
 	t.Parallel()
 	callerTenantID := uuid.New()
 	targetUserID := uuid.New()
@@ -1128,12 +1144,12 @@ func TestGetLLMContext_LC12_CrossTenant_Returns404(t *testing.T) {
 		http.MethodGet, "/internal/users/"+targetUserID.String()+"/llm-context", nil)
 	w := doRequest(r, req)
 
-	assert.Equal(t, http.StatusNotFound, w.Code,
-		"LC-12: cross-tenant user invisible via RLS → 404 user_not_found")
+	assert.Equal(t, http.StatusOK, w.Code,
+		"LC-12: cross-tenant access must return defaults, not leak 404")
 
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "user_not_found", body["code"])
+	assert.Equal(t, targetUserID.String(), body["user_id"])
 }
 
 // LC-13: OOO status — ooo_from and ooo_until present in response.
@@ -1178,7 +1194,9 @@ func TestGetLLMContext_LC13_OOOAvailability_FromAndUntilInResponse(t *testing.T)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 
-	assert.Equal(t, "ooo", resp["availability_status"], "LC-13: availability_status must be 'ooo'")
+	// LLD §5.4 (13) does not include availability_status in the LLM context
+	// response. RAG & Generation consult availability separately when needed.
+	assert.NotContains(t, resp, "availability_status")
 }
 
 // LC-15: After PUT /llm-preferences, GET /llm-context reflects latest.

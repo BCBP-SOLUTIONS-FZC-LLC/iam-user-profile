@@ -30,6 +30,13 @@ flowchart TD
         W5 --> W6[Return updated entity\nNext read re-populates cache]
     end
 
+    subgraph sweep["Delegate Sweep Invalidation\n(soft-delete OR status→disabled) — LLD §8.7 J1"]
+        D1([target user becomes inactive]) --> D2["RunInTx starts:<br/>UPDATE users SET status=deleted/disabled<br/>sweepInboundDelegatesTx →<br/>UPDATE user_availability SET delegate_id=NULL<br/>WHERE tenant_id=X AND delegate_id=target<br/>RETURNING user_id → affected[]"]
+        D2 --> D3["emit UserAvailabilityChanged per uid in affected[]<br/>via tx-bound publisher (port.EventPublisherFromContext(txCtx))"]
+        D3 --> D3a["TX COMMITS — all writes + events atomic"]
+        D3a --> D4["POST-COMMIT ONLY:<br/>DEL up:user:{tenant}:{delegator}, up:llmctx:{tenant}:{delegator}<br/>per affected delegator<br/>(pre-commit DEL would race with concurrent reads<br/>and re-populate stale data)"]
+    end
+
     subgraph ttl["TTL Self-Healing"]
         T1[Cache unavailable or DEL fails] --> T2[Stale entry expires\nat TTL boundary]
         T2 --> T3[Next read fetches from DB\nand re-populates cache]

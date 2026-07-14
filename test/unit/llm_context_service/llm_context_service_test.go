@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/jackc/pgx/v5"
 	"testing"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/google/uuid"
@@ -45,6 +47,22 @@ func (r *fakeUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ s
 	return nil
 }
 func (r *fakeUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
+func (r *fakeUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *fakeUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *fakeUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *fakeUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *fakeUserRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
 
 // ── tests ─────────────────────────────────────────────────────────────────────
 
@@ -169,6 +187,12 @@ func (r *errorAvailRepo) Upsert(_ context.Context, _ *domain.Availability, _ *in
 	return nil
 }
 func (r *errorAvailRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
+	return nil, nil
+}
+func (r *errorAvailRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, pgx.Tx, *domain.Availability) error) (int, error) {
+	return 0, nil
+}
+func (r *errorAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
 	return nil, nil
 }
 

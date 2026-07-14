@@ -141,4 +141,111 @@ spec:
               More than 10 users per second are being provisioned.
               Rate: {{ "{{ $value | humanize }}" }}/s.
               This may indicate a bulk import, a provisioning loop, or a retry storm.
+
+    # LLD §11.2: compliance and correctness alerts.
+    # These fire on the gauges/counters registered in metrics/business.go
+    # (iam_signature_erasure_pending, iam_signature_erasure_failed_total,
+    # iam_stale_idp_sync_skipped_total, iam_provisional_users_stale) and the
+    # audit rows produced by the RLS violation logger.
+    - name: iam_user_profile_compliance
+      rules:
+        - alert: IAMUserProfileSignatureErasurePending
+          # GDPR erasure SLA (LLD §11.1): pending must clear within minutes.
+          # The reconciler CronJob runs every 5m; if this gauge stays >0 for
+          # 15 minutes, the reconciler is failing.
+          expr: |
+            max(iam_signature_erasure_pending) > 0
+          for: 15m
+          labels:
+            severity: critical
+            team: platform
+            compliance: gdpr
+          annotations:
+            summary: signature erasure backlog is not draining
+            description: >-
+              iam_signature_erasure_pending has been non-zero for 15 minutes.
+              Current backlog: {{ "{{ $value | humanize }}" }}.
+              Check the signature-erasure CronJob status:
+              kubectl get cronjob {{ include "iam-user-profile.fullname" . }}-signature-erasure
+              kubectl logs -l app.kubernetes.io/component=signature-erasure-reconciler
+
+        - alert: IAMUserProfileSignatureErasureFailing
+          expr: |
+            increase(iam_signature_erasure_failed_total[30m]) > 0
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+            compliance: gdpr
+          annotations:
+            summary: signature erasure reconciler recorded failures
+            description: >-
+              The reconciler failed to delete one or more S3 signature objects
+              in the last 30 minutes. GDPR Art. 17 erasure is not confirmed
+              until every version is removed. Check reconciler logs and S3 IAM
+              policy for DeleteObjectVersion permission.
+
+        - alert: IAMUserProfileStaleIdpSyncSpike
+          # Non-zero rate of skipped webhooks indicates upstream reordering or
+          # clock skew — usually recoverable, but warn so ops can investigate.
+          expr: |
+            rate(iam_stale_idp_sync_skipped_total[10m]) > 0
+          for: 10m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: out-of-order IdP webhooks are being skipped
+            description: >-
+              The recency guard has skipped {{ "{{ $value | humanize }}" }}/s IdP
+              PATCH events over the last 10m. Check Keycloak event delivery
+              order, SQS visibility timeout, and pod clock skew.
+
+        - alert: IAMUserProfileProvisionalUsersStale
+          expr: |
+            max(iam_provisional_users_stale) > 0
+          for: 15m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: provisional users are not being enriched
+            description: >-
+              iam_provisional_users_stale has been non-zero for 15 minutes.
+              The Event Consumer that enriches lazy-provisioned rows is
+              either paused, misconfigured, or failing. Users experience
+              missing display data on subsequent logins.
+
+        - alert: IAMUserProfileRLSCrossTenantAccess
+          # cross_tenant_access means a valid GUC pointed at a different
+          # tenant than the target row — this is either a real attack or a
+          # serious application bug. Page immediately.
+          expr: |
+            increase(iam_rls_violations_total{violation_type="cross_tenant_access"}[5m]) > 0
+          labels:
+            severity: critical
+            team: platform
+            compliance: tenant-isolation
+          annotations:
+            summary: RLS blocked a cross-tenant access attempt
+            description: >-
+              A caller with a valid tenant GUC attempted to read/write a row
+              belonging to a different tenant. Investigate the last 5 minutes
+              of rls_violation_log for user_id, session_role, client_addr,
+              and query_text. This alert has no `for` clause — one occurrence
+              is enough to page.
+
+        - alert: IAMUserProfileRLSMissingGUC
+          expr: |
+            rate(iam_rls_violations_total{violation_type="missing_or_invalid_guc"}[5m]) > 0
+          for: 10m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: RLS violations from missing or invalid tenant GUC
+            description: >-
+              Sustained rate of missing_or_invalid_guc violations over 10m.
+              A caller service is not setting app.tenant_id correctly.
+              Check platform-pgcommon GUC middleware wiring.
 {{- end }}

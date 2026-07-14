@@ -2,12 +2,12 @@ package service
 
 import (
 	"context"
-	"log/slog"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type SetAvailabilityInput struct {
@@ -23,6 +23,7 @@ type AvailabilityService struct {
 	avail port.AvailabilityRepository
 	users port.UserRepository
 	cache port.Cache
+	pub   port.EventPublisher // used by SweepExpiredOOO for per-row atomic enqueue; may be nil in tests
 	db    TxRunner
 }
 
@@ -30,17 +31,38 @@ func NewAvailabilityService(
 	avail port.AvailabilityRepository,
 	users port.UserRepository,
 	cache port.Cache,
+	pub port.EventPublisher,
 	db TxRunner,
 ) *AvailabilityService {
-	return &AvailabilityService{avail: avail, users: users, cache: cache, db: db}
+	return &AvailabilityService{avail: avail, users: users, cache: cache, pub: pub, db: db}
 }
 
 func (s *AvailabilityService) GetAvailability(ctx context.Context, tenantID, userID uuid.UUID) (*domain.Availability, error) {
-	// Guard: verify the user exists and is active before returning availability.
-	// Without this, non-existent or soft-deleted users receive a synthetic
-	// zero-value record (RecordVersion:0, status:available) instead of 404.
-	// Cross-tenant requests are handled by RLS in production; in both cases
-	// FindByID returns ErrUserNotFound and we propagate it as 404.
+	// LLD §8.8.4 cache path: read the up:user projection first (it carries the
+	// availability record alongside the user). A hit avoids two Postgres round
+	// trips (FindByID for the deleted-user guard + FindByUserID). Cache is
+	// populated by UserService.GetUser and invalidated on every user/availability
+	// write, so a hit is safe as long as the entry decodes cleanly.
+	userKey := s.cache.UserKey(tenantID, userID)
+	if raw, err := s.cache.Get(ctx, userKey); err == nil && raw != nil {
+		if u, a, decErr := decodeCachedUserProfile(raw); decErr == nil {
+			if u == nil || u.Status == domain.UserStatusDeleted {
+				return nil, domain.NewError(domain.ErrUserNotFound, "user not found")
+			}
+			if a != nil {
+				return a, nil
+			}
+			// Entry cached without availability (BatchGetUsers path) — fall through
+			// so the DB read below can back-fill on the next up:user write.
+		} else {
+			logCtx(ctx).Warn("cache decode failed, evicting key", "op", "get_availability", "key", userKey)
+			_ = s.cache.Delete(ctx, userKey)
+		}
+	}
+
+	// Cache miss (or decode error) — verify the user exists and is active
+	// before returning availability. Without this, non-existent or soft-deleted
+	// users would receive a synthetic zero-value record instead of 404.
 	user, err := s.users.FindByID(ctx, tenantID, userID)
 	if err != nil {
 		return nil, err
@@ -48,7 +70,20 @@ func (s *AvailabilityService) GetAvailability(ctx context.Context, tenantID, use
 	if user.Status == domain.UserStatusDeleted {
 		return nil, domain.NewError(domain.ErrUserNotFound, "user not found")
 	}
-	return s.avail.FindByUserID(ctx, tenantID, userID)
+	avail, err := s.avail.FindByUserID(ctx, tenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Back-fill up:user with the full projection so subsequent GetUser/
+	// GetAvailability calls both benefit. Failures are best-effort — the DB
+	// read already succeeded.
+	if data, encErr := encodeCachedUserProfile(user, avail); encErr == nil {
+		if setErr := s.cache.Set(ctx, userKey, data, cacheUserTTL()); setErr != nil {
+			logCtx(ctx).Warn("cache set failed", "op", "get_availability", "error", setErr.Error())
+		}
+	}
+	return avail, nil
 }
 
 func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, userID uuid.UUID, input SetAvailabilityInput) (*domain.Availability, error) {
@@ -101,41 +136,58 @@ func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, use
 		s.cache.UserKey(tenantID, userID),
 		s.cache.LLMContextKey(tenantID, userID),
 	); err != nil {
-		slog.Warn("cache invalidation failed", "op", "availability_set", "error", err.Error())
+		logCtx(ctx).Warn("cache invalidation failed", "op", "availability_set", "error", err.Error())
 	}
 	return s.avail.FindByUserID(ctx, tenantID, userID)
 }
 
-// SweepExpiredOOO bulk-resets all OOO rows whose window has expired, then emits
-// a UserAvailabilityChanged event for each affected user so Workflow Service and
-// AuthZ Enrichment are notified. Each event is enqueued in its own transaction;
-// a failure on one user does not block the others. Returns the count of reset
-// users and the first event-emission error encountered (if any).
+// SweepExpiredOOO resets every OOO row whose window has expired, emitting a
+// UserAvailabilityChanged event atomically with each UPDATE so Workflow Service
+// and AuthZ Enrichment are always notified — no dual-write risk (LLD §8.9).
+//
+// The repository handles the per-row transaction: UPDATE + outbox INSERT commit
+// together, or both roll back. This method wires the event-build callback and
+// performs post-commit cache invalidation. A failure on one row is recorded but
+// does not block the remaining candidates.
 func (s *AvailabilityService) SweepExpiredOOO(ctx context.Context) (int64, error) {
-	expired, err := s.avail.ResetExpiredOOO(ctx)
-	if err != nil {
-		return 0, err
-	}
-	var firstErr error
-	for _, a := range expired {
-		if emitErr := s.db.RunInTx(ctx, func(txCtx context.Context) error {
-			if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-				return pub.EnqueueCtx(txCtx, buildUserAvailabilityChangedEvent(txCtx, a))
-			}
-			return nil
-		}); emitErr != nil && firstErr == nil {
-			firstErr = emitErr
+	if s.pub == nil {
+		// Tests/dev may leave the publisher nil; fall back to legacy non-transactional
+		// path so behaviour is preserved but log so the gap is visible.
+		expired, err := s.avail.ResetExpiredOOO(ctx)
+		if err != nil {
+			return 0, err
 		}
-		// Purge cached availability so callers see the reset status immediately
-		// rather than the stale 'ooo' entry until the TTL expires.
+		for _, a := range expired {
+			_ = s.cache.Delete(ctx, s.cache.UserKey(a.TenantID, a.UserID), s.cache.LLMContextKey(a.TenantID, a.UserID))
+		}
+		logCtx(ctx).Warn("OOO sweep ran without event publisher — events not emitted", "reset_count", len(expired))
+		return int64(len(expired)), nil
+	}
+
+	// Collect reset users during the atomic pass so cache invalidation runs after
+	// the commits; running it inside the tx callback would let a cache failure
+	// roll back the DB reset (undesirable — cache is a soft dependency).
+	var reset []*domain.Availability
+	count, err := s.avail.ResetExpiredOOOAtomic(ctx, func(txCtx context.Context, tx pgx.Tx, a *domain.Availability) error {
+		if enqErr := s.pub.Enqueue(txCtx, tx, buildUserAvailabilityChangedEvent(txCtx, a)); enqErr != nil {
+			return enqErr
+		}
+		reset = append(reset, a)
+		return nil
+	})
+
+	// Best-effort cache invalidation for successfully reset users. cache.Delete
+	// failures do not roll back the sweep — the short TTL will self-heal.
+	for _, a := range reset {
 		if delErr := s.cache.Delete(ctx,
 			s.cache.UserKey(a.TenantID, a.UserID),
 			s.cache.LLMContextKey(a.TenantID, a.UserID),
-		); delErr != nil && firstErr == nil {
-			firstErr = delErr
+		); delErr != nil {
+			logCtx(ctx).Warn("cache invalidation failed", "op", "ooo_sweep",
+				"tenant_id", a.TenantID, "user_id", a.UserID, "error", delErr.Error())
 		}
 	}
-	return int64(len(expired)), firstErr
+	return int64(count), err
 }
 
 // validateOOOWindow enforces that until is after from and the window does not

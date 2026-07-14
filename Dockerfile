@@ -29,7 +29,10 @@ RUN CGO_ENABLED=0 GOOS=linux \
     SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     go build -trimpath \
     -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION}" \
-    -o bin/iam-user-profile ./cmd/server
+    -o bin/iam-user-profile ./cmd/server && \
+    go build -trimpath \
+    -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION}" \
+    -o bin/reconciler ./cmd/reconciler
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:d093aa3e30dbadd3efe1310db061a14da60299baff8450a17fe0ccc514a16639
 
@@ -42,6 +45,7 @@ LABEL org.opencontainers.image.title="iam-user-profile" \
       org.opencontainers.image.revision="${BUILD_VERSION}"
 
 COPY --from=builder /build/bin/iam-user-profile /iam-user-profile
+COPY --from=builder /build/bin/reconciler /reconciler
 
 EXPOSE 8080
 

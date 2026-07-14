@@ -113,7 +113,7 @@ func TestPresignPut_CredentialError_ReturnsError(t *testing.T) {
 	client := s3pkg.NewFromConfig(cfg)
 	store := New(client, "test-bucket", 15*time.Minute)
 
-	_, err := store.PresignPut(context.Background(), uuid.New(), uuid.New(), "image/png")
+	_, err := store.PresignPut(context.Background(), uuid.New(), uuid.New(), "image/png", 1024)
 	require.Error(t, err)
 	// wrapS3Err wraps the credential error — just verify an error is returned
 	assert.Error(t, err)

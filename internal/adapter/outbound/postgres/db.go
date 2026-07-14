@@ -48,6 +48,21 @@ func DSNFromEnv() string {
 	return dsn
 }
 
+// SystemDSNFromEnv returns the DSN to use for privileged cross-tenant reads
+// and updates (LLD §4.4 sysPool caller). This must be a role with BYPASSRLS
+// so the reconciler, the OOO sweep, and the compliance-metric exporters can
+// enumerate/mutate all tenants regardless of any request-scoped GUC.
+//
+// Falls back to DSNFromEnv() when SYSTEM_DATABASE_URL is unset — safe for
+// local dev where RLS is not enforced. In production the two DSNs MUST differ
+// so the app pool remains scoped to the RLS-enforced role.
+func SystemDSNFromEnv() string {
+	if dsn := os.Getenv("SYSTEM_DATABASE_URL"); dsn != "" {
+		return dsn
+	}
+	return DSNFromEnv()
+}
+
 // MigrationDSNFromEnv returns the DSN to use for schema migrations.
 // Migrations must bypass PgBouncer (transaction pooling) because golang-migrate
 // uses pg_advisory_lock which is session-scoped and breaks across pooled

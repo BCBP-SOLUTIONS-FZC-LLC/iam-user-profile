@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/jackc/pgx/v5"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -167,6 +168,23 @@ func (r *fakeUserRepo) SoftDelete(_ context.Context, _, userID uuid.UUID) error 
 	return nil
 }
 
+func (r *fakeUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *fakeUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *fakeUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *fakeUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *fakeUserRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
+
 // ── alwaysErrUserRepo always returns the configured error ─────────────────────
 
 type alwaysErrUserRepo struct {
@@ -200,6 +218,22 @@ func (r *alwaysErrUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID
 }
 func (r *alwaysErrUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error {
 	return r.err
+}
+func (r *alwaysErrUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *alwaysErrUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *alwaysErrUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *alwaysErrUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *alwaysErrUserRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
 }
 
 // ── oneErrUserRepo succeeds for FindByID but fails for Update ─────────────────
@@ -239,6 +273,22 @@ func (r *oneErrUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _
 	return nil
 }
 func (r *oneErrUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
+func (r *oneErrUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *oneErrUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *oneErrUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *oneErrUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *oneErrUserRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
 
 // ── alwaysErrProvRepo returns the same error for every call ───────────────────
 
@@ -258,6 +308,22 @@ func (r *alwaysErrProvRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID
 	return r.err
 }
 func (r *alwaysErrProvRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return r.err }
+func (r *alwaysErrProvRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *alwaysErrProvRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *alwaysErrProvRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *alwaysErrProvRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *alwaysErrProvRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
 
 // ── upsertConflictRepo wraps fakeUserRepo and returns ErrVersionConflict on Upsert ──
 
@@ -280,6 +346,22 @@ func (r *upsertConflictRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUI
 }
 func (r *upsertConflictRepo) SoftDelete(ctx context.Context, t, u uuid.UUID) error {
 	return r.base.SoftDelete(ctx, t, u)
+}
+func (r *upsertConflictRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *upsertConflictRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *upsertConflictRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *upsertConflictRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *upsertConflictRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
 }
 
 // ── spyUserRepo records UpsertPrimaryEmail calls ─────────────────────────────
@@ -310,6 +392,22 @@ func (r *spyUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, emai
 func (r *spyUserRepo) SoftDelete(ctx context.Context, t, u uuid.UUID) error {
 	return r.base.SoftDelete(ctx, t, u)
 }
+func (r *spyUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *spyUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *spyUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *spyUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *spyUserRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
 
 // ── duplicateEmailRepo returns ErrVersionConflict on UpsertPrimaryEmail ───────
 
@@ -332,6 +430,22 @@ func (r *duplicateEmailRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUI
 }
 func (r *duplicateEmailRepo) SoftDelete(ctx context.Context, t, u uuid.UUID) error {
 	return r.base.SoftDelete(ctx, t, u)
+}
+func (r *duplicateEmailRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *duplicateEmailRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *duplicateEmailRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *duplicateEmailRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *duplicateEmailRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
 }
 
 // ── piiCheckRepo records SoftDelete calls ─────────────────────────────────────
@@ -362,6 +476,22 @@ func (r *piiCheckRepo) SoftDelete(_ context.Context, _, userID uuid.UUID) error 
 	r.deletedUserID = userID
 	return nil
 }
+func (r *piiCheckRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *piiCheckRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *piiCheckRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *piiCheckRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *piiCheckRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
 
 // ── errFindAvailRepo returns error on FindByUserID ────────────────────────────
 
@@ -378,6 +508,12 @@ func (r *errFindAvailRepo) Upsert(_ context.Context, _ *domain.Availability, _ *
 func (r *errFindAvailRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
 	return nil, nil
 }
+func (r *errFindAvailRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, pgx.Tx, *domain.Availability) error) (int, error) {
+	return 0, nil
+}
+func (r *errFindAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
+	return nil, nil
+}
 
 // ── failingAvailRepo returns errors on Upsert ─────────────────────────────────
 
@@ -392,6 +528,12 @@ func (r *failingAvailRepo) Upsert(_ context.Context, _ *domain.Availability, _ *
 	return r.err
 }
 func (r *failingAvailRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
+	return nil, nil
+}
+func (r *failingAvailRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, pgx.Tx, *domain.Availability) error) (int, error) {
+	return 0, nil
+}
+func (r *failingAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
 	return nil, nil
 }
 
@@ -501,6 +643,22 @@ func (r *oneErrSignatureRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UU
 	return nil
 }
 func (r *oneErrSignatureRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
+func (r *oneErrSignatureRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *oneErrSignatureRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *oneErrSignatureRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *oneErrSignatureRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *oneErrSignatureRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
 
 // ── mockObjectStore ───────────────────────────────────────────────────────────
 
@@ -515,7 +673,7 @@ type mockObjectStore struct {
 	computeErr    error
 }
 
-func (m *mockObjectStore) PresignPut(_ context.Context, _, _ uuid.UUID, _ string) (*port.PresignResult, error) {
+func (m *mockObjectStore) PresignPut(_ context.Context, _, _ uuid.UUID, _ string, _ int64) (*port.PresignResult, error) {
 	return m.presignResult, m.presignErr
 }
 
@@ -523,7 +681,8 @@ func (m *mockObjectStore) PresignGet(_ context.Context, _ string) (string, error
 	return m.presignGetURL, m.presignGetErr
 }
 
-func (m *mockObjectStore) Delete(_ context.Context, _ string) error { return m.deleteErr }
+func (m *mockObjectStore) Delete(_ context.Context, _ string) error            { return m.deleteErr }
+func (m *mockObjectStore) DeleteAllVersions(_ context.Context, _ string) error { return m.deleteErr }
 
 func (m *mockObjectStore) ComputeHash(_ context.Context, _ string) (string, error) {
 	return m.computeHash, m.computeErr
@@ -585,9 +744,8 @@ func newTestAvailSvc(userRepo *fakeUserRepo) *service.AvailabilityService {
 	return service.NewAvailabilityService(
 		fixtures.NewFakeAvailabilityRepo(),
 		userRepo,
-		fixtures.NewMockCache(),
-		&fixtures.FakeTxRunner{},
-	)
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{})
 }
 
 func newTestLLMCtxSvc(userRepo *fakeUserRepo) *service.LLMContextService {
@@ -652,7 +810,7 @@ func makeErrRouter(domainErr error) (*gin.Engine, uuid.UUID, uuid.UUID) {
 	txRunner := &fixtures.FakeTxRunner{}
 
 	userSvc := service.NewUserService(errRepo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, errRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, errRepo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -712,7 +870,7 @@ func newInternalHandlerTestHarness(t *testing.T) (
 	cache = fixtures.NewMockCache()
 	txRunner = &fixtures.FakeTxRunner{}
 
-	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	handler = inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 	return
 }
@@ -752,7 +910,7 @@ func buildProvisionHandler(t *testing.T) (*inboundhttp.InternalHandler, *fixture
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 	return h, cache, userRepo
 }
@@ -770,6 +928,9 @@ func fireProvision(
 	t.Helper()
 	r := gin.New()
 	r.Use(withRC(callerID, tenantID, "iam-system"))
+	// Mirror the production /api/v1 chain — Content-Type enforcement lives in
+	// a middleware in cmd/server/main.go, not in the handler itself.
+	r.Use(inboundhttp.RequireJSONContentType())
 	r.POST("/internal/users", h.ProvisionUser)
 
 	w := httptest.NewRecorder()
@@ -807,7 +968,7 @@ func postProvisionUser(t *testing.T, tenantID uuid.UUID, bodyJSON string) *httpt
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()

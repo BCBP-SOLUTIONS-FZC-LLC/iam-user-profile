@@ -1,3 +1,6 @@
+
+
+
 # Architecture
 
 This document describes the internal structure, dependency rules, and runtime data flows of `iam-user-profile`.
@@ -14,31 +17,37 @@ The service is organised in concentric Clean Architecture layers. Inner layers h
 
 ```mermaid
 graph TD
-    subgraph cmd["Composition Root  —  cmd/server/"]
-        main["main.go\nwire all dependencies · pool setup\ngraceful shutdown · router registration"]
-        swagger_info["swagger_info.go\nSwaggo API metadata annotations"]
+    subgraph cmd["Composition Roots  —  cmd/"]
+        main["server/main.go\nwire all dependencies · pool setup\ngraceful shutdown · router registration"]
+        swagger_info["server/swagger_info.go\nSwaggo API metadata annotations"]
+        reconciler["reconciler/main.go\nsignature-erasure reconciler binary\n(CronJob every 5 min — walks users where\nsignature_erasure_pending = true, calls\nDeleteAllVersions, clears the flag)"]
     end
 
     subgraph adapters_in["Inbound Adapters  —  internal/adapter/inbound/"]
-        http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — HandlerLogger · RegisterValidators · respondValidationErrors\ndto.go — request/response DTOs · ValidationErrorsResponse"]
+        http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — respondValidationErrors · checkRateLimit · checkPresignRateLimit\nerrors.go — mustRC · unwrapDomainError\ndto.go — ErrorResponse · ValidationError · request/response DTOs"]
         consumer["consumer/\nUserEventConsumer\n(wired, empty subscription at MVP)"]
     end
 
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
-        postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository\nmigrations/ (golang-migrate SQL)"]
-        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only)"]
+        postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository · OutboxPublisher (legacy)\nTxRunner · MaintenanceSweeper\nmigrations/ (golang-migrate SQL)"]
+        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only) · RateLimitIncr"]
         eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec · ValidatingCodec\n(fail-closed: unknown schema → error)"]
         s3["s3/\nObjectStore — PresignPut · PresignGet\nComputeHash · Delete"]
+        metrics["metrics/\nbusiness.go — iam_users_provisioned_total\niam_users_deleted_total · iam_availability_changes_total\niam_signatures_uploaded_total · iam_signatures_deleted_total"]
+    end
+
+    subgraph eventschema_grp["Generated Schemas  —  internal/eventschema/"]
+        eventschema["eventschema/\nJSON Schemas derived from api/asyncapi.yaml\n(make extract-schemas)"]
     end
 
     subgraph core["Core  —  internal/core/"]
-        service["service/\nUserService · AvailabilityService\nPreferencesService · LLMContextService\nProvisioningService\nvalidator.go — ValidateEmail · ValidatePhone\nValidateUsername · ValidateDisplayName\nValidateTimezone · ValidateLocale\nValidateCredentials · ValidateOOOWindow\nValidateLLMTone · ValidateSignatureHash · ValidateSignatureKey"]
+        service["service/\nUserService · AvailabilityService\nPreferencesService · LLMContextService\nProvisioningService\nvalidator.go — ValidateDisplayName · ValidatePhone\nValidateTimezone · ValidateLocale · ValidateCredentials\nValidateOOOWindow · ValidateLLMTone\nValidateContextDocuments · ValidateTemplates\n(+ ~10 more — see validator.go)"]
         port["port/\nUserRepository · AvailabilityRepository\nPreferencesRepository · Cache\nObjectStore · EventPublisher"]
         domain["domain/\nUser · Availability · LLMPreferences\nNotificationPreference · LLMContext\nDomainEvent · DomainError\nUserStatus · AvailabilityStatus\nUserProvisioned · UserUpdated\nUserAvailabilityChanged · UserDeleted"]
     end
 
     subgraph pkg["Shared Packages  —  pkg/"]
-        requestctx["requestctx/\nRequestContext{UserID,TenantID,Roles}\nWithContext · FromContext · IsAdmin"]
+        requestctx["requestctx/\nRequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}\nWithContext · FromContext · HasRole · IsAdmin"]
     end
 
     main        --> http_h
@@ -47,20 +56,26 @@ graph TD
     main        --> valkey
     main        --> eventbus
     main        --> s3
+    main        --> metrics
+    reconciler  --> postgres
+    reconciler  --> s3
+    reconciler  --> metrics
     http_h      --> service
     http_h      --> port
     http_h      --> requestctx
+    http_h      --> metrics
     service     --> port
     service     --> domain
     service     --> requestctx
     postgres    --> port
     valkey      --> port
     eventbus    --> port
+    eventbus    --> eventschema
     s3          --> port
     port        --> domain
 ```
 
-**Rule:** `domain` ← `port` ← `service` ← `adapter` ← `cmd`. Nothing in `core/` imports `adapter/`. Tests import service and domain packages but are not part of the production dependency chain. Enforced in CI by `go-arch-lint`.
+**Rule:** `domain` ← `port` ← `service` ← `adapter` ← `cmd`. `core/service` may also import `pkg/requestctx` (allowed by `.go-arch-lint.yml`). Nothing in `core/` imports `adapter/`. Tests import service and domain packages but are not part of the production dependency chain. Enforced in CI by `go-arch-lint`.
 
 ---
 
@@ -73,6 +88,7 @@ Arrows represent Go `import` relationships (module-internal only).
 ```mermaid
 graph LR
     main(["cmd/server/main.go"])
+    reconciler(["cmd/reconciler/main.go\nsignature-erasure CronJob"])
     http_h(["adapter/inbound/http"])
     postgres(["adapter/outbound/postgres"])
     valkey(["adapter/outbound/valkey"])
@@ -94,6 +110,7 @@ graph LR
     main     --> eventbus
     main     --> s3
     main     --> user_svc & avail_svc & prefs_svc & llm_svc & prov_svc
+    reconciler --> postgres & s3
     http_h   --> user_svc & avail_svc & prefs_svc & llm_svc & prov_svc
     http_h   --> validator & port & domain & requestctx
     user_svc & avail_svc & prefs_svc & llm_svc & prov_svc --> port
@@ -130,7 +147,7 @@ sequenceDiagram
     Note over OBS: PanicRecovery · RequestID · Tracing<br/>CorrelationHeaders · Metrics · Logging
 
     OBS ->>+ AUTH: c.Next()
-    Note over AUTH: RequireAuth — 401 if headers absent/invalid<br/>ContextMiddleware — build RequestContext{UserID,TenantID,Roles}<br/>GUCBridgeMiddleware — set pgcommon.GUCSet for RLS injection
+    Note over AUTH: RequireAuth — 401 if headers absent/invalid<br/>ContextMiddleware — build RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}<br/>GUCBridgeMiddleware — set pgcommon.GUCSet for RLS injection
 
     AUTH ->>+ H: c.Next()
     Note over H: parse :id path param (uuid.Parse)<br/>authZ check — 403 if not self or admin
@@ -168,7 +185,7 @@ sequenceDiagram
     end
     deactivate Cache
 
-    H -->>- AUTH: response (200/201/204/4xx/5xx)
+    H -->>- AUTH: response (200/201/204/4xx/5xx — internal write endpoints return 200 per LLD §8.8)
     AUTH -->>- OBS: return
     OBS -->>- GW: return
     Note over OBS: http_request log written · metrics observed · OTel span ended
@@ -217,7 +234,7 @@ sequenceDiagram
         DB -->>- TX: 1 row updated
         TX ->>+ PUB: Enqueue(ctx, tx, DomainEvent)
         Note over PUB: json.Marshal(payload)<br/>codec.Encode() — Glue header if GLUE_REGISTRY_NAME set, noop otherwise<br/>events.NewEnvelope(...)
-        PUB ->>+ OB: insertEnvelope — INSERT outbox_events(id UUID-v7, type, payload JSONB)
+        PUB ->>+ OB: insertEnvelope — INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)
         OB -->>- PUB: inserted (same transaction)
         PUB -->>- TX: nil
         TX ->>+ DB: COMMIT
@@ -273,13 +290,17 @@ sequenceDiagram
         PROV ->>+ OB: INSERT outbox_events(user.provisioned) — same TX
         OB -->>- PROV: inserted
         PROV -->>- API: *domain.User
-        API -->>- EC: 201 UserResponse{provisional: false}
+        API -->>- EC: 200 UserResponse{provisional: false}
         EC ->>+ DB: INSERT processed_events (idempotency key)
         EC -->>- KC: ACK
     end
+
+    Note over API,DB: Subsequent Keycloak user.updated webhooks<br/>call PATCH /internal/users/:id and apply an IdP recency guard:<br/>if event_time <= users.last_idp_sync_at → no-op, no event,<br/>iam_stale_idp_sync_skipped_total++.<br/>Otherwise: apply patch, bump last_idp_sync_at, emit user.updated.
 ```
 
 **Lazy self-provision:** If a user calls `GET /users/:id` (self) before the inbound consumer has run, the handler creates a minimal provisional row from the trusted identity headers and seeds defaults. The inbound consumer's later `POST /internal/users` enriches it via `ON CONFLICT DO UPDATE`.
+
+**IdP recency guard (`PATCH /internal/users/:id`):** Keycloak `user.updated` webhooks carry an `event_time`. The handler compares it against `users.last_idp_sync_at` inside the same transaction — when `event_time <= users.last_idp_sync_at` the patch is a no-op: no columns change, no `user.updated` event is emitted, and `iam_stale_idp_sync_skipped_total` is incremented. On successful application, `last_idp_sync_at` is bumped in the same tx via `UserRepository.TouchLastIdpSync`. This makes out-of-order IdP webhook delivery order-independent — see also § Concurrency and optimistic locking.
 
 ---
 
@@ -322,7 +343,22 @@ sequenceDiagram
             OM -->>- User: 201 DelegationResponse
         end
     end
+
+    Note over AvailSVC,DB: Inbound-delegate sweep — runs on soft-delete AND on status→disabled<br/>UPDATE user_availability SET delegate_id = NULL<br/>WHERE tenant_id = X AND delegate_id = target RETURNING user_id;<br/>then per delegator: emit UserAvailabilityChanged + DEL up:user:{tenant}:{delegator}
 ```
+
+### Inbound-delegate sweep
+
+When a user is soft-deleted **or** transitions to `status = disabled`, they must no longer serve as anyone else's delegate. The provisioning service runs a sweep in the same transaction:
+
+```sql
+UPDATE user_availability
+   SET delegate_id = NULL
+ WHERE tenant_id = $1 AND delegate_id = $2
+RETURNING user_id;
+```
+
+For each returned `user_id` (the delegator whose delegate just went away) the service emits a `UserAvailabilityChanged` event via the outbox and invalidates the delegator's cache entry (`DEL up:user:{tenant}:{delegator}`). This guarantees dashboards and downstream authZ never observe a dangling `delegate_id` pointing at an inactive or deleted user, and it converges without requiring Org & Membership to reconcile.
 
 ---
 
@@ -374,6 +410,14 @@ sequenceDiagram
     end
 ```
 
+### GDPR erasure — two-stage reconciler pattern
+
+Signature deletion is split across two commits to guarantee crash-safe, at-least-once erasure of every S3 object version:
+
+**Stage 1 — synchronous soft-delete (`ProvisioningService.SoftDelete`):** the delete transaction flips `users.signature_erasure_pending = true` (durable marker) alongside the status change and outbox event. **No best-effort S3 delete is performed inline** — this eliminates the previous race where a failing S3 call left dangling versions.
+
+**Stage 2 — asynchronous reconciler (`cmd/reconciler/`, CronJob every 5 min):** walks the pending set, and for each row calls `ObjectStore.DeleteAllVersions(objectKey)` — which pages `ListObjectVersions` and issues `DeleteObjects` in batches until no versions or delete markers remain. On success, `signature_erasure_pending` is cleared. Failures leave the flag set for retry on the next run and increment `iam_signature_erasure_failed_total`; the pending gauge `iam_signature_erasure_pending` tracks backlog depth.
+
 ---
 
 ## Cache strategy
@@ -421,6 +465,8 @@ flowchart TD
 - Cache unavailability degrades latency, not correctness — all reads fall back to DB
 - Jitter (±30 s) prevents cache stampede on deployment restarts
 
+**Fan-out invalidation — inbound-delegate sweep.** When a user is soft-deleted or transitions to `status = disabled`, the delegate sweep clears `user_availability.delegate_id = NULL` for every delegator that pointed at them, and issues `DEL up:user:{tenant}:{delegator}` per affected `user_id` returned by the `RETURNING` clause. This is the only cache-invalidation path in the codebase that mutates keys for users other than the request target — every other write path invalidates only the target user's own keys.
+
 ---
 
 ## Event and outbox flow
@@ -446,7 +492,7 @@ sequenceDiagram
     SVC ->> Codec: Encode(ctx, event.Type, jsonPayload)
     Note over Codec: ValidatingCodec: validate payload against JSON Schema (fail-closed — unknown type → error)<br/>GlueCodec: prepend 18-byte Glue header [0x03][0x00][16-byte schema version UUID]<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
     Codec -->> SVC: (encoded bytes, schemaVersionID)
-    TX ->>+ OB: INSERT outbox_events(id UUID-v7, type, payload JSONB)\n— Glue-encoded, same transaction as business UPDATE
+    TX ->>+ OB: INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)\n— Glue-encoded, same transaction as business UPDATE
     OB -->>- TX: inserted
     TX ->>+ OB: COMMIT — both rows durable
     OB -->>- TX: committed
@@ -473,12 +519,14 @@ sequenceDiagram
 
 `tenant_id` is carried by the envelope, **not** the data. `data.tenant_id` never appears — use `envelope.tenant_id` as the authoritative tenant identifier.
 
-| Type | Data key fields | Key consumers |
-|------|--------------------|---------------|
-| `user.provisioned` | `user_id, email, username` | Audit, AuthZ cache warmup |
-| `user.updated` | `user_id, changed_fields[], email?` | Audit, AuthZ enrichment |
-| `user.availability.changed` | `user_id, status, delegate_user_id?` | Workflow Service, AuthZ |
-| `user.deleted` | `user_id` | Audit, AuthZ, Workflow safety-net |
+| Type (`event_type` on the wire) | Glue schema name (`domain.GlueSchemaName`) | Data key fields | Key consumers |
+|------|------|--------------------|---------------|
+| `user.provisioned` | `UserProvisioned` | `user_id, email, username` | Audit, AuthZ cache warmup |
+| `user.updated` | `UserUpdated` | `user_id, changed_fields[], email?` | Audit, AuthZ enrichment |
+| `user.availability.changed` | `UserAvailabilityChanged` | `user_id, status, delegate_user_id?` | Workflow Service, AuthZ |
+| `user.deleted` | `UserDeleted` | `user_id` | Audit, AuthZ, Workflow safety-net |
+
+**Schema name convention.** `event_type` is dot-lowercase on the wire (Cloud-Events convention). Glue Schema Registry stores schemas under **PascalCase** names because AsyncAPI `components/messages/*` entries use PascalCase, and `schema-gov extract` derives Glue names from those. `domain.GlueSchemaName(eventType)` is the single mapping function — the `GlueCodec` calls it at startup to fetch the schema version ID for each registered event type. If a new event is added, register both sides of the mapping there.
 
 **Consumer contract — events are informational, not authorization grants**
 
@@ -522,6 +570,11 @@ graph LR
         p4["http_active_requests"]
         p5["http_panic_total"]
         p6["build_info{service,version} = 1"]
+        p7["iam_stale_idp_sync_skipped_total\n(PATCH /internal/users skipped\nbecause event_time <= last_idp_sync_at)"]
+        p8["iam_provisional_users_stale\n(gauge — provisional=true rows\nolder than freshness threshold)"]
+        p9["iam_signature_erasure_pending\n(gauge — rows with\nsignature_erasure_pending = true)"]
+        p10["iam_signature_erasure_failed_total\n(reconciler S3 DeleteAllVersions failures)"]
+        p11["iam_rls_violations_total{violation_type}\n(scraped from rls_violation_log\nby runRLSViolationExporter — 5m interval)"]
     end
 
     subgraph otel["OpenTelemetry  →  Tempo"]
@@ -544,6 +597,31 @@ graph LR
 
 **Validation log invariant:** `input_validation_failed` log entries contain only `field` and `code` — never the submitted value. This prevents PII (phone numbers, email addresses, display names) from appearing in log aggregators.
 
+**LLD v10 business metrics (see `internal/adapter/outbound/metrics/business.go`):**
+- `iam_stale_idp_sync_skipped_total` — incremented by `ProvisioningService.PatchIdentity` when `event_time <= users.last_idp_sync_at`; non-zero rates indicate out-of-order IdP webhook delivery, which is expected and safely ignored.
+- `iam_provisional_users_stale` — gauge of `users` rows still `provisional=true` past the freshness threshold; helps surface Keycloak → User Profile enrichment failures.
+- `iam_signature_erasure_pending` — gauge of rows with `signature_erasure_pending=true` waiting for the reconciler. Populated every 5 min by `runSignatureErasurePendingExporter` in the long-running server (uses `sysPool`) and also by the reconciler CronJob run.
+- `iam_signature_erasure_pending_stale` — gauge of rows whose flag has been set longer than the 15-min SLA. Non-zero on a stable window is a stuck-reconciler signal.
+- `iam_signature_erasure_failed_total{version, error_reason}` — counter of reconciler failures classified by `error_reason ∈ {list_error, delete_primary, delete_replica, clear_flag}`. Alerts should split PromQL by reason.
+- `iam_provisional_users_stale` — gauge populated every 5 min by `runProvisionalStaleExporter` (uses `sysPool`).
+- `iam_rls_violations_total{violation_type}` — counter incremented by the `runRLSViolationExporter` goroutine in `cmd/server/main.go`, which scrapes `rls_violation_log.occurred_at` (renamed from `logged_at` in migration `000028`) every 5 minutes and translates new rows into deltas by `violation_type` (`missing_or_invalid_guc`, `cross_tenant_access`). Migration `000024` populates the two `violation_type` values.
+
+### sysPool architecture (LLD §4.4)
+
+The server maintains **two** `*pgxpool.Pool` instances:
+
+- `pool` — the RLS-enforced app pool, GUC-injected via `pgcommon.GUCSetFromContext`. Used for every tenant-scoped request path.
+- `sysPool` — a BYPASSRLS pool built from `SYSTEM_DATABASE_URL`. Used ONLY by:
+  - `AvailabilityRepository.ResetExpiredOOOAtomic` (OOO expiry sweep).
+  - `UserRepository.ListSignatureErasurePending` / `ClearSignatureErasurePending` / `CountSignatureErasurePending` / `CountSignatureErasurePendingStale`.
+  - `MaintenanceSweeper.CountProvisionalStale`.
+
+In production `SYSTEM_DATABASE_URL` must target a `BYPASSRLS` role (`user_profile_migrator` or the compliance `admin_readonly` role added by migration 000029). In dev it falls back to `DATABASE_URL` with a startup warning; cross-tenant queries then return 0 rows under RLS.
+
+### Cross-region GDPR erasure (LLD §8.7 K2)
+
+`ObjectStore.WithReplica(client, bucket)` attaches a secondary S3 client + bucket for the CRR replica. `DeleteAllVersions` sweeps both primary and replica; failures on the replica are wrapped with a `"replica bucket %q:"` prefix so the reconciler classifies by `error_reason=delete_replica`. Configured via `S3_REPLICA_BUCKET` / `S3_REPLICA_REGION` env vars; wired into the deployment and the signature-erasure CronJob templates. IAM policy adds `SignatureReplicaListForGDPRErasure` + `SignatureReplicaDeleteForGDPRErasure` SIDs scoped to the replica bucket ARN with a `GDPRErasureReplica` tag condition.
+
 ---
 
 ## Row-Level Security (RLS) and GUC injection
@@ -561,7 +639,7 @@ sequenceDiagram
     participant DB as PostgreSQL (RLS)
 
     MW ->>+ RC: requestctx.FromContext(ctx)
-    RC -->>- MW: {UserID, TenantID, Roles}
+    RC -->>- MW: {UserID, TenantID, Roles, ClientIP, UserAgent}
     MW ->> GUC: g.UserID = rc.UserID.String()
     MW ->> GUC: g.TenantID = rc.TenantID.String()
     MW ->> GUC: pgcommon.WithGUCSet(ctx, g)
@@ -601,6 +679,15 @@ if _, ok := pgcommon.GUCSetFromContext(ctx); !ok {
 
 Intentional exception: `AvailabilityRepository.ResetExpiredOOO` uses `sysPool` (`*pgxpool.Pool`, not `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — it deliberately bypasses RLS. This is the **only** sanctioned bypass in the codebase. All other repository methods must go through the GUC-injecting `pgcommon.Pool`. The service-layer method `SweepExpiredOOO` wraps this repo call and emits a `user.availability.changed` event for each expired row; `runOOOSweep` in `main.go` calls `availSvc.SweepExpiredOOO(ctx)`.
 
+**Migration 000024 — hardened RLS violation logging.** The `rls_check_tenant` trigger function was rewritten as `STRICT` with an explicit `search_path` (locks lookups to `pg_catalog` and prevents object-shadowing attacks) and now distinguishes two violation types when writing to `rls_violation_log`:
+
+| `violation_type` | Meaning |
+|---|---|
+| `missing_guc` | `current_setting('app.tenant_id', true)` returned NULL — the request path did not run `GUCBridgeMiddleware` (or an equivalent) before touching a tenant-scoped table |
+| `tenant_mismatch` | GUC value did not match the row's `tenant_id` — cross-tenant access attempt |
+
+`rls_violation_log` gained columns `user_id`, `session_role`, `client_addr`, `application_name`, and `query_text` alongside the existing `tenant_id` and `table_name`, giving operators the full audit trail needed to attribute a violation to a specific caller. The `runRLSViolationExporter` goroutine in `cmd/server/main.go` polls this table every 5 minutes and increments `iam_rls_violations_total{violation_type}` by the delta observed since the last scrape.
+
 ---
 
 ## Concurrency and optimistic locking
@@ -608,9 +695,10 @@ Intentional exception: `AvailabilityRepository.ResetExpiredOOO` uses `sysPool` (
 All mutable responses include `record_version` (monotonic counter, not a timestamp). Writers must pass back the version they last read as `expected_version`. A mismatch returns `409 version_conflict` with the current version so the caller can re-read and retry.
 
 ```sql
--- All mutable tables use a DB trigger to increment record_version on UPDATE
+-- Repositories UPDATE only the changed columns; touch_row() trigger bumps
+-- record_version + updated_at (guarded by OLD.* IS DISTINCT FROM NEW.* — migration 016).
 UPDATE users
-   SET display_name = $1, record_version = record_version + 1
+   SET display_name = $1
  WHERE id = $2 AND record_version = $3;
 -- 0 rows affected → application returns 409 version_conflict
 ```
@@ -623,6 +711,8 @@ UPDATE users
 | System/event-driven updates (IdP sync) | Omit `expected_version` — last-writer-wins acceptable |
 | OOO window with delegate | Pass version — concurrent OOO updates must be serialised |
 | Notification preferences (low contention) | Omit — last-writer-wins acceptable |
+
+**IdP recency guard — second layer of order-independence.** `record_version` protects against concurrent user-driven edits, but Keycloak `user.updated` webhooks are pushed at-least-once and can arrive out of order — an older webhook can land after a newer one. To prevent an older event from clobbering fresher data, `ProvisioningService.PatchIdentity` reads `users.last_idp_sync_at` in the same transaction and compares it to the incoming `event_time`. If `event_time <= last_idp_sync_at`, the patch is silently skipped (no columns change, no `user.updated` event, `iam_stale_idp_sync_skipped_total++`); otherwise the fields are applied and `last_idp_sync_at` is bumped to `event_time` via `UserRepository.TouchLastIdpSync` inside the same tx. This layer is orthogonal to `record_version` — user-driven writes still take the version path, while IdP-driven writes are ordered by `event_time`.
 
 ---
 
@@ -641,6 +731,8 @@ UPDATE users
 | **Panic in handler** | Any panic | `PanicRecovery` returns 500 JSON | Recorded in metrics and log; other in-flight requests unaffected |
 | **Valkey cache (corrupt entry)** | Mismatched schema version or truncated write leaves an undecodable entry | Without defensive eviction: `GetUser` would return 500 instead of falling back to DB | All cache-read paths evict the corrupt key on decode failure and fall through to PostgreSQL; `slog.Warn` emitted for observability |
 | **Maintenance sweep** | Daily background job fails | `processed_events` and `rls_violation_log` accumulate; outbox published rows grow | Log alert on `maintenance sweep error`; tables self-limit via partial indexes; no correctness impact |
+| **Signature erasure reconciler** (`cmd/reconciler/`) | CronJob unschedulable / S3 unreachable | Rows with `signature_erasure_pending = true` accumulate; deleted users retain S3 signature versions until reconciler catches up | `signature_erasure_pending` is the durable marker — failures leave the flag set and the next run retries; alert on `iam_signature_erasure_pending` gauge or `iam_signature_erasure_failed_total` rate |
+| **RLS violation exporter** (`runRLSViolationExporter`) | Goroutine crashes or DB read fails | `iam_rls_violations_total` counter stalls (does not decrement) — dashboards go silent, not wrong | `rls_violation_log` is durable; next successful scrape emits accumulated delta; no data loss |
 
 **Outbox runner deployment options** (in order of operational complexity):
 
@@ -674,6 +766,10 @@ The `outbox_events` table is the durability backstop for all three options — e
 | SoftDelete is idempotent | `ProvisioningService.SoftDelete` returns `nil` when the user is not found — Keycloak may retry `user.deleted` events after the row is already gone; treating not-found as success prevents event-processing loops. |
 | Soft-deleted users are visible via FindByID and FindManyByIDs | `user_repository.go` — no `status != 'deleted'` filter; callers receive `status: "deleted"` rows (LLD §5.4) |
 | `touch_row()` only bumps `record_version` when data actually changes | Migration 016 WHEN guard — no-op UPDATE leaves `record_version` unchanged; prevents spurious event publishing on idempotent writes |
+| IdP recency guard on `PATCH /internal/users/:id` | `ProvisioningService.PatchIdentity` — event_time <= `users.last_idp_sync_at` short-circuits the patch (no columns, no event, `iam_stale_idp_sync_skipped_total++`); orthogonal to `record_version`, protects against out-of-order Keycloak webhooks |
+| GDPR signature erasure is crash-safe | `SoftDelete` only flips `signature_erasure_pending = true`; `cmd/reconciler/` calls `DeleteAllVersions` (paginated `ListObjectVersions` + `DeleteObjects` loop) and clears the flag on success — a failed reconciler run leaves the flag set for retry on the next run |
+| No dangling `delegate_id` after user goes inactive | Inbound-delegate sweep on soft-delete and status→disabled: `UPDATE user_availability SET delegate_id = NULL … RETURNING user_id`, then `UserAvailabilityChanged` per delegator + `DEL up:user:{tenant}:{delegator}` |
+| Glue schema names are PascalCase (single mapping function) | `domain.GlueSchemaName(eventType)` — the `GlueCodec` fetches schema version IDs at startup using this mapping; any new event type must register both sides |
 
 ---
 

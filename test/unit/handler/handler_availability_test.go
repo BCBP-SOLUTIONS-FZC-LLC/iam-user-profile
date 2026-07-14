@@ -59,7 +59,7 @@ func TestGetAvailability_InvalidUUID_Returns400(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "invalid_id", body["code"])
 }
@@ -89,7 +89,7 @@ func TestGetAvailability_ServiceError_Returns5xx(t *testing.T) {
 	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, nil, txRunner)
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	r := gin.New()
@@ -107,8 +107,7 @@ func TestGetAvailability_GAV10_UserNotFound_Returns404(t *testing.T) {
 	t.Parallel()
 	repo := newFakeUserRepo()
 	availSvc := service.NewAvailabilityService(
-		fixtures.NewFakeAvailabilityRepo(), repo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{},
-	)
+		fixtures.NewFakeAvailabilityRepo(), repo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	nonExistentID := uuid.New()
@@ -135,8 +134,7 @@ func TestGetAvailability_GAV11_SoftDeletedUser_Returns404(t *testing.T) {
 	repo.users[userID] = deletedUser
 
 	availSvc := service.NewAvailabilityService(
-		fixtures.NewFakeAvailabilityRepo(), repo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{},
-	)
+		fixtures.NewFakeAvailabilityRepo(), repo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	w := serveHTTP(
@@ -160,8 +158,7 @@ func TestGetAvailability_GAV12_CrossTenant_Returns404(t *testing.T) {
 	repo.users[userID] = fixtures.NewUser(tenantA, userID)
 
 	availSvc := service.NewAvailabilityService(
-		fixtures.NewFakeAvailabilityRepo(), repo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{},
-	)
+		fixtures.NewFakeAvailabilityRepo(), repo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	crossTenantUserID := uuid.New()
@@ -192,7 +189,7 @@ func TestGetAvailability_GAV13_AvailableStatus_OOOFieldsAreNull(t *testing.T) {
 		Status:   domain.AvailabilityAvailable,
 	}
 
-	availSvc := service.NewAvailabilityService(availRepo, repo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+	availSvc := service.NewAvailabilityService(availRepo, repo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	w := serveHTTP(
@@ -223,8 +220,7 @@ func TestGetAvailability_GAV14_SQLInjection_Returns400(t *testing.T) {
 	t.Parallel()
 	availSvc := service.NewAvailabilityService(
 		fixtures.NewFakeAvailabilityRepo(), newFakeUserRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{},
-	)
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	encodedID := url.PathEscape("';DROP TABLE users;--")
@@ -247,7 +243,7 @@ func TestGetAvailability_GAV15_NumericID_Returns400(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	w := serveHTTP(
@@ -332,7 +328,7 @@ func TestPutAvailability_InvalidUUID_Returns400(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var resp map[string]string
+	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Equal(t, "invalid_id", resp["code"])
 }
@@ -430,7 +426,7 @@ func TestPutAvailability_NonOwnerWithoutAdmin_Returns403(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusForbidden, w.Code)
-	var resp map[string]string
+	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Equal(t, "insufficient_permissions", resp["code"])
 }
@@ -465,7 +461,7 @@ func TestPutAvailability_UF03_UnknownFields_Returns400(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 	availRepo := fixtures.NewFakeAvailabilityRepo()
-	availSvc := service.NewAvailabilityService(availRepo, repo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+	availSvc := service.NewAvailabilityService(availRepo, repo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	body, _ := json.Marshal(map[string]any{
@@ -496,7 +492,7 @@ func TestPutAvailability_AV21_NoteTooLong_Returns400(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 	availRepo := fixtures.NewFakeAvailabilityRepo()
-	availSvc := service.NewAvailabilityService(availRepo, repo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+	availSvc := service.NewAvailabilityService(availRepo, repo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	r := gin.New()
@@ -527,7 +523,7 @@ func TestPutAvailability_NoRC_Returns401(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	r := gin.New()
@@ -556,7 +552,7 @@ func TestPutAvailability_ServiceError_Returns503Coverage(t *testing.T) {
 	goodAvailRepo := fixtures.NewFakeAvailabilityRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	availSvc := service.NewAvailabilityService(goodAvailRepo, errRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(goodAvailRepo, errRepo, cache, nil, txRunner)
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	r := gin.New()
@@ -578,7 +574,7 @@ func TestPutAvailability_ServiceError_Returns5xx(t *testing.T) {
 
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, nil, txRunner)
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	r := gin.New()
@@ -603,7 +599,7 @@ func TestPutAvailability_MetricsIncrement_Coverage98(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	r := gin.New()
@@ -628,7 +624,7 @@ func TestPutAvailability_NonOwnerNonAdminNonSystem_Returns403(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	r := gin.New()
@@ -647,7 +643,7 @@ func TestPutAvailability_InvalidJSON_Returns400(t *testing.T) {
 	repo := newFakeUserRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	r := gin.New()
@@ -672,7 +668,7 @@ func TestPutAvailability_IamSystem_CanUpdateOtherUser(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	r := gin.New()
@@ -697,7 +693,7 @@ func TestPutAvailability_LongNote_Returns422(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	r := gin.New()
@@ -727,7 +723,7 @@ func TestPutAvailability_DelegateSameAsUser_Returns422(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	r := gin.New()
@@ -758,7 +754,7 @@ func TestPutAvailability_TCNEW08_StaleVersion_Returns409(t *testing.T) {
 		RecordVersion: 5,
 	}
 
-	availSvc := service.NewAvailabilityService(availRepo, repo, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+	availSvc := service.NewAvailabilityService(availRepo, repo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
 	staleVersion := int64(3)
@@ -795,7 +791,7 @@ func TestGetUser_AvailabilityError_StillReturns200(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 
 	userSvc := service.NewUserService(repo, failAvail, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(failAvail, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(failAvail, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()

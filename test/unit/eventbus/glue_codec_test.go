@@ -114,7 +114,7 @@ func TestNewGlueCodec_APIError_ReturnsError(t *testing.T) {
 
 	_, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "prefetch glue schema version")
+	assert.Contains(t, err.Error(), "prefetch glue schema")
 }
 
 // ── GlueCodec.Encode tests ────────────────────────────────────────────────────
@@ -242,7 +242,7 @@ func TestGlueCodec_FetchVersionID_NilSchemaVersionId_ReturnsError(t *testing.T) 
 	// NewGlueCodec with schemaName → triggers fetchVersionID → returns nil ID
 	_, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "prefetch glue schema version")
+	assert.Contains(t, err.Error(), "prefetch glue schema")
 }
 
 // ── Publisher.Enqueue with non-empty schemaVersionID path ────────────────────

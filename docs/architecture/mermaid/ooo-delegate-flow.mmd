@@ -50,3 +50,22 @@ sequenceDiagram
             OM -->>- User: 201 DelegationResponse
         end
     end
+
+    participant ProvSVC as ProvisioningService
+    Note over ProvSVC,DB: Inbound-delegate sweep (LLD §8.7 J1) — TRANSACTIONAL<br/>runs on user soft-delete AND on status→disabled<br/>ProvisioningService owns the sweep; AvailabilityRepo.ClearInboundDelegates is called inside RunInTx
+
+    ProvSVC ->>+ DB: RunInTx{
+    Note over DB: The users UPDATE, delegate-pointer clear,<br/>and per-delegator UserAvailabilityChanged events<br/>all commit atomically. A crash mid-sweep is impossible.
+    ProvSVC ->> DB: UPDATE users SET status=deleted / disabled (+ PII scrub)
+    ProvSVC ->> DB: sweepInboundDelegatesTx:<br/>UPDATE user_availability<br/>SET delegate_id = NULL<br/>WHERE tenant_id = $1 AND delegate_id = $target<br/>RETURNING user_id → affected[]
+    loop for each delegator uid in affected[]
+        ProvSVC ->> OB: INSERT outbox_events(user.availability.changed for uid)<br/>via port.EventPublisherFromContext(txCtx)
+    end
+    DB -->>- ProvSVC: committed
+
+    Note over ProvSVC,Cache: Post-commit only: cache invalidation<br/>(pre-commit DEL would race with concurrent reads and cache stale data)
+    loop for each delegator uid in affected[]
+        ProvSVC ->>+ Cache: DEL up:user:{tenant}:{uid}, up:llmctx:{tenant}:{uid}
+        Cache -->>- ProvSVC: ok (best-effort; TTL heals on failure)
+    end
+    Note over ProvSVC,Cache: Guarantees no dangling delegate_id after a user goes inactive/deleted

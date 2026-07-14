@@ -23,9 +23,9 @@ sequenceDiagram
         SVC -->>- TX: error
         TX ->> DB: ROLLBACK (business row change discarded too)
     else validation passes
-        Note over Codec: GlueCodec: prepend 18-byte Glue header\n[0x03][0x00][16-byte schema version UUID (big-endian)]\nschemaVersionID fetched from GLUE_REGISTRY_NAME at startup\nNoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
+        Note over Codec: GlueCodec: prepend 18-byte Glue header\n[0x03][0x00][16-byte schema version UUID (big-endian)]\nschemaVersionID fetched from GLUE_REGISTRY_NAME at startup.\nSchema names are PascalCase (UserProvisioned, UserUpdated,\nUserAvailabilityChanged, UserDeleted) — mapped from the\ndot-lowercase event_type via domain.GlueSchemaName().\nNoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
         Codec -->> SVC: (encoded bytes, schemaVersionID)
-        SVC ->>+ OB: INSERT outbox_events(\n  id        UUID v7,\n  type      VARCHAR,\n  tenant_id UUID,\n  user_id   UUID,\n  payload   JSONB  — Glue-encoded bytes,\n  created_at TIMESTAMPTZ,\n  published_at NULL\n)
+        SVC ->>+ OB: INSERT outbox_events(\n  id           UUID v7,\n  event_type   VARCHAR,\n  payload      JSONB  — envelope (Glue-encoded bytes + metadata),\n  tenant_id    UUID,\n  trace_id     TEXT,\n  created_at   TIMESTAMPTZ  NOW(),\n  scheduled_at TIMESTAMPTZ  NOW()\n)
         OB -->>- SVC: inserted
 
         TX ->>+ DB: COMMIT

@@ -1073,17 +1073,31 @@ components:
           type: string
           description: |
             Client IP address at the time the event was triggered.
-            Available in platform-events via events.WithIPAddress — not set by
-            this service (GDPR: IP is PII that should not fan out to all consumers;
-            access logs at the API gateway layer are the correct audit source).
-            Absent on all events from this service.
+            Sourced from the inbound request context (X-Forwarded-For, via
+            platform-gincommon middleware) and set on the envelope via
+            events.WithIPAddress at publish time.
+
+            Population rule (LLD §7.3):
+              • Present on events emitted from user-initiated endpoints
+                (all /api/v1/users/* routes) — user.updated, user.availability.changed
+                triggered by end-user HTTP calls.
+              • Absent (null) on events emitted from machine-to-machine
+                /internal/* endpoints — user.provisioned, user.updated (internal
+                patch), user.deleted — and on events emitted by background workers
+                such as the OOO expiry sweep (§8.9), where no end-user HTTP session
+                exists to source the field from.
         user_agent:
           type: string
           description: |
             HTTP User-Agent header value from the request that triggered the event.
-            Available in platform-events via events.WithUserAgent — not set by
-            this service (same GDPR rationale as ip_address).
-            Absent on all events from this service.
+            Sourced from the inbound request context (User-Agent header, via
+            platform-gincommon middleware) and set on the envelope via
+            events.WithUserAgent at publish time.
+
+            Population rule (LLD §7.3): same as ip_address —
+              • Present on events from user-initiated /api/v1/users/* endpoints.
+              • Absent (null) on events from /internal/* endpoints and background
+                workers (e.g. the OOO expiry sweep, §8.9).
 
     # ── Per-event envelopes (base + typed data) ──────────────────────────────
     UserProvisionedEnvelope:

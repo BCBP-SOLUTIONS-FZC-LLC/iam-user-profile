@@ -50,9 +50,9 @@ func TestE2E_EventPublishing_OutboxPipeline(t *testing.T) {
 	availRepo := pgadapter.NewAvailabilityRepository(pool)
 	prefsRepo := pgadapter.NewPreferencesRepository(pool)
 
-	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	userSvc := service.NewUserService(userRepo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, nil, txRunner)
 
 	tenantID := uuid.New()
 	userID := uuid.New()
@@ -209,8 +209,7 @@ func TestE2E_EventPublishing_OutboxSubjectAndActor(t *testing.T) {
 		pgadapter.NewUserRepository(pool),
 		pgadapter.NewAvailabilityRepository(pool),
 		pgadapter.NewPreferencesRepository(pool),
-		cache, txRunner,
-	)
+		cache, nil, txRunner)
 	_, err := provSvc.Provision(userCtx, service.ProvisionInput{
 		UserID: userID, TenantID: tenantID, Email: "actor-test@example.com",
 	})
@@ -314,8 +313,7 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 		pgadapter.NewUserRepository(pool),
 		pgadapter.NewAvailabilityRepository(pool),
 		pgadapter.NewPreferencesRepository(pool),
-		cache, txRunner,
-	)
+		cache, nil, txRunner)
 	userSvc := service.NewUserService(
 		pgadapter.NewUserRepository(pool),
 		pgadapter.NewAvailabilityRepository(pool),
@@ -455,9 +453,9 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 	availRepo := pgadapter.NewAvailabilityRepository(pool)
 	prefsRepo := pgadapter.NewPreferencesRepository(pool)
 
-	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	userSvc := service.NewUserService(userRepo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, nil, txRunner)
 
 	tenantID := uuid.New()
 	userID := uuid.New()

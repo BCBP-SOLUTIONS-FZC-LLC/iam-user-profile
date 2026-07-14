@@ -183,7 +183,7 @@ const docTemplate = `{
                         "TenantRoles": []
                     }
                 ],
-                "description": "Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 201 response is cached for 24h and returned verbatim on subsequent calls with the same key.",
+                "description": "Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 200 response is cached for 24h and returned verbatim on subsequent calls with the same key. Response status is 200 OK (LLD §8.8.15 sequence).",
                 "consumes": [
                     "application/json"
                 ],
@@ -198,7 +198,7 @@ const docTemplate = `{
                     {
                         "type": "string",
                         "format": "uuid",
-                        "description": "Client-generated idempotency key (UUID recommended, max 128 chars). Successful responses are cached for 24h; retries with the same key return the original 201 without re-executing.",
+                        "description": "Client-generated idempotency key (UUID recommended, max 128 chars). Successful responses are cached for 24h; retries with the same key return the original 200 without re-executing.",
                         "name": "Idempotency-Key",
                         "in": "header"
                     },
@@ -213,8 +213,8 @@ const docTemplate = `{
                     }
                 ],
                 "responses": {
-                    "201": {
-                        "description": "Created",
+                    "200": {
+                        "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/http.UserResponse"
                         }
@@ -259,7 +259,7 @@ const docTemplate = `{
                         "TenantRoles": []
                     }
                 ],
-                "description": "Soft-deletes the user profile and replaces PII fields with anonymous placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted event.",
+                "description": "Soft-deletes the user profile and replaces PII fields with anonymous placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted event. Returns 200 OK per LLD §8.8.17 (idempotent — repeated deletes for the same user id also return 200).",
                 "produces": [
                     "application/json"
                 ],
@@ -278,8 +278,8 @@ const docTemplate = `{
                     }
                 ],
                 "responses": {
-                    "204": {
-                        "description": "No Content"
+                    "200": {
+                        "description": "OK"
                     },
                     "400": {
                         "description": "Bad Request",
@@ -1527,6 +1527,7 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "code": {
+                    "description": "Legacy / backwards-compatible fields.",
                     "type": "string",
                     "example": "user_not_found"
                 },
@@ -1536,9 +1537,26 @@ const docTemplate = `{
                         "$ref": "#/definitions/http.ValidationError"
                     }
                 },
+                "error": {
+                    "description": "LLD §17 fields.",
+                    "type": "string",
+                    "example": "user_not_found"
+                },
                 "message": {
                     "type": "string",
                     "example": "user not found"
+                },
+                "request_id": {
+                    "type": "string",
+                    "example": "01H8XYZ..."
+                },
+                "status": {
+                    "type": "integer",
+                    "example": 404
+                },
+                "trace_id": {
+                    "type": "string",
+                    "example": "a3f1b2c8d4e5f60718293a4b5c6d7e8f"
                 }
             }
         },

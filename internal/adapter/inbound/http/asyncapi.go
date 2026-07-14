@@ -9,12 +9,47 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"gopkg.in/yaml.v3"
 )
 
 const asyncAPISpecPath = "api/asyncapi.yaml"
+
+// asyncSpecCache holds the parsed AsyncAPI spec after the first successful
+// request. The spec is a static YAML file baked into the container image, so
+// caching it avoids a disk read + YAML parse on every /asyncapi hit — a
+// non-trivial cost when documentation crawlers or CI probes hammer the
+// endpoint. Cache is invalidated only by a pod restart, which is the
+// intended lifecycle for a deploy-baked artifact.
+var (
+	asyncSpecOnce sync.Once
+	asyncSpecVal  *asyncSpec
+	asyncSpecErr  error
+)
+
+func loadAsyncSpec() (*asyncSpec, error) {
+	asyncSpecOnce.Do(func() {
+		asyncSpecVal, asyncSpecErr = readAsyncSpec(asyncAPISpecPath)
+	})
+	return asyncSpecVal, asyncSpecErr
+}
+
+// readAsyncSpec is the inner load-and-parse used by loadAsyncSpec. It is
+// factored out so both error branches (file read, YAML parse) can be unit
+// tested without racing sync.Once.
+func readAsyncSpec(path string) (*asyncSpec, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read AsyncAPI spec: %w", err)
+	}
+	var s asyncSpec
+	if err := yaml.Unmarshal(raw, &s); err != nil {
+		return nil, fmt.Errorf("parse AsyncAPI spec: %w", err)
+	}
+	return &s, nil
+}
 
 // ── YAML model (only what we render) ─────────────────────────────────────────
 
@@ -94,20 +129,16 @@ type asyncProp struct {
 // ── Handler ───────────────────────────────────────────────────────────────────
 
 func AsyncAPIHandler(c *gin.Context) {
-	raw, err := os.ReadFile(asyncAPISpecPath)
+	spec, err := loadAsyncSpec()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not read AsyncAPI spec: " + err.Error()})
-		return
-	}
-
-	var spec asyncSpec
-	if err := yaml.Unmarshal(raw, &spec); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not parse AsyncAPI spec: " + err.Error()})
+		// Do not leak the raw filesystem/YAML error to the caller — log the
+		// full detail and return a generic 500.
+		c.JSON(http.StatusInternalServerError, newErrorResponse(c, "internal_error", "AsyncAPI spec unavailable", nil))
 		return
 	}
 
 	var buf bytes.Buffer
-	renderPage(&buf, &spec, os.Getenv("ENV"))
+	renderPage(&buf, spec, os.Getenv("ENV"))
 
 	c.Header("Content-Type", "text/html; charset=utf-8")
 	c.String(http.StatusOK, buf.String())
@@ -708,10 +739,16 @@ func typeHTML(p *asyncProp) string {
 	return `<span class="prop-type">` + html.EscapeString(propType(p)) + `</span>`
 }
 
-// snsEventType extracts the SNS event_type attribute value from the bindings node.
+// snsEventType extracts the SNS event_type attribute value from the bindings
+// node. Tries the PascalCase key first (`EventType`, matches the LLD §7.3
+// attribute-name convention in api/asyncapi.yaml) and falls back to
+// snake_case (`event_type`) for backward compatibility with older specs.
 func snsEventType(node *yaml.Node) string {
 	if node == nil || node.Kind == 0 {
 		return ""
+	}
+	if v := walkYAML(node, "sns", "messageAttributes", "EventType", "value"); v != "" {
+		return v
 	}
 	return walkYAML(node, "sns", "messageAttributes", "event_type", "value")
 }

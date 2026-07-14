@@ -8,8 +8,11 @@ or any file related to Glue, CloudWatch, or event schema validation.
 
 ## Status
 
-`scripts/` and `.github/workflows/schema-registry.yml` are in active migration to a shared
-platform tool. The permanent home for all schema governance logic is:
+**Migration complete.** All schema governance logic now lives in
+`platform-schemagov` and is invoked from workflows via `docker run schema-gov <command>`.
+The nine scripts that previously implemented governance in `scripts/` have been removed.
+
+The permanent home for all schema governance logic is:
 
 ```
 github.com/BCBP-SOLUTIONS-FZC-LLC/platform-schemagov
@@ -18,7 +21,8 @@ github.com/BCBP-SOLUTIONS-FZC-LLC/platform-schemagov
   schemagov/cli/        — CLI commands exposed as `schema-gov`
 ```
 
-**Claude's role in this area: extract logic out, never add more in.**
+**Claude's role in this area: keep governance logic out of `scripts/` and out of workflow
+`run:` blocks. Extend `platform-schemagov` instead.**
 
 When asked to add, extend, or fix schema governance behavior, the answer is always:
 implement it in `platform-schemagov`, expose it as a CLI command, call it from the workflow
@@ -26,31 +30,20 @@ via `docker run schema-gov <command>`.
 
 ---
 
-## Migration Status
+## Local scripts — what remains in `scripts/`
 
-### Scripts already replaced — safe to delete
+The following four files are local dev and build tooling, **not** governance logic, and are
+not subject to this migration:
 
-| Script | Replaced by |
+| File | Purpose |
 |---|---|
-| `scripts/check-schema-lifecycle.py` | `schema-gov validate` (Pass 4) |
-| `scripts/check-enum-semantics.py` | `schema-gov validate` (Pass 3) |
-| `scripts/diff-glue-schemas.py` | `schema-gov diff` |
-| `scripts/check-event-usage.py` | `schema-gov usage-check` |
-| `scripts/check-usage-lifecycle-bridge.py` | `schema-gov enforce-lifecycle` |
-| `scripts/register-glue-schemas.sh` | `schema-gov register` |
-| `scripts/emit-schema-metrics.sh` | `schema-gov metrics` |
-| `scripts/extract-asyncapi-schemas.py` | `schema-gov extract` |
-| `scripts/update-schema-changelog.py` | `schema-gov changelog` |
+| `scripts/init-db.sql` | Local dev DB setup (roles, extensions) |
+| `scripts/init-localstack.sh` | LocalStack S3 bucket + SNS topic bootstrap |
+| `scripts/patch-swagger-extensions.py` | Swagger post-processing during `make swag` |
+| `scripts/merge_coverage.py` | Merges per-suite coverage profiles for the CI gate |
 
-These scripts must not be modified. If a bug is found in one of them, fix it in the
-corresponding `platform-schemagov` module and update the CLI command — do not patch
-the script.
-
-### Service tooling — not schema governance, keep as-is
-
-`scripts/init-localstack.sh`, `scripts/init-db.sql`,
-`scripts/patch-swagger-extensions.py`, `scripts/merge_coverage.py` are local dev and
-build tooling, not governance logic. They are not subject to this migration.
+Do not add any new governance-related file to `scripts/`. See the anti-patterns section
+below.
 
 ---
 
@@ -187,19 +180,17 @@ EOF
 # ✘  new aws CLI command added to a workflow run: block
 aws glue list-schemas --registry-id "RegistryName=${REGISTRY_NAME}" ...
 
-# ✘  new file added to scripts/
+# ✘  new file added to scripts/ that implements governance logic
 scripts/check-new-lifecycle-rule.py
+# (governance belongs in platform-schemagov, exposed as a CLI subcommand)
 
-# ✘  modifying a script that has already been extracted
-# (scripts/check-schema-lifecycle.py  ← DO NOT TOUCH, delete it)
+# ✘  re-introducing a governance script that was already removed
+scripts/check-schema-lifecycle.py    # deleted — logic now lives in `schema-gov validate`
 
-# ✘  calling a replaced script instead of the CLI
+# ✘  calling a governance script from a workflow instead of the CLI
 python3 scripts/check-schema-lifecycle.py api/asyncapi.yaml
 # correct:
 docker run ... "$SCHEMA_GOV_IMAGE" validate --asyncapi api/asyncapi.yaml
-
-# ✘  keeping a fully replaced script "just in case"
-# delete it — dead scripts cause confusion in future sessions
 ```
 
 ---
@@ -230,10 +221,13 @@ docker run --rm \
 |---|---|---|
 | `validate --asyncapi F --schema-dir D` | Yes | No — omit credential env vars |
 | `diff --current F --proposed F --schema-name N` | Yes | No |
+| `extract --asyncapi F --schema-dir D [--check]` | Yes (`--check` mode fails on drift) | No |
+| `changelog --asyncapi F ...` | Yes | No |
 | `usage-check --source prometheus --prometheus-url URL ...` | No (always exits 0) | No |
 | `usage-check --source disabled` | No (always exits 0) | No |
 | `enforce-lifecycle --usage-file F --asyncapi F` | Yes | No |
 | `register --registry R --schema-dir D` | Yes | Yes |
+| `prune --registry R --env E --output F` | No (dry-run orphan detection) | Yes |
 | `metrics --registry R --env E ...` | No (always exits 0) | Yes |
 
 `usage-check` source selection: set `PROMETHEUS_URL` variable to use Prometheus (no AWS

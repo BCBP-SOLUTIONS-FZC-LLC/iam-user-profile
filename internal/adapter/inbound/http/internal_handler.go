@@ -31,13 +31,13 @@ func NewInternalHandler(prov *service.ProvisioningService, cache port.Cache, log
 // ProvisionUser provisions or JIT-creates a user profile record.
 //
 // @Summary      Provision user (internal)
-// @Description  Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 201 response is cached for 24h and returned verbatim on subsequent calls with the same key.
+// @Description  Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 200 response is cached for 24h and returned verbatim on subsequent calls with the same key. Response status is 200 OK (LLD §8.8.15 sequence).
 // @Tags         Internal
 // @Accept       json
 // @Produce      json
-// @Param        Idempotency-Key  header    string            false  "Client-generated idempotency key (UUID recommended, max 128 chars). Successful responses are cached for 24h; retries with the same key return the original 201 without re-executing."  format(uuid)
+// @Param        Idempotency-Key  header    string            false  "Client-generated idempotency key (UUID recommended, max 128 chars). Successful responses are cached for 24h; retries with the same key return the original 200 without re-executing."  format(uuid)
 // @Param        request          body      ProvisionRequest  true   "User provisioning payload"
-// @Success      201              {object}  UserResponse
+// @Success      200              {object}  UserResponse
 // @Failure      400              {object}  ErrorResponse
 // @Failure      409              {object}  ErrorResponse
 // @Failure      422              {object}  ErrorResponse  "input validation failed (email format or display_name)"
@@ -55,20 +55,13 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		return
 	}
 	if !callerRC.HasRole("iam-system") {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "internal endpoint requires iam-system role", nil))
 		return
 	}
 
-	// Content-Type guard: provisioning endpoint only accepts application/json.
-	// Gin's ShouldBindBodyWithJSON does not enforce Content-Type on its own;
-	// this check closes that gap (LLD §5.1, HTTP spec).
-	if ct := c.ContentType(); ct != "application/json" {
-		c.JSON(http.StatusBadRequest, ErrorResponse{
-			Code:    "invalid_content_type",
-			Message: "Content-Type must be application/json",
-		})
-		return
-	}
+	// Content-Type enforcement lives in the RequireJSONContentType() middleware
+	// on the /api/v1 group, which returns 415 unsupported_media_type. No local
+	// check needed here.
 
 	// Idempotency: atomic set-if-not-exists prevents two concurrent requests with
 	// the same key from both executing the provision and hitting a 409 unique conflict.
@@ -76,7 +69,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	// response from the first caller's write after provisioning completes.
 	idempotencyKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
 	if len(idempotencyKey) > 128 {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_idempotency_key", Message: "Idempotency-Key must be 128 characters or fewer"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_idempotency_key", "Idempotency-Key must be 128 characters or fewer", nil))
 		return
 	}
 	var cacheKey, lockKey string
@@ -85,7 +78,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		lockKey = "provision:lock:" + idempotencyKey
 		if cached, err := h.cache.Get(ctx, cacheKey); err == nil && len(cached) > 0 {
 			c.Header("Idempotency-Key", idempotencyKey)
-			c.Data(http.StatusCreated, "application/json; charset=utf-8", cached)
+			c.Data(http.StatusOK, "application/json; charset=utf-8", cached)
 			return
 		}
 		// Atomic lock: only the first concurrent request proceeds to Provision.
@@ -95,17 +88,17 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		if acquired, err := h.cache.SetNX(ctx, lockKey, []byte("1"), idempotencyTTL); err == nil && !acquired {
 			if cached, err2 := h.cache.Get(ctx, cacheKey); err2 == nil && len(cached) > 0 {
 				c.Header("Idempotency-Key", idempotencyKey)
-				c.Data(http.StatusCreated, "application/json; charset=utf-8", cached)
+				c.Data(http.StatusOK, "application/json; charset=utf-8", cached)
 				return
 			}
-			c.JSON(http.StatusConflict, ErrorResponse{Code: "duplicate_request", Message: "a request with this Idempotency-Key is already being processed"})
+			c.JSON(http.StatusConflict, newErrorResponse(c, "duplicate_request", "a request with this Idempotency-Key is already being processed", nil))
 			return
 		}
 	}
 
 	var req ProvisionRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
 		return
 	}
 
@@ -171,14 +164,17 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		metrics.UsersProvisioned.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
 	}
 
-	resp := toUserResponse(user, nil)
+	resp := toUserResponse(user, nil, true) // internal iam-system caller — full record
 	if cacheKey != "" {
 		if data, err := json.Marshal(resp); err == nil {
 			_ = h.cache.Set(ctx, cacheKey, data, idempotencyTTL)
 		}
 		c.Header("Idempotency-Key", idempotencyKey)
 	}
-	c.JSON(http.StatusCreated, resp)
+	// LLD §8.8.15: provisioning returns 200 OK (the record is either newly created
+	// or the existing row is returned when the caller retries with the same
+	// Idempotency-Key).
+	c.JSON(http.StatusOK, resp)
 }
 
 // PatchIdentity applies a Keycloak-sourced identity change to a user profile.
@@ -206,26 +202,26 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 		return
 	}
 	if !rc.HasRole("iam-system") {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "internal endpoint requires iam-system role", nil))
 		return
 	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
 	var req PatchIdentityRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
 		return
 	}
 
 	if req.Email == nil && req.Username == nil && req.DisplayName == nil &&
 		req.JobTitle == nil && req.Status == nil &&
 		req.Credentials == nil && len(req.DeleteCredentials) == 0 {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "empty_patch", Message: "request body must contain at least one field to update"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "empty_patch", "request body must contain at least one field to update", nil))
 		return
 	}
 
@@ -250,6 +246,17 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 	}
 	if req.Status != nil {
 		errs = append(errs, service.ValidateUserStatus("status", *req.Status)...)
+		// LLD §8.7: deletion must go through DELETE /internal/users/:id which
+		// runs the PII scrub + inbound-delegate sweep in a single transaction.
+		// A PATCH with status=deleted would flip the flag without scrubbing,
+		// leaving the row identifiable and other users still delegated to it.
+		if *req.Status == string(domain.UserStatusDeleted) {
+			errs = append(errs, service.FieldError{
+				Field:   "status",
+				Code:    "invalid_status_transition",
+				Message: "cannot transition to deleted via PATCH — use DELETE /internal/users/:id",
+			})
+		}
 	}
 	if respondValidationErrors(c, h.log, errs, rc) {
 		return
@@ -265,24 +272,31 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 		Status:            (*domain.UserStatus)(req.Status),
 		Credentials:       req.Credentials,
 		DeleteCredentials: req.DeleteCredentials,
+		EventTime:         req.EventTime,
 	}
 
-	user, err := h.prov.PatchIdentity(ctx, input)
+	result, err := h.prov.PatchIdentity(ctx, input)
 	if err != nil {
 		handleError(c, err, h.log)
 		return
 	}
-	c.JSON(http.StatusOK, toUserResponse(user, nil))
+	// Recency-guard skip: emit the counter so operators can see webhook
+	// reordering rates in Grafana. Return 200 with the unchanged record so
+	// the caller (Event Consumer) does not retry.
+	if result.Skipped && metrics.StaleIdpSyncSkipped != nil {
+		metrics.StaleIdpSyncSkipped.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
+	}
+	c.JSON(http.StatusOK, toUserResponse(result.User, nil, true))
 }
 
 // DeleteUser soft-deletes a user and scrubs PII from the profile record.
 //
 // @Summary      Delete user (internal)
-// @Description  Soft-deletes the user profile and replaces PII fields with anonymous placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted event.
+// @Description  Soft-deletes the user profile and replaces PII fields with anonymous placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted event. Returns 200 OK per LLD §8.8.17 (idempotent — repeated deletes for the same user id also return 200).
 // @Tags         Internal
 // @Produce      json
 // @Param        id   path      string  true  "User UUID"  format(uuid)
-// @Success      204  "No Content"
+// @Success      200  "OK"
 // @Failure      400  {object}  ErrorResponse
 // @Failure      404  {object}  ErrorResponse
 // @Failure      500  {object}  ErrorResponse
@@ -297,13 +311,13 @@ func (h *InternalHandler) DeleteUser(c *gin.Context) {
 		return
 	}
 	if !rc.HasRole("iam-system") {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "internal endpoint requires iam-system role", nil))
 		return
 	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
@@ -314,7 +328,7 @@ func (h *InternalHandler) DeleteUser(c *gin.Context) {
 		// Note: in production SoftDelete converts ErrUserNotFound → nil,
 		// so this branch is reached only via direct error injection tests.
 		if de, ok := unwrapDomainError(err); ok && de.Code == "user_not_found" {
-			c.Status(http.StatusNoContent)
+			c.Status(http.StatusOK)
 			return
 		}
 		handleError(c, err, h.log)
@@ -323,5 +337,7 @@ func (h *InternalHandler) DeleteUser(c *gin.Context) {
 	if metrics.UsersDeleted != nil {
 		metrics.UsersDeleted.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
 	}
-	c.Status(http.StatusNoContent)
+	// LLD §8.8.17: soft-delete returns 200 OK (idempotent — the deletion is a
+	// no-op on already-deleted users and still succeeds).
+	c.Status(http.StatusOK)
 }

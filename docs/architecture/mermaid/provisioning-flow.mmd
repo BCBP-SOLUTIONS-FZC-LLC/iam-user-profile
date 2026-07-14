@@ -15,7 +15,7 @@ sequenceDiagram
     Note over API: x-tenant-roles: iam-system\nGUCBridgeMiddleware sets RLS GUC
 
     API ->>+ VAL: ValidateEmail, ValidateDisplayName, ValidateUsername
-    Note over VAL: email — RFC 5322, lowercase, max 254, TLD≥2\nusername — 3-64 chars, [a-z0-9_-] after ToLower\ndisplay_name — 1-255 chars, no control chars
+    Note over VAL: email — RFC 5322, lowercase, max 254, TLD≥2\nusername — 3-64 chars, [a-z0-9_-] after ToLower\ndisplay_name — 1-200 chars, no control chars
 
     alt validation fails
         VAL -->> API: []FieldError
@@ -51,4 +51,4 @@ sequenceDiagram
         EC -->>- KC: ACK
     end
 
-    Note over EC,API: Subsequent Keycloak user.updated events<br/>call PATCH /internal/users/:id instead<br/>— refreshes SAML attributes, email, username
+    Note over EC,API: Subsequent Keycloak user.updated events<br/>call PATCH /internal/users/:id instead<br/>— refreshes SAML attributes, email, username<br/><br/>IdP recency guard: if event_time <= users.last_idp_sync_at<br/>the patch is a no-op (no columns change, NO user.updated event emitted,<br/>iam_stale_idp_sync_skipped_total is incremented).<br/>On successful apply, last_idp_sync_at is bumped in the same tx.

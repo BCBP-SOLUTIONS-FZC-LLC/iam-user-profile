@@ -3,6 +3,7 @@ package http
 import (
 	"net/http"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -39,21 +40,42 @@ func (h *LLMContextHandler) GetLLMContext(c *gin.Context) {
 		return
 	}
 	if !rc.HasRole("iam-system") {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "internal endpoint requires iam-system role"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "internal endpoint requires iam-system role", nil))
 		return
 	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
 	lc, err := h.svc.GetLLMContext(ctx, rc.TenantID, userID)
 	if err != nil {
+		// LLD contract: /internal/users/:id/llm-context must never return 404 for
+		// an existing tenant member. If the user record itself is missing we still
+		// answer with a defaults-populated context so the RAG service can build a
+		// system prompt using the tenant's fallback preferences.
+		if de, ok := unwrapDomainError(err); ok && de.Code == "user_not_found" {
+			c.JSON(http.StatusOK, toLLMContextResponse(defaultLLMContext(rc.TenantID, userID)))
+			return
+		}
 		handleError(c, err, h.log)
 		return
 	}
 
 	c.JSON(http.StatusOK, toLLMContextResponse(lc))
+}
+
+// defaultLLMContext returns an empty LLMContext for the given user. Used when
+// the underlying user record is missing so we can still satisfy the LLD's
+// "never 404" contract on this endpoint.
+func defaultLLMContext(tenantID, userID uuid.UUID) *domain.LLMContext {
+	_ = tenantID
+	return &domain.LLMContext{
+		UserID:           userID,
+		Templates:        []string{},
+		ContextDocuments: []string{},
+		Credentials:      map[string]string{},
+	}
 }

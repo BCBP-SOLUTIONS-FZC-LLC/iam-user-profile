@@ -33,6 +33,32 @@ resources:
     cpu: "1000m"
     memory: "512Mi"
 
+# Signature-erasure reconciler CronJob (LLD §8.7 K2, §13). See
+# templates/signature-erasure-cronjob.yaml. When enabled=false the CronJob is
+# not rendered — useful for local dev where GDPR erasure is out of scope.
+signatureErasure:
+  enabled: true
+  # Every 5 minutes hits the LLD §11.1 erasure SLA and keeps blast radius
+  # small for a stuck run (activeDeadlineSeconds bounds it anyway).
+  schedule: "*/5 * * * *"
+  # Bounded so a hung run cannot outlive its schedule and pile jobs up.
+  activeDeadlineSeconds: 360
+  batchSize: 100
+  # LLD §8.7 K2 GDPR erasure: when the primary bucket has cross-region
+  # replication (CRR) enabled, S3 does NOT replicate version-specific deletes.
+  # Set replicaBucket (and replicaRegion when it differs from the primary) so
+  # the reconciler purges every version in both buckets before clearing
+  # signature_erasure_pending. Leave both empty for single-region deployments.
+  replicaBucket: ""
+  replicaRegion: ""
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "256Mi"
+
 env:
   APP_ENV: "production"
   APP_PORT: "8080"
