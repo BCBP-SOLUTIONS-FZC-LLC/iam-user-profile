@@ -488,100 +488,6 @@
                 }
             }
         },
-        "/users/batch": {
-            "post": {
-                "security": [
-                    {
-                        "UserID": []
-                    },
-                    {
-                        "TenantID": []
-                    }
-                ],
-                "description": "Returns profiles for up to 200 user IDs for any member of the same tenant (§5.3 — required for dashboards and assignee pickers). IDs with no matching user are listed in the \"missing\" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Rate limiting: 20 req/s sustained per user per replica (burst: 5). X-RateLimit-Limit reports the per-replica steady-state rate; effective global limit scales with replica count (see HPA config). X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
-                "consumes": [
-                    "application/json"
-                ],
-                "produces": [
-                    "application/json"
-                ],
-                "tags": [
-                    "Users"
-                ],
-                "summary": "Batch get user profiles",
-                "parameters": [
-                    {
-                        "description": "Array of user UUIDs (max 200)",
-                        "name": "request",
-                        "in": "body",
-                        "required": true,
-                        "schema": {
-                            "$ref": "#/definitions/http.BatchRequest"
-                        }
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "OK",
-                        "schema": {
-                            "$ref": "#/definitions/http.BatchUsersResponse"
-                        },
-                        "headers": {
-                            "X-RateLimit-Limit": {
-                                "type": "integer",
-                                "description": "Sustained requests per second per replica (not global)"
-                            },
-                            "X-RateLimit-Remaining": {
-                                "type": "integer",
-                                "description": "Remaining tokens in the current window"
-                            },
-                            "X-RateLimit-Reset": {
-                                "type": "integer",
-                                "description": "Unix timestamp when the bucket is fully replenished"
-                            }
-                        }
-                    },
-                    "400": {
-                        "description": "Bad Request",
-                        "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
-                        }
-                    },
-                    "422": {
-                        "description": "Unprocessable Entity",
-                        "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
-                        }
-                    },
-                    "429": {
-                        "description": "rate limited",
-                        "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
-                        },
-                        "headers": {
-                            "X-RateLimit-Limit": {
-                                "type": "integer",
-                                "description": "Sustained requests per second per replica"
-                            },
-                            "X-RateLimit-Remaining": {
-                                "type": "integer",
-                                "description": "Remaining tokens (0 when rate-limited)"
-                            },
-                            "X-RateLimit-Reset": {
-                                "type": "integer",
-                                "description": "Unix timestamp when the limit resets"
-                            }
-                        }
-                    },
-                    "500": {
-                        "description": "Internal Server Error",
-                        "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
-                        }
-                    }
-                }
-            }
-        },
         "/users/{id}": {
             "get": {
                 "security": [
@@ -1350,6 +1256,100 @@
                         "description": "Not Found",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/users:batch": {
+            "post": {
+                "security": [
+                    {
+                        "UserID": []
+                    },
+                    {
+                        "TenantID": []
+                    }
+                ],
+                "description": "Returns profiles for up to 200 user IDs for any member of the same tenant (§5.3 — required for dashboards and assignee pickers). IDs with no matching user are listed in the \"missing\" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Rate limiting: 20 req/s sustained per user per replica (burst: 5). X-RateLimit-Limit reports the per-replica steady-state rate; effective global limit scales with replica count (see HPA config). X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Users"
+                ],
+                "summary": "Batch get user profiles",
+                "parameters": [
+                    {
+                        "description": "Array of user UUIDs (max 200)",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/http.BatchRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/http.BatchUsersResponse"
+                        },
+                        "headers": {
+                            "X-RateLimit-Limit": {
+                                "type": "integer",
+                                "description": "Sustained requests per second per replica (not global)"
+                            },
+                            "X-RateLimit-Remaining": {
+                                "type": "integer",
+                                "description": "Remaining tokens in the current window"
+                            },
+                            "X-RateLimit-Reset": {
+                                "type": "integer",
+                                "description": "Unix timestamp when the bucket is fully replenished"
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "422": {
+                        "description": "Unprocessable Entity",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "rate limited",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        },
+                        "headers": {
+                            "X-RateLimit-Limit": {
+                                "type": "integer",
+                                "description": "Sustained requests per second per replica"
+                            },
+                            "X-RateLimit-Remaining": {
+                                "type": "integer",
+                                "description": "Remaining tokens (0 when rate-limited)"
+                            },
+                            "X-RateLimit-Reset": {
+                                "type": "integer",
+                                "description": "Unix timestamp when the limit resets"
+                            }
                         }
                     },
                     "500": {

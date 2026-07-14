@@ -169,6 +169,33 @@ spec:
               kubectl get cronjob {{ include "iam-user-profile.fullname" . }}-signature-erasure
               kubectl logs -l app.kubernetes.io/component=signature-erasure-reconciler
 
+        - alert: IAMUserProfileSignatureErasurePendingStale
+          # LLD §11.2 K2 stuck-reconciler signal — populated by
+          # runSignatureErasurePendingExporter (5-min tick, 15-min staleness
+          # threshold). Distinct from IAMUserProfileSignatureErasurePending
+          # because a stuck row that has been pending > 15 min indicates the
+          # reconciler cannot make progress on that specific row — a hard
+          # signal that a specific S3 object or IAM permission is broken,
+          # not just that the queue is momentarily deep.
+          expr: |
+            max(iam_signature_erasure_pending_stale) > 0
+          for: 10m
+          labels:
+            severity: critical
+            team: platform
+            compliance: gdpr
+          annotations:
+            summary: signature erasure has been stuck > 15 minutes for at least one user
+            description: >-
+              iam_signature_erasure_pending_stale is non-zero — one or more
+              users have signature_erasure_pending set for longer than the
+              15-minute SLA. Rows that persist this long usually indicate a
+              deterministic failure (missing IAM permission on the primary
+              or replica bucket, KMS access issue, or a specific S3 object
+              stuck in an inconsistent state). Split
+              iam_signature_erasure_failed_total by error_reason to route
+              the fix.
+
         - alert: IAMUserProfileSignatureErasureFailing
           expr: |
             increase(iam_signature_erasure_failed_total[30m]) > 0
@@ -182,8 +209,10 @@ spec:
             description: >-
               The reconciler failed to delete one or more S3 signature objects
               in the last 30 minutes. GDPR Art. 17 erasure is not confirmed
-              until every version is removed. Check reconciler logs and S3 IAM
-              policy for DeleteObjectVersion permission.
+              until every version is removed. Check reconciler logs and split
+              the counter by error_reason label ({list_error, delete_primary,
+              delete_replica, clear_flag}) to route the fix: replica failures
+              → IAM/CRR config; primary → bucket/KMS; clear_flag → DB reach.
 
         - alert: IAMUserProfileStaleIdpSyncSpike
           # Non-zero rate of skipped webhooks indicates upstream reordering or

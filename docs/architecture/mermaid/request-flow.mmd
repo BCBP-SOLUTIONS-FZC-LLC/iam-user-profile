@@ -24,7 +24,7 @@ sequenceDiagram
 
     alt validation errors present
         VAL -->> H: []FieldError
-        H -->> Client: 422 {"errors":[{field,code,message},...]}
+        H -->> Client: 422 ErrorResponse{error, status, trace_id, request_id, code:validation_failed, message, details:[{field,code,message}]}
         Note over H: WARN log — field + code only, no PII
     else validation passes
         VAL -->> H: nil

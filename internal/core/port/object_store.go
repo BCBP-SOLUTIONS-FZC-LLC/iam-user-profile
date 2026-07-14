@@ -2,9 +2,19 @@ package port
 
 import (
 	"context"
+	"errors"
 
 	"github.com/google/uuid"
 )
+
+// ErrReplicaBucket wraps any DeleteAllVersions failure that occurred on the
+// CRR replica bucket. The signature-erasure reconciler uses `errors.Is` to
+// classify the failure — replica-side failures produce
+// `error_reason=delete_replica` on the counter; primary-side failures
+// produce `error_reason=delete_primary`. Kept in the port package so both
+// the adapter and the service layer can reference the same sentinel without
+// crossing the Clean-Architecture dependency direction.
+var ErrReplicaBucket = errors.New("replica bucket erasure failed")
 
 type PresignResult struct {
 	URL       string

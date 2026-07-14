@@ -178,6 +178,8 @@ json.Marshal(payload) → codec.Encode(ctx, eventType, rawJSON) → events.NewEn
 
 **Failure mode:** Schema version IDs are cached in memory after the first fetch. A cold-start failure (Glue unreachable) panics the process rather than silently dropping events. Alert on `outbox_dead_letters_total` for delivery failures after startup.
 
+**Known limitation — Glue encoding is architecturally incompatible with the current JSONB outbox:** `Publisher.Enqueue` calls `codec.Encode` which for `GlueCodec` produces `[18-byte header][JSON bytes]`. Those binary bytes then flow into the envelope's `Data` field (`json.RawMessage`), and the whole envelope is JSON-marshaled into the `outbox_events.payload` JSONB column. Binary bytes at the start of `Data` are not valid JSON, so PostgreSQL rejects the insert. `main.go:790` guards against this by panicking at startup if `GLUE_REGISTRY_NAME` is set alongside `PG_BOUNCER_MODE=true` (the default in Helm). **Consequence:** production events currently ship un-Glue-encoded via `NoopCodec`; downstream consumers must validate against static schema files in `internal/eventschema/` rather than fetching schema versions from the registry at consume time. Tracked for a follow-up refactor that moves Glue encoding out of the transactional outbox path into the SNS publish path (LLD §7 §7.3.1 full compliance requires this).
+
 **Config vars:**
 | Variable | Required in prod | Description |
 |----------|------------------|-------------|

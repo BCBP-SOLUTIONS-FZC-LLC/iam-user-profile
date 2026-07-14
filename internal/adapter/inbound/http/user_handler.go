@@ -202,7 +202,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID
-// @Router       /users/batch [post]
+// @Router       /users:batch [post]
 func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 	ctx := c.Request.Context()
 	rc, ok := mustRC(c)
@@ -229,16 +229,19 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		return
 	}
 
-	found := make(map[uuid.UUID]struct{}, len(users))
-	resp := make([]UserResponse, 0, len(users))
+	// LLD §5.4(2): batch response MUST be in the same order as the request.
+	// Build an id→user map, then walk req.IDs in order — dashboard grids that
+	// zip request/response positionally rely on this contract.
+	byID := make(map[uuid.UUID]*domain.User, len(users))
 	for _, u := range users {
-		found[u.ID] = struct{}{}
-		resp = append(resp, toUserResponse(u, nil, canSeePhone(rc, u.ID)))
+		byID[u.ID] = u
 	}
-
+	resp := make([]UserResponse, 0, len(users))
 	missing := make([]uuid.UUID, 0)
 	for _, id := range req.IDs {
-		if _, ok := found[id]; !ok {
+		if u, ok := byID[id]; ok {
+			resp = append(resp, toUserResponse(u, nil, canSeePhone(rc, u.ID)))
+		} else {
 			missing = append(missing, id)
 		}
 	}

@@ -30,9 +30,10 @@ sequenceDiagram
 
     Note over Client,DB: Phase 3 — Confirm upload and store key
 
-    Client ->>+ Confirm: PUT /api/v1/users/:id/signature\n{object_key, signature_image_hash, expected_version}
+    Note over Client,Confirm: Request field name is `sha256` (LLD §5.4 #11 rename);<br/>DB column + response field stay as `signature_image_hash`.
+    Client ->>+ Confirm: PUT /api/v1/users/:id/signature\n{object_key, sha256, expected_version?}
 
-    Confirm ->>+ VAL: ValidateSignatureHash("signature_image_hash", hash)
+    Confirm ->>+ VAL: ValidateSignatureHash("sha256", hash)
     Note over VAL: must be 64 lowercase hex chars (SHA-256)
     VAL -->>- Confirm: nil or []FieldError
 
@@ -41,7 +42,7 @@ sequenceDiagram
     VAL -->>- Confirm: nil or []FieldError
 
     alt validation fails
-        Confirm -->> Client: 422 {"errors":[...]}
+        Confirm -->> Client: 422 ErrorResponse{error, status, trace_id, request_id, code:validation_failed, message, details:[{field,code,message}]}
     else validation passes
 
         Confirm ->>+ S3Store: ComputeHash(ctx, object_key)

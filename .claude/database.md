@@ -50,7 +50,7 @@ The regular `pool` (RLS-enforced) still handles every tenant-scoped request path
 
 **Migrations:** forward-only, additive where possible. Column drops split across two releases. Run via `platform-pgcommon`'s `migrate.Runner` with `lock_timeout=30s` for rolling-deploy safety.
 
-**Migrations (000001–000018):**
+**Migrations (000001–000031):**
 
 | # | Name | Purpose |
 |---|------|---------|
@@ -73,7 +73,10 @@ The regular `pool` (RLS-enforced) still handles every tenant-scoped request path
 | 017 | `llm_prefs_array_checks` | `CHECK` constraints: `chk_context_documents_max_10`, `chk_context_documents_no_nulls`, `chk_templates_max_20`, `chk_templates_no_nulls` on `user_llm_preferences` |
 | 018 | `writing_tone_nullable` | Make `user_llm_preferences.writing_tone` nullable (drops `NOT NULL DEFAULT 'neutral'`) — `NULL` now means "preference not set", distinguishable from an explicit choice |
 | 019 | `user_emails_touch_row_guard` | Add `WHEN (OLD.* IS DISTINCT FROM NEW.*)` guard to `touch_row()` on `user_emails` (parity with migration 016 for the other tables) |
-| 023 | `lld_v10_columns_and_indexes` | LLD v10: adds `users.signature_erasure_pending BOOLEAN NOT NULL DEFAULT false` and `users.last_idp_sync_at TIMESTAMPTZ`; adds partial index `idx_users_sig_erasure` on `(id, tenant_id) WHERE signature_erasure_pending` (later narrowed to `(id)` only in migration 000030); adds partial index `idx_user_avail_delegate` on `(delegate_id, tenant_id) WHERE delegate_id IS NOT NULL` (fast inbound-delegate sweeps); relaxes `chk_ooo_window` from `ooo_until > ooo_from` to `ooo_until >= ooo_from`; adds `user_notification_preferences.created_at TIMESTAMPTZ NOT NULL DEFAULT now()` |
+| 020 | `users_tenant_username_unique` | Partial unique index `users_tenant_username_active_idx` on `(tenant_id, username)` — case-sensitive at this point (later relaxed by migration 000027 which converts `username` to `citext`) |
+| 021 | `lld_prescribed_indexes` | Add remaining LLD §4.2 partial indexes: `idx_users_tenant_status`, `idx_users_email`, `idx_user_avail_ooo`, `idx_user_notif_active`, `idx_user_llm_prefs_tenant`, `idx_user_emails_primary_lookup` |
+| 022 | `sync_primary_email_alerting` | Extend `sync_primary_email` trigger to emit a `missing_primary_email` violation into `rls_violation_log` if the invariant is ever broken |
+| 023 | `lld_v10_columns_and_indexes` | LLD v10: adds `users.signature_erasure_pending BOOLEAN NOT NULL DEFAULT false` and `users.last_idp_sync_at TIMESTAMPTZ`; adds partial index `idx_users_sig_erasure` on `(id, tenant_id) WHERE signature_erasure_pending` (later narrowed to `(id)` only in migration 000030); adds partial index `idx_user_avail_delegate` on `(tenant_id, delegate_id) WHERE delegate_id IS NOT NULL` (fast inbound-delegate sweeps); relaxes `chk_ooo_window` from `ooo_until > ooo_from` to `ooo_until >= ooo_from`; adds `user_notification_preferences.created_at TIMESTAMPTZ NOT NULL DEFAULT now()` |
 | 024 | `rls_and_trigger_alignment` | LLD v10: rewrites `rls_check_tenant()` as `STRICT` with `SET search_path = public`; distinguishes two violation types (`missing_or_invalid_guc`, `cross_tenant_access`) — logged via a new `violation_type` column on `rls_violation_log`; extends `rls_violation_log` with `user_id`, `session_role`, `client_addr`, `application_name`, `query_text` columns and adds a partial dedup index (one row per `(tenant_id, row_tenant_id, violation_type)` per hour) to bound row growth; adds a `WHEN` guard to `sync_primary_email` so it only fires when the primary email actually changes |
 | 025 | `username_index_excludes_empty_string` | Refines `users_tenant_username_active_idx` to exclude empty-string usernames (LLD §4.2 partial-unique semantics — empty string is not a "value" for uniqueness purposes) |
 | 026 | `disable_rls_on_violation_log` | `ALTER TABLE rls_violation_log DISABLE ROW LEVEL SECURITY` + `NO FORCE ROW LEVEL SECURITY`. LLD §4.3 explicitly requires this so `log_rls_violation()` — invoked from RLS-policy triggers — cannot recurse if RLS were accidentally re-enabled on the audit table |

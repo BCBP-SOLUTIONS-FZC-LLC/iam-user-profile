@@ -55,7 +55,7 @@
   - `iam_availability_changes_total{status}` — availability status changes, labelled by new status (`available`/`busy`/`ooo`).
   - `iam_signatures_uploaded_total` — successful signature confirmations.
   - `iam_signatures_deleted_total` — successful signature deletions.
-  - `iam_stale_idp_sync_skipped_total` (LLD v10) — `PatchIdentity` calls where the recency guard skipped a stale IdP event (`event_time < last_idp_sync_at`).
+  - `iam_stale_idp_sync_skipped_total` (LLD v10) — `PatchIdentity` calls where the recency guard skipped a stale IdP event (`event_time <= last_idp_sync_at`).
   - `iam_provisional_users_stale` (LLD v10, gauge) — count of `users` rows with `provisional=true` older than the lazy-provision SLA window; scraped from a periodic query.
   - `iam_signature_erasure_pending` (LLD v10, gauge) — count of `users` rows with `signature_erasure_pending=true`. Populated by BOTH the reconciler pod AND by `runSignatureErasurePendingExporter` in the long-running server so Prometheus sees a stable series across reconciler pod exits.
   - `iam_signature_erasure_pending_stale` (LLD v10, gauge) — count of rows whose `signature_erasure_pending` has been true longer than the 15-min SLA. Non-zero on a stable window is a stuck-reconciler signal. Populated by `runSignatureErasurePendingExporter`.

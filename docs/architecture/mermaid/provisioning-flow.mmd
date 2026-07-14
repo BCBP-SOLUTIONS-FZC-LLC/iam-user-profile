@@ -19,7 +19,7 @@ sequenceDiagram
 
     alt validation fails
         VAL -->> API: []FieldError
-        API -->> EC: 422 {"errors":[...]}
+        API -->> EC: 422 ErrorResponse{error, status, trace_id, request_id, code, message, details:[{field,code,message}]}
         EC -->> KC: NACK / retry
     else validation passes
         VAL -->>- API: nil
@@ -43,7 +43,7 @@ sequenceDiagram
         API ->>+ Cache: DEL up:user:{tenant}:{user}
         Cache -->>- API: ok
 
-        API -->>- EC: 201 UserResponse{provisional: false}
+        API -->>- EC: 200 UserResponse{provisional: false} (LLD §8.8.15)
 
         EC ->>+ DB: INSERT processed_events(id, consumer, processed_at)
         DB -->>- EC: idempotency record stored

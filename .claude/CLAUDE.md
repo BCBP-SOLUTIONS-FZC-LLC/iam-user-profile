@@ -109,7 +109,7 @@ iam-user-profile/
 │       │   │   ├── llm_context_handler.go
 │       │   │   ├── signature_handler.go
 │       │   │   ├── internal_handler.go    # /internal/users routes (provision, patch, delete, OOO)
-│       │   │   ├── asyncapi.go            # /asyncapi.yaml handler (raw AsyncAPI spec)
+│       │   │   ├── asyncapi.go            # GET /asyncapi handler — rendered HTML view of api/asyncapi.yaml (cached via sync.Once)
 │       │   │   ├── swagger_initializer.go # /swagger/*any handler + swaggo entrypoint
 │       │   │   ├── swagger_theme.go       # custom Swagger UI CSS
 │       │   │   ├── enums.go               # HTTP-layer enum registrations for swaggo

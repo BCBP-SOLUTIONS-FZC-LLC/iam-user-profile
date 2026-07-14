@@ -100,15 +100,17 @@ func (s *ObjectStore) PresignPut(ctx context.Context, tenantID, userID uuid.UUID
 // the current pointer. When a replica bucket is configured via WithReplica,
 // the same purge is run against the replica so CRR does not resurrect
 // versions after the primary is cleared. Both passes must succeed for the
-// method to return nil — a replica failure surfaces to the reconciler, which
-// then leaves signature_erasure_pending set for a later retry.
+// method to return nil — a replica failure surfaces to the reconciler
+// wrapped with port.ErrReplicaBucket so callers can classify by
+// error_reason, which then leaves signature_erasure_pending set for a
+// later retry.
 func (s *ObjectStore) DeleteAllVersions(ctx context.Context, objectKey string) error {
 	if err := s.deleteAllVersionsInBucket(ctx, s.client, s.bucket, objectKey); err != nil {
 		return err
 	}
 	if s.replicaClient != nil && s.replicaBucket != "" {
 		if err := s.deleteAllVersionsInBucket(ctx, s.replicaClient, s.replicaBucket, objectKey); err != nil {
-			return fmt.Errorf("replica bucket %q: %w", s.replicaBucket, err)
+			return fmt.Errorf("%w (bucket=%q): %w", port.ErrReplicaBucket, s.replicaBucket, err)
 		}
 	}
 	return nil

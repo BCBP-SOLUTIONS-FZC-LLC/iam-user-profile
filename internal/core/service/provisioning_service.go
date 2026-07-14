@@ -263,7 +263,15 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 		s.invalidateDelegatorCaches(ctx, input.TenantID, affectedDelegators, "patch_identity_disabled")
 	}
 
-	if err := s.cache.Delete(ctx, s.cache.UserKey(input.TenantID, input.UserID), s.cache.LLMContextKey(input.TenantID, input.UserID)); err != nil {
+	// Invalidate the user-scoped cache keys. up:sig is included so that a
+	// disabled user's internal signature-URL reads (Approver service) fetch
+	// fresh state — otherwise the cached ref could serve up to the 600s TTL
+	// after the user is no longer usable.
+	if err := s.cache.Delete(ctx,
+		s.cache.UserKey(input.TenantID, input.UserID),
+		s.cache.LLMContextKey(input.TenantID, input.UserID),
+		s.cache.SignatureKey(input.TenantID, input.UserID),
+	); err != nil {
 		logCtx(ctx).Warn("cache invalidation failed", "op", "patch_identity", "error", err.Error())
 	}
 	fresh, err := s.users.FindByID(ctx, input.TenantID, input.UserID)

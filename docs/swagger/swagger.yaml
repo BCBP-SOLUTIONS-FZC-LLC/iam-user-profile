@@ -1392,7 +1392,7 @@ paths:
       summary: Confirm signature upload
       tags:
       - Signature
-  /users/batch:
+  /users:batch:
     post:
       consumes:
       - application/json

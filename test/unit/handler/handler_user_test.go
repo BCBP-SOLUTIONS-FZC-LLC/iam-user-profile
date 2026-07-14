@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -335,6 +336,57 @@ func TestBatchGetUsers_SomeMissing_Returns200WithMissing(t *testing.T) {
 	assert.Len(t, users, 1)
 	missingArr := resp["missing"].([]any)
 	assert.Len(t, missingArr, 1)
+}
+
+// HDL-UA-08b: LLD §5.4(2) — batch response MUST preserve request order so
+// positional (index-zip) callers get the correct user per slot.
+func TestBatchGetUsers_ResponseOrder_MatchesRequestOrder(t *testing.T) {
+	t.Parallel()
+	tenantID, callerID := uuid.New(), uuid.New()
+	// Seed 4 users, request them in a scrambled order + insert a hole.
+	ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New()}
+	repo := newFakeUserRepo()
+	for i, id := range ids {
+		u := fixtures.NewUser(tenantID, id)
+		u.DisplayName = fmt.Sprintf("User-%d", i)
+		repo.users[id] = u
+	}
+	missingID := uuid.New()
+	// Request in order: [ids[2], missing, ids[0], ids[3], ids[1]]
+	requestOrder := []uuid.UUID{ids[2], missingID, ids[0], ids[3], ids[1]}
+	strIDs := make([]string, len(requestOrder))
+	for i, id := range requestOrder {
+		strIDs[i] = id.String()
+	}
+
+	r, h := makeUserRouter(repo)
+	r.Use(withRC(callerID, tenantID, "tenant_user"))
+	r.POST("/users:batch", h.BatchGetUsers)
+
+	body := jsonBody(map[string]any{"ids": strIDs})
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost,
+		"/users:batch", body)
+	req.Header.Set("Content-Type", "application/json")
+	w := doRequest(r, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	returned := resp["users"].([]any)
+	require.Len(t, returned, 4)
+
+	// Expected order (skipping the missingID hole):
+	// [User-2, User-0, User-3, User-1]
+	expectedDisplay := []string{"User-2", "User-0", "User-3", "User-1"}
+	for i, want := range expectedDisplay {
+		gotObj := returned[i].(map[string]any)
+		assert.Equal(t, want, gotObj["display_name"],
+			"slot %d: want %s got %v", i, want, gotObj["display_name"])
+	}
+	// Missing surfaces the one absent id.
+	missingArr := resp["missing"].([]any)
+	assert.Len(t, missingArr, 1)
+	assert.Equal(t, missingID.String(), missingArr[0])
 }
 
 // HDL-UA-09: BatchGetUsers — invalid (non-JSON) request body returns 400.

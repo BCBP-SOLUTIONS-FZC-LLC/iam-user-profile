@@ -7,6 +7,7 @@ package signature_erasure_service_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
@@ -24,7 +25,9 @@ func TestReconcile_DeleteReplicaFails_ClassifiedAsDeleteReplica(t *testing.T) {
 	pending := port.PendingErasure{TenantID: tenantID, UserID: userID, SignatureKey: "t/u/signature"}
 	repo := newRepo(pending)
 	store := newStore()
-	store.failFor["t/u/signature"] = errors.New(`replica bucket "b": simulated`)
+	// The typed sentinel port.ErrReplicaBucket is what the s3 adapter now
+	// wraps its replica-side failures with; errors.Is classifies the failure.
+	store.failFor["t/u/signature"] = fmt.Errorf("%w (bucket=%q): simulated", port.ErrReplicaBucket, "b")
 
 	svc := service.NewSignatureErasureService(repo, store)
 	res, err := svc.Reconcile(context.Background(), 10)

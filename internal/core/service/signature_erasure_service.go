@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 )
@@ -76,19 +75,19 @@ func (s *SignatureErasureService) Reconcile(ctx context.Context, batchSize int) 
 // eraseOne runs the two-step erasure for one row and returns an error-reason
 // tag alongside the error so the caller can emit the right counter label.
 // Reasons:
-//   - "delete_primary"  — DeleteAllVersions failed on the primary bucket
-//     (or the replica; the object-store wraps replica errors with the same
-//     failure type — the log message still distinguishes them via the wrapped
-//     "replica bucket %q:" prefix from s3.ObjectStore.DeleteAllVersions).
+//   - "delete_primary"  — DeleteAllVersions failed on the primary bucket.
+//   - "delete_replica"  — DeleteAllVersions failed on the CRR replica bucket
+//     (classified via errors.Is against port.ErrReplicaBucket).
 //   - "clear_flag"      — the S3 delete succeeded but the DB flag update failed.
 func (s *SignatureErasureService) eraseOne(ctx context.Context, p port.PendingErasure) (string, error) {
 	// SignatureKey can be empty if the user was flagged before this migration
 	// landed (defensive; SoftDelete only flips the flag when key was non-empty).
 	if p.SignatureKey != "" {
 		if err := s.store.DeleteAllVersions(ctx, p.SignatureKey); err != nil {
-			// The s3 adapter prefixes replica failures with "replica bucket";
-			// look for that so operators can distinguish the two paths.
-			if strings.Contains(err.Error(), "replica bucket") {
+			// The s3 adapter wraps replica-side failures with port.ErrReplicaBucket
+			// so the reconciler can classify by error_reason. Typed sentinel is
+			// refactor-safe — no string matching on the message body.
+			if errors.Is(err, port.ErrReplicaBucket) {
 				return "delete_replica", err
 			}
 			return "delete_primary", err

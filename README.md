@@ -770,7 +770,7 @@ curl -s -X POST http://localhost:8080/api/v1/internal/users \
        \"email\":\"alice@acmecorp.com\",\"display_name\":\"Alice Smith\"}" | jq .
 ```
 
-A `201` response means the user row and the `user.provisioned` outbox event were committed atomically. Expect the message in SQS within ~500 ms.
+A `200` response means the user row and the `user.provisioned` outbox event were committed atomically (LLD §8.8.15 — provisioning returns 200 OK whether the row was newly created or an existing enrichment returned). Expect the message in SQS within ~500 ms.
 
 Other events you can trigger:
 
