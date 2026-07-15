@@ -194,12 +194,12 @@ GitHub Actions (`.github/workflows/`):
 
 3. **Additional workflows / jobs:**
    - `lint-dockerfile` — Hadolint
-   - `build-image` — Docker Buildx build + GHCR cache; `linux/amd64` only on PRs, `linux/amd64` + `linux/arm64` on push/manual runs
-   - `changelog-check.yml` (separate workflow) — fails if CHANGELOG.md not updated when source changes
+   - `build-image` — Docker Buildx build + GHCR cache; `linux/amd64` only
+   - `changelog-check` — fails if CHANGELOG.md not updated when source changes
    - `trivy` — CVE scan (CRITICAL/HIGH); SARIF + CycloneDX SBOM
    - `smoke` — smoke tests run via `.github/scripts/smoke-tests.sh` against the built image (not a Go test suite)
    - `pr-summary` — posts Markdown status table on every PR push
 
-4. **Push to `main`** — builds + pushes multi-platform image to GHCR; signs with Cosign keyless signing (Sigstore OIDC); self-verifies signature.
+4. **Push to `main`** — builds + pushes `linux/amd64` image to GHCR; signs with Cosign keyless signing (Sigstore OIDC); self-verifies signature.
 
 5. **Release (`v*` tags)** — validate → build → CVE scan → SBOM → Cosign sign+verify → **`make schema-verify`** (LLD v10 pre-deploy gate: `schema-gov` verifies that every event type's registered schema name / latest version in Glue matches `api/asyncapi.yaml`; blocks the deploy on drift) → **deploy-gate** (Helm upgrade + rollout verify + 2-min error-rate check; auto-rollback via `helm rollback`) → GitHub Release with semver tags, checksums, SBOM, SLSA provenance. Schema registry jobs register event schemas to Glue via `schema-gov register`.
