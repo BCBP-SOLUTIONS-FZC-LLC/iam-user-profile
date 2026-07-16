@@ -16,34 +16,63 @@
 - **Internal write endpoints:** Called with reserved system principal header `x-user-id: iam-system`. `GUCBridgeMiddleware` stores the string `"iam-system"` in `GUCSet.UserID` (used for RLS), while the typed `RequestContext.UserID` receives `uuid.Nil` (all zeros) because `uuid.Parse("iam-system")` fails silently.
 
 **Hot endpoint:**
-- `POST /api/v1/users/batch` — up to 200 UUIDs, returns ordered profile + availability. Uses POST (not GET) because URL would exceed practical safe limits (~7,400 chars). Served from Valkey cache. p99 SLO: 30 ms.
+- `POST /api/v1/users:batch` — up to 200 UUIDs, returns ordered profile + availability. Uses POST (not GET) because URL would exceed practical safe limits (~7,400 chars). Served from Valkey cache. p99 SLO: 30 ms. Path uses `:batch` (colon action verb, LLD v10) — not `/users/batch`.
 
-**Presign rate limit:** `POST /users/:id/signature` enforces a per-user fixed-window limit via a Valkey counter (key: `up:rl:presign:{tenant}:{user}`). Fails open on cache error — a Valkey outage does not block uploads.
+**Phone gating (LLD v10):** `phone` is only returned on cross-user reads when the caller is the target user (self), or holds `tenant_admin` / `tenant_owner`. All other callers see `phone` omitted from the response. Internal handlers (`/internal/users/...`) always include `phone`. Enforced via `canSeePhone(rc, targetID)` fed into the DTO mapper.
+
+**Presign rate limit:** `POST /users/:id/signature` enforces a per-user fixed-window limit of 10 requests/minute via a Valkey counter (key: `up:rl:sig:{tenant}:{user}`). Fails open on cache error — a Valkey outage does not block uploads.
+
+**Content-Type enforcement:** `RequireJSONContentType()` middleware runs on the `/api/v1` group. Any POST/PUT/PATCH with a non-empty body must declare `Content-Type: application/json` or the request is rejected with **415 `unsupported_media_type`** before the handler is invoked. GET/DELETE and empty-body requests bypass. Distinct from the 422 `invalid_content_type` returned by signature-body validation (LLD §17).
+
+**Idempotency-Key (endpoint 15):** `POST /internal/users` accepts an optional `Idempotency-Key` header (max 128 chars). The first successful response is cached in Valkey for 24h; retries with the same key return the original response byte-for-byte without re-executing. Concurrent races are serialised via `SetNX` on `provision:lock:{key}`; the loser gets **409 `duplicate_request`** if the winner has not yet written the cached response, or the cached response otherwise.
 
 **Key endpoints (18 total):**
 
 | # | Method | Path | Purpose |
 |---|--------|------|---------|
 | 1 | `GET` | `/users/:id` | Full profile + availability (cache hit ~95%) |
-| 2 | `POST` | `/users/batch` | **Hot path** — batch reads (max 200 ids) |
+| 2 | `POST` | `/users:batch` | **Hot path** — batch reads (max 200 ids); colon-verb path per LLD v10 |
 | 3 | `PATCH` | `/users/:id` | Update display fields + override flags |
 | 4 | `GET` | `/users/:id/availability` | Availability/OOO detail |
 | 5 | `PUT` | `/users/:id/availability` | Set OOO + delegate |
 | 6 | `GET` | `/users/:id/llm-preferences` | LLM prefs |
 | 7 | `PUT` | `/users/:id/llm-preferences` | Update LLM prefs |
-| 8 | `GET` | `/users/:id/notification-preferences` | Notification prefs |
-| 9 | `PUT` | `/users/:id/notification-preferences` | Replace full set |
+| 8 | `GET` | `/users/:id/notification-preferences` | Notification prefs — response is typed `NotifPrefsListResponse` |
+| 9 | `PUT` | `/users/:id/notification-preferences` | Replace full set — empty `channels[]` per event type is **accepted as "muted"** (LLD §5.4(9), not 422) |
 | 10 | `POST` | `/users/:id/signature` | Request presigned S3 upload URL |
 | 11 | `PUT` | `/users/:id/signature` | Confirm signature upload |
-| 12 | `DELETE` | `/users/:id/signature` | Remove signature |
-| 13 | `GET` | `/internal/users/:id/llm-context` | RAG & Generation Service personalised context |
+| 12 | `DELETE` | `/users/:id/signature` | Remove signature (204 No Content) |
+| 13 | `GET` | `/internal/users/:id/llm-context` | RAG & Generation Service personalised context — **never 404**: returns 200 with defaults if the user is missing/scrubbed (LLD contract) |
 | 14 | `GET` | `/internal/users/:id/signature` | Approver Service signature (presigned URL) |
-| 15 | `POST` | `/internal/users` | Event Consumer — provision/JIT-create |
-| 16 | `PATCH` | `/internal/users/:id` | Event Consumer — apply Keycloak-derived change |
-| 17 | `DELETE` | `/internal/users/:id` | Event Consumer — soft-delete + PII scrub (GDPR) |
+| 15 | `POST` | `/internal/users` | Event Consumer — provision/JIT-create. **Returns 200 OK** (LLD §8.8.15, not 201). Supports `Idempotency-Key`. |
+| 16 | `PATCH` | `/internal/users/:id` | Event Consumer — apply Keycloak-derived change; accepts optional `event_time` (RFC 3339); recency guard compares against `last_idp_sync_at` and skips (no-op, 200) if the event is older. **Rejects `status="deleted"` with 422 `invalid_status_transition`** — deletion must use endpoint 17. |
+| 17 | `DELETE` | `/internal/users/:id` | Event Consumer — soft-delete + PII scrub (GDPR). **Returns 200 OK** (LLD §8.8.17, not 204). Idempotent — repeated deletes for the same user id also return 200. |
 | 18 | `PUT` | `/internal/users/:id/availability` | Org & Membership — set OOO with delegation |
 
+**Error envelope shape (LLD §17):** Every 4xx/5xx response uses a hybrid `ErrorResponse` that carries both the LLD-mandated `gincommon.ErrorResponse` fields AND the legacy fields for client backwards compatibility:
+
+```json
+{
+  "error":      "version_conflict",
+  "status":     409,
+  "trace_id":   "…",
+  "request_id": "…",
+  "code":       "version_conflict",
+  "message":    "record_version mismatch",
+  "details":    [ … ]
+}
+```
+
+The `error` and `code` fields carry the same value; new clients should read `error`, older clients continue to read `code`. `details` is populated only for 422 validation failures.
+
 **Concurrency:** All mutable responses include `record_version` and `updated_at`. `PATCH`/`PUT` use optimistic locking via `record_version` (monotonic counter maintained by DB trigger). Version conflicts return `409`. Version is optional; omitting it is last-writer-wins.
+
+**LLD v10 payload renames & shape changes:**
+- Signature confirm: request/response field `signature_image_hash` renamed to `sha256`.
+- Signature presign response: `expires_in_seconds` renamed to `expires_in`.
+- `PresignRequest.byte_size` is now **required** (used to bind `content-length-range` on the presigned PUT and passed through to `s3.ObjectStore.PresignPut`).
+- `GET /internal/users/:id/signature` response now includes `user_id` and `updated_at` alongside the presigned URL.
+- `GET /internal/users/:id/llm-context` response no longer includes `tenant_id` or `availability_status` (RAG & Generation Service only needs display + LLM prefs).
 
 # Caching
 
@@ -54,10 +83,13 @@
 | Key | Value | TTL | Invalidated by |
 |-----|-------|-----|-----------------|
 | `up:user:{tenant}:{user}` | Profile + availability projection | 300 s ± 30 s jitter | Local writes, inbound `user.updated` |
-| `up:llmctx:{tenant}:{user}` | LLM context projection | 300 s | Local LLM pref/profile writes |
+| `up:llmctx:{tenant}:{user}` | LLM context projection | 300 s ± 30 s jitter | Local LLM pref/profile writes |
 | `up:sig:{tenant}:{user}` | — (invalidation-only) | n/a | DEL on signature PUT/DELETE; never SET by current implementation |
-| `up:llmprefs:{tenant}:{user}` | LLM preferences JSON | 300 s | Local LLM pref writes |
-| `up:notif:{tenant}:{user}` | Notification prefs array | 300 s | Local notif pref writes |
+| `up:llmprefs:{tenant}:{user}` | LLM preferences JSON | 300 s ± 30 s jitter | Local LLM pref writes |
+| `up:notif:{tenant}:{user}` | Notification prefs array | 300 s ± 30 s jitter | Local notif pref writes |
+| `up:rl:sig:{tenant}:{user}` | Presign rate-limit counter | 60 s (fixed window) | Auto-expiry |
+
+Base TTL is set by `CACHE_TTL_SECONDS` (default 300); jitter is applied by `cacheTTL(CacheBaseTTL)` in `internal/core/service/helpers.go` on every Set to spread cache-storm risk after mass invalidations.
 
 **Batch read algorithm (endpoint 2):**
 ```
@@ -74,8 +106,9 @@ Return hits + DB rows in request order
 **Publishing:**
 - Single topic: `iam-user-events` (SNS).
 - Transactional outbox — event written to `outbox_events` in **same transaction** as business row.
-- Outbox runner polls every 500 ms, publishes with at-least-once delivery.
+- Outbox runner polls every `OUTBOX_POLL_INTERVAL` (default 500 ms), publishes with at-least-once delivery.
 - Event ID is UUID v7 (idempotency key for consumers).
+- INSERT columns: `(id, event_type, payload, tenant_id, trace_id, created_at, scheduled_at)` — see `eventbus/publisher.go:insertEnvelope`.
 
 **Event types (dot-notation):**
 
@@ -105,19 +138,22 @@ In production each consuming service owns its queue; `init-localstack.sh` create
 
 **Spec:** `api/asyncapi.yaml` (AsyncAPI 3.0). Source of truth for channel binding, message schemas, and schema version metadata. CI gate: `asyncapi validate api/asyncapi.yaml` must pass on every PR.
 
-**Envelope + data structure (CloudEvents-aligned field names as of platform-events v1.3.0):** Each SNS message body carries the platform `EventEnvelope` with fields `(id, type, source, specversion, dataschema, tenant_id, time, actor, data)`:
+**Envelope + data structure (CloudEvents-aligned field names as of platform-events v1.3.0):** Each SNS message body carries the platform `EventEnvelope` with fields `(id, type, source, specversion, dataschema, tenant_id, subject, time, actor, trace_id, correlation_id, ip_address, user_agent, data)`:
 - `id` — RFC 4122 UUID v7, use as idempotency key in `processed_events(id, consumer)`
 - `type` — dot-notation event type string (e.g. `user.provisioned`); also set as SNS `MessageAttribute` `EventType` for filter policies
 - `time` — ISO 8601 UTC, when the event envelope was created (CloudEvents `time` field)
 - `specversion` — always `"1"` (semantic version; CloudEvents `specversion` field; set by publisher unconditionally)
 - `dataschema` — Glue schema version UUID; **absent in dev** (NoopCodec path, `GLUE_REGISTRY_NAME` unset; CloudEvents `dataschema` field)
+- `tenant_id` — RFC 4122 UUID; always present
+- `subject` — the entity the event is about (usually the target `user_id`); set via `events.WithSubject`
 - `actor` — UUID of the user/system that triggered the event; always present
+- `trace_id` / `correlation_id` — OTel trace ID + span ID captured at enqueue time; empty when there is no active span (background workers, tests)
 - `data` — typed struct per event type (CloudEvents `data` field; see schemas below)
-- `ip_address` / `user_agent` — available via platform-events `WithIPAddress`/`WithUserAgent`; **not set by this service** (GDPR)
+- `ip_address` / `user_agent` — populated only for user-initiated events; empty for `iam-system` calls and background workers (LLD §7.3 rule)
 
 # Glue Schema Registry Wire Format
 
-**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type, named by dot-notation event type string (e.g. `user.provisioned`). Schema version 1 (initial). Local dev: `init-localstack.sh` also uses `iam-events` as the registry name, but Glue is only available in LocalStack Pro; the `NoopCodec` path is used when `GLUE_REGISTRY_NAME` is unset.
+**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type. **Schema names in the registry are PascalCase per LLD §7.3.1** — `UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` — mapped from the dot-notation event type strings by `domain.GlueSchemaName(eventType)`. The source JSON schema filenames under `internal/eventschema/` remain snake_case (`user_provisioned.json`, etc.) and are the input to `schema-gov extract`/`register`. Schema version 1 (initial). Local dev: `init-localstack.sh` also uses `iam-events` as the registry name, but Glue is only available in LocalStack Pro; the `NoopCodec` path is used when `GLUE_REGISTRY_NAME` is unset.
 
 **Wire format (18-byte header prepended to JSON payload):**
 ```
@@ -142,9 +178,11 @@ json.Marshal(payload) → codec.Encode(ctx, eventType, rawJSON) → events.NewEn
 
 **Failure mode:** Schema version IDs are cached in memory after the first fetch. A cold-start failure (Glue unreachable) panics the process rather than silently dropping events. Alert on `outbox_dead_letters_total` for delivery failures after startup.
 
+**Known limitation — Glue encoding is architecturally incompatible with the current JSONB outbox:** `Publisher.Enqueue` calls `codec.Encode` which for `GlueCodec` produces `[18-byte header][JSON bytes]`. Those binary bytes then flow into the envelope's `Data` field (`json.RawMessage`), and the whole envelope is JSON-marshaled into the `outbox_events.payload` JSONB column. Binary bytes at the start of `Data` are not valid JSON, so PostgreSQL rejects the insert. `main.go:790` guards against this by panicking at startup if `GLUE_REGISTRY_NAME` is set alongside `PG_BOUNCER_MODE=true` (the default in Helm). **Consequence:** production events currently ship un-Glue-encoded via `NoopCodec`; downstream consumers must validate against static schema files in `internal/eventschema/` rather than fetching schema versions from the registry at consume time. Tracked for a follow-up refactor that moves Glue encoding out of the transactional outbox path into the SNS publish path (LLD §7 §7.3.1 full compliance requires this).
+
 **Config vars:**
 | Variable | Required in prod | Description |
 |----------|------------------|-------------|
-| `GLUE_REGISTRY_NAME` | Yes | Registry name (e.g. `iam-events`) |
-| `GLUE_REGISTRY_ARN` | Yes | Full ARN for IAM policy scoping |
+| `GLUE_REGISTRY_NAME` | **Must remain empty** while the outbox writes JSONB via PgBouncer simple-protocol. Setting it with `PG_BOUNCER_MODE=true` panics `main.go` at startup because Glue-encoded payloads are binary (18-byte header + JSON) and cannot round-trip through the current JSONB outbox writer. See `.env-example` for the runbook | Registry name (e.g. `iam-events`) — enable once the outbox is migrated off JSONB |
+| `GLUE_REGISTRY_ARN` | Yes (for IAM scoping even when name is empty in prod-with-outbox-on-JSONB) | Full ARN — used by `schema-gov register` CD jobs |
 | `AWS_REGION` | Yes | `ap-south-1` for the Glue registry (prod and local dev) |

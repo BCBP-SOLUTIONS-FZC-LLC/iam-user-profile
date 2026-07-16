@@ -6,7 +6,9 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
 	"github.com/gin-gonic/gin"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func unwrapDomainError(err error) (*domain.DomainError, bool) {
@@ -24,11 +26,42 @@ func unwrapDomainError(err error) (*domain.DomainError, bool) {
 func mustRC(c *gin.Context) (*requestctx.RequestContext, bool) {
 	rc, ok := requestctx.FromContext(c.Request.Context())
 	if !ok {
-		c.AbortWithStatusJSON(http.StatusUnauthorized, ErrorResponse{
-			Code:    "missing_context",
-			Message: "request context not set — check middleware configuration",
-		})
+		c.AbortWithStatusJSON(http.StatusUnauthorized, newErrorResponse(c, "missing_context", "request context not set — check middleware configuration", nil))
 		return nil, false
 	}
 	return rc, true
+}
+
+// newErrorResponse builds a fully-populated ErrorResponse with both the
+// LLD §17 fields (error, status, trace_id, request_id) and the legacy fields
+// (code, message, details). Handlers should use this helper for every error
+// path so the wire shape stays consistent across the service. c may be nil in
+// tests; trace_id and request_id are then omitted.
+func newErrorResponse(c *gin.Context, code, message string, details []ValidationError) ErrorResponse {
+	er := ErrorResponse{
+		Error:   code,
+		Code:    code,
+		Message: message,
+		Details: details,
+	}
+	if c != nil {
+		er.Status = domainErrorStatus(code)
+		span := trace.SpanFromContext(c.Request.Context())
+		if span.SpanContext().IsValid() {
+			er.TraceID = span.SpanContext().TraceID().String()
+		}
+		// gincommon's RequestIDMiddleware stores the canonical (validated /
+		// normalized) request ID in the Gin context under a private key.
+		// Prefer that source; fall back to the request/response header so the
+		// helper still works when this handler is invoked outside the full
+		// middleware chain (e.g. unit tests that only mount the handler).
+		if rid := gincommon.RequestIDFromContext(c); rid != "" {
+			er.RequestID = rid
+		} else if rid := c.GetHeader("X-Request-ID"); rid != "" {
+			er.RequestID = rid
+		} else if rid := c.Writer.Header().Get("X-Request-ID"); rid != "" {
+			er.RequestID = rid
+		}
+	}
+	return er
 }

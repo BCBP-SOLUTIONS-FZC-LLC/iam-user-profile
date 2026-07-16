@@ -396,9 +396,9 @@ func TestMaintenanceSweeper_CleanOldRows_DeletesExpiredRows(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// Seed one old row in rls_violation_log (logged_at 2 hours ago).
+	// Seed one old row in rls_violation_log (occurred_at 2 hours ago).
 	_, err = rawPool.Exec(ctx,
-		`INSERT INTO rls_violation_log (table_name, violation_type, logged_at) VALUES ($1, $2, $3)`,
+		`INSERT INTO rls_violation_log (table_name, violation_type, occurred_at) VALUES ($1, $2, $3)`,
 		"users", "tenant_mismatch", time.Now().UTC().Add(-2*time.Hour),
 	)
 	require.NoError(t, err)

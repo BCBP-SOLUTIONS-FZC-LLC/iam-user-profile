@@ -71,7 +71,7 @@ func TestPresignPut_ReturnsPresignedURL(t *testing.T) {
 	store := newMockS3Store(transport, "test-bucket")
 
 	tenantID, userID := uuid.New(), uuid.New()
-	result, err := store.PresignPut(context.Background(), tenantID, userID, "image/png")
+	result, err := store.PresignPut(context.Background(), tenantID, userID, "image/png", 1024)
 	require.NoError(t, err)
 	assert.NotEmpty(t, result.URL)
 	assert.Contains(t, result.ObjectKey, tenantID.String())
@@ -83,7 +83,7 @@ func TestPresignPut_KeyContainsTenantAndUser(t *testing.T) {
 	store := newMockS3Store(transport, "test-bucket")
 
 	tenantID, userID := uuid.New(), uuid.New()
-	result, err := store.PresignPut(context.Background(), tenantID, userID, "image/jpeg")
+	result, err := store.PresignPut(context.Background(), tenantID, userID, "image/jpeg", 1024)
 	require.NoError(t, err)
 	assert.Contains(t, result.ObjectKey, tenantID.String())
 	assert.Contains(t, result.ObjectKey, userID.String())

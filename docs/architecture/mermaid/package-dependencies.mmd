@@ -1,5 +1,6 @@
 graph LR
     main(["cmd/server/main.go"])
+    reconciler(["cmd/reconciler/main.go\nsignature-erasure CronJob"])
 
     http_h(["adapter/inbound/http"])
     consumer(["adapter/inbound/consumer"])
@@ -8,6 +9,7 @@ graph LR
     valkey(["adapter/outbound/valkey"])
     eventbus(["adapter/outbound/eventbus"])
     s3(["adapter/outbound/s3"])
+    metrics(["adapter/outbound/metrics"])
 
     user_svc(["core/service — UserService"])
     avail_svc(["core/service — AvailabilityService"])
@@ -18,6 +20,7 @@ graph LR
 
     port(["core/port"])
     domain(["core/domain"])
+    eventschema(["internal/eventschema"])
     requestctx(["pkg/requestctx"])
 
     main        --> http_h
@@ -26,6 +29,7 @@ graph LR
     main        --> valkey
     main        --> eventbus
     main        --> s3
+    main        --> metrics
     main        --> user_svc
     main        --> avail_svc
     main        --> prefs_svc
@@ -44,6 +48,10 @@ graph LR
 
     consumer    --> prov_svc
 
+    reconciler  --> postgres
+    reconciler  --> s3
+    reconciler  --> metrics
+
     user_svc    --> port
     user_svc    --> domain
     user_svc    --> requestctx
@@ -61,6 +69,8 @@ graph LR
     postgres    --> domain
     valkey      --> port
     eventbus    --> port
+    eventbus    --> eventschema
     s3          --> port
+    http_h      --> metrics
 
     port        --> domain

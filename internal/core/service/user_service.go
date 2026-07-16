@@ -2,8 +2,8 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -11,6 +11,15 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/google/uuid"
 )
+
+// SignatureRef is the value cached under up:sig:{tenant}:{user}. It carries
+// only the fields the Approver signature GET path needs, so the internal call
+// can respond without pulling the full users row from Postgres.
+type SignatureRef struct {
+	ObjectKey string    `json:"object_key"`
+	Hash      string    `json:"hash"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
 
 const batchGetMaxIDs = 200
 
@@ -51,9 +60,9 @@ func (s *UserService) GetUser(ctx context.Context, tenantID, userID uuid.UUID) (
 		if u, a, err := decodeCachedUserProfile(cached); err == nil {
 			return u, a, nil
 		}
-		slog.Warn("cache decode failed, evicting key", "op", "get_user", "key", cacheKey)
+		logCtx(ctx).Warn("cache decode failed, evicting key", "op", "get_user", "key", cacheKey)
 		if err := s.cache.Delete(ctx, cacheKey); err != nil {
-			slog.Warn("cache eviction failed", "op", "get_user", "error", err.Error())
+			logCtx(ctx).Warn("cache eviction failed", "op", "get_user", "error", err.Error())
 		}
 	}
 
@@ -71,7 +80,7 @@ func (s *UserService) GetUser(ctx context.Context, tenantID, userID uuid.UUID) (
 
 	if data, err := encodeCachedUserProfile(user, avail); err == nil {
 		if err := s.cache.Set(ctx, cacheKey, data, cacheUserTTL()); err != nil {
-			slog.Warn("cache set failed", "op", "get_user", "error", err.Error())
+			logCtx(ctx).Warn("cache set failed", "op", "get_user", "error", err.Error())
 		}
 	}
 	return user, avail, nil
@@ -100,9 +109,9 @@ func (s *UserService) BatchGetUsers(ctx context.Context, tenantID uuid.UUID, ids
 			results[ids[i]] = u
 		} else {
 			missIDs = append(missIDs, ids[i])
-			slog.Warn("cache decode failed, evicting key", "op", "batch_get_users", "key", keys[i])
+			logCtx(ctx).Warn("cache decode failed, evicting key", "op", "batch_get_users", "key", keys[i])
 			if evictErr := s.cache.Delete(ctx, keys[i]); evictErr != nil {
-				slog.Warn("cache eviction failed", "op", "batch_get_users", "error", evictErr.Error())
+				logCtx(ctx).Warn("cache eviction failed", "op", "batch_get_users", "error", evictErr.Error())
 			}
 		}
 	}
@@ -116,7 +125,7 @@ func (s *UserService) BatchGetUsers(ctx context.Context, tenantID uuid.UUID, ids
 			results[u.ID] = u
 			if data, err := encodeCachedUserProfile(u, nil); err == nil {
 				if err := s.cache.Set(ctx, s.cache.UserKey(tenantID, u.ID), data, cacheUserTTL()); err != nil {
-					slog.Warn("cache set failed", "op", "batch_get_users", "error", err.Error())
+					logCtx(ctx).Warn("cache set failed", "op", "batch_get_users", "error", err.Error())
 				}
 			}
 		}
@@ -140,8 +149,17 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 
 	changed := false
 	var changedFields []string
+	// Federated auto-override (LLD §8.8.3): when a federated user PATCHes their
+	// display_name or job_title, the corresponding _overridden flag is set to
+	// true automatically unless the caller explicitly overrides it. Without
+	// this, the next IdP sync would silently overwrite the user's manual edit.
+	// Local-source users are unaffected — their PATCH is authoritative anyway.
+	isFederated := user.Source == domain.UserSourceFederated
 	if input.DisplayName != nil {
 		user.DisplayName = *input.DisplayName
+		if isFederated && input.DisplayNameOverridden == nil {
+			user.DisplayNameOverridden = true
+		}
 		changed = true
 		changedFields = append(changedFields, domain.FieldDisplayName)
 	}
@@ -152,6 +170,9 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 	}
 	if input.JobTitle != nil {
 		user.JobTitle = *input.JobTitle
+		if isFederated && input.JobTitleOverridden == nil {
+			user.JobTitleOverridden = true
+		}
 		changed = true
 		changedFields = append(changedFields, domain.FieldJobTitle)
 	}
@@ -216,10 +237,54 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID), s.cache.LLMContextKey(tenantID, userID)); err != nil {
-		slog.Warn("cache invalidation failed", "op", "update_user", "error", err.Error())
+		logCtx(ctx).Warn("cache invalidation failed", "op", "update_user", "error", err.Error())
 	}
 	updatedUser, err = s.users.FindByID(ctx, tenantID, userID)
 	return updatedUser, err
+}
+
+// GetSignatureRef returns the user's signature object key + hash, reading the
+// up:sig:{tenant}:{user} cache first and back-filling on miss (LLD §6.1).
+//
+// This path exists for the Approver internal GET flow, which does not need the
+// full user record. Serving from the up:sig cache lets the request skip the
+// heavier up:user projection entirely. A cache miss falls through to
+// users.FindByID and populates up:sig with the same jittered TTL used for the
+// other user caches.
+//
+// Returns ErrSignatureNotFound sentinel behaviour by returning ("", "", nil)
+// with a boolean-style contract left to the caller — matches the existing
+// user.SignatureKey == "" check pattern in the signature handler.
+func (s *UserService) GetSignatureRef(ctx context.Context, tenantID, userID uuid.UUID) (SignatureRef, error) {
+	sigKey := s.cache.SignatureKey(tenantID, userID)
+	if raw, err := s.cache.Get(ctx, sigKey); err == nil && raw != nil {
+		var ref SignatureRef
+		if uerr := json.Unmarshal(raw, &ref); uerr == nil {
+			return ref, nil
+		}
+		// Corrupt cache entry — evict and fall through to DB.
+		logCtx(ctx).Warn("signature cache decode failed, evicting", "op", "get_signature_ref")
+		_ = s.cache.Delete(ctx, sigKey)
+	}
+
+	user, err := s.users.FindByID(ctx, tenantID, userID)
+	if err != nil {
+		return SignatureRef{}, err
+	}
+	ref := SignatureRef{ObjectKey: user.SignatureKey, Hash: user.SignatureImageHash, UpdatedAt: user.UpdatedAt}
+
+	// Only cache populated refs — a missing signature does not need a cache
+	// entry (the users record is small enough to re-check cheaply, and
+	// caching an empty ref would suppress the 404 path if the row is later
+	// deleted without invalidating this key).
+	if ref.ObjectKey != "" {
+		if data, mErr := json.Marshal(ref); mErr == nil {
+			if setErr := s.cache.Set(ctx, sigKey, data, cacheTTL(CacheBaseTTL)); setErr != nil {
+				logCtx(ctx).Warn("signature cache set failed", "op", "get_signature_ref", "error", setErr.Error())
+			}
+		}
+	}
+	return ref, nil
 }
 
 func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, userID uuid.UUID, objectKey, hash string, expectedVersion *int64) (*domain.User, bool, error) {
@@ -245,7 +310,7 @@ func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, u
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID), s.cache.SignatureKey(tenantID, userID)); err != nil {
-		slog.Warn("cache invalidation failed", "op", "signature_update", "error", err.Error())
+		logCtx(ctx).Warn("cache invalidation failed", "op", "signature_update", "error", err.Error())
 	}
 	updated, err := s.users.FindByID(ctx, tenantID, userID)
 	return updated, isNew, err
@@ -273,7 +338,7 @@ func (s *UserService) ClearSignature(ctx context.Context, tenantID, userID uuid.
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID), s.cache.SignatureKey(tenantID, userID)); err != nil {
-		slog.Warn("cache invalidation failed", "op", "clear_signature", "error", err.Error())
+		logCtx(ctx).Warn("cache invalidation failed", "op", "clear_signature", "error", err.Error())
 	}
 	return nil
 }
@@ -295,7 +360,7 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 	if lockErr != nil {
 		// Cache is unavailable — proceed without the lock. Worst case is a rare duplicate
 		// UserProvisioned event, which is far less harmful than returning 404 to a valid user.
-		slog.Warn("provision lock unavailable — proceeding without lock",
+		logCtx(ctx).Warn("provision lock unavailable — proceeding without lock",
 			"user_id", rc.UserID.String(), "error", lockErr.Error())
 	} else if !acquired {
 		// Another goroutine holds the lock and is provisioning this user right now.
@@ -354,7 +419,7 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.UserKey(rc.TenantID, rc.UserID)); err != nil {
-		slog.Warn("cache invalidation failed", "op", "ensure_self_provisioned", "error", err.Error())
+		logCtx(ctx).Warn("cache invalidation failed", "op", "ensure_self_provisioned", "error", err.Error())
 	}
 	return s.users.FindByID(ctx, rc.TenantID, rc.UserID)
 }

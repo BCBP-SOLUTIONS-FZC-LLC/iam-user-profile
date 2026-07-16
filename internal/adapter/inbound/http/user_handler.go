@@ -8,6 +8,7 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"golang.org/x/time/rate"
@@ -155,7 +156,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
@@ -167,7 +168,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 			return
 		}
 		avail, _, _ := h.getAvailability(c, rc.TenantID, userID)
-		resp := toUserResponse(user, avail)
+		resp := toUserResponse(user, avail, true) // self read — always show phone
 		c.JSON(http.StatusOK, resp)
 		return
 	}
@@ -177,7 +178,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 		handleError(c, err, h.log)
 		return
 	}
-	c.JSON(http.StatusOK, toUserResponse(user, avail))
+	c.JSON(http.StatusOK, toUserResponse(user, avail, canSeePhone(rc, userID)))
 }
 
 // BatchGetUsers retrieves multiple user profiles in a single request.
@@ -201,7 +202,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID
-// @Router       /users/batch [post]
+// @Router       /users:batch [post]
 func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 	ctx := c.Request.Context()
 	rc, ok := mustRC(c)
@@ -215,7 +216,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 
 	var req BatchRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
 		return
 	}
 	// Note: binding:"required,min=1,max=200" on BatchRequest.IDs already rejects
@@ -228,16 +229,19 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		return
 	}
 
-	found := make(map[uuid.UUID]struct{}, len(users))
-	resp := make([]UserResponse, 0, len(users))
+	// LLD §5.4(2): batch response MUST be in the same order as the request.
+	// Build an id→user map, then walk req.IDs in order — dashboard grids that
+	// zip request/response positionally rely on this contract.
+	byID := make(map[uuid.UUID]*domain.User, len(users))
 	for _, u := range users {
-		found[u.ID] = struct{}{}
-		resp = append(resp, toUserResponse(u, nil))
+		byID[u.ID] = u
 	}
-
+	resp := make([]UserResponse, 0, len(users))
 	missing := make([]uuid.UUID, 0)
 	for _, id := range req.IDs {
-		if _, ok := found[id]; !ok {
+		if u, ok := byID[id]; ok {
+			resp = append(resp, toUserResponse(u, nil, canSeePhone(rc, u.ID)))
+		} else {
 			missing = append(missing, id)
 		}
 	}
@@ -279,18 +283,18 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
 	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "write requires admin role"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "write requires admin role", nil))
 		return
 	}
 
 	var req PatchUserRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
 		return
 	}
 
@@ -299,7 +303,7 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 		req.Timezone == nil && req.Locale == nil && req.Phone == nil &&
 		req.Credentials == nil && len(req.DeleteCredentials) == 0 &&
 		req.ExpectedVersion == nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "empty_patch", Message: "request body must contain at least one field to update"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "empty_patch", "request body must contain at least one field to update", nil))
 		return
 	}
 
@@ -344,7 +348,20 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 		handleError(c, err, h.log)
 		return
 	}
-	c.JSON(http.StatusOK, toUserResponse(user, nil))
+	// PatchUser only permits self or admin writes (gated above), so the
+	// caller is already authorised to see phone.
+	c.JSON(http.StatusOK, toUserResponse(user, nil, true))
+}
+
+// canSeePhone implements LLD §5.2: phone is returned only to the user
+// themselves or to a tenant_admin / tenant_owner. All other callers get an
+// empty phone field. Applied per-target so a batch response may include some
+// phones (self, admin-observed) and omit others in the same payload.
+func canSeePhone(rc *requestctx.RequestContext, targetUserID uuid.UUID) bool {
+	if rc == nil {
+		return false
+	}
+	return rc.UserID == targetUserID || rc.IsAdmin()
 }
 
 func (h *UserHandler) getAvailability(c *gin.Context, tenantID, userID uuid.UUID) (*domain.Availability, bool, error) {

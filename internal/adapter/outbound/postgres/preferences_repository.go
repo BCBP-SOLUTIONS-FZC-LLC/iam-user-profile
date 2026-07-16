@@ -107,7 +107,7 @@ func (r *PreferencesRepository) FindNotifPrefs(ctx context.Context, tenantID, us
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT user_id, tenant_id, event_type, channels, urgency_threshold,
-			       record_version, deleted_at, updated_at
+			       record_version, deleted_at, created_at, updated_at
 			FROM user_notification_preferences
 			WHERE user_id = $1 AND tenant_id = $2 AND deleted_at IS NULL
 			ORDER BY event_type`, userID, tenantID)
@@ -120,7 +120,7 @@ func (r *PreferencesRepository) FindNotifPrefs(ctx context.Context, tenantID, us
 			var channelStrs []string
 			if err := rows.Scan(
 				&p.UserID, &p.TenantID, &p.EventType, &channelStrs,
-				&p.UrgencyThreshold, &p.RecordVersion, &p.DeletedAt, &p.UpdatedAt,
+				&p.UrgencyThreshold, &p.RecordVersion, &p.DeletedAt, &p.CreatedAt, &p.UpdatedAt,
 			); err != nil {
 				return err
 			}

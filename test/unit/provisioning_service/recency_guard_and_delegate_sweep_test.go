@@ -1,0 +1,331 @@
+package provisioning_service_test
+
+// LLD v10 tests — recency guard (§8.8.16 / C12), inbound delegate sweep
+// (§8.7 / §8.8.16 / C5+C9), signature_erasure_pending marker (§8.7 / C10).
+//
+// These exercise the ProvisioningService entry points that gained new
+// behaviour in the v10 alignment. Each test case corresponds to a row in the
+// spreadsheet's 10-July-2026 sheet.
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// ── recency-guard fixture ─────────────────────────────────────────────────────
+
+// touchRecordingRepo is fakeUserRepo enhanced to record TouchLastIdpSync calls
+// (the guard applies event_time in the same tx; the test verifies the
+// timestamp is stamped only on the apply path, not on the skip path).
+type touchRecordingRepo struct {
+	*fakeUserRepo
+	touchedAt *time.Time
+}
+
+func (r *touchRecordingRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, at time.Time) error {
+	t := at
+	r.touchedAt = &t
+	return nil
+}
+
+func newRecordingRepo(users map[uuid.UUID]*domain.User) *touchRecordingRepo {
+	return &touchRecordingRepo{fakeUserRepo: &fakeUserRepo{users: users}}
+}
+
+// ── LLD-v10 T-01: recency guard skips stale IdP webhook ──────────────────────
+
+func TestPatchIdentity_RecencyGuard_SkipsStale(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	high := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	u := fixtures.NewUser(tenantID, userID)
+	u.LastIdpSyncAt = &high
+
+	repo := newRecordingRepo(map[uuid.UUID]*domain.User{userID: u})
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewProvisioningService(
+		repo,
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	stale := high.Add(-1 * time.Minute)
+	newEmail := "stale@example.com"
+	res, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID:    userID,
+		TenantID:  tenantID,
+		Email:     &newEmail,
+		EventTime: &stale,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	assert.True(t, res.Skipped, "stale event_time must skip")
+	assert.Empty(t, pub.Events(), "no UserUpdated must be emitted on skip")
+	assert.Nil(t, repo.touchedAt, "TouchLastIdpSync must not fire on skip")
+}
+
+// ── LLD-v10 T-02: recency guard applies newer IdP webhook ────────────────────
+
+func TestPatchIdentity_RecencyGuard_AppliesNewer(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	low := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	u := fixtures.NewUser(tenantID, userID)
+	u.LastIdpSyncAt = &low
+
+	repo := newRecordingRepo(map[uuid.UUID]*domain.User{userID: u})
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewProvisioningService(
+		repo,
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	fresh := low.Add(1 * time.Minute)
+	newEmail := "fresh@example.com"
+	res, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID:    userID,
+		TenantID:  tenantID,
+		Email:     &newEmail,
+		EventTime: &fresh,
+	})
+	require.NoError(t, err)
+	require.False(t, res.Skipped, "fresh event_time must apply")
+	require.NotNil(t, repo.touchedAt, "TouchLastIdpSync must stamp the applied event_time")
+	assert.True(t, repo.touchedAt.Equal(fresh), "stamped value must equal input event_time")
+}
+
+// ── LLD-v10 T-03: recency guard on first IdP webhook (NULL last_idp_sync_at) ─
+
+func TestPatchIdentity_RecencyGuard_FirstEventApplies(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	// User has never received an IdP-sourced patch — last_idp_sync_at is NULL.
+	u := fixtures.NewUser(tenantID, userID)
+	require.Nil(t, u.LastIdpSyncAt, "fresh fixture must start with NULL last_idp_sync_at")
+
+	repo := newRecordingRepo(map[uuid.UUID]*domain.User{userID: u})
+	svc := service.NewProvisioningService(
+		repo,
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{},
+	)
+
+	first := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	name := "First Name"
+	res, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID:      userID,
+		TenantID:    tenantID,
+		DisplayName: &name,
+		EventTime:   &first,
+	})
+	require.NoError(t, err)
+	assert.False(t, res.Skipped)
+	require.NotNil(t, repo.touchedAt)
+	assert.True(t, repo.touchedAt.Equal(first))
+}
+
+// ── LLD-v10 T-04: recency guard replay of exact event_time is a skip ─────────
+
+func TestPatchIdentity_RecencyGuard_ExactReplayIsSkip(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	same := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	u := fixtures.NewUser(tenantID, userID)
+	u.LastIdpSyncAt = &same
+
+	repo := newRecordingRepo(map[uuid.UUID]*domain.User{userID: u})
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewProvisioningService(
+		repo,
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	newEmail := "replay@example.com"
+	res, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID:    userID,
+		TenantID:  tenantID,
+		Email:     &newEmail,
+		EventTime: &same,
+	})
+	require.NoError(t, err)
+	assert.True(t, res.Skipped, "exact replay (event_time == last_idp_sync_at) must skip")
+	assert.Empty(t, pub.Events())
+}
+
+// ── LLD-v10 T-05: inbound delegate sweep on SoftDelete ───────────────────────
+
+func TestSoftDelete_SweepsInboundDelegates(t *testing.T) {
+	t.Parallel()
+	tenantID := uuid.New()
+	target := uuid.New()
+	delegatorA := uuid.New()
+	delegatorB := uuid.New()
+
+	repo := newFakeUserRepo()
+	repo.users[target] = fixtures.NewUser(tenantID, target)
+
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	availRepo.Avails[delegatorA] = &domain.Availability{
+		UserID: delegatorA, TenantID: tenantID,
+		Status: domain.AvailabilityOOO, DelegateID: &target,
+	}
+	availRepo.Avails[delegatorB] = &domain.Availability{
+		UserID: delegatorB, TenantID: tenantID,
+		Status: domain.AvailabilityOOO, DelegateID: &target,
+	}
+
+	// Also add an unrelated delegator whose pointer targets a different user —
+	// must NOT be touched.
+	unrelatedDelegator := uuid.New()
+	unrelatedTarget := uuid.New()
+	availRepo.Avails[unrelatedDelegator] = &domain.Availability{
+		UserID: unrelatedDelegator, TenantID: tenantID,
+		Status: domain.AvailabilityOOO, DelegateID: &unrelatedTarget,
+	}
+
+	svc := service.NewProvisioningService(
+		repo, availRepo,
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{},
+	)
+	require.NoError(t, svc.SoftDelete(context.Background(), tenantID, target))
+
+	assert.Nil(t, availRepo.Avails[delegatorA].DelegateID, "delegator A's pointer must be cleared")
+	assert.Nil(t, availRepo.Avails[delegatorB].DelegateID, "delegator B's pointer must be cleared")
+	require.NotNil(t, availRepo.Avails[unrelatedDelegator].DelegateID)
+	assert.Equal(t, unrelatedTarget, *availRepo.Avails[unrelatedDelegator].DelegateID,
+		"pointers targeting a different user must be untouched")
+}
+
+// ── LLD-v10 T-06: inbound delegate sweep on status→disabled ──────────────────
+
+func TestPatchIdentity_StatusToDisabled_SweepsInboundDelegates(t *testing.T) {
+	t.Parallel()
+	tenantID := uuid.New()
+	target := uuid.New()
+	delegator := uuid.New()
+
+	repo := newFakeUserRepo()
+	repo.users[target] = fixtures.NewUser(tenantID, target)
+
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	availRepo.Avails[delegator] = &domain.Availability{
+		UserID: delegator, TenantID: tenantID,
+		Status: domain.AvailabilityOOO, DelegateID: &target,
+	}
+
+	svc := service.NewProvisioningService(
+		repo, availRepo,
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{},
+	)
+
+	disabled := domain.UserStatusDisabled
+	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID:   target,
+		TenantID: tenantID,
+		Status:   &disabled,
+	})
+	require.NoError(t, err)
+	assert.Nil(t, availRepo.Avails[delegator].DelegateID,
+		"transitioning to `disabled` must sweep inbound delegate pointers per LLD §8.8.16 K1")
+}
+
+// ── LLD-v10 T-07: status→disabled emits UserAvailabilityChanged per delegator ─
+
+func TestPatchIdentity_StatusToDisabled_EmitsPerDelegatorEvent(t *testing.T) {
+	t.Parallel()
+	tenantID := uuid.New()
+	target := uuid.New()
+	delegator := uuid.New()
+
+	repo := newFakeUserRepo()
+	repo.users[target] = fixtures.NewUser(tenantID, target)
+
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	availRepo.Avails[delegator] = &domain.Availability{
+		UserID: delegator, TenantID: tenantID,
+		Status: domain.AvailabilityOOO, DelegateID: &target,
+	}
+
+	// Inject the publisher into the OUTER context so the post-commit sweep
+	// (which uses the outer ctx, not the tx ctx) sees it. In production the
+	// GUC bridge middleware wires this into every request context.
+	pub := fixtures.NewMockContextEventPublisher()
+	ctx := port.WithEventPublisher(context.Background(), pub)
+
+	svc := service.NewProvisioningService(
+		repo, availRepo,
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	disabled := domain.UserStatusDisabled
+	_, err := svc.PatchIdentity(ctx, service.PatchIdentityInput{
+		UserID: target, TenantID: tenantID, Status: &disabled,
+	})
+	require.NoError(t, err)
+
+	// One UserUpdated (status change) + one UserAvailabilityChanged (delegator sweep).
+	types := map[string]int{}
+	for _, e := range pub.Events() {
+		types[e.Type]++
+	}
+	assert.Equal(t, 1, types[domain.EventUserUpdated])
+	assert.Equal(t, 1, types[domain.EventUserAvailabilityChanged],
+		"sweep must emit UserAvailabilityChanged for each affected delegator")
+}
+
+// ── LLD-v10 T-08: empty sweep is a no-op (no dangling delegators) ────────────
+
+func TestSoftDelete_NoInboundDelegates_NoSweepEvents(t *testing.T) {
+	t.Parallel()
+	tenantID := uuid.New()
+	target := uuid.New()
+
+	repo := newFakeUserRepo()
+	repo.users[target] = fixtures.NewUser(tenantID, target)
+
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	pub := fixtures.NewMockContextEventPublisher()
+	ctx := port.WithEventPublisher(context.Background(), pub)
+
+	svc := service.NewProvisioningService(
+		repo, availRepo,
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+	require.NoError(t, svc.SoftDelete(ctx, tenantID, target))
+
+	// Only the UserDeleted event should be present — no availability-changed
+	// entries when the delete graph is empty.
+	types := map[string]int{}
+	for _, e := range pub.Events() {
+		types[e.Type]++
+	}
+	assert.Equal(t, 1, types[domain.EventUserDeleted])
+	assert.Equal(t, 0, types[domain.EventUserAvailabilityChanged])
+}

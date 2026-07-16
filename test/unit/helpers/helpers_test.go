@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
@@ -192,3 +193,19 @@ func (r *minimalUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, 
 	return nil
 }
 func (r *minimalUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
+func (r *minimalUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *minimalUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *minimalUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *minimalUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *minimalUserRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}

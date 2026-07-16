@@ -3,10 +3,12 @@ package user_service_test
 import (
 	"context"
 	"errors"
+	"github.com/jackc/pgx/v5"
 	"testing"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/google/uuid"
@@ -215,6 +217,12 @@ func (r *errorAvailRepo) Upsert(_ context.Context, _ *domain.Availability, _ *in
 func (r *errorAvailRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
 	return nil, nil
 }
+func (r *errorAvailRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, pgx.Tx, *domain.Availability) error) (int, error) {
+	return 0, nil
+}
+func (r *errorAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
+	return nil, nil
+}
 
 type errorOnUpdateRepoWithUsers struct {
 	users     map[uuid.UUID]*domain.User
@@ -241,6 +249,22 @@ func (r *errorOnUpdateRepoWithUsers) UpsertPrimaryEmail(_ context.Context, _, _ 
 	return nil
 }
 func (r *errorOnUpdateRepoWithUsers) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
+func (r *errorOnUpdateRepoWithUsers) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *errorOnUpdateRepoWithUsers) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *errorOnUpdateRepoWithUsers) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *errorOnUpdateRepoWithUsers) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *errorOnUpdateRepoWithUsers) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
 
 type errorOnUpsertRepo struct {
 	err error
@@ -258,6 +282,22 @@ func (r *errorOnUpsertRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID
 	return nil
 }
 func (r *errorOnUpsertRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
+func (r *errorOnUpsertRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *errorOnUpsertRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *errorOnUpsertRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *errorOnUpsertRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *errorOnUpsertRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
 
 // errorOnUpsertAvailRepo2: Upsert always fails; FindByUserID succeeds.
 type errorOnUpsertAvailRepo2 struct {
@@ -271,6 +311,12 @@ func (r *errorOnUpsertAvailRepo2) Upsert(_ context.Context, _ *domain.Availabili
 	return r.err
 }
 func (r *errorOnUpsertAvailRepo2) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
+	return nil, nil
+}
+func (r *errorOnUpsertAvailRepo2) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, pgx.Tx, *domain.Availability) error) (int, error) {
+	return 0, nil
+}
+func (r *errorOnUpsertAvailRepo2) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
 	return nil, nil
 }
 
@@ -435,3 +481,19 @@ func (r *firstCallNotFoundRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.
 	return nil
 }
 func (r *firstCallNotFoundRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
+func (r *firstCallNotFoundRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *firstCallNotFoundRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *firstCallNotFoundRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *firstCallNotFoundRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *firstCallNotFoundRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}

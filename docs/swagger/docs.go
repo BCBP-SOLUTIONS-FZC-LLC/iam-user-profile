@@ -183,7 +183,7 @@ const docTemplate = `{
                         "TenantRoles": []
                     }
                 ],
-                "description": "Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 201 response is cached for 24h and returned verbatim on subsequent calls with the same key.",
+                "description": "Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 200 response is cached for 24h and returned verbatim on subsequent calls with the same key. Response status is 200 OK (LLD §8.8.15 sequence).",
                 "consumes": [
                     "application/json"
                 ],
@@ -198,7 +198,7 @@ const docTemplate = `{
                     {
                         "type": "string",
                         "format": "uuid",
-                        "description": "Client-generated idempotency key (UUID recommended, max 128 chars). Successful responses are cached for 24h; retries with the same key return the original 201 without re-executing.",
+                        "description": "Client-generated idempotency key (UUID recommended, max 128 chars). Successful responses are cached for 24h; retries with the same key return the original 200 without re-executing.",
                         "name": "Idempotency-Key",
                         "in": "header"
                     },
@@ -213,8 +213,8 @@ const docTemplate = `{
                     }
                 ],
                 "responses": {
-                    "201": {
-                        "description": "Created",
+                    "200": {
+                        "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/http.UserResponse"
                         }
@@ -259,7 +259,7 @@ const docTemplate = `{
                         "TenantRoles": []
                     }
                 ],
-                "description": "Soft-deletes the user profile and replaces PII fields with anonymous placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted event.",
+                "description": "Soft-deletes the user profile and replaces PII fields with anonymous placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted event. Returns 200 OK per LLD §8.8.17 (idempotent — repeated deletes for the same user id also return 200).",
                 "produces": [
                     "application/json"
                 ],
@@ -278,8 +278,8 @@ const docTemplate = `{
                     }
                 ],
                 "responses": {
-                    "204": {
-                        "description": "No Content"
+                    "200": {
+                        "description": "OK"
                     },
                     "400": {
                         "description": "Bad Request",
@@ -484,100 +484,6 @@ const docTemplate = `{
                         "description": "Not Found",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
-                        }
-                    },
-                    "500": {
-                        "description": "Internal Server Error",
-                        "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
-                        }
-                    }
-                }
-            }
-        },
-        "/users/batch": {
-            "post": {
-                "security": [
-                    {
-                        "UserID": []
-                    },
-                    {
-                        "TenantID": []
-                    }
-                ],
-                "description": "Returns profiles for up to 200 user IDs for any member of the same tenant (§5.3 — required for dashboards and assignee pickers). IDs with no matching user are listed in the \"missing\" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Rate limiting: 20 req/s sustained per user per replica (burst: 5). X-RateLimit-Limit reports the per-replica steady-state rate; effective global limit scales with replica count (see HPA config). X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
-                "consumes": [
-                    "application/json"
-                ],
-                "produces": [
-                    "application/json"
-                ],
-                "tags": [
-                    "Users"
-                ],
-                "summary": "Batch get user profiles",
-                "parameters": [
-                    {
-                        "description": "Array of user UUIDs (max 200)",
-                        "name": "request",
-                        "in": "body",
-                        "required": true,
-                        "schema": {
-                            "$ref": "#/definitions/http.BatchRequest"
-                        }
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "OK",
-                        "schema": {
-                            "$ref": "#/definitions/http.BatchUsersResponse"
-                        },
-                        "headers": {
-                            "X-RateLimit-Limit": {
-                                "type": "integer",
-                                "description": "Sustained requests per second per replica (not global)"
-                            },
-                            "X-RateLimit-Remaining": {
-                                "type": "integer",
-                                "description": "Remaining tokens in the current window"
-                            },
-                            "X-RateLimit-Reset": {
-                                "type": "integer",
-                                "description": "Unix timestamp when the bucket is fully replenished"
-                            }
-                        }
-                    },
-                    "400": {
-                        "description": "Bad Request",
-                        "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
-                        }
-                    },
-                    "422": {
-                        "description": "Unprocessable Entity",
-                        "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
-                        }
-                    },
-                    "429": {
-                        "description": "rate limited",
-                        "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
-                        },
-                        "headers": {
-                            "X-RateLimit-Limit": {
-                                "type": "integer",
-                                "description": "Sustained requests per second per replica"
-                            },
-                            "X-RateLimit-Remaining": {
-                                "type": "integer",
-                                "description": "Remaining tokens (0 when rate-limited)"
-                            },
-                            "X-RateLimit-Reset": {
-                                "type": "integer",
-                                "description": "Unix timestamp when the limit resets"
-                            }
                         }
                     },
                     "500": {
@@ -1367,6 +1273,100 @@ const docTemplate = `{
                     }
                 }
             }
+        },
+        "/users:batch": {
+            "post": {
+                "security": [
+                    {
+                        "UserID": []
+                    },
+                    {
+                        "TenantID": []
+                    }
+                ],
+                "description": "Returns profiles for up to 200 user IDs for any member of the same tenant (§5.3 — required for dashboards and assignee pickers). IDs with no matching user are listed in the \"missing\" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Rate limiting: 20 req/s sustained per user per replica (burst: 5). X-RateLimit-Limit reports the per-replica steady-state rate; effective global limit scales with replica count (see HPA config). X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Users"
+                ],
+                "summary": "Batch get user profiles",
+                "parameters": [
+                    {
+                        "description": "Array of user UUIDs (max 200)",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/http.BatchRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/http.BatchUsersResponse"
+                        },
+                        "headers": {
+                            "X-RateLimit-Limit": {
+                                "type": "integer",
+                                "description": "Sustained requests per second per replica (not global)"
+                            },
+                            "X-RateLimit-Remaining": {
+                                "type": "integer",
+                                "description": "Remaining tokens in the current window"
+                            },
+                            "X-RateLimit-Reset": {
+                                "type": "integer",
+                                "description": "Unix timestamp when the bucket is fully replenished"
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "422": {
+                        "description": "Unprocessable Entity",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "rate limited",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        },
+                        "headers": {
+                            "X-RateLimit-Limit": {
+                                "type": "integer",
+                                "description": "Sustained requests per second per replica"
+                            },
+                            "X-RateLimit-Remaining": {
+                                "type": "integer",
+                                "description": "Remaining tokens (0 when rate-limited)"
+                            },
+                            "X-RateLimit-Reset": {
+                                "type": "integer",
+                                "description": "Unix timestamp when the limit resets"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    }
+                }
+            }
         }
     },
     "definitions": {
@@ -1503,7 +1503,7 @@ const docTemplate = `{
             "type": "object",
             "required": [
                 "object_key",
-                "signature_image_hash"
+                "sha256"
             ],
             "properties": {
                 "expected_version": {
@@ -1517,7 +1517,7 @@ const docTemplate = `{
                     "minLength": 1,
                     "example": "f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"
                 },
-                "signature_image_hash": {
+                "sha256": {
                     "type": "string",
                     "example": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
                 }
@@ -1527,6 +1527,7 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "code": {
+                    "description": "Legacy / backwards-compatible fields.",
                     "type": "string",
                     "example": "user_not_found"
                 },
@@ -1536,23 +1537,32 @@ const docTemplate = `{
                         "$ref": "#/definitions/http.ValidationError"
                     }
                 },
+                "error": {
+                    "description": "LLD §17 fields.",
+                    "type": "string",
+                    "example": "user_not_found"
+                },
                 "message": {
                     "type": "string",
                     "example": "user not found"
+                },
+                "request_id": {
+                    "type": "string",
+                    "example": "01H8XYZ..."
+                },
+                "status": {
+                    "type": "integer",
+                    "example": 404
+                },
+                "trace_id": {
+                    "type": "string",
+                    "example": "a3f1b2c8d4e5f60718293a4b5c6d7e8f"
                 }
             }
         },
         "http.LLMContextResponse": {
             "type": "object",
             "properties": {
-                "availability_status": {
-                    "allOf": [
-                        {
-                            "$ref": "#/definitions/http.AvailabilityStatus"
-                        }
-                    ],
-                    "example": "ooo"
-                },
                 "context_documents": {
                     "type": "array",
                     "items": {
@@ -1586,11 +1596,6 @@ const docTemplate = `{
                     "items": {
                         "type": "string"
                     }
-                },
-                "tenant_id": {
-                    "type": "string",
-                    "format": "uuid",
-                    "example": "f0e1d2c3-b4a5-6789-0fed-cba987654321"
                 },
                 "timezone": {
                     "type": "string",
@@ -1766,6 +1771,11 @@ const docTemplate = `{
                     "maxLength": 254,
                     "example": "alice.smith@acmecorp.com"
                 },
+                "event_time": {
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-06-01T12:00:00Z"
+                },
                 "job_title": {
                     "type": "string",
                     "maxLength": 200,
@@ -1850,9 +1860,16 @@ const docTemplate = `{
         "http.PresignRequest": {
             "type": "object",
             "required": [
+                "byte_size",
                 "content_type"
             ],
             "properties": {
+                "byte_size": {
+                    "type": "integer",
+                    "maximum": 1048576,
+                    "minimum": 1,
+                    "example": 48213
+                },
                 "content_type": {
                     "allOf": [
                         {
@@ -1866,13 +1883,9 @@ const docTemplate = `{
         "http.PresignResponse": {
             "type": "object",
             "properties": {
-                "expires_in_seconds": {
+                "expires_in": {
                     "type": "integer",
                     "example": 300
-                },
-                "max_file_size_bytes": {
-                    "type": "integer",
-                    "example": 1048576
                 },
                 "object_key": {
                     "type": "string",
@@ -2053,6 +2066,11 @@ const docTemplate = `{
                     "type": "string",
                     "example": "f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"
                 },
+                "updated_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-06-01T12:00:00Z"
+                },
                 "user_id": {
                     "type": "string",
                     "format": "uuid",
@@ -2074,17 +2092,23 @@ const docTemplate = `{
         "http.SignatureURLResponse": {
             "type": "object",
             "properties": {
-                "expires_in_seconds": {
-                    "type": "integer",
-                    "example": 300
-                },
                 "signature_image_hash": {
                     "type": "string",
                     "example": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
                 },
-                "url": {
+                "signature_url": {
                     "type": "string",
                     "example": "https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."
+                },
+                "updated_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-06-01T12:00:00Z"
+                },
+                "user_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "example": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
                 }
             }
         },

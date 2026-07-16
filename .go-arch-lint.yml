@@ -59,7 +59,9 @@ components:
     in: docs/swagger
 
   cmd:
-    in: cmd/server
+    in:
+      - cmd/server
+      - cmd/reconciler
 
 deps:
   # domain: no internal imports at all — pure value types only

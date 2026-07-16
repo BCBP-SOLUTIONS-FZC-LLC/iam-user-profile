@@ -227,17 +227,20 @@ func TestReplaceNotifPrefs_ReplacesAll(t *testing.T) {
 	assert.Equal(t, "new.event", result[0].EventType)
 }
 
-func TestReplaceNotifPrefs_EmptyChannels_Error(t *testing.T) {
+// LLD §4.2 / §5.4(9): an empty channels[] is an explicit mute, not an error.
+// Confirms ReplaceNotifPrefs accepts and persists an empty channels array.
+func TestReplaceNotifPrefs_EmptyChannels_AcceptedAsMuted(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	svc := newSvc(fixtures.NewFakePreferencesRepo())
 
-	_, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID,
+	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID,
 		[]*domain.NotificationPreference{
 			{EventType: "x", Channels: nil, UrgencyThreshold: domain.UrgencyAny},
 		})
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, domain.ErrInvalidChannel))
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	assert.Empty(t, result[0].Channels, "empty channels[] must persist as muted")
 }
 
 func TestReplaceNotifPrefs_TooManyChannels_Error(t *testing.T) {

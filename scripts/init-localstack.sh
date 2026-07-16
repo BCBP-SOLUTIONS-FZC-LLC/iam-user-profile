@@ -12,22 +12,26 @@ echo "Bucket user-profile-signatures created"
 # internal/eventschema/ in docker-compose.yml) so local dev stays in sync with
 # the source-of-truth JSON files automatically.
 SCHEMA_DIR="/etc/localstack/init/schemas"
+# Register schemas under the PascalCase names LLD §7.3.1 prescribes — matching
+# what production Glue holds (see docs/runbook-schema-registry.md). The JSON
+# filenames on disk stay snake_case (schema-gov coverage-rule convention);
+# only the registered Glue schema name is PascalCase.
 if awslocal glue create-registry --registry-name iam-events 2>/dev/null; then
   echo "Glue registry iam-events created"
-  for SCHEMA_FILE in "${SCHEMA_DIR}"/user_provisioned.json \
-                     "${SCHEMA_DIR}"/user_updated.json \
-                     "${SCHEMA_DIR}"/user_availability_changed.json \
-                     "${SCHEMA_DIR}"/user_deleted.json; do
-    SCHEMA_NAME=$(basename "$SCHEMA_FILE" .json)
-    SCHEMA_DEF=$(cat "$SCHEMA_FILE")
+  register_schema() {
+    local FILE="$1" NAME="$2"
     awslocal glue create-schema \
       --registry-id "RegistryName=iam-events" \
-      --schema-name "$SCHEMA_NAME" \
+      --schema-name "$NAME" \
       --data-format JSON \
       --compatibility BACKWARD \
-      --schema-definition "$SCHEMA_DEF"
-    echo "Glue schema $SCHEMA_NAME created"
-  done
+      --schema-definition "$(cat "$FILE")"
+    echo "Glue schema $NAME created (from $(basename "$FILE"))"
+  }
+  register_schema "${SCHEMA_DIR}/user_provisioned.json"          UserProvisioned
+  register_schema "${SCHEMA_DIR}/user_updated.json"              UserUpdated
+  register_schema "${SCHEMA_DIR}/user_availability_changed.json" UserAvailabilityChanged
+  register_schema "${SCHEMA_DIR}/user_deleted.json"              UserDeleted
 else
   echo "Glue not available — skipping registry setup (GLUE_REGISTRY_NAME must remain empty)"
 fi

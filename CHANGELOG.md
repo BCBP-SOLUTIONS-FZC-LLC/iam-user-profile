@@ -8,6 +8,340 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Aligns implementation with LLD v10 (iam-lld-user-profile-v10-updated). All
+changes are grouped by the LLD sign-off item (§16 C) they resolve, followed by
+non-C-item alignment work.
+
+### Added — resolved sign-off items
+
+- **C5 (J1) — inbound delegate-pointer sweep on delete/disable.**
+  `AvailabilityRepository.ClearInboundDelegates(tenantID, targetUserID)` walks
+  `user_availability` and nulls every `delegate_id` pointing at the target,
+  returning the affected user IDs. `ProvisioningService.SoftDelete` and
+  `PatchIdentity` (when status transitions to `disabled`) call
+  `sweepInboundDelegates`, which emits `UserAvailabilityChanged` per delegator
+  and invalidates their `up:user:{tenant}:{delegator}` cache keys. New partial
+  index `idx_user_avail_delegate` on `(tenant_id, delegate_id) WHERE
+  delegate_id IS NOT NULL` (migration 000023) supports the sweep query.
+
+- **C7 (J3) — provisional-user staleness alert.** New Prometheus gauge
+  `iam_provisional_users_stale` + alert `IAMUserProfileProvisionalUsersStale`
+  in `deploy/helm/templates/prometheusrule.yaml`. Non-zero for 15 minutes
+  → warn.
+
+- **C9 (K1) — delegator cache eviction after sweep.**
+  `sweepInboundDelegates` iterates the `RETURNING user_id` result set and
+  post-commit issues `cache.Delete(up:user:{tenant}:{delegator},
+  up:llmctx:{tenant}:{delegator})` for each delegator — the missing piece from
+  the earlier J1 fix that left stale "delegating to Deleted user" projections
+  for up to the 300s TTL.
+
+- **C10 (K2) — durable version-complete GDPR signature erasure.** New column
+  `users.signature_erasure_pending BOOLEAN` (migration 000023, partial index
+  `idx_users_sig_erasure` on `(id, tenant_id) WHERE
+  signature_erasure_pending = true`) set transactionally in
+  `user_repository.SoftDelete` whenever `signature_key` was non-null. The
+  previous best-effort `objectStore.Delete` call is removed. New standalone
+  binary `cmd/reconciler` walks the pending set, deletes every S3 version +
+  delete marker via `ObjectStore.DeleteAllVersions` (uses
+  `ListObjectVersions` + batched `DeleteObjects`), and clears the flag only on
+  confirmed erasure. Runs as a Kubernetes CronJob every 5 minutes
+  (`deploy/helm/templates/signature-erasure-cronjob.yaml`; the Dockerfile now
+  bakes the `reconciler` binary alongside the server). Two new metrics:
+  `iam_signature_erasure_pending` (gauge) + `iam_signature_erasure_failed_total`
+  (counter), each with a page-level alert.
+
+- **C11 (L1) — field-level phone minimization on cross-user reads.** New
+  helper `canSeePhone(rc, targetUserID)` in
+  `internal/adapter/inbound/http/user_handler.go`. `toUserResponse` now takes
+  a `showPhone bool` parameter; phone is emitted only when the caller is self
+  or holds `tenant_admin` / `tenant_owner`. Applied to `GET /users/:id`, the
+  self-provision path, `POST /users:batch`, and `PATCH /users/:id`. Internal
+  iam-system handlers pass `showPhone=true` since they operate on behalf of
+  authorised services.
+
+- **C12 (L2) — IdP recency guard on `PATCH /internal/users/:id`.** New nullable
+  column `users.last_idp_sync_at TIMESTAMPTZ` (migration 000023). New DTO field
+  `PatchIdentityRequest.event_time`; `PatchIdentityInput` gained a matching
+  `EventTime *time.Time`. `ProvisioningService.PatchIdentity` now returns
+  `PatchIdentityResult{User, Skipped}` — when `event_time <=
+  users.last_idp_sync_at` the request is a 200 no-op and no `UserUpdated`
+  event fires. New counter `iam_stale_idp_sync_skipped_total` +
+  `IAMUserProfileStaleIdpSyncSpike` alert. Applied event_time is stamped via
+  `UserRepository.TouchLastIdpSync` in the same transaction that persists the
+  update.
+
+### Added — non-C-item LLD alignment
+
+- **§4.3 RLS hardening (migration 000024).** `rls_check_tenant` now `STRICT`
+  + `SET search_path = public`; distinguishes `missing_or_invalid_guc` from
+  `cross_tenant_access` (previously both bucketed as `missing_guc`).
+  `rls_violation_log` gains forensic columns `user_id`, `session_role`,
+  `client_addr`, `application_name`, `query_text` (default via
+  `session_user` / `inet_client_addr()` / `current_setting('application_name',
+  true)`), plus partial dedup index `idx_rls_violation_log_dedup`.
+  `log_rls_violation` captures `current_query()` into the new `query_text`
+  column. New metric `iam_rls_violations_total{violation_type}` (counter,
+  scraped every 5m by `runRLSViolationExporter` in `cmd/server/main.go`).
+  Alerts: `IAMUserProfileRLSCrossTenantAccess` (no `for:` — pages on first
+  occurrence), `IAMUserProfileRLSMissingGUC` (warn on 10m sustained rate).
+
+- **§4.5 sync_primary_email trigger.** Now `AFTER INSERT OR UPDATE OF
+  is_primary, email, deleted_at` with a `WHEN` guard on
+  `IS DISTINCT FROM OLD.*` (migration 000024) so idempotent maintenance
+  UPDATEs no longer fire the mirror-to-users write.
+
+- **§4.2 miscellaneous alignments (migration 000023).**
+  `user_notification_preferences.created_at` added (LLD §4.2:383).
+  `chk_ooo_window` relaxed from `>` to `>=` to permit zero-length windows
+  per LLD §4.2:498.
+
+- **§7.3.1 Glue Schema Registry mapping.** Domain event types (dot-notation)
+  are translated to PascalCase schema names at the AWS API boundary via
+  `domain.GlueSchemaName` (`user.provisioned` → `UserProvisioned`, etc.).
+  `GlueCodec.fetchVersionID` uses it before every `GetSchemaVersion` call.
+  `scripts/init-localstack.sh` was updated to register under PascalCase too so
+  local dev matches production. New `make schema-verify` target checks each
+  expected name is present in the target registry pre-deploy.
+
+- **§10.3 presign PUT bound to size.** `ObjectStore.PresignPut` gained a
+  `byteSize int64` parameter and binds `ContentLength` into the presigned URL
+  so S3 rejects oversized uploads at the edge. `PresignRequest.byte_size`
+  (required, 1..1_048_576) added to the DTO.
+
+- **§11.2 metrics catalogue** — five new Prometheus series:
+  `iam_stale_idp_sync_skipped_total`, `iam_provisional_users_stale`,
+  `iam_signature_erasure_pending`, `iam_signature_erasure_failed_total`,
+  `iam_rls_violations_total`. All registered in
+  `internal/adapter/outbound/metrics/business.go` with `iam_` prefix
+  disambiguated by Prometheus `job` label per C8.
+
+- **§12 configuration.** New documented env vars in `.env-example`:
+  `CACHE_TTL_SECONDS`, `OUTBOX_CLAIM_LEASE_DURATION`,
+  `PROCESSED_EVENTS_TTL_DAYS`, `SIGNATURE_ERASURE_RECONCILE_BATCH`.
+
+- **`deploy/iam/`** — new IAM policy reference (`policy.json`,
+  `policy.tf.example`, `README.md`) documenting the two v1.1 SIDs required for
+  the erasure reconciler (`s3:ListBucketVersions` on the bucket,
+  `s3:DeleteObjectVersion` + `s3:GetObjectVersion` on objects).
+
+- **`docs/runbook-schema-registry.md`** — operator runbook covering pre-deploy
+  `make schema-verify`, CrashLoopBackOff behavior on missing schema, and the
+  new-event-type checklist.
+
+### Changed — API (breaking for the two-phase signature flow)
+
+Signature endpoint DTOs updated to match LLD §5.4 (10)(11)(14) verbatim:
+
+| Endpoint | Field change |
+|---|---|
+| `POST /users/:id/signature` | Request: `byte_size` (int, required) added |
+| `POST /users/:id/signature` | Response: `expires_in_seconds` → `expires_in`; `max_file_size_bytes` removed |
+| `PUT  /users/:id/signature` | Request: `signature_image_hash` → `sha256` |
+| `PUT  /users/:id/signature` | Response: `updated_at` added |
+| `GET  /internal/users/:id/signature` | Response: `url` → `signature_url`; `user_id` + `updated_at` added; `expires_in_seconds` removed |
+| `GET  /internal/users/:id/llm-context` | Response: `tenant_id` + `availability_status` removed (LLD §5.4 (13) exact field set) |
+| `POST /users:batch` | Path: was `POST /users/batch`; now uses Google custom-method colon syntax per LLD §5.4 (2) — httprouter treats the mid-segment `:` as a literal |
+| `PATCH /internal/users/:id` | Request: `event_time` (RFC 3339, optional) added — feeds the recency guard |
+
+Swagger regenerated (`docs/swagger/`) to reflect every rename.
+
+### Fixed
+
+- **`LLD §7.3.1` Glue schema names.** Codec was passing dot-notation event
+  types (`user.provisioned`) as the Glue schema name; the registry holds
+  PascalCase (`UserProvisioned`). Under the previous mapping, the first event
+  publish of each type would fail `GetSchemaVersion` and crash the pod
+  through the outbox retry loop. Fixed by the explicit switch in
+  `domain.GlueSchemaName`.
+
+- **Signature deletion race.** The pre-C10 code deleted the S3 object
+  post-commit best-effort inside the SoftDelete goroutine — a version-aware
+  reconciler CronJob is now the single authoritative deleter, so a
+  simultaneous re-provisioning cannot race against a stale delete.
+
+- **AsyncAPI SNS `EventType` badge never rendered.**
+  `internal/adapter/inbound/http/asyncapi.go:snsEventType()` walked the
+  bindings tree looking for `sns.messageAttributes.event_type.value` (snake
+  case). `api/asyncapi.yaml` declares the attribute under `EventType`
+  (PascalCase, per LLD §7.3), so the walker never matched and the branch on
+  `renderMessage` line 517 that emits the `event_type: …` HTML badge was
+  dead code. Fixed by trying PascalCase first and falling back to snake case
+  for backwards compat. Covered by test `TestAsyncAPIHandler_RendersWithoutPanic`.
+
+### Added — post-v10 hardening (migrations 000025–000031)
+
+These landed after the initial v10 sign-off pass and close the residual
+compliance / correctness gaps surfaced by three adversarial audits.
+
+**Migrations**
+
+- **000025** — `users_tenant_username_active_idx` refined to exclude
+  empty-string usernames (LLD §4.2 partial-unique semantics).
+- **000026** — `ALTER TABLE rls_violation_log DISABLE ROW LEVEL SECURITY`
+  (+ `NO FORCE ROW LEVEL SECURITY`). LLD §4.3 requires this so
+  `log_rls_violation()` — invoked from RLS policy triggers — cannot
+  recurse into itself if the table were ever accidentally re-enabled.
+- **000027** — `users.username TEXT → citext`. LLD §4.2:452 mandates
+  case-insensitive uniqueness (`"Asha"` and `"asha"` must collide within a
+  tenant). The partial unique index `users_tenant_username_active_idx` is
+  dropped + recreated on the new column type.
+- **000028** — `rls_violation_log.logged_at → occurred_at` rename. LLD §4.3
+  names the audit timestamp `occurred_at`; the initial migration used
+  `logged_at`. Includes rebuild of `idx_rls_violation_log_dedup` and
+  `rls_violation_log_logged_at_idx → rls_violation_log_occurred_at_idx`.
+  `MaintenanceSweeper.CleanOldRows` / `RLSViolationCounts` updated to
+  query the renamed column.
+- **000029** — new `admin_readonly` PostgreSQL role (`NOLOGIN BYPASSRLS`)
+  with `SELECT` on the five tenant tables plus `rls_violation_log` /
+  `processed_events`. LLD §4.3 / §4.4 compliance-support reader; the
+  password / IAM mapping is provisioned externally by Terraform.
+- **000030** — narrow `idx_users_sig_erasure` from `(id, tenant_id)` to
+  `(id)` only. Matches LLD §4.2 partial-index spec; the reconciler scan
+  is cross-tenant so tenant_id in the index adds no locality benefit.
+- **000031** — `users.job_title DROP NOT NULL`. LLD §8.7 GDPR scrub sets
+  `job_title = NULL`; the initial migration declared `NOT NULL DEFAULT ''`
+  which forced `SoftDelete` to write an empty string, blurring the
+  deleted-vs-empty distinction on dashboards. `scanUser` now reads
+  `job_title` via `*string` so pgx can map SQL NULL cleanly.
+
+**Cross-region GDPR erasure (LLD §8.7 K2)**
+
+- New env vars `S3_REPLICA_BUCKET` and `S3_REPLICA_REGION` (see
+  `.env-example`, `deploy/helm/values.yaml`).
+- `s3.ObjectStore.WithReplica(client, bucket)` — attach a secondary
+  BYPASSRLS-scoped client for the replica bucket.
+- `s3.ObjectStore.DeleteAllVersions` now sweeps primary AND replica when
+  configured; a replica-side failure is wrapped with a
+  `"replica bucket %q:"` prefix so the reconciler can classify by
+  `error_reason=delete_replica`.
+- Deploy plumbing: `deploy/iam/policy.json` adds
+  `SignatureReplicaListForGDPRErasure` +
+  `SignatureReplicaDeleteForGDPRErasure` SIDs scoped to the replica bucket
+  ARN with a `GDPRErasureReplica` tag condition. Deployment +
+  signature-erasure CronJob templates surface `signatureErasure.replicaBucket` /
+  `.replicaRegion` env vars conditionally.
+
+**BYPASSRLS pool for cross-tenant reads (LLD §4.4)**
+
+- New env var `SYSTEM_DATABASE_URL` — DSN for a privileged
+  BYPASSRLS role used by the erasure reconciler, the OOO expiry sweep,
+  and the compliance-metric exporters. Falls back to `DATABASE_URL` in
+  dev with a `log.Warn` at startup.
+- `pgadapter.SystemDSNFromEnv()` + a second `*pgxpool.Pool` (`sysPool`)
+  wired in both `cmd/server/main.go` and `cmd/reconciler/main.go`.
+- `UserRepository.WithSysPool()` + `MaintenanceSweeper.WithSysPool()` +
+  `AvailabilityRepository.NewAvailabilityRepositoryWithSysPool()` route
+  cross-tenant queries (`ListSignatureErasurePending`,
+  `ClearSignatureErasurePending`, `CountSignatureErasurePending`,
+  `CountSignatureErasurePendingStale`, `CountProvisionalStale`,
+  `ResetExpiredOOOAtomic`) through the BYPASSRLS pool. Without this
+  fix the reconciler and OOO sweep were silent no-ops in production
+  because RLS filtered out every row.
+
+**Observability additions**
+
+- New gauge `iam_signature_erasure_pending_stale` — count of rows whose
+  `signature_erasure_pending` has been true longer than the LLD §11.1
+  SLA (15m). Non-zero on a stable window is a stuck-reconciler signal.
+- `iam_signature_erasure_failed_total` gains an `error_reason` label
+  (`list_error`, `delete_primary`, `delete_replica`, `clear_flag`).
+  Alert authors should split PromQL by reason.
+- New background workers in `cmd/server/main.go`:
+  `runProvisionalStaleExporter` (5-min tick, populates
+  `iam_provisional_users_stale`) and `runSignatureErasurePendingExporter`
+  (5-min tick, populates both erasure gauges from the long-running
+  pod — the CronJob-only path was unreliable because the reconciler
+  pod exits between Prometheus scrapes).
+
+**Wire-contract corrections (LLD §5.5 / §8.8 / §17)**
+
+| Endpoint | Before | After |
+|---|---|---|
+| `POST /internal/users` | 201 Created | **200 OK** (LLD §8.8.15) |
+| `DELETE /internal/users/:id` | 204 No Content | **200 OK** (LLD §8.8.17) |
+| `GET /internal/users/:id/llm-context` (missing user) | 404 | **200 with defaults** — "never 404" contract for RAG |
+| Content-Type ≠ `application/json` on write | 400 `invalid_content_type` | **415 `unsupported_media_type`** — HTTP-spec status |
+| `PATCH /internal/users/:id` with `status: "deleted"` | Silently promoted to deleted | **422 `invalid_status_transition`** — must use DELETE |
+| `ErrorResponse` body | `{code, message, details}` | Hybrid: LLD §17 fields `{error, status, trace_id, request_id}` + legacy fields for backwards compatibility |
+| Notification prefs responses | `gin.H{}` untyped maps | Typed `NotifPrefsListResponse` |
+| Notification prefs with empty `channels[]` | `422 invalid_channel` | **200** — LLD §5.4(9) treats empty as "muted" |
+
+Handler-side changes: `RequireJSONContentType()` middleware
+(returns 415), `newErrorResponse()` helper populates every ErrorResponse
+call site with LLD fields, `defaultLLMContext()` fallback swallows
+`ErrUserNotFound` on the llm-context path, `safeBindErrMessage()`
+sanitises `json.Decoder` errors before returning them to the client
+(closes a PII leak — raw messages could echo request-body values).
+
+**Provisioning `Upsert` idempotency (LLD §5.4 #15)**
+
+- `provisional = false` on enrichment (one-way flip; a replayed
+  provisional=true event cannot re-flag the row).
+- `source` one-way promotion: `local → federated`, never reversed.
+- Overridden fields (`display_name_overridden`, `job_title_overridden`)
+  gate the diff so a replayed IdP event against a locally-overridden
+  field is a true no-op, keeping `updated_at` / `record_version` stable.
+- `ON CONFLICT WHERE` clause includes `users.deleted_at IS NULL` to
+  prevent resurrecting soft-deleted users.
+
+**Delegate sweep now transactional (LLD §8.7 J1)**
+
+- `sweepInboundDelegatesTx` runs INSIDE `RunInTx` — the users UPDATE,
+  `ClearInboundDelegates`, and per-delegator `UserAvailabilityChanged`
+  events all commit atomically. Previously the sweep ran post-commit
+  with the parent `ctx`; the tx-bound publisher was absent from that
+  scope so events silently dropped. Cache invalidation stays
+  post-commit as `invalidateDelegatorCaches`.
+
+**Shutdown order fix**
+
+- `cmd/server/main.go` orders shutdown as: HTTP `Shutdown` →
+  `outboxRunner.Stop()` → `cancelBackgroundWork()` → SQS `Stop()` →
+  `cache.Close()`. The previous order cancelled the runner's context
+  before calling `Stop()`, turning the `DrainTimeout` into a no-op and
+  losing events committed during the HTTP-drain window.
+
+**Domain / repository**
+
+- `NotificationPreference.CreatedAt time.Time` added and scanned from
+  the repository. Column already existed via migration 000023; the
+  domain struct now exposes it.
+- `UserRepository.FindByID` and `FindManyByIDs` filter
+  `status <> 'deleted' AND deleted_at IS NULL` (LLD §8.7 GDPR
+  invisibility contract). The batch handler surfaces filtered IDs
+  through the `missing[]` response array.
+- `UserRepository.CountSignatureErasurePendingStale(olderThan)` +
+  matching stub in the port interface.
+
+### Test coverage
+
+- **Merged coverage: 100.0%** (2,431 / 2,431 statements, zero uncovered
+  blocks) — was 84.5% at the start of the v10 work, 97.2% mid-way, and
+  99.5% after the first coverage pass. `make test-ci` runs unit +
+  postgres + integration in parallel and merges via
+  `scripts/merge_coverage.py`.
+- **1,195 automated test cases** across `test/unit/`, `test/integration/`,
+  `test/postgres/`, `test/e2e/`, and white-box `internal/…_test.go`.
+  ~40 new tests added in the coverage push (validation classifiers, OTel
+  span branches, sysPool fallback paths, replica-bucket sweep, error_reason
+  classification, PATCH `status=deleted` rejection, hybrid ErrorResponse
+  request-id sources, tx-bound EnqueueCtx failures).
+- New helpers in `internal/adapter/outbound/postgres/scan_helpers.go`
+  extract the four `for rows.Next()` loops and the per-row transaction of
+  `ResetExpiredOOOAtomic` into unit-testable functions backed by a minimal
+  `scanRows` interface and a `txBeginnerFunc` closure. Every DB-driver error
+  branch is now reachable from a unit test without introducing a mock DB
+  driver dependency.
+- New tests in
+  `internal/adapter/outbound/postgres/scan_helpers_test.go` and
+  `internal/adapter/outbound/postgres/reset_one_row_test.go` cover every
+  `rows.Scan` / `rows.Err` / `BeginTx` / `Commit` / `pgx.ErrNoRows` branch
+  via inline fake tx implementations (~40 LOC).
+- Cross-repository documentation in Excel workbook
+  `Testing/User-Profile-Testing(new).xlsx`, sheet `10-July-2026`: 87 delta
+  rows (T-01…T-87), every one green.
+
 ## [1.0.0] - 2026-07-08
 
 First tagged release.

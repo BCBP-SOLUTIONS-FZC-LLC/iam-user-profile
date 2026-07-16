@@ -15,7 +15,7 @@ flowchart TD
         R5           --> R6[Return entity]
     end
 
-    subgraph batch["Batch Read  — POST /users/batch\n(rate-limited 20 req/s · burst 5 per caller)"]
+    subgraph batch["Batch Read  — POST /users:batch  (LLD §5.4(2) Google colon-verb path)\n(rate-limited 20 req/s · burst 5 per caller · response preserves request order)"]
         B1([MGET all N cache keys\nsingle round-trip]) --> B2{Any misses?}
         B2 -- no misses --> B3[Return all from cache]
         B2 -- has misses --> B4[SELECT WHERE id = ANY misses\nsingle query, RLS scoped]
@@ -28,6 +28,13 @@ flowchart TD
         W3 -- no → rollback --> W4[No cache operation\ntransaction error returned]
         W3 -- yes --> W5["DEL affected cache keys\n(best-effort — failure logged, not fatal)"]
         W5 --> W6[Return updated entity\nNext read re-populates cache]
+    end
+
+    subgraph sweep["Delegate Sweep Invalidation\n(soft-delete OR status→disabled) — LLD §8.7 J1"]
+        D1([target user becomes inactive]) --> D2["RunInTx starts:<br/>UPDATE users SET status=deleted/disabled<br/>sweepInboundDelegatesTx →<br/>UPDATE user_availability SET delegate_id=NULL<br/>WHERE tenant_id=X AND delegate_id=target<br/>RETURNING user_id → affected[]"]
+        D2 --> D3["emit UserAvailabilityChanged per uid in affected[]<br/>via tx-bound publisher (port.EventPublisherFromContext(txCtx))"]
+        D3 --> D3a["TX COMMITS — all writes + events atomic"]
+        D3a --> D4["POST-COMMIT ONLY:<br/>DEL up:user:{tenant}:{delegator}, up:llmctx:{tenant}:{delegator}<br/>per affected delegator<br/>(pre-commit DEL would race with concurrent reads<br/>and re-populate stale data)"]
     end
 
     subgraph ttl["TTL Self-Healing"]

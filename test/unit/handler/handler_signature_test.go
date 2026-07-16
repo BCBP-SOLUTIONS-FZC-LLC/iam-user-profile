@@ -54,7 +54,7 @@ func TestPresignSignature_Success_200(t *testing.T) {
 		ObjectKey: tenantID.String() + "/signatures/sig.png",
 	}
 
-	body, _ := json.Marshal(map[string]any{"content_type": "image/png"})
+	body, _ := json.Marshal(map[string]any{"content_type": "image/png", "byte_size": 1024})
 	w := serveHTTP(
 		http.MethodPost,
 		fmt.Sprintf("/users/%s/signature/presign", userID),
@@ -74,7 +74,7 @@ func TestPresignSignature_InvalidUUID_400(t *testing.T) {
 	t.Parallel()
 	_, _, _, _, _, h := newSignatureHandlerTestHarness(t)
 
-	body, _ := json.Marshal(map[string]any{"content_type": "image/png"})
+	body, _ := json.Marshal(map[string]any{"content_type": "image/png", "byte_size": 1024})
 	w := serveHTTP(
 		http.MethodPost,
 		"/users/not-a-uuid/signature/presign",
@@ -91,7 +91,7 @@ func TestPresignSignature_InvalidContentType_422(t *testing.T) {
 	tenantID, userID, userRepo, _, _, h := newSignatureHandlerTestHarness(t)
 	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	body, _ := json.Marshal(map[string]any{"content_type": "image/gif"})
+	body, _ := json.Marshal(map[string]any{"content_type": "image/gif", "byte_size": 1024})
 	w := serveHTTP(
 		http.MethodPost,
 		fmt.Sprintf("/users/%s/signature/presign", userID),
@@ -112,7 +112,7 @@ func TestPresignSignature_ForbiddenForOtherUser_403(t *testing.T) {
 	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
 
 	otherID := uuid.New()
-	body, _ := json.Marshal(map[string]any{"content_type": "image/png"})
+	body, _ := json.Marshal(map[string]any{"content_type": "image/png", "byte_size": 1024})
 	w := serveHTTP(
 		http.MethodPost,
 		fmt.Sprintf("/users/%s/signature/presign", userID),
@@ -134,7 +134,7 @@ func TestPresignSignature_SIG02_JPEG_Returns200(t *testing.T) {
 		ObjectKey: tenantID.String() + "/signatures/sig.jpg",
 	}
 
-	body, _ := json.Marshal(map[string]any{"content_type": "image/jpeg"})
+	body, _ := json.Marshal(map[string]any{"content_type": "image/jpeg", "byte_size": 1024})
 	w := serveHTTP(
 		http.MethodPost,
 		fmt.Sprintf("/users/%s/signature/presign", userID),
@@ -154,7 +154,7 @@ func TestPresignSignature_SIG03_AdminPresignsForOther_Returns403(t *testing.T) {
 	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
 
 	adminID := uuid.New()
-	body, _ := json.Marshal(map[string]any{"content_type": "image/png"})
+	body, _ := json.Marshal(map[string]any{"content_type": "image/png", "byte_size": 1024})
 	w := serveHTTP(
 		http.MethodPost,
 		fmt.Sprintf("/users/%s/signature/presign", userID),
@@ -206,7 +206,7 @@ func TestPresignSignature_RejectsOtherFormats_Returns422(t *testing.T) {
 			tenantID, userID, userRepo, _, _, h := newSignatureHandlerTestHarness(t)
 			userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-			body, _ := json.Marshal(map[string]any{"content_type": c.contentType})
+			body, _ := json.Marshal(map[string]any{"content_type": c.contentType, "byte_size": 1024})
 			w := serveHTTP(
 				http.MethodPost,
 				fmt.Sprintf("/users/%s/signature/presign", userID),
@@ -230,7 +230,7 @@ func TestPresignSignature_TCNEW06_SVGRejected_Returns422(t *testing.T) {
 	tenantID, userID, userRepo, _, _, h := newSignatureHandlerTestHarness(t)
 	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	body, _ := json.Marshal(map[string]any{"content_type": "image/svg+xml"})
+	body, _ := json.Marshal(map[string]any{"content_type": "image/svg+xml", "byte_size": 1024})
 	w := serveHTTP(
 		http.MethodPost,
 		fmt.Sprintf("/users/%s/signature/presign", userID),
@@ -256,7 +256,7 @@ func TestPresignSignature_NoRC_Returns401(t *testing.T) {
 	r := gin.New()
 	r.POST("/users/:id/signature/presign", h.PresignSignature)
 
-	body := `{"content_type":"image/png"}`
+	body := `{"content_type":"image/png","byte_size":1024}`
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost,
 		"/users/"+uuid.New().String()+"/signature/presign", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -311,7 +311,7 @@ func TestPresignSignature_StoreError_Returns503(t *testing.T) {
 	r.Use(withRC(userID, tenantID, "tenant_user"))
 	r.POST("/users/:id/signature/presign", h.PresignSignature)
 
-	body := `{"content_type":"image/png"}`
+	body := `{"content_type":"image/png","byte_size":1024}`
 	w := serveWith(r, http.MethodPost, "/users/"+userID.String()+"/signature/presign", body)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 }
@@ -340,7 +340,7 @@ func TestPresignSignature_RateLimited_Returns429(t *testing.T) {
 	r.Use(withRC(userID, tenantID, "tenant_user"))
 	r.POST("/users/:id/signature/presign", h.PresignSignature)
 
-	body := `{"content_type":"image/png"}`
+	body := `{"content_type":"image/png","byte_size":1024}`
 	w := serveWith(r, http.MethodPost, "/users/"+userID.String()+"/signature/presign", body)
 	assert.Equal(t, http.StatusTooManyRequests, w.Code)
 }
@@ -368,7 +368,7 @@ func TestPresignSignature_X_RateLimit_Headers_Present(t *testing.T) {
 	r.Use(withRC(userID, tenantID, "tenant_user"))
 	r.POST("/users/:id/signature/presign", h.PresignSignature)
 
-	body := `{"content_type":"image/png"}`
+	body := `{"content_type":"image/png","byte_size":1024}`
 	w := serveWith(r, http.MethodPost, "/users/"+userID.String()+"/signature/presign", body)
 	assert.NotEmpty(t, w.Header().Get("X-RateLimit-Limit"))
 	assert.NotEmpty(t, w.Header().Get("X-RateLimit-Remaining"))
@@ -402,7 +402,7 @@ func TestPresignSignature_SucceedsWithPresignResult_Returns200(t *testing.T) {
 	r.Use(withRC(userID, tenantID, "tenant_user"))
 	r.POST("/users/:id/signature/presign", h.PresignSignature)
 
-	body := `{"content_type":"image/jpeg"}`
+	body := `{"content_type":"image/jpeg","byte_size":1024}`
 	w := serveWith(r, http.MethodPost, "/users/"+userID.String()+"/signature/presign", body)
 	assert.Equal(t, http.StatusOK, w.Code)
 }
@@ -433,7 +433,7 @@ func TestPresignSignature_FullHappyPath_Returns200WithHeaders(t *testing.T) {
 	r.Use(withRC(userID, tenantID, "tenant_user"))
 	r.POST("/users/:id/signature/presign", h.PresignSignature)
 
-	body := `{"content_type":"image/jpeg"}`
+	body := `{"content_type":"image/jpeg","byte_size":1024}`
 	w := serveWith(r, http.MethodPost, "/users/"+userID.String()+"/signature/presign", body)
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.NotEmpty(t, w.Header().Get("X-RateLimit-Limit"))
@@ -451,8 +451,8 @@ func TestConfirmSignature_Success_200(t *testing.T) {
 	store.computeHash = testSHA256
 
 	body, _ := json.Marshal(map[string]any{
-		"object_key":           tenantID.String() + "/signatures/sig.png",
-		"signature_image_hash": testSHA256,
+		"object_key": tenantID.String() + "/signatures/sig.png",
+		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
 		http.MethodPost,
@@ -471,8 +471,8 @@ func TestConfirmSignature_InvalidUUID_400(t *testing.T) {
 	_, _, _, _, _, h := newSignatureHandlerTestHarness(t)
 
 	body, _ := json.Marshal(map[string]any{
-		"object_key":           "some-tenant/signatures/sig.png",
-		"signature_image_hash": testSHA256,
+		"object_key": "some-tenant/signatures/sig.png",
+		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
 		http.MethodPost,
@@ -493,8 +493,8 @@ func TestConfirmSignature_HashMismatch_422(t *testing.T) {
 	store.computeHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 	body, _ := json.Marshal(map[string]any{
-		"object_key":           tenantID.String() + "/signatures/sig.png",
-		"signature_image_hash": testSHA256,
+		"object_key": tenantID.String() + "/signatures/sig.png",
+		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
 		http.MethodPost,
@@ -522,9 +522,9 @@ func TestConfirmSignature_SIG08_WithExpectedVersion_Returns200(t *testing.T) {
 
 	ev := int64(3)
 	body, _ := json.Marshal(map[string]any{
-		"object_key":           tenantID.String() + "/signatures/sig.png",
-		"signature_image_hash": testSHA256,
-		"expected_version":     ev,
+		"object_key":       tenantID.String() + "/signatures/sig.png",
+		"sha256":           testSHA256,
+		"expected_version": ev,
 	})
 	w := serveHTTP(
 		http.MethodPost,
@@ -547,8 +547,8 @@ func TestConfirmSignature_SIG11_WrongTenantPrefix_Returns422(t *testing.T) {
 
 	wrongTenant := uuid.New()
 	body, _ := json.Marshal(map[string]any{
-		"object_key":           wrongTenant.String() + "/signatures/sig.png",
-		"signature_image_hash": testSHA256,
+		"object_key": wrongTenant.String() + "/signatures/sig.png",
+		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
 		http.MethodPost,
@@ -571,8 +571,8 @@ func TestConfirmSignature_SIG23_AdminConfirmsForOther_Returns403(t *testing.T) {
 
 	adminID := uuid.New()
 	body, _ := json.Marshal(map[string]any{
-		"object_key":           tenantID.String() + "/signatures/sig.png",
-		"signature_image_hash": testSHA256,
+		"object_key": tenantID.String() + "/signatures/sig.png",
+		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
 		http.MethodPost,
@@ -594,8 +594,8 @@ func TestConfirmSignature_SIG25_UserNotFound_Returns404(t *testing.T) {
 
 	nonExistentID := uuid.New()
 	body, _ := json.Marshal(map[string]any{
-		"object_key":           tenantID.String() + "/signatures/sig.png",
-		"signature_image_hash": testSHA256,
+		"object_key": tenantID.String() + "/signatures/sig.png",
+		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
 		http.MethodPost,
@@ -629,7 +629,7 @@ func TestConfirmSignature_HashMismatch_Returns422(t *testing.T) {
 	r.PUT("/users/:id/signature", h.ConfirmSignature)
 
 	objectKey := tenantID.String() + "/" + userID.String() + "/signature"
-	body := `{"object_key":"` + objectKey + `","signature_image_hash":"` + "1122334411223344112233441122334411223344112233441122334411223344" + `"}`
+	body := `{"object_key":"` + objectKey + `","sha256":"` + "1122334411223344112233441122334411223344112233441122334411223344" + `"}`
 	w := serveWith(r, http.MethodPut, "/users/"+userID.String()+"/signature", body)
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 }
@@ -655,7 +655,7 @@ func TestConfirmSignature_OtherUser_Returns403(t *testing.T) {
 
 	objectKey := tenantID.String() + "/" + userID.String() + "/signature"
 	hash := "aabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccdd"
-	body := `{"object_key":"` + objectKey + `","signature_image_hash":"` + hash + `"}`
+	body := `{"object_key":"` + objectKey + `","sha256":"` + hash + `"}`
 	w := serveWith(r, http.MethodPut, "/users/"+userID.String()+"/signature", body)
 	assert.Equal(t, http.StatusForbidden, w.Code)
 }
@@ -685,7 +685,7 @@ func TestConfirmSignature_FirstUpload_Returns201(t *testing.T) {
 	r.PUT("/users/:id/signature", h.ConfirmSignature)
 
 	objectKey := tenantID.String() + "/" + userID.String() + "/signature"
-	body := `{"object_key":"` + objectKey + `","signature_image_hash":"` + hash + `"}`
+	body := `{"object_key":"` + objectKey + `","sha256":"` + hash + `"}`
 	w := serveWith(r, http.MethodPut, "/users/"+userID.String()+"/signature", body)
 	assert.True(t, w.Code == http.StatusCreated || w.Code == http.StatusOK, "first upload should be 201")
 }
@@ -703,7 +703,7 @@ func TestConfirmSignature_NoRC_Returns401(t *testing.T) {
 	r := gin.New()
 	r.PUT("/users/:id/signature", h.ConfirmSignature)
 
-	body := `{"object_key":"k","signature_image_hash":"aabbccdd"}`
+	body := `{"object_key":"k","sha256":"aabbccdd"}`
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPut,
 		"/users/"+uuid.New().String()+"/signature", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -753,7 +753,7 @@ func TestConfirmSignature_UnknownField_Returns400(t *testing.T) {
 	r.Use(withRC(userID, tenantID, "tenant_user"))
 	r.PUT("/users/:id/signature", h.ConfirmSignature)
 
-	body := `{"object_key":"k","signature_image_hash":"hash","unknown_field":"bad"}`
+	body := `{"object_key":"k","sha256":"hash","unknown_field":"bad"}`
 	w := serveWith(r, http.MethodPut, "/users/"+userID.String()+"/signature", body)
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
@@ -783,7 +783,7 @@ func TestConfirmSignature_MetricsIncrement_Coverage98(t *testing.T) {
 	r.PUT("/users/:id/signature", h.ConfirmSignature)
 
 	objectKey := tenantID.String() + "/" + userID.String() + "/signature"
-	body := `{"object_key":"` + objectKey + `","signature_image_hash":"` + hash + `"}`
+	body := `{"object_key":"` + objectKey + `","sha256":"` + hash + `"}`
 	w := serveWith(r, http.MethodPut, "/users/"+userID.String()+"/signature", body)
 	assert.True(t, w.Code == http.StatusCreated || w.Code == http.StatusOK,
 		"expected 200 or 201, got %d", w.Code)
@@ -813,7 +813,7 @@ func TestConfirmSignature_SignatureUpdateError_Returns5xx(t *testing.T) {
 	r.PUT("/users/:id/signature", h.ConfirmSignature)
 
 	objectKey := tenantID.String() + "/" + userID.String() + "/signature"
-	body := `{"object_key":"` + objectKey + `","signature_image_hash":"` + hash + `"}`
+	body := `{"object_key":"` + objectKey + `","sha256":"` + hash + `"}`
 	w := serveWith(r, http.MethodPut, "/users/"+userID.String()+"/signature", body)
 	assert.NotEqual(t, http.StatusOK, w.Code)
 }
@@ -842,7 +842,7 @@ func TestConfirmSignature_GetUserForSigUpdateConflict_Returns409(t *testing.T) {
 	r.PUT("/users/:id/signature", h.ConfirmSignature)
 
 	objectKey := tenantID.String() + "/" + userID.String() + "/signature"
-	body := `{"object_key":"` + objectKey + `","signature_image_hash":"` + hash + `"}`
+	body := `{"object_key":"` + objectKey + `","sha256":"` + hash + `"}`
 	w := serveWith(r, http.MethodPut, "/users/"+userID.String()+"/signature", body)
 	assert.Equal(t, http.StatusConflict, w.Code)
 }
@@ -873,7 +873,7 @@ func TestConfirmSignature_GetUserForSigUpdateError_Returns5xx(t *testing.T) {
 	r.PUT("/users/:id/signature", h.ConfirmSignature)
 
 	objectKey := tenantID.String() + "/" + userID.String() + "/signature"
-	body := `{"object_key":"` + objectKey + `","signature_image_hash":"` + hash + `"}`
+	body := `{"object_key":"` + objectKey + `","sha256":"` + hash + `"}`
 	w := serveWith(r, http.MethodPut, "/users/"+userID.String()+"/signature", body)
 	assert.NotEqual(t, http.StatusOK, w.Code)
 }
@@ -900,7 +900,7 @@ func TestConfirmSignature_ComputeHashError_Returns5xx(t *testing.T) {
 
 	objectKey := tenantID.String() + "/" + userID.String() + "/signature"
 	hash := "aabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccdd"
-	body := `{"object_key":"` + objectKey + `","signature_image_hash":"` + hash + `"}`
+	body := `{"object_key":"` + objectKey + `","sha256":"` + hash + `"}`
 	w := serveWith(r, http.MethodPut, "/users/"+userID.String()+"/signature", body)
 	assert.GreaterOrEqual(t, w.Code, 500)
 }
@@ -928,7 +928,7 @@ func TestConfirmSignature_InvalidHash_Returns422AndValidationReturn(t *testing.T
 
 	objectKey := tenantID.String() + "/" + userID.String() + "/signature"
 	upperHash := "AABBCCDDAABBCCDDAABBCCDDAABBCCDDAABBCCDDAABBCCDDAABBCCDDAABBCCDD"
-	body := `{"object_key":"` + objectKey + `","signature_image_hash":"` + upperHash + `"}`
+	body := `{"object_key":"` + objectKey + `","sha256":"` + upperHash + `"}`
 	w := serveWith(r, http.MethodPut, "/users/"+userID.String()+"/signature", body)
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 }
@@ -954,7 +954,7 @@ func TestConfirmSignature_ForbiddenOtherUser_Returns403(t *testing.T) {
 
 	objectKey := tenantID.String() + "/" + userID.String() + "/signature"
 	hash := "aabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccdd"
-	body := `{"object_key":"` + objectKey + `","signature_image_hash":"` + hash + `"}`
+	body := `{"object_key":"` + objectKey + `","sha256":"` + hash + `"}`
 	w := serveWith(r, http.MethodPut, "/users/"+userID.String()+"/signature", body)
 	assert.Equal(t, http.StatusForbidden, w.Code)
 }
@@ -1304,8 +1304,11 @@ func TestGetSignatureURL_IamSystem_Success_200(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.NotEmpty(t, resp["url"])
-	assert.NotEmpty(t, resp["expires_in_seconds"])
+	// LLD §5.4 (14): user_id, signature_url, signature_image_hash, updated_at.
+	// expires_in_seconds is intentionally not part of the internal contract.
+	assert.NotEmpty(t, resp["signature_url"])
+	assert.Equal(t, userID.String(), resp["user_id"])
+	assert.NotContains(t, resp, "expires_in_seconds")
 }
 
 func TestGetSignatureURL_NonSystem_Forbidden_403(t *testing.T) {
@@ -1527,8 +1530,8 @@ func TestConfirmSignature_SIG12_OversizeFile_Returns413(t *testing.T) {
 		fmt.Sprintf("signature image exceeds the %d byte limit", maxSigBytes))
 
 	body, _ := json.Marshal(map[string]any{
-		"object_key":           tenantID.String() + "/signatures/sig.jpeg",
-		"signature_image_hash": testSHA256,
+		"object_key": tenantID.String() + "/signatures/sig.jpeg",
+		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
 		http.MethodPost,
@@ -1563,8 +1566,8 @@ func TestConfirmSignature_SIG12_SmallFile_Passes200(t *testing.T) {
 	store.computeHash = testSHA256
 
 	body, _ := json.Marshal(map[string]any{
-		"object_key":           tenantID.String() + "/signatures/sig.jpeg",
-		"signature_image_hash": testSHA256,
+		"object_key": tenantID.String() + "/signatures/sig.jpeg",
+		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
 		http.MethodPost,

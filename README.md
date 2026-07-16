@@ -50,7 +50,7 @@ Base path: `/api/v1` · Developer tools (non-production only): Swagger UI at `GE
 |--------|------|-------------|
 | `GET` | `/users/:id` | Get profile (lazy self-provision for self-requests) |
 | `PATCH` | `/users/:id` | Update display name, job title, timezone, locale, phone, credentials |
-| `POST` | `/users/batch` | Batch get up to 200 profiles |
+| `POST` | `/users:batch` | Batch get up to 200 profiles (Google custom-method colon syntax) |
 
 ### Availability
 
@@ -120,7 +120,8 @@ All write endpoints collect **all** field errors before responding. Validation f
 | `credentials.*` | Comma-separated list; each item 1–100 chars, `[a-zA-Z0-9\-/(). ]` only (e.g. `AWS-SAA, GCP-Associate`) | `invalid_item` · `item_too_long` · `invalid_chars` |
 | `ooo_from` / `ooo_until` | Both required when `status=ooo`; `until` must be after `from`; window ≤ 180 days | `required` · `invalid_window` · `window_too_large` |
 | `writing_tone` | One of `formal`, `casual`, `technical`, `conversational` or empty | `invalid_tone` |
-| `signature_image_hash` | Exactly 64 lowercase hex characters (SHA-256) | `invalid_hash` |
+| `sha256` | Exactly 64 lowercase hex characters (SHA-256); field on `ConfirmSignatureRequest` (previously `signature_image_hash`) | `invalid_hash` |
+| `byte_size` | Integer, `1..1_048_576`; required on `PresignRequest` — server rejects mismatched uploads | `required` · `out_of_range` |
 | `object_key` | Must start with `<tenant_id>/` prefix | `invalid_key` |
 | `context_documents` | ≤ 10 items; each item ≤ 1000 characters; no null entries | `too_many_items` · `item_too_long` |
 | `templates` | ≤ 20 items; each item ≤ 500 characters; no null entries | `too_many_items` · `item_too_long` |
@@ -140,27 +141,35 @@ iam-user-profile/
 │   ├── core/
 │   │   ├── domain/                    # Entities, value objects, domain errors (no external deps)
 │   │   ├── port/                      # Interfaces: UserRepository, Cache, ObjectStore, EventPublisher, …
-│   │   └── service/                   # Use cases + pure input validators (ValidateEmail, ValidatePhone, …)
+│   │   └── service/                   # Use cases + pure input validators (ValidateDisplayName, ValidatePhone, …)
+│   ├── eventschema/                   # Generated JSON Schemas (`make extract-schemas`) — read by schema-gov validate
 │   └── adapter/
 │       ├── inbound/
-│       │   ├── http/                  # Gin handlers, DTOs, middleware · AsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler
+│       │   ├── http/                  # Gin handlers, DTOs, middleware; also serves /asyncapi and /swagger UI
 │       │   └── consumer/              # SQS consumer (wired, empty subscription at MVP)
 │       └── outbound/
-│           ├── postgres/              # Repository implementations + golang-migrate migrations
+│           ├── postgres/              # Repository implementations + golang-migrate migrations + MaintenanceSweeper
 │           ├── valkey/                # Cache (go-redis/v9)
-│           ├── eventbus/              # SNS publisher + transactional outbox runner
-│           └── s3/                    # Signature object store (aws-sdk-go-v2)
+│           ├── eventbus/              # ValidatingCodec → GlueCodec/NoopCodec → Publisher (transactional outbox)
+│           ├── s3/                    # Signature object store (aws-sdk-go-v2)
+│           └── metrics/               # Custom Prometheus counters (iam_users_*, iam_signatures_*, …)
+├── pkg/requestctx/                    # Typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}
 ├── api/asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas
-├── docs/swagger/                      # Auto-generated Swaggo output (checked in)
+├── docs/
+│   ├── swagger/                       # Auto-generated Swaggo output (checked in)
+│   └── architecture/                  # README + mermaid/*.mmd source diagrams
 ├── deploy/helm/                       # Helm chart; supports classic Ingress and Envoy Gateway HTTPRoute
+├── scripts/                           # Local dev + build tooling only (governance lives in platform-schemagov)
 └── test/
     ├── unit/                          # Fast unit tests — no Docker required
     ├── postgres/                      # RLS + DB integration (testcontainers-go)
     ├── integration/                   # Cross-layer tests
     ├── e2e/                           # End-to-end
-    ├── smoke/                         # Live services
     └── fixtures/                      # Shared fakes (FakeAvailabilityRepo, MockCache, FakeTxRunner, …)
 ```
+
+Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, invoked by
+`make test-smoke` — not a Go test suite.
 
 ### Dependency rules (enforced by `go-arch-lint` in CI)
 
@@ -269,18 +278,22 @@ x-tenant-id:  <tenant UUID>
 
 **Handling 404:** If the user has never logged in, the record may not exist yet. Either treat 404 as "available" (default) or trigger a lazy provision via `POST /internal/users`.
 
+**PII gating:** On cross-user reads (caller ≠ requested user), `phone` is redacted from the response unless the caller carries the `tenant_admin` or `tenant_owner` role. Self-reads always include `phone`. Consumers that need phone for a colleague must either be an admin/owner or fall back to a directory-level lookup.
+
 ### 4. Batch reading profiles (hot path)
 
 Use the batch endpoint when resolving lists of users (participant lists, assignee dropdowns, team views). Saves N-1 round trips.
 
 ```bash
-POST /api/v1/users/batch
+POST /api/v1/users:batch
 Content-Type: application/json
 x-user-id:   <caller>
 x-tenant-id: <tenant>
 
 { "ids": ["uuid1", "uuid2", "..."] }   # max 200 per request
 ```
+
+The path uses the Google AIP custom-method colon syntax (`:batch`, not `/batch`) — the resource collection remains `/users`, and `:batch` names the non-standard action performed against it. Any older client that still hits `POST /users/batch` will receive `404`.
 
 ```json
 {
@@ -307,7 +320,6 @@ x-tenant-roles:  iam-system
 ```json
 {
   "user_id":             "...",
-  "tenant_id":           "...",
   "display_name":        "Alice Smith",
   "job_title":           "Staff Engineer",
   "timezone":            "America/New_York",
@@ -315,10 +327,11 @@ x-tenant-roles:  iam-system
   "preferred_model":     "claude-opus-4-7",
   "writing_tone":        "technical",
   "templates":           ["Summarise in 3 bullets:", "Draft a reply:"],
-  "context_documents":   ["s3://docs/glossary.pdf"],
-  "availability_status": "available"
+  "context_documents":   ["s3://docs/glossary.pdf"]
 }
 ```
+
+The field set is the exact contract from LLD §5.4 (13): `tenant_id` is intentionally omitted (the caller already scopes by `x-tenant-id`), and `availability_status` is no longer part of the LLM context — consumers who need it should call `GET /users/:id/availability` instead.
 
 **Caching:** This endpoint is served from a Valkey projection key (`up:llmctx:{tenant}:{user}`, TTL 300 s). Safe to call on every generation request without a local cache.
 
@@ -333,15 +346,19 @@ x-tenant-roles: iam-system
 
 ```json
 {
-  "url":                  "https://s3.amazonaws.com/...?X-Amz-Signature=...",
-  "signature_image_hash": "e3b0c44...",
-  "expires_in_seconds":   300
+  "user_id":       "a1b2c3d4-...",
+  "signature_url": "https://s3.amazonaws.com/...?X-Amz-Signature=...",
+  "sha256":        "e3b0c44...",
+  "updated_at":    "2026-06-19T10:30:00Z"
 }
 ```
 
 - 404 means the user has not uploaded a signature yet — render a placeholder.
-- URL expires in 300 s. Fetch a fresh URL per document render; do not cache the presigned URL.
-- Verify the hash client-side if tamper detection is required for the approval record.
+- URL expires in 300 s (fixed server-side, no longer echoed in the response). Fetch a fresh URL per document render; do not cache the presigned URL.
+- `updated_at` reflects the last confirm-upload timestamp — use it to invalidate any caller-side rendering cache.
+- Verify `sha256` client-side if tamper detection is required for the approval record.
+
+**Upload path fields (public `POST /users/:id/signature`):** the presign request now requires `byte_size` (integer, `1..1_048_576`) — the server rejects uploads that do not match this declared size, so the caller must know the byte length before requesting a URL. The presign response uses `expires_in` (seconds); the previous `expires_in_seconds` and `max_file_size_bytes` fields have been removed. On the confirm call (`PUT /users/:id/signature`), the SHA-256 hash field is `sha256` (previously `signature_image_hash`).
 
 ### 7. Org & Membership service — OOO with delegation
 
@@ -378,7 +395,7 @@ The IAM event consumer calls these endpoints on Keycloak webhook events:
 | Keycloak event | Endpoint | Notes |
 |----------------|----------|-------|
 | `user.created` | `POST /internal/users` | Idempotent — safe to replay |
-| `user.updated` | `PATCH /internal/users/:id` | Only fields present in payload are updated; `_overridden` flags respected |
+| `user.updated` | `PATCH /internal/users/:id` | Only fields present in payload are updated; `_overridden` flags respected. Optional `event_time` (RFC 3339) enables a recency guard — when supplied, the PATCH is idempotent-skipped if `event_time <= users.last_idp_sync_at`, so replayed or out-of-order Keycloak webhooks cannot overwrite a newer sync. |
 | `user.deleted` | `DELETE /internal/users/:id` | GDPR PII scrub + soft-delete |
 
 ```go
@@ -417,14 +434,16 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
 
 ```json
 {
-  "id":            "01926f3a-...",
+  "id":             "01926f3a-...",
   "type":           "user.availability.changed",
-  "tenant_id":     "f0e1d2c3-...",
-  "subject":       "a1b2c3d4-...",    // duplicates data.user_id — present for broker-level filtering
-  "source":        "iam-user-profile",
-  "time":          "2026-06-19T10:30:00Z",
-  "specversion":   "1",
+  "tenant_id":      "f0e1d2c3-...",
+  "subject":        "a1b2c3d4-...",    // duplicates data.user_id — present for broker-level filtering
+  "source":         "iam-user-profile",
+  "time":           "2026-06-19T10:30:00Z",
+  "specversion":    "1",
   "actor":          "a1b2c3d4-...",    // user_id of the actor who triggered the event
+  "trace_id":       "425f7b61f1af064f3b84e42503a3e4d1",   // OTel trace id (empty for background workers)
+  "correlation_id": "3b84e42503a3e4d1",                   // OTel span id at enqueue time
   "data": {
     "user_id":      "a1b2c3d4-...",
     "status":       "ooo",
@@ -433,7 +452,7 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
 }
 ```
 
-`tenant_id` appears only at the top-level envelope — it is intentionally absent from `data`.
+`tenant_id` appears only at the top-level envelope — it is intentionally absent from `data`. `dataschema` (Glue schema version UUID) is added when `GLUE_REGISTRY_NAME` is set; absent under the dev/test `NoopCodec` path.
 
 **Idempotency:** The `id` field is a UUID v7. Record `(id, consumer_name)` in a `processed_events` table and skip duplicates — the outbox uses at-least-once delivery.
 
@@ -450,10 +469,17 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
 }
 ```
 
-**All other errors (400 / 403 / 404 / 409 / 500)** — single error, compatible with `gincommon.ErrorResponse`:
+**All other errors (400 / 403 / 404 / 409 / 415 / 500)** — hybrid `ErrorResponse` shape carrying both the LLD §17 fields (`error`, `status`, `trace_id`, `request_id`) required by `gincommon.ErrorResponse` AND the legacy fields (`code`, `message`, `details`) for backwards compatibility. `error` and `code` carry the same value:
 
 ```json
-{ "code": "version_conflict", "message": "record was modified by another writer" }
+{
+  "error":      "version_conflict",
+  "status":     409,
+  "trace_id":   "a3f1b2c8d4e5f60718293a4b5c6d7e8f",
+  "request_id": "01H8XYZ...",
+  "code":       "version_conflict",
+  "message":    "record was modified by another writer"
+}
 ```
 
 ```go
@@ -500,11 +526,18 @@ Omit `expected_version` for last-writer-wins semantics (acceptable for low-conte
 
 | Endpoint | Limit | Scope |
 |----------|-------|-------|
-| `POST /users/batch` | 20 req/s sustained · burst 5 | Per caller (`x-user-id`) — in-process token bucket; `X-RateLimit-Limit` header reports **20** (sustained rate per replica); idle buckets evicted after 1 hour |
-| `POST /users/:id/signature` | 10 req / window | Valkey fixed-window counter (keyed by `{tenant}:{user}`); fails open on cache error — a Valkey outage does not block signature uploads |
+| `POST /users:batch` | 20 req/s sustained · burst 5 | Per caller (`x-user-id`) — in-process token bucket; `X-RateLimit-Limit` header reports **20** (sustained rate per replica); idle buckets evicted after 1 hour |
+| `POST /users/:id/signature` | 10 req/min per user | Valkey fixed-window counter, key `up:rl:sig:{tenant}:{user}`; fails open on cache error — a Valkey outage does not block signature uploads |
 | All other endpoints | No hard limit | Subject to API gateway throttling |
 
 A `429 Too Many Requests` response includes `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers. The caller should back off until the reset timestamp.
+
+### 13. Background reconcilers you may observe
+
+Two background workers run independently of the HTTP path and are worth knowing about when integrating:
+
+- **Signature-erasure reconciler (CronJob, every 5 min):** when a user is soft-deleted or has their signature scrubbed, the row is marked `signature_erasure_pending = true`. The CronJob scans up to `SIGNATURE_ERASURE_RECONCILE_BATCH` such rows per tick, deletes **all S3 versions and delete markers** for the object key (fully purging versioned history for GDPR compliance), and clears the flag on success. Failures leave the flag set so the next tick retries — the operation is idempotent.
+- **Inbound-delegate sweep (inline on write):** on soft-delete of a user **and** on any status transition to `disabled`, the service scans for other users whose availability record names the affected user as their delegate. For each such delegator it emits `UserAvailabilityChanged` (with `delegate_user_id` cleared) and evicts their Valkey profile and LLM-context cache entries. Downstream services that route work by delegate must react to these events — otherwise they may keep sending work to a deactivated user.
 
 ---
 
@@ -558,6 +591,7 @@ make docker-up  # start PostgreSQL + Valkey via docker-compose
 | `make schema-validate` | Validate AsyncAPI + event schemas — 8 passes, no AWS credentials needed |
 | `make schema-diff CURRENT=… PROPOSED=…` | Show compatibility diff between two schema files |
 | `make schema-register` | Register event schemas to Glue (requires `GLUE_REGISTRY_NAME`) |
+| `make schema-verify` | Pre-deploy check that every expected PascalCase Glue schema exists in the target registry |
 | `make schema-prune` | Dry-run: list orphaned Glue schemas; add `EXECUTE=true` to delete |
 
 ### Running a single test
@@ -670,41 +704,41 @@ Use `awslocal` inside the LocalStack container (no local AWS CLI install needed)
 
 ```bash
 # List SNS topics
-docker exec iam-user-profile-localstack-1 \
+docker compose exec localstack \
   awslocal sns list-topics --region ap-south-1
 
 # List SQS queues
-docker exec iam-user-profile-localstack-1 \
+docker compose exec localstack \
   awslocal sqs list-queues --region ap-south-1
 
 # Check queue depth (does not consume messages)
-docker exec iam-user-profile-localstack-1 \
+docker compose exec localstack \
   awslocal sqs get-queue-attributes \
     --queue-url http://localhost:4566/000000000000/user-audit-q \
     --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible \
     --region ap-south-1
 ```
 
-If the init script failed (check with `docker logs iam-user-profile-localstack-1 | grep ERROR`), create the resources manually:
+If the init script failed (check with `docker compose logs localstack | grep ERROR`), create the resources manually:
 
 ```bash
 # Create SNS topic
-docker exec iam-user-profile-localstack-1 \
+docker compose exec localstack \
   awslocal sns create-topic --name iam-user-events --region ap-south-1
 
 TOPIC_ARN=arn:aws:sns:ap-south-1:000000000000:iam-user-events
 
 # Create user-audit-q (all events) and subscribe it
-QUEUE_URL=$(docker exec iam-user-profile-localstack-1 \
+QUEUE_URL=$(docker compose exec localstack \
   awslocal sqs create-queue --queue-name user-audit-q \
     --region ap-south-1 --query QueueUrl --output text)
 
-QUEUE_ARN=$(docker exec iam-user-profile-localstack-1 \
+QUEUE_ARN=$(docker compose exec localstack \
   awslocal sqs get-queue-attributes \
     --queue-url "$QUEUE_URL" --attribute-names QueueArn \
     --query 'Attributes.QueueArn' --output text --region ap-south-1)
 
-docker exec iam-user-profile-localstack-1 \
+docker compose exec localstack \
   awslocal sns subscribe \
     --topic-arn "$TOPIC_ARN" \
     --protocol sqs --notification-endpoint "$QUEUE_ARN" \
@@ -717,7 +751,7 @@ docker exec iam-user-profile-localstack-1 \
 make run
 ```
 
-The server connects to Postgres through PgBouncer (port 5433, transaction pooling). `MIGRATION_DATABASE_URL` points migrations directly at Postgres (port 5432) to bypass PgBouncer's advisory-lock restrictions.
+The server connects to Postgres through PgBouncer (host port 5433 → PgBouncer container, transaction pooling). `MIGRATION_DATABASE_URL` points migrations directly at Postgres, bypassing PgBouncer's advisory-lock restrictions — use host port `5434` in local dev (docker-compose maps host `5434:5432`), or the in-cluster Postgres service on port `5432` in deployed environments.
 
 #### Step 4 — Trigger an event
 
@@ -736,7 +770,7 @@ curl -s -X POST http://localhost:8080/api/v1/internal/users \
        \"email\":\"alice@acmecorp.com\",\"display_name\":\"Alice Smith\"}" | jq .
 ```
 
-A `201` response means the user row and the `user.provisioned` outbox event were committed atomically. Expect the message in SQS within ~500 ms.
+A `200` response means the user row and the `user.provisioned` outbox event were committed atomically (LLD §8.8.15 — provisioning returns 200 OK whether the row was newly created or an existing enrichment returned). Expect the message in SQS within ~500 ms.
 
 Other events you can trigger:
 
@@ -763,7 +797,7 @@ curl -s -X DELETE http://localhost:8080/api/v1/internal/users/$USER_ID \
 
 ```bash
 # Receive up to 10 messages (makes them invisible for 30 s, does NOT delete them)
-docker exec iam-user-profile-localstack-1 \
+docker compose exec localstack \
   awslocal sqs receive-message \
     --queue-url http://localhost:4566/000000000000/user-audit-q \
     --max-number-of-messages 10 \
@@ -797,13 +831,13 @@ Example output for a `user.provisioned` event:
 To delete a message after inspecting it (so it does not reappear after the visibility timeout):
 
 ```bash
-RECEIPT=$(docker exec iam-user-profile-localstack-1 \
+RECEIPT=$(docker compose exec localstack \
   awslocal sqs receive-message \
     --queue-url http://localhost:4566/000000000000/user-audit-q \
     --max-number-of-messages 1 --region ap-south-1 \
     --query 'Messages[0].ReceiptHandle' --output text)
 
-docker exec iam-user-profile-localstack-1 \
+docker compose exec localstack \
   awslocal sqs delete-message \
     --queue-url http://localhost:4566/000000000000/user-audit-q \
     --receipt-handle "$RECEIPT" --region ap-south-1
@@ -815,7 +849,7 @@ The outbox table is the ground truth for what was enqueued and whether it was de
 
 ```bash
 # All events — published and pending
-docker exec iam-user-profile-postgres-1 \
+docker compose exec postgres \
   psql -U user_profile_app -d user_profile -c \
   "SELECT id, event_type, attempts,
           published_at IS NOT NULL AS published,
@@ -824,7 +858,7 @@ docker exec iam-user-profile-postgres-1 \
    ORDER BY created_at DESC LIMIT 20;"
 
 # Events that failed and were moved to the dead-letter table
-docker exec iam-user-profile-postgres-1 \
+docker compose exec postgres \
   psql -U user_profile_app -d user_profile -c \
   "SELECT id, event_type, attempts, last_error, created_at
    FROM outbox_dead_letters
@@ -894,7 +928,8 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `PG_DBNAME` | `user_profile` | — | Database name |
 | `PG_SSLMODE` | `disable` / `require` | `require` | TLS mode; set `disable` for local dev |
 | `PG_BOUNCER_MODE` | `true` / `false` | `false` (prod); `true` (local dev) | Enables simple-query protocol; required when pool routes through PgBouncer transaction pooling |
-| `MIGRATION_DATABASE_URL` | `postgres://...@localhost:5432/...` | — | **Required.** Direct Postgres DSN for migrations (bypasses PgBouncer — advisory locks are session-scoped). Must point directly at Postgres (port 5432), not PgBouncer. |
+| `MIGRATION_DATABASE_URL` | `postgres://...@localhost:5434/...` | — | **Required.** Direct Postgres DSN for migrations (bypasses PgBouncer — advisory locks are session-scoped). In local dev use host port `5434` (docker-compose maps `5434:5432`); in deployed environments use the in-cluster Postgres service on port `5432`. Must NOT point at PgBouncer. |
+| `SYSTEM_DATABASE_URL` | `postgres://user_profile_migrator:...@postgres:5432/user_profile?sslmode=require` | — | **LLD §4.4** BYPASSRLS pool DSN. Used by the erasure reconciler, the OOO expiry sweep, and the compliance-metric exporters (`runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`, `runRLSViolationExporter`). Must target a role with `BYPASSRLS` — either `user_profile_migrator` or the `admin_readonly` role (migration 000029). Falls back to `DATABASE_URL` in dev with a startup warning; cross-tenant queries then return 0 rows under RLS. |
 | `PG_MAX_CONNS` | `10` | `10` | Pool max connections |
 | `PG_MIN_CONNS` | `0` | `0` | Pool min idle connections |
 | `PG_SLOW_QUERY_THRESHOLD` | `200ms` | `200ms` | Log queries slower than this |
@@ -902,13 +937,15 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `SNS_TOPIC_ARN` | `arn:aws:sns:...` | — | SNS topic for `iam-user-events` |
 | `SQS_QUEUE_URL` | `https://sqs...` | — | SQS queue URL (empty = consumer idle at MVP) |
 | `AWS_REGION` | `ap-south-1` | `ap-south-1` | AWS region |
-| `AWS_ACCESS_KEY_ID` | `localstack` | — | AWS credentials (use IAM role in production) |
+| `AWS_ACCESS_KEY_ID` | `localstack` | — | AWS credentials (use IRSA in production — reference IAM policy, Terraform snippet, and setup guide live under [`deploy/iam/`](deploy/iam/)) |
 | `AWS_SECRET_ACCESS_KEY` | `localstack` | — | AWS credentials |
 | `AWS_ENDPOINT_URL` | `http://localhost:4566` | — | LocalStack endpoint (leave unset in production) |
 | `GLUE_REGISTRY_NAME` | `iam-user-profile-registry` | — | AWS Glue Schema Registry name; omit in dev (falls back to `NoopCodec`) |
 | `GLUE_REGISTRY_ARN` | `arn:aws:glue:...` | — | Glue registry ARN for IAM policy scoping (required in production) |
 | `S3_BUCKET` | `user-profile-signatures` | — | S3 bucket for signature images |
 | `S3_PRESIGN_EXPIRY_SECONDS` | `300` | `300` | Presigned URL TTL |
+| `S3_REPLICA_BUCKET` | `user-profile-signatures-replica` | — | **LLD §8.7 K2.** Cross-region CRR replica bucket name. When set, `ObjectStore.DeleteAllVersions` sweeps BOTH primary and replica during GDPR erasure (S3 does not replicate version-specific deletes). Leave empty for single-region deployments. |
+| `S3_REPLICA_REGION` | `eu-west-1` | — | Region of the replica bucket. If the replica is in the same region as the primary, leave empty. |
 | `OTEL_SERVICE_NAME` | `iam-user-profile` | `APP_NAME` | OTel `service.name` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `localhost:4317` | `localhost:4317` | OTLP/gRPC collector |
 | `OTEL_EXPORTER_OTLP_INSECURE` | `true` | `true` in dev | Plaintext OTLP (set `false` in production) |
@@ -919,7 +956,8 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `OUTBOX_PUBLISH_CONCURRENCY` | `4` | `1` | Number of concurrent SNS publish goroutines in the outbox runner |
 | `OUTBOX_PUBLISH_TIMEOUT` | `10s` | (platform default) | Per-message publish timeout for SNS calls |
 | `OUTBOX_STARTUP_JITTER` | `2s` | `0` | Random delay before the first outbox poll cycle (prevents thundering herd on deployment) |
-| `OUTBOX_CLAIM_LEASE_DURATION` | `30s` | (platform default) | How long the outbox runner leases a batch before another runner can claim it |
+| `OUTBOX_CLAIM_LEASE_DURATION` | `10m` | `10m` | How long the outbox runner leases a batch before another runner can claim it |
+| `SIGNATURE_ERASURE_RECONCILE_BATCH` | `100` | `100` | Max user rows processed per signature-erasure reconcile tick |
 | `PROCESSED_EVENTS_TTL_DAYS` | `7` | `7` | Days to retain processed SQS event IDs in `processed_events` before pruning |
 | `CACHE_TTL_SECONDS` | `300` | `300` | Base TTL in seconds for Valkey cache entries (actual TTL = base ± 30 s jitter) |
 | `OOO_SWEEP_INTERVAL_SECONDS` | `60` | `60` | Interval for expiring OOO windows |
@@ -938,7 +976,7 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | **Trust boundary** | `x-user-id`, `x-tenant-id`, and `x-tenant-roles` must be injected by a **trusted API gateway** after authentication. Never allow clients to set these headers directly. |
 | **Row-Level Security** | Every PostgreSQL query runs with `app.user_id` and `app.tenant_id` GUCs set. RLS policies enforce tenant isolation at the database layer. A missing or mismatched GUC fails closed. |
 | **Signature tenant scope** | `object_key` is validated to start with `<tenant_id>/` before any S3 operation. Server-side SHA-256 verification prevents object substitution attacks. |
-| **Rate limiting** | `POST /users/batch` is rate-limited per caller (20 req/s, burst 5) — each unique `x-user-id` gets an independent in-process token bucket; idle buckets are evicted after 1 hour. Signature presign endpoint is rate-limited (10 req/window per user) via a Valkey fixed-window counter; fails open on cache error so a Valkey outage does not block uploads. All rate-limited endpoints return `X-RateLimit-*` headers on every response. |
+| **Rate limiting** | `POST /users:batch` is rate-limited per caller (20 req/s, burst 5) — each unique `x-user-id` gets an independent in-process token bucket; idle buckets are evicted after 1 hour. Signature presign endpoint is rate-limited (10 req/window per user) via a Valkey fixed-window counter; fails open on cache error so a Valkey outage does not block uploads. All rate-limited endpoints return `X-RateLimit-*` headers on every response. |
 | **Input validation** | All write endpoints return all validation errors (not fail-fast) as structured 422 responses. Validation logs emit field and code only — no PII values are logged. |
 | **PII / GDPR** | `DELETE /internal/users/:id` scrubs all PII fields (email, name, phone, credentials) with anonymous placeholders before soft-deleting. Signature keys are queued for async S3 deletion. |
 | **Username normalisation** | Usernames are normalised to lowercase on ingest from the IdP. The service validator (`ValidateUsername`) enforces `[a-z0-9_-]{3,64}` after normalisation. |
@@ -978,11 +1016,22 @@ GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 
 **Push to `main`** — `push` job: builds and pushes a `linux/amd64` image to GHCR, signs it with Cosign keyless signing (Sigstore OIDC), and self-verifies the signature.
 
-**Release** (`v*` tags): validate → build → docker (CVE scan + SBOM + Cosign sign+verify) → **deploy-gate** (Helm upgrade + rollout verify + 2-min error-rate check; auto-rollback via `helm rollback` on failure) → GitHub Release with semver tags, `checksums.txt`, CycloneDX SBOM, and SLSA provenance. Schema registry jobs (`schema-registry.yml`) register event schemas to AWS Glue via `schema-gov register` and commit `docs/schema-changelog.md`.
+**Release** (`v*` tags): validate → build → docker (CVE scan + SBOM + Cosign sign+verify) → **deploy-gate** (Helm upgrade + rollout verify + 2-min error-rate check; auto-rollback via `helm rollback` on failure) → GitHub Release with semver tags, `checksums.txt`, CycloneDX SBOM, and SLSA provenance. Schema registry jobs (`schema-registry.yml`) register event schemas to AWS Glue via `schema-gov register` and commit `docs/schema-changelog.md`. Operational procedures for the registry (drift, rollback, missing-schema recovery) are documented in [`docs/runbook-schema-registry.md`](docs/runbook-schema-registry.md).
 
 ---
 
 ## Docker
+
+### The published image ships two binaries
+
+The `Dockerfile` builds and copies **two** entrypoints into the distroless final image:
+
+| Binary | Path in image | Purpose |
+|---|---|---|
+| `iam-user-profile` | `/iam-user-profile` | HTTP server (`cmd/server`) — long-running, serves `/api/v1`, runs the background exporters |
+| `reconciler` | `/reconciler` | Signature-erasure reconciler (`cmd/reconciler`) — one-shot, invoked by the `signature-erasure-cronjob.yaml` CronJob every 5 min |
+
+The Helm CronJob template runs the same image with a `command: ["/reconciler"]` override, so a single image + tag drives both workloads. Local dev uses `go run ./cmd/reconciler` (or `make run` for the server).
 
 ### What the bundled `docker-compose.yml` starts
 
@@ -1068,7 +1117,7 @@ services:
       retries: 5
 
   iam-localstack:
-    image: localstack/localstack:3
+    image: localstack/localstack:4.4.0
     environment:
       SERVICES: s3
       AWS_DEFAULT_REGION: ap-south-1

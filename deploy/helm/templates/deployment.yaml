@@ -60,6 +60,14 @@ spec:
           env:
             - name: BUILD_VERSION
               value: {{ include "iam-user-profile.imageTag" . | quote }}
+            {{- if .Values.signatureErasure.replicaBucket }}
+            - name: S3_REPLICA_BUCKET
+              value: {{ .Values.signatureErasure.replicaBucket | quote }}
+            {{- end }}
+            {{- if .Values.signatureErasure.replicaRegion }}
+            - name: S3_REPLICA_REGION
+              value: {{ .Values.signatureErasure.replicaRegion | quote }}
+            {{- end }}
             {{- range $key, $val := .Values.env }}
             - name: {{ $key }}
               value: {{ $val | quote }}

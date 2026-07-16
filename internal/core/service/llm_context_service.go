@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"log/slog"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
@@ -33,9 +32,9 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 		if err := json.Unmarshal(raw, &lc); err == nil {
 			return &lc, nil
 		}
-		slog.Warn("cache decode failed, evicting key", "op", "get_llm_context", "key", cacheKey)
+		logCtx(ctx).Warn("cache decode failed, evicting key", "op", "get_llm_context", "key", cacheKey)
 		if err := s.cache.Delete(ctx, cacheKey); err != nil {
-			slog.Warn("cache eviction failed", "op", "get_llm_context", "error", err.Error())
+			logCtx(ctx).Warn("cache eviction failed", "op", "get_llm_context", "error", err.Error())
 		}
 	}
 
@@ -78,7 +77,7 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 
 	if raw, err := json.Marshal(lc); err == nil {
 		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(CacheBaseTTL)); err != nil {
-			slog.Warn("cache set failed", "op", "get_llm_context", "error", err.Error())
+			logCtx(ctx).Warn("cache set failed", "op", "get_llm_context", "error", err.Error())
 		}
 	}
 	return lc, nil

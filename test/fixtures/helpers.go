@@ -11,6 +11,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // StrPtr returns a pointer to the given string value. Convenience helper for
@@ -91,6 +92,36 @@ func (r *FakeAvailabilityRepo) Upsert(_ context.Context, a *domain.Availability,
 
 func (r *FakeAvailabilityRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
 	return nil, nil
+}
+
+// ResetExpiredOOOAtomic mirrors the production repository's per-row transactional
+// sweep. The fake has no real transactions; the tx argument passed to enqueueFn
+// is nil, which is enough for services under test that only need the *Availability
+// pointer. Tests that need to exercise the enqueue path can set r.Expired
+// (a list to return) and provide an enqueueFn that inspects the callback args.
+func (r *FakeAvailabilityRepo) ResetExpiredOOOAtomic(
+	ctx context.Context,
+	enqueueFn func(ctx context.Context, tx pgx.Tx, avail *domain.Availability) error,
+) (int, error) {
+	// The fake has no expired-row store; return 0. Concrete tests that need
+	// non-empty behaviour can wrap this fake or extend it.
+	return 0, nil
+}
+
+// ClearInboundDelegates clears any delegate pointer in the fake's in-memory
+// store that points at targetUserID within tenantID, and returns the list of
+// affected user IDs. Used by tests that exercise the GDPR / disable delegate
+// sweep — most tests can rely on this stub returning nil, nil.
+func (r *FakeAvailabilityRepo) ClearInboundDelegates(_ context.Context, tenantID, targetUserID uuid.UUID) ([]uuid.UUID, error) {
+	var affected []uuid.UUID
+	for uid, a := range r.Avails {
+		if a.TenantID != tenantID || a.DelegateID == nil || *a.DelegateID != targetUserID {
+			continue
+		}
+		a.DelegateID = nil
+		affected = append(affected, uid)
+	}
+	return affected, nil
 }
 
 // ── Fake PreferencesRepository ────────────────────────────────────────────────

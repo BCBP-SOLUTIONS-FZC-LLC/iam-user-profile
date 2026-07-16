@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -59,7 +60,7 @@ func TestGetUser_InvalidUUID_Returns400(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "invalid_id", body["code"])
 }
@@ -80,7 +81,7 @@ func TestGetUser_NotFound_Returns404(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusNotFound, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "user_not_found", body["code"])
 }
@@ -143,7 +144,7 @@ func TestGetUser_NoRC_Returns401(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "missing_context", body["code"])
 }
@@ -166,7 +167,7 @@ func TestGetUser_DeletedUser_Returns404(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusNotFound, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "user_not_found", body["code"])
 }
@@ -214,7 +215,7 @@ func TestGetUser_NonSelf_AvailServiceError_CoverGetAvailabilityErrPath(t *testin
 	txRunner := &fixtures.FakeTxRunner{}
 
 	userSvc := service.NewUserService(repo, errAvail, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(errAvail, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(errAvail, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -240,7 +241,7 @@ func TestGetUser_NilEmail_CoversDereferenceNilPath(t *testing.T) {
 	txRunner := &fixtures.FakeTxRunner{}
 
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -269,7 +270,7 @@ func TestGetUser_NonSelf_AvailabilityError_Returns5xx(t *testing.T) {
 	txRunner := &fixtures.FakeTxRunner{}
 
 	userSvc := service.NewUserService(repo, failAvail, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(failAvail, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(failAvail, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -337,6 +338,57 @@ func TestBatchGetUsers_SomeMissing_Returns200WithMissing(t *testing.T) {
 	assert.Len(t, missingArr, 1)
 }
 
+// HDL-UA-08b: LLD §5.4(2) — batch response MUST preserve request order so
+// positional (index-zip) callers get the correct user per slot.
+func TestBatchGetUsers_ResponseOrder_MatchesRequestOrder(t *testing.T) {
+	t.Parallel()
+	tenantID, callerID := uuid.New(), uuid.New()
+	// Seed 4 users, request them in a scrambled order + insert a hole.
+	ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New()}
+	repo := newFakeUserRepo()
+	for i, id := range ids {
+		u := fixtures.NewUser(tenantID, id)
+		u.DisplayName = fmt.Sprintf("User-%d", i)
+		repo.users[id] = u
+	}
+	missingID := uuid.New()
+	// Request in order: [ids[2], missing, ids[0], ids[3], ids[1]]
+	requestOrder := []uuid.UUID{ids[2], missingID, ids[0], ids[3], ids[1]}
+	strIDs := make([]string, len(requestOrder))
+	for i, id := range requestOrder {
+		strIDs[i] = id.String()
+	}
+
+	r, h := makeUserRouter(repo)
+	r.Use(withRC(callerID, tenantID, "tenant_user"))
+	r.POST("/users:batch", h.BatchGetUsers)
+
+	body := jsonBody(map[string]any{"ids": strIDs})
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost,
+		"/users:batch", body)
+	req.Header.Set("Content-Type", "application/json")
+	w := doRequest(r, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	returned := resp["users"].([]any)
+	require.Len(t, returned, 4)
+
+	// Expected order (skipping the missingID hole):
+	// [User-2, User-0, User-3, User-1]
+	expectedDisplay := []string{"User-2", "User-0", "User-3", "User-1"}
+	for i, want := range expectedDisplay {
+		gotObj := returned[i].(map[string]any)
+		assert.Equal(t, want, gotObj["display_name"],
+			"slot %d: want %s got %v", i, want, gotObj["display_name"])
+	}
+	// Missing surfaces the one absent id.
+	missingArr := resp["missing"].([]any)
+	assert.Len(t, missingArr, 1)
+	assert.Equal(t, missingID.String(), missingArr[0])
+}
+
 // HDL-UA-09: BatchGetUsers — invalid (non-JSON) request body returns 400.
 func TestBatchGetUsers_InvalidBody_Returns400(t *testing.T) {
 	t.Parallel()
@@ -353,7 +405,7 @@ func TestBatchGetUsers_InvalidBody_Returns400(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "invalid_request", body["code"])
 }
@@ -375,7 +427,7 @@ func TestBatchGetUsers_EmptyIDs_Returns400(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var resp map[string]string
+	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Equal(t, "invalid_request", resp["code"])
 }
@@ -401,7 +453,7 @@ func TestBatchGetUsers_TooManyIDs_Returns400(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var resp map[string]string
+	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Equal(t, "invalid_request", resp["code"])
 }
@@ -447,7 +499,7 @@ func TestBatchGetUsers_UnknownField_Returns400(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var resp map[string]string
+	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Equal(t, "invalid_request", resp["code"])
 }
@@ -483,7 +535,7 @@ func TestBatchGetUsers_BurstExhausted_Returns429(t *testing.T) {
 		w := reqFn()
 		if w.Code == http.StatusTooManyRequests {
 			got429 = true
-			var resp map[string]string
+			var resp map[string]any
 			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 			assert.Equal(t, "rate_limited", resp["code"])
 			break
@@ -500,7 +552,7 @@ func TestBatchGetUsers_NoRC_Returns401(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -524,7 +576,7 @@ func TestBatchGetUsers_MalformedJSON_Returns400(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -544,7 +596,7 @@ func TestBatchGetUsers_ServiceError_Returns503Coverage(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(errRepo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, errRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, errRepo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -565,7 +617,7 @@ func TestBatchGetUsers_ServiceError_Returns503Full(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(errRepo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, errRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, errRepo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -602,7 +654,7 @@ func TestBatchGetUsers_SomeFound_ReturnsMissingList(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -630,7 +682,7 @@ func TestBatchGetUsers_ReturnsKnownAndMissingUsers(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -686,7 +738,7 @@ func TestPatchUser_InvalidUUID_Returns400(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var resp map[string]string
+	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Equal(t, "invalid_id", resp["code"])
 }
@@ -733,7 +785,7 @@ func TestPatchUser_OtherUserWithoutAdmin_Returns403(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusForbidden, w.Code)
-	var resp map[string]string
+	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Equal(t, "insufficient_permissions", resp["code"])
 }
@@ -779,7 +831,7 @@ func TestPatchUser_EmptyBody_Returns400(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var resp map[string]string
+	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Equal(t, "empty_patch", resp["code"])
 }
@@ -862,7 +914,7 @@ func TestPatchUser_NoRC_Returns401Last(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -892,7 +944,7 @@ func TestPatchUser_WithCredentials_ValidatesCredentials_Coverage98(t *testing.T)
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -918,7 +970,7 @@ func TestPatchUser_EmptyCredentials_Succeeds(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -945,7 +997,7 @@ func TestPatchUser_DeleteCredentials_ValidatesPath(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -971,7 +1023,7 @@ func TestPatchUser_WithJobTitle_ValidatesJobTitle99(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -998,7 +1050,7 @@ func TestPatchUser_ValidPhone_Passes200(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -1025,7 +1077,7 @@ func TestPatchUser_InvalidPhone_Returns422(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -1052,7 +1104,7 @@ func TestPatchUser_EmptyPhone_Passes200(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -1078,7 +1130,7 @@ func TestPatchUser_WithLocale_ValidatesLocale(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -1104,7 +1156,7 @@ func TestPatchUser_WithTimezone_ValidatesTimezone(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -1131,7 +1183,7 @@ func TestPatchUser_DisplayNameOverridden_Succeeds(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -1154,7 +1206,7 @@ func TestHandleError_NonDomainError_Returns500(t *testing.T) {
 	w := serveWith(r, http.MethodGet, "/users/"+userID.String())
 	assert.Equal(t, http.StatusInternalServerError, w.Code,
 		"plain non-domain errors must return 500 internal_error")
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "internal_error", body["code"])
 }
@@ -1164,7 +1216,7 @@ func TestDomainErrorStatus_DependencyUnavailable_Returns503(t *testing.T) {
 	r, _, userID := makeErrRouter(domain.NewError(domain.ErrDependencyUnavailable, "db down"))
 	w := serveWith(r, http.MethodGet, "/users/"+userID.String())
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "dependency_unavailable", body["code"])
 }
@@ -1191,7 +1243,7 @@ func TestDomainErrorStatus_VersionConflict_Returns409ViaPatch(t *testing.T) {
 	txRunner := &fixtures.FakeTxRunner{}
 
 	userSvc := service.NewUserService(errRepo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, errRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, errRepo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()
@@ -1273,7 +1325,7 @@ func TestBatchGetUsers_RateLimit_Exceeded_Returns429(t *testing.T) {
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, repo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, repo, cache, nil, txRunner)
 	h := inboundhttp.NewUserHandler(userSvc, availSvc, nopLogger{})
 
 	r := gin.New()

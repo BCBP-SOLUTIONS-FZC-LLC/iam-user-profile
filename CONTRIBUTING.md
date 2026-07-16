@@ -47,7 +47,7 @@ internal/
     eventbus/        ← SNS publisher + GlueCodec / NoopCodec
     s3/              ← Signature object store (aws-sdk-go-v2)
     metrics/         ← Custom Prometheus counters/histograms
-pkg/requestctx/      ← Typed RequestContext (UserID, TenantID, Roles)
+pkg/requestctx/      ← Typed RequestContext (UserID, TenantID, Roles, ClientIP, UserAgent)
 api/asyncapi.yaml    ← AsyncAPI 3.0 events contract (iam-user-events SNS topic)
 docs/swagger/        ← Auto-generated OpenAPI spec (make swag)
 test/                ← All tests live here, not beside production code
@@ -81,10 +81,13 @@ For full layout details see [CLAUDE.md](.claude/CLAUDE.md) and [ARCHITECTURE.md]
 
 ### Adding a new repository migration
 
-1. Add `NNNN_description.up.sql` and `NNNN_description.down.sql` to `internal/adapter/outbound/postgres/migrations/`.
+1. Add `NNNN_description.up.sql` and `NNNN_description.down.sql` to `internal/adapter/outbound/postgres/migrations/`. **Numbering is monotonic** — the latest is `000031`, so the next new migration starts at `000032`. Never reuse a number and never re-order existing ones (some environments have already applied them).
 2. The embedded FS is recompiled on next build — no code changes needed.
 3. Verify: `make docker-up && make run` (migrations run automatically at startup).
 4. Add or update RLS policy tests in `test/postgres/rls_test.go` if the migration touches tenant-scoped tables.
+5. If the migration adds a new column that repositories read, update `scanUser` (or the equivalent scan helper) — pgx will error on `Scan` count mismatch otherwise.
+6. If the column is nullable and the domain struct field is a value type (e.g. `string`), scan through a pointer (`*string`) and copy into the struct only when non-nil — mirroring the `job_title` pattern after migration 000031.
+7. **New indexes on tenant tables MUST use `CREATE INDEX CONCURRENTLY`** (LLD §11 rolling-deploy safety). Plain `CREATE INDEX` takes an `AccessExclusiveLock` on the table and will stall writes on large tables. `CONCURRENTLY` requires the statement to run **outside a transaction**, so the migration must not be wrapped in `BEGIN/COMMIT` (golang-migrate handles this when the SQL file contains no explicit transaction). Note: `CONCURRENTLY` cannot be used inside `CREATE TABLE`; only for stand-alone `CREATE INDEX`.
 
 ### Adding a new domain event type
 
@@ -108,7 +111,7 @@ For full layout details see [CLAUDE.md](.claude/CLAUDE.md) and [ARCHITECTURE.md]
 | PostgreSQL / RLS | `test/postgres/` | Yes | Real Postgres via testcontainers; covers RLS policy enforcement |
 | Integration | `test/integration/` | Yes | Cross-layer tests (handler → service → repository) |
 | E2E | `test/e2e/` | Yes | Full request flows against a live stack |
-| Smoke | `test/smoke/` | — | Targets `APP_URL`; run against deployed environments only |
+| Smoke | `.github/scripts/smoke-tests.sh` (invoked by `make test-smoke`) | — | HTTP-level probes against a running `APP_URL`; not a Go test suite |
 
 All unit tests must pass without Docker (`make test-unit`). PostgreSQL and integration tests spin up real containers automatically.
 
@@ -118,20 +121,21 @@ Run the race detector before submitting a PR (`make ci` does this automatically 
 make race
 ```
 
-### Coverage gates
+### Coverage gate
 
-| Package | Gate |
-|---------|------|
-| `internal/core/service/validator.go` | **100%** — all branches must be tested |
-| `internal/core/service/...` | **100%** |
-| `internal/adapter/...` | **≥ 70%** |
+CI enforces a **single global statement-coverage gate of ≥ 95 %** on the merged
+`coverage.out` (from the unit + postgres + integration suites). The gate lives in
+`.github/scripts/coverage-gate.sh` and runs as part of the `validate-test` workflow.
 
 ```bash
 make cover-func   # per-function summary in terminal
 make cover        # HTML report
 ```
 
-Coverage is measured over `./internal/...` and `./pkg/...` only.
+Coverage is measured over `./internal/...` and `./pkg/...` only (see `COVER_PKG_LIST` in
+the Makefile). No per-package thresholds are configured — aim for meaningful coverage
+where it matters (validators, RLS-guarded repositories, publisher paths) rather than
+chasing 100 % on trivial code.
 
 ### Testcontainers note
 
@@ -167,9 +171,22 @@ When your change touches a public contract or internal data flow, update the fol
 | New or renamed package | `ARCHITECTURE.md` layer model + `docs/architecture/mermaid/layer-model.mmd` |
 | New test layer or fixture | `test/fixtures/` godoc comment + `README.md § Testing` if the pattern is new |
 
+## Branch naming
+
+Feature branches follow one of these forms:
+
+- `feat/<short-topic>` — new capability
+- `fix/<short-topic>` — bug fix
+- `docs/<short-topic>` — documentation-only change
+- `chore/<short-topic>` — dependencies, tooling, CI, refactors with no behavioural change
+
+Base new branches off the latest `main`. Long-running integration branches (e.g. `develop`)
+are used only for coordinated multi-service work — check with the maintainers before
+targeting anything other than `main`.
+
 ## Pull request checklist
 
-- [ ] `make ci` passes locally — runs `tidy` + `vet` + `lint` + **`race` (mandatory gate)** + `build`, mirroring CI exactly
+- [ ] `make ci` passes locally — runs `tidy` + `fmt-check` + `vet` + `lint` + `test-ci` (which includes `-race`) + `build`, mirroring CI exactly
 - [ ] **`make race` passes with zero data races detected** — CI blocks merging if any race is found
 - [ ] New exported symbols have godoc comments
 - [ ] New behaviour is covered by tests in the appropriate layer (`test/unit/`, `test/postgres/`, `test/integration/`)
@@ -196,9 +213,9 @@ fix(eventbus): pre-serialise JSONB payload for PgBouncer simple protocol
 This service is deployed as a containerised microservice (3–10 replicas, HPA on RPS). Releases are handled via the CI/CD pipeline:
 
 **On push to `main`:**
-1. `validate-test` (race detector + coverage gate ≥ 95%) and `validate-quality` jobs run in parallel.
-2. Docker image is built (`linux/amd64` only) with layers cached in GHA + GHCR registry cache.
-3. Trivy CVE scan and smoke tests run in parallel, gated on `validate-test` + `build-image`.
+1. `validate-test` (race detector + single global ≥ 95 % coverage gate) and `validate-quality` (fmt/tidy/vet/lint/vuln/mod-verify) run in parallel.
+2. Docker image is built (multi-platform, `linux/amd64` + `linux/arm64`) with layers cached in GHA + GHCR registry cache.
+3. Trivy CVE scan and smoke tests (via `.github/scripts/smoke-tests.sh` against the built image) run in parallel, gated on `validate-test` + `build-image`.
 4. On success the image is pushed to GHCR and signed with Cosign keyless signing.
 5. The Helm chart in `deploy/helm/` is applied by the platform CD pipeline.
 

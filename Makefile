@@ -48,7 +48,7 @@ setup:
 .PHONY: help
 help:
 	@echo "Available commands:"
-	@echo "  make setup           - copy .env-example to .env if missing"
+	@echo "  make setup           - copy .env-example to .env if missing; install .githooks/pre-commit"
 	@echo "  make tidy            - go mod tidy"
 	@echo "  make fmt             - go fmt ./..."
 	@echo "  make vet             - go vet all packages"
@@ -58,13 +58,13 @@ help:
 	@echo "  make test-unit       - unit tests only (no Docker required)"
 	@echo "  make test-postgres   - Postgres + RLS integration tests (requires Docker)"
 	@echo "  make test-e2e        - end-to-end tests (requires Docker)"
-	@echo "  make test-smoke      - smoke tests (requires live services)"
+	@echo "  make test-smoke      - smoke tests against a running APP_URL (via .github/scripts/smoke-tests.sh)"
 	@echo "  make race            - all tests with -race flag"
 	@echo "  make run             - run the server locally (go run)"
 	@echo "  make build           - compile server binary to bin/"
 	@echo "  make cover           - coverage profile + open HTML report"
 	@echo "  make cover-func      - coverage summary by function"
-	@echo "  make ci              - tidy + vet + lint + test-ci + build"
+	@echo "  make ci              - tidy + fmt-check + vet + lint + test-ci + build"
 	@echo "  make docker-up       - start local infra with LocalStack community (no token needed)"
 	@echo "  make docker-up-pro   - start local infra with LocalStack Pro (requires LOCALSTACK_AUTH_TOKEN in .env)"
 	@echo "  make docker-down     - stop local containers"
@@ -84,6 +84,7 @@ help:
 	@echo "  make schema-validate  - validate AsyncAPI + event schemas — 8 passes (no AWS required)"
 	@echo "  make schema-diff      - diff two schema files: CURRENT=<path> PROPOSED=<path>"
 	@echo "  make schema-register  - register event schemas to Glue (requires AWS/LocalStack)"
+	@echo "  make schema-verify    - pre-deploy check: fail if PascalCase schemas are missing (requires AWS)"
 	@echo "  make schema-prune     - dry-run: list orphaned Glue schemas (requires AWS)"
 
 # -----------------------------
@@ -189,9 +190,12 @@ test-postgres:
 test-e2e:
 	$(GO) test $(TEST_E2E_PKGS) -tags=e2e -count=1 -timeout 300s -v
 
+# test-smoke: HTTP-level smoke tests against a running deployment.
+# Uses .github/scripts/smoke-tests.sh (same script the CI 'smoke' job runs against the built image).
+# Requires the service to be reachable at APP_URL (default: http://localhost:8080).
 .PHONY: test-smoke
 test-smoke:
-	$(GO) test ./test/smoke/... -count=1 -timeout 60s -v
+	APP_URL="$${APP_URL:-http://localhost:8080}" bash .github/scripts/smoke-tests.sh
 
 # -----------------------------
 # RUN
@@ -252,7 +256,7 @@ pin-base-images:
 # -----------------------------
 
 .PHONY: ci
-ci: tidy vet lint test-ci build
+ci: tidy fmt-check vet lint test-ci build
 
 # -----------------------------
 # COVERAGE
@@ -406,6 +410,31 @@ schema-register:
 	  --registry   "$(GLUE_REGISTRY_NAME)" \
 	  --schema-dir internal/eventschema
 
+# schema-verify: fail if any of the four expected PascalCase schema names is
+# missing from the Glue registry. Names match domain.GlueSchemaName + LLD
+# §7.3.1 registry-layout table. Surfaces a mismatch pre-deploy rather than at
+# first-event publish. Requires GLUE_REGISTRY_NAME and AWS credentials.
+.PHONY: schema-verify
+schema-verify:
+	@test -n "$(GLUE_REGISTRY_NAME)" || { \
+	  echo "GLUE_REGISTRY_NAME is not set — add it to .env or pass on the command line"; \
+	  exit 1; \
+	}
+	@missing=""; \
+	for name in UserProvisioned UserUpdated UserAvailabilityChanged UserDeleted; do \
+	  if ! aws glue get-schema \
+	      --schema-id "RegistryName=$(GLUE_REGISTRY_NAME),SchemaName=$$name" \
+	      --region "$(AWS_REGION)" >/dev/null 2>&1; then \
+	    missing="$$missing $$name"; \
+	  fi; \
+	done; \
+	if [ -n "$$missing" ]; then \
+	  echo "FAIL: missing Glue schemas in registry '$(GLUE_REGISTRY_NAME)':$$missing"; \
+	  echo "     run 'make schema-register' to create them"; \
+	  exit 1; \
+	fi; \
+	echo "OK: all four schemas present in registry '$(GLUE_REGISTRY_NAME)'"
+
 # -----------------------------
 # CHECKS (mirror what CI runs; safe to call locally before pushing)
 # -----------------------------
@@ -442,4 +471,4 @@ vuln-check:
 .PHONY: clean
 clean:
 	rm -rf bin .coverage
-	rm -f coverage.out coverage-postgres.out coverage-int.out coverage.html
+	rm -f coverage.out coverage.html

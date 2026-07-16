@@ -42,5 +42,6 @@ type NotificationPreference struct {
 	UrgencyThreshold UrgencyThreshold
 	RecordVersion    int64
 	DeletedAt        *time.Time
+	CreatedAt        time.Time
 	UpdatedAt        time.Time
 }

@@ -44,4 +44,5 @@ bin/
 /server
 
 # local docker overrides
-docker-compose.override.yml
+docker-compose.override.yml.tmp-lld.md
+.tmp-lld.md

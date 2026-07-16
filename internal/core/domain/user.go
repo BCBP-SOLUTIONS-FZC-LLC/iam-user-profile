@@ -49,8 +49,16 @@ type User struct {
 	Status                UserStatus
 	Source                UserSource
 	Provisional           bool
-	RecordVersion         int64
-	CreatedAt             time.Time
-	UpdatedAt             time.Time
-	DeletedAt             *time.Time
+	// SignatureErasurePending marks a user whose signature object still needs
+	// version-aware deletion in S3 (primary + CRR replica) after a GDPR
+	// soft-delete. Cleared by the signature-erasure reconciler CronJob.
+	SignatureErasurePending bool
+	// LastIdpSyncAt is the event_time of the most recent IdP-sourced patch
+	// applied to this user. Used by PatchIdentity to reject out-of-order
+	// webhooks (event_time <= last_idp_sync_at is skipped).
+	LastIdpSyncAt *time.Time
+	RecordVersion int64
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	DeletedAt     *time.Time
 }

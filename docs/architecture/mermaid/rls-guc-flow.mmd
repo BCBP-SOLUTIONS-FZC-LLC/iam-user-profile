@@ -8,14 +8,14 @@ sequenceDiagram
     Note over MW,GUC: On every protected request — runs after ContextMiddleware
 
     MW ->>+ RC: requestctx.FromContext(ctx)
-    RC -->>- MW: {UserID, TenantID, Roles}
+    RC -->>- MW: {UserID, TenantID, Roles, ClientIP, UserAgent}
 
     MW ->>+ GUC: pgcommon.GUCSetFromContext(ctx)
     GUC -->>- MW: zero-value GUCSet
 
     MW ->> GUC: g.UserID   = rc.UserID.String()
     MW ->> GUC: g.TenantID = rc.TenantID.String()
-    MW ->> GUC: g.TenantRoles = rc.Roles
+    MW ->> GUC: g.TenantRoles = platformRc.Roles  (raw gincommon roles — matches middleware.go)
     MW ->> GUC: pgcommon.WithGUCSet(ctx, g)
     Note over MW: GUCSet stored in context — available to all downstream calls
 
@@ -32,3 +32,5 @@ sequenceDiagram
     DB -->>- Pool: rows (tenant-scoped)
 
     Note over DB: No cross-tenant data leakage is possible\neven if application code omits a WHERE tenant_id = ? clause
+
+    Note over DB: Migration 000024 — rls_check_tenant() is STRICT with pinned search_path.\nOn violation, insert into rls_violation_log with violation_type ∈ {missing_guc, tenant_mismatch}\nplus user_id, session_role, client_addr, application_name, query_text.\nrunRLSViolationExporter (every 5m) increments iam_rls_violations_total{violation_type}.

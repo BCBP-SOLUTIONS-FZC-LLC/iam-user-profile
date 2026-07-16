@@ -127,24 +127,27 @@ type PutNotifPrefsRequest struct {
 // ── Signature ─────────────────────────────────────────────────────────────────
 
 // PresignRequest requests a presigned upload URL for a signature image.
+// byte_size is the declared upload size in bytes — bound into the presigned
+// PUT via content-length-range so S3 rejects oversized uploads at the edge
+// (LLD §5.4 #10, §10.3). Range 1..1_048_576.
 type PresignRequest struct {
-	ContentType SignatureContentType `json:"content_type" binding:"required"                           example:"image/png"`
+	ContentType SignatureContentType `json:"content_type" binding:"required"                    example:"image/png"`
+	ByteSize    int64                `json:"byte_size"    binding:"required,min=1,max=1048576"  example:"48213"`
 }
 
 type PresignResponse struct {
-	UploadURL        string `json:"upload_url"          example:"https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."`
-	ObjectKey        string `json:"object_key"          example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
-	ExpiresIn        int    `json:"expires_in_seconds"  example:"300"`
-	MaxFileSizeBytes int64  `json:"max_file_size_bytes" example:"1048576"`
+	UploadURL string `json:"upload_url" example:"https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."`
+	ObjectKey string `json:"object_key" example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
+	ExpiresIn int    `json:"expires_in" example:"300"`
 }
 
 // ConfirmSignatureRequest confirms a completed signature upload.
-// signature_image_hash must be exactly 64 lowercase hex characters (SHA-256).
+// sha256 must be exactly 64 lowercase hex characters (SHA-256).
 // object_key must be scoped under the caller's tenant prefix (<tenant_id>/).
 type ConfirmSignatureRequest struct {
-	ObjectKey          string `json:"object_key"           binding:"required,min=1,max=500" example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
-	SignatureImageHash string `json:"signature_image_hash" binding:"required,len=64"        example:"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`
-	ExpectedVersion    *int64 `json:"expected_version"     binding:"omitempty,min=1"        example:"1"`
+	ObjectKey       string `json:"object_key"       binding:"required,min=1,max=500" example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
+	SHA256          string `json:"sha256"           binding:"required,len=64"        example:"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`
+	ExpectedVersion *int64 `json:"expected_version" binding:"omitempty,min=1"        example:"1"`
 }
 
 // ── Internal provisioning ─────────────────────────────────────────────────────
@@ -170,6 +173,10 @@ type ProvisionRequest struct {
 // email must be a valid RFC 5322 address in lowercase (optional).
 // display_name must be 1-200 chars with no control characters (optional, LLD §5.1).
 // Credentials are merged with existing values (not replaced). To delete a credential key, pass it in delete_credentials.
+// event_time is the IdP webhook envelope timestamp — required by the recency
+// guard (LLD §8.8.16). The Event Consumer forwards this from the SQS envelope;
+// updates where event_time <= users.last_idp_sync_at are silently skipped so
+// out-of-order webhooks cannot regress email/display fields.
 type PatchIdentityRequest struct {
 	Email             *string           `json:"email"                binding:"omitempty,max=254"               example:"alice.smith@acmecorp.com"`
 	Username          *string           `json:"username"            binding:"omitempty,min=3,max=64"         example:"alice_smith"`
@@ -178,14 +185,31 @@ type PatchIdentityRequest struct {
 	Status            *string           `json:"status"              binding:"omitempty,max=20"                example:"disabled"`
 	Credentials       map[string]string `json:"credentials"         example:"department:Engineering,employee_id:E-1042,org:BCBP"`
 	DeleteCredentials []string          `json:"delete_credentials"  binding:"omitempty,max=100,dive,min=1,max=100" example:"certifications"`
+	EventTime         *time.Time        `json:"event_time"          format:"date-time" example:"2026-06-01T12:00:00Z"`
 }
 
 // ── Error responses ───────────────────────────────────────────────────────────
 
 // ErrorResponse is the unified error body for all non-2xx responses.
-// For 422 validation failures, Details is populated with per-field errors;
-// for all other status codes (400, 403, 404, 409, 429, 500) Details is omitted.
+//
+// It combines two shapes:
+//   - LLD §17 fields (error, status, trace_id, request_id) — mandated for the
+//     platform-gincommon error envelope so all IAM services return the same
+//     shape and downstream tooling can correlate errors by trace/request ID.
+//   - Legacy fields (code, message, details) — kept for backwards compatibility
+//     with clients and tests written against the earlier shape. `error` mirrors
+//     `code` and `status` mirrors the HTTP status code.
+//
+// For 422 validation failures Details is populated with per-field errors; for
+// all other status codes it is omitted.
 type ErrorResponse struct {
+	// LLD §17 fields.
+	Error     string `json:"error"                example:"user_not_found"`
+	Status    int    `json:"status"               example:"404"`
+	TraceID   string `json:"trace_id,omitempty"   example:"a3f1b2c8d4e5f60718293a4b5c6d7e8f"`
+	RequestID string `json:"request_id,omitempty" example:"01H8XYZ..."`
+
+	// Legacy / backwards-compatible fields.
 	Code    string            `json:"code"              example:"user_not_found"`
 	Message string            `json:"message"           example:"user not found"`
 	Details []ValidationError `json:"details,omitempty"`
@@ -224,31 +248,38 @@ type NotifPrefsListResponse struct {
 	Preferences []NotifPrefItemResponse `json:"preferences"`
 }
 
+// LLMContextResponse matches LLD §5.4 (13) exactly. tenant_id and
+// availability_status were previously emitted; they are dropped because RAG
+// & Generation reads only what the LLD enumerates and additional fields make
+// strict-schema clients fail validation.
 type LLMContextResponse struct {
-	UserID             uuid.UUID          `json:"user_id"             format:"uuid"      example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
-	TenantID           uuid.UUID          `json:"tenant_id"           format:"uuid"      example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
-	DisplayName        string             `json:"display_name"                           example:"Alice Smith"`
-	JobTitle           string             `json:"job_title"                              example:"Staff Engineer"`
-	Timezone           string             `json:"timezone"                               example:"America/New_York"`
-	Locale             string             `json:"locale"                                 example:"en-US"`
-	Credentials        map[string]string  `json:"credentials"`
-	PreferredModel     string             `json:"preferred_model"                        example:"claude-opus-4-7"`
-	WritingTone        WritingTone        `json:"writing_tone"                           example:"technical"`
-	Templates          []string           `json:"templates"`
-	ContextDocuments   []string           `json:"context_documents"`
-	AvailabilityStatus AvailabilityStatus `json:"availability_status"                    example:"ooo"`
+	UserID           uuid.UUID         `json:"user_id"          format:"uuid" example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	PreferredModel   string            `json:"preferred_model"                example:"claude-opus-4-7"`
+	WritingTone      WritingTone       `json:"writing_tone"                   example:"technical"`
+	Templates        []string          `json:"templates"`
+	ContextDocuments []string          `json:"context_documents"`
+	Credentials      map[string]string `json:"credentials"`
+	DisplayName      string            `json:"display_name"                   example:"Alice Smith"`
+	JobTitle         string            `json:"job_title"                      example:"Staff Engineer"`
+	Locale           string            `json:"locale"                         example:"en-US"`
+	Timezone         string            `json:"timezone"                       example:"America/New_York"`
 }
 
 type SignatureConfirmResponse struct {
-	UserID             uuid.UUID `json:"user_id"              format:"uuid" example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	UserID             uuid.UUID `json:"user_id"              format:"uuid"      example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
 	SignatureKey       string    `json:"signature_key"        example:"f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png"`
 	SignatureImageHash string    `json:"signature_image_hash" example:"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`
+	UpdatedAt          time.Time `json:"updated_at"           format:"date-time" example:"2026-06-01T12:00:00Z"`
 }
 
+// SignatureURLResponse is returned by GET /internal/users/:id/signature.
+// Fields follow LLD §5.4 #14 exactly: user_id, signature_url,
+// signature_image_hash, updated_at.
 type SignatureURLResponse struct {
-	URL                string `json:"url"                  example:"https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."`
-	SignatureImageHash string `json:"signature_image_hash" example:"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`
-	ExpiresInSeconds   int    `json:"expires_in_seconds"   example:"300"`
+	UserID             uuid.UUID `json:"user_id"              format:"uuid"      example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	SignatureURL       string    `json:"signature_url"        example:"https://s3.amazonaws.com/bucket/key?X-Amz-Signature=..."`
+	SignatureImageHash string    `json:"signature_image_hash" example:"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`
+	UpdatedAt          time.Time `json:"updated_at"           format:"date-time" example:"2026-06-01T12:00:00Z"`
 }
 
 type BatchUsersResponse struct {
@@ -259,7 +290,14 @@ type BatchUsersResponse struct {
 
 // ── Converters ────────────────────────────────────────────────────────────────
 
-func toUserResponse(u *domain.User, a *domain.Availability) UserResponse {
+// toUserResponse builds the public UserResponse. showPhone gates the `phone`
+// field per LLD §5.2: it is returned only to the user themselves or to a
+// tenant_admin / tenant_owner. Internal iam-system callers pass true.
+func toUserResponse(u *domain.User, a *domain.Availability, showPhone bool) UserResponse {
+	phone := ""
+	if showPhone {
+		phone = u.Phone
+	}
 	resp := UserResponse{
 		ID:                    u.ID,
 		TenantID:              u.TenantID,
@@ -271,7 +309,7 @@ func toUserResponse(u *domain.User, a *domain.Availability) UserResponse {
 		JobTitleOverridden:    u.JobTitleOverridden,
 		Timezone:              u.Timezone,
 		Locale:                u.Locale,
-		Phone:                 u.Phone,
+		Phone:                 phone,
 		Status:                string(u.Status),
 		Source:                string(u.Source),
 		Provisional:           u.Provisional,
@@ -326,17 +364,15 @@ func toLLMContextResponse(lc *domain.LLMContext) LLMContextResponse {
 		creds = map[string]string{}
 	}
 	return LLMContextResponse{
-		UserID:             lc.UserID,
-		TenantID:           lc.TenantID,
-		DisplayName:        lc.DisplayName,
-		JobTitle:           lc.JobTitle,
-		Timezone:           lc.Timezone,
-		Locale:             lc.Locale,
-		Credentials:        creds,
-		PreferredModel:     lc.PreferredModel,
-		WritingTone:        WritingTone(lc.WritingTone),
-		Templates:          templates,
-		ContextDocuments:   docs,
-		AvailabilityStatus: AvailabilityStatus(lc.AvailabilityStatus),
+		UserID:           lc.UserID,
+		PreferredModel:   lc.PreferredModel,
+		WritingTone:      WritingTone(lc.WritingTone),
+		Templates:        templates,
+		ContextDocuments: docs,
+		Credentials:      creds,
+		DisplayName:      lc.DisplayName,
+		JobTitle:         lc.JobTitle,
+		Locale:           lc.Locale,
+		Timezone:         lc.Timezone,
 	}
 }

@@ -21,7 +21,10 @@ END $$;
 -- BYPASSRLS is required so that data-migration UPDATE/INSERT statements (which run
 -- as user_profile_migrator with app.tenant_id unset) are not filtered by the tenant
 -- RLS policy after migration 014 adds FORCE ROW LEVEL SECURITY to all tables.
-ALTER ROLE user_profile_migrator BYPASSRLS;
+-- CREATEROLE lets migration 000029 provision the admin_readonly compliance-reader
+-- role in dev (production has this role provisioned externally by Terraform per
+-- LLD §4.3, so the migrator role there does not need CREATEROLE).
+ALTER ROLE user_profile_migrator BYPASSRLS CREATEROLE;
 
 GRANT CONNECT ON DATABASE user_profile TO user_profile_app, user_profile_migrator;
 GRANT ALL PRIVILEGES ON DATABASE user_profile TO user_profile_migrator;

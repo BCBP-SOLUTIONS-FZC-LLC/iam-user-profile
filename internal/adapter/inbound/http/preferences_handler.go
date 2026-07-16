@@ -43,12 +43,12 @@ func (h *PreferencesHandler) GetLLMPrefs(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
 	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "cannot read another user's LLM preferences"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "cannot read another user's LLM preferences", nil))
 		return
 	}
 
@@ -92,12 +92,12 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
 	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "write requires admin role"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "write requires admin role", nil))
 		return
 	}
 
@@ -108,7 +108,7 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 
 	var req PutLLMPrefsRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
 		return
 	}
 
@@ -168,12 +168,12 @@ func (h *PreferencesHandler) GetNotifPrefs(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
 	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "cannot read another user's notification preferences"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "cannot read another user's notification preferences", nil))
 		return
 	}
 
@@ -187,7 +187,7 @@ func (h *PreferencesHandler) GetNotifPrefs(c *gin.Context) {
 		handleError(c, err, h.log)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"preferences": toNotifPrefsResponse(prefs)})
+	c.JSON(http.StatusOK, NotifPrefsListResponse{Preferences: toNotifPrefsResponse(prefs)})
 }
 
 // PutNotifPrefs replaces all notification preferences for a user.
@@ -216,12 +216,12 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_id", Message: "invalid user id"})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
 		return
 	}
 
 	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, ErrorResponse{Code: "insufficient_permissions", Message: "write requires admin role"})
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "write requires admin role", nil))
 		return
 	}
 
@@ -232,7 +232,7 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 
 	var req PutNotifPrefsRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{Code: "invalid_request", Message: err.Error()})
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
 		return
 	}
 
@@ -291,20 +291,20 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 		handleError(c, err, h.log)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"preferences": toNotifPrefsResponse(result)})
+	c.JSON(http.StatusOK, NotifPrefsListResponse{Preferences: toNotifPrefsResponse(result)})
 }
 
-func toNotifPrefsResponse(prefs []*domain.NotificationPreference) []gin.H {
-	out := make([]gin.H, len(prefs))
+func toNotifPrefsResponse(prefs []*domain.NotificationPreference) []NotifPrefItemResponse {
+	out := make([]NotifPrefItemResponse, len(prefs))
 	for i, p := range prefs {
 		channels := make([]string, len(p.Channels))
 		for j, ch := range p.Channels {
 			channels[j] = string(ch)
 		}
-		out[i] = gin.H{
-			"event_type":        p.EventType,
-			"channels":          channels,
-			"urgency_threshold": p.UrgencyThreshold,
+		out[i] = NotifPrefItemResponse{
+			EventType:        p.EventType,
+			Channels:         channels,
+			UrgencyThreshold: UrgencyThreshold(p.UrgencyThreshold),
 		}
 	}
 	return out

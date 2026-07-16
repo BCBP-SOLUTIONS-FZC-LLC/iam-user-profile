@@ -9,6 +9,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // GUCBridgeMiddleware must run after gincommon.ProtectedMiddlewares.
@@ -29,18 +30,12 @@ func GUCBridgeMiddleware() gin.HandlerFunc {
 		// Any other non-UUID user ID is a misconfigured gateway and gets a 401.
 		userID, err := uuid.Parse(platformRc.UserID)
 		if err != nil && platformRc.UserID != "iam-system" {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, ErrorResponse{
-				Code:    "invalid_identity",
-				Message: "x-user-id header is not a valid UUID",
-			})
+			c.AbortWithStatusJSON(http.StatusUnauthorized, newErrorResponse(c, "invalid_identity", "x-user-id header is not a valid UUID", nil))
 			return
 		}
 		tenantID, err := uuid.Parse(platformRc.TenantID)
 		if err != nil {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, ErrorResponse{
-				Code:    "invalid_identity",
-				Message: "x-tenant-id header is not a valid UUID",
-			})
+			c.AbortWithStatusJSON(http.StatusUnauthorized, newErrorResponse(c, "invalid_identity", "x-tenant-id header is not a valid UUID", nil))
 			return
 		}
 
@@ -70,6 +65,37 @@ func GUCBridgeMiddleware() gin.HandlerFunc {
 	}
 }
 
+// RequireJSONContentType rejects POST/PUT/PATCH requests that do not declare
+// application/json as their Content-Type. Applied at the write-route level so
+// handlers can rely on the body decoder receiving JSON (LLD §5.1). Requests
+// with no body or non-mutating methods pass through untouched.
+//
+// The status code is 415 Unsupported Media Type — an HTTP-level protocol
+// error that is intentionally distinct from the 422 `invalid_content_type`
+// domain error emitted by signature-body validation (see LLD §17). Using
+// `unsupported_media_type` (415) here keeps a single error code from
+// straddling two different HTTP statuses.
+func RequireJSONContentType() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		switch c.Request.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch:
+		default:
+			c.Next()
+			return
+		}
+		if c.Request.ContentLength == 0 {
+			c.Next()
+			return
+		}
+		ct := c.ContentType()
+		if ct != "application/json" {
+			c.AbortWithStatusJSON(http.StatusUnsupportedMediaType, newErrorResponse(c, "unsupported_media_type", "Content-Type must be application/json", nil))
+			return
+		}
+		c.Next()
+	}
+}
+
 // RequireSystemRole is a Gin middleware that rejects any caller that does not
 // present the "iam-system" role. Apply to internal route groups as defense-in-depth
 // alongside the Kubernetes NetworkPolicy that prevents external traffic.
@@ -80,10 +106,7 @@ func RequireSystemRole() gin.HandlerFunc {
 			return
 		}
 		if !rc.HasRole("iam-system") {
-			c.AbortWithStatusJSON(http.StatusForbidden, ErrorResponse{
-				Code:    "insufficient_permissions",
-				Message: "internal routes require iam-system role",
-			})
+			c.AbortWithStatusJSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "internal routes require iam-system role", nil))
 			return
 		}
 		c.Next()
@@ -92,34 +115,64 @@ func RequireSystemRole() gin.HandlerFunc {
 
 // handleError maps domain errors to HTTP status codes and logs unhandled errors
 // via the injected Zap-backed logger so they reach the same sink as all other logs.
+// Every branch (domain-error 4xx and unhandled 5xx) carries trace_id / tenant_id
+// / user_id so log lines correlate with the request in downstream tools
+// (LLD §11.3). Domain errors emit at WARN, unhandled errors at ERROR — this
+// keeps 409/422 discoverable in structured logs without polluting the error
+// stream that pages operators.
 func handleError(c *gin.Context, err error, log HandlerLogger) {
 	if de, ok := unwrapDomainError(err); ok {
 		status := domainErrorStatus(de.Code)
-		c.AbortWithStatusJSON(status, ErrorResponse{Code: de.Code, Message: de.Message})
+		log.Warn("domain error", errorLogFields(c, err, de.Code, status))
+		c.AbortWithStatusJSON(status, newErrorResponse(c, de.Code, de.Message, nil))
 		return
 	}
-	log.Error("unhandled error", map[string]interface{}{
-		"error": err.Error(),
-		"path":  c.Request.URL.Path,
-	})
+	log.Error("unhandled error", errorLogFields(c, err, "internal_error", http.StatusInternalServerError))
 	msg := "an unexpected error occurred"
 	if appEnv := os.Getenv("APP_ENV"); appEnv == "dev" || appEnv == "development" || appEnv == "local" {
 		msg = err.Error()
 	}
-	c.AbortWithStatusJSON(http.StatusInternalServerError, ErrorResponse{
-		Code:    "internal_error",
-		Message: msg,
-	})
+	c.AbortWithStatusJSON(http.StatusInternalServerError, newErrorResponse(c, "internal_error", msg, nil))
 }
 
+// errorLogFields builds a structured field set for the error-logging path.
+// Shared by both branches of handleError so trace_id / tenant_id / user_id
+// are always emitted in the same shape and downstream Grafana/Loki queries
+// have consistent field names to key off.
+func errorLogFields(c *gin.Context, err error, code string, status int) map[string]any {
+	fields := map[string]any{
+		"error":    err.Error(),
+		"code":     code,
+		"status":   status,
+		"path":     c.Request.URL.Path,
+		"method":   c.Request.Method,
+		"endpoint": c.FullPath(),
+	}
+	span := trace.SpanFromContext(c.Request.Context())
+	if span.SpanContext().IsValid() {
+		fields["trace_id"] = span.SpanContext().TraceID().String()
+	}
+	if rc, ok := requestctx.FromContext(c.Request.Context()); ok {
+		fields["user_id"] = rc.UserID.String()
+		fields["tenant_id"] = rc.TenantID.String()
+	}
+	return fields
+}
+
+// domainErrorStatus maps LLD §17 error codes to HTTP status codes. Every code
+// listed in the LLD taxonomy has an explicit case; unknown codes fall through
+// to 500 so a mis-typed domain error surfaces loudly rather than silently
+// masquerading as a client error.
 func domainErrorStatus(code string) int {
 	switch code {
-	case "user_not_found":
+	case "user_not_found", "signature_not_found":
 		return http.StatusNotFound
-	case "user_already_exists", "version_conflict":
+	case "user_already_exists", "version_conflict", "duplicate_request":
 		return http.StatusConflict
 	case "insufficient_permissions":
 		return http.StatusForbidden
+	case "missing_context", "invalid_identity":
+		return http.StatusUnauthorized
 	case "rate_limited":
 		return http.StatusTooManyRequests
 	case "dependency_unavailable":
@@ -128,8 +181,15 @@ func domainErrorStatus(code string) int {
 		return http.StatusRequestEntityTooLarge
 	case "invalid_version", "invalid_delegate", "invalid_timezone", "invalid_locale",
 		"unknown_model", "invalid_channel", "invalid_urgency_threshold",
-		"invalid_content_type", "hash_mismatch", "invalid_ooo_window":
+		"invalid_content_type", "hash_mismatch", "invalid_ooo_window",
+		"validation_failed":
 		return http.StatusUnprocessableEntity
+	case "invalid_request", "invalid_id", "empty_patch", "empty_batch",
+		"too_many_ids", "bad_request", "invalid_idempotency_key",
+		"duplicate_event_type":
+		return http.StatusBadRequest
+	case "unsupported_media_type":
+		return http.StatusUnsupportedMediaType
 	default:
 		return http.StatusInternalServerError
 	}

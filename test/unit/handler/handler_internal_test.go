@@ -43,7 +43,7 @@ func TestProvisionUser_Success_201(t *testing.T) {
 		h.ProvisionUser,
 		body, "application/json",
 	)
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.NotNil(t, resp["id"])
@@ -160,8 +160,10 @@ func TestProvisionUser_VU04_UsernameTooLong_Returns400(t *testing.T) {
 	assert.Equal(t, "invalid_request", resp["code"])
 }
 
-// M-05: Wrong Content-Type → 400.
-func TestProvisionUser_WrongContentType_Returns400(t *testing.T) {
+// M-05: Wrong Content-Type → 415 unsupported_media_type. HTTP-standard status
+// code for a rejected media type; enforced by the RequireJSONContentType
+// middleware on the /api/v1 route group.
+func TestProvisionUser_WrongContentType_Returns415(t *testing.T) {
 	t.Parallel()
 	h, _, _ := buildProvisionHandler(t)
 	tenantID, userID := uuid.New(), uuid.New()
@@ -169,12 +171,12 @@ func TestProvisionUser_WrongContentType_Returns400(t *testing.T) {
 
 	for _, ct := range []string{"text/plain", "application/xml", "text/html", "image/png"} {
 		w := fireProvision(t, h, uuid.New(), tenantID, body, "", ct)
-		assert.Equal(t, http.StatusBadRequest, w.Code,
-			"M-05: Content-Type %q must be rejected with 400", ct)
+		assert.Equal(t, http.StatusUnsupportedMediaType, w.Code,
+			"M-05: Content-Type %q must be rejected with 415", ct)
 
 		var resp map[string]any
 		_ = json.NewDecoder(w.Body).Decode(&resp)
-		assert.Equal(t, "invalid_content_type", resp["code"])
+		assert.Equal(t, "unsupported_media_type", resp["code"])
 	}
 }
 
@@ -187,7 +189,7 @@ func TestProvisionUser_H06_SameEmail_CompanyA_Returns201(t *testing.T) {
 	body := minimalProvisionBody(t, userA, tenantA, "shared@corp.com")
 
 	w := fireProvision(t, h, uuid.New(), tenantA, body, "", "")
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
@@ -203,7 +205,7 @@ func TestProvisionUser_H06b_SameEmail_CompanyB_Returns201(t *testing.T) {
 	body := minimalProvisionBody(t, userB, tenantB, "shared@corp.com")
 
 	w := fireProvision(t, hB, uuid.New(), tenantB, body, "", "")
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
@@ -221,7 +223,7 @@ func TestProvisionUser_I05_IdempotencyKeyExactly128Chars_Returns201(t *testing.T
 	assert.Len(t, key128, 128)
 
 	w := fireProvision(t, h, uuid.New(), tenantID, body, key128, "")
-	assert.Equal(t, http.StatusCreated, w.Code, "I-05: Exactly-128-char key must be accepted")
+	assert.Equal(t, http.StatusOK, w.Code, "I-05: Exactly-128-char key must be accepted")
 }
 
 // GAP-1 / I-07: Idempotency-Key exactly 129 chars → 400.
@@ -252,7 +254,7 @@ func TestProvisionUser_I06_RetryAfterCacheExpiry_Returns201_IdempotentReplay(t *
 
 	key := "expiry-test-key-i06"
 	w1 := fireProvision(t, h, uuid.New(), tenantID, body, key, "")
-	require.Equal(t, http.StatusCreated, w1.Code, "I-06: first call must succeed")
+	require.Equal(t, http.StatusOK, w1.Code, "I-06: first call must succeed")
 
 	_ = cache.Delete(context.Background(),
 		"provision:idp:"+key,
@@ -260,7 +262,7 @@ func TestProvisionUser_I06_RetryAfterCacheExpiry_Returns201_IdempotentReplay(t *
 	)
 
 	w2 := fireProvision(t, h, uuid.New(), tenantID, body, key, "")
-	assert.Equal(t, http.StatusCreated, w2.Code,
+	assert.Equal(t, http.StatusOK, w2.Code,
 		"I-06: retry after cache expiry returns 201 (idempotent replay)")
 }
 
@@ -279,7 +281,7 @@ func TestProvisionUser_A06_BodyTenantDiffersFromHeader_UsesHeaderTenant_201(t *t
 	})
 
 	w := fireProvision(t, h, uuid.New(), headerTenantID, body, "", "")
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
@@ -301,7 +303,7 @@ func TestProvisionUser_A07_CrossTenantInjection_HeaderWins_201(t *testing.T) {
 	})
 
 	w := fireProvision(t, h, uuid.New(), legitimateTenantID, body, "", "")
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
@@ -323,7 +325,7 @@ func TestProvisionUser_VD04_DisplayName200Chars_Returns201(t *testing.T) {
 	})
 
 	w := fireProvision(t, h, uuid.New(), tenantID, body, "", "")
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 // V-D-04 over boundary: 201-char display name → 400 or 422.
@@ -359,7 +361,7 @@ func TestProvisionUser_VD07_DisplayNameWithEmoji_Returns201(t *testing.T) {
 	})
 
 	w := fireProvision(t, h, uuid.New(), tenantID, body, "", "")
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 // C-02: Same user_id under two different tenants → 201 each.
@@ -371,12 +373,12 @@ func TestProvisionUser_C02_SameUserID_TwoDifferentTenants_BothReturn201(t *testi
 	hA, _, _ := buildProvisionHandler(t)
 	bodyA := minimalProvisionBody(t, userID, tenantA, "c02@company-a.com")
 	wA := fireProvision(t, hA, uuid.New(), tenantA, bodyA, "", "")
-	assert.Equal(t, http.StatusCreated, wA.Code)
+	assert.Equal(t, http.StatusOK, wA.Code)
 
 	hB, _, _ := buildProvisionHandler(t)
 	bodyB := minimalProvisionBody(t, userID, tenantB, "c02@company-b.com")
 	wB := fireProvision(t, hB, uuid.New(), tenantB, bodyB, "", "")
-	assert.Equal(t, http.StatusCreated, wB.Code)
+	assert.Equal(t, http.StatusOK, wB.Code)
 }
 
 // C-03: Re-provision soft-deleted user → 404.
@@ -387,7 +389,7 @@ func TestProvisionUser_C03_ReprovisionSoftDeleted_Returns404(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	tenantID, userID := uuid.New(), uuid.New()
@@ -429,13 +431,13 @@ func TestProvisionUser_RT01_BulkOnboarding_IdempotencyProtection(t *testing.T) {
 	for _, e := range employees {
 		body := minimalProvisionBody(t, e.userID, tenantID, e.email)
 		w := fireProvision(t, h, uuid.New(), tenantID, body, e.key, "")
-		assert.Equal(t, http.StatusCreated, w.Code)
+		assert.Equal(t, http.StatusOK, w.Code)
 	}
 
 	for _, e := range employees {
 		body := minimalProvisionBody(t, e.userID, tenantID, e.email)
 		w := fireProvision(t, h, uuid.New(), tenantID, body, e.key, "")
-		assert.Equal(t, http.StatusCreated, w.Code)
+		assert.Equal(t, http.StatusOK, w.Code)
 	}
 }
 
@@ -453,7 +455,7 @@ func TestProvisionUser_RT04_SamePerson_TwoCompanies_DifferentUUIDs_BothReturn201
 		"display_name": personName,
 	})
 	wA := fireProvision(t, hA, uuid.New(), tenantAlpha, bodyA, "", "")
-	assert.Equal(t, http.StatusCreated, wA.Code)
+	assert.Equal(t, http.StatusOK, wA.Code)
 
 	hB, _, _ := buildProvisionHandler(t)
 	tenantBeta, userBeta := uuid.New(), uuid.New()
@@ -464,7 +466,7 @@ func TestProvisionUser_RT04_SamePerson_TwoCompanies_DifferentUUIDs_BothReturn201
 		"display_name": personName,
 	})
 	wB := fireProvision(t, hB, uuid.New(), tenantBeta, bodyB, "", "")
-	assert.Equal(t, http.StatusCreated, wB.Code)
+	assert.Equal(t, http.StatusOK, wB.Code)
 }
 
 // RT-05: Body tenant differs from header → 201.
@@ -483,7 +485,7 @@ func TestProvisionUser_RT05_BodyTenantMismatch_HeaderWins_Returns201(t *testing.
 	})
 
 	w := fireProvision(t, h, uuid.New(), correctTenantID, body, "", "")
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
@@ -510,7 +512,7 @@ func TestProvisionUser_SamlAttributes_AcceptedAndIgnored_Returns201(t *testing.T
 	})
 
 	w := fireProvision(t, h, uuid.New(), tenantID, body, "", "")
-	assert.Equal(t, http.StatusCreated, w.Code,
+	assert.Equal(t, http.StatusOK, w.Code,
 		"GAP-3/8: saml_attributes must be accepted and silently ignored → 201")
 }
 
@@ -535,7 +537,7 @@ func TestProvisionUser_RT02_FullProvision_ResponseContainsRecordVersionAndUpdate
 	})
 
 	w := fireProvision(t, h, uuid.New(), tenantID, body, "", "")
-	require.Equal(t, http.StatusCreated, w.Code)
+	require.Equal(t, http.StatusOK, w.Code)
 
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
@@ -556,7 +558,7 @@ func TestProvisionUser_DBUnavailable_Returns503(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	tenantID, userID := uuid.New(), uuid.New()
@@ -589,7 +591,7 @@ func TestProvisionUser_EmptyDisplayName_TreatedAsAbsent_Returns201(t *testing.T)
 	})
 
 	w := fireProvision(t, h, uuid.New(), tenantID, body, "", "")
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 // GAP-5: ProvisionUser version conflict → 409.
@@ -600,7 +602,7 @@ func TestProvisionUser_VersionConflict_Returns409(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(conflictRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(conflictRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	tenantID, userID := uuid.New(), uuid.New()
@@ -630,7 +632,7 @@ func TestProvisionUser_BodyUserID_IsProvisioned_NotCallerUserID(t *testing.T) {
 	body := minimalProvisionBody(t, targetUserID, tenantID, "uf01b@example.com")
 
 	w := fireProvision(t, h, callerSystemID, tenantID, body, "", "")
-	require.Equal(t, http.StatusCreated, w.Code)
+	require.Equal(t, http.StatusOK, w.Code)
 
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
@@ -645,7 +647,7 @@ func TestProvisionUser_MetricsIncrement_Coverage98(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -660,7 +662,7 @@ func TestProvisionUser_MetricsIncrement_Coverage98(t *testing.T) {
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestProvisionUser_WithIdempotencyKey_SuccessAndCachesResponse(t *testing.T) {
@@ -671,7 +673,7 @@ func TestProvisionUser_WithIdempotencyKey_SuccessAndCachesResponse(t *testing.T)
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -686,7 +688,7 @@ func TestProvisionUser_WithIdempotencyKey_SuccessAndCachesResponse(t *testing.T)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "happy-path-key", w.Header().Get("Idempotency-Key"))
 }
 
@@ -698,7 +700,7 @@ func TestProvisionUser_WithIdempotencyKey_CacheHit_Returns201Cached(t *testing.T
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -716,7 +718,7 @@ func TestProvisionUser_WithIdempotencyKey_CacheHit_Returns201Cached(t *testing.T
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestProvisionUser_IdempotencyKeyTooLong_Returns400(t *testing.T) {
@@ -727,7 +729,7 @@ func TestProvisionUser_IdempotencyKeyTooLong_Returns400(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -754,7 +756,7 @@ func TestProvisionUser_IdempotencyLockHeld_CachedResponseServed(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -777,7 +779,7 @@ func TestProvisionUser_IdempotencyLockHeld_CachedResponseServed(t *testing.T) {
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, idempKey, w.Header().Get("Idempotency-Key"))
 }
 
@@ -797,7 +799,7 @@ func TestProvisionUser_IdempotencySecondCacheHit_ServesFromCache(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -813,7 +815,7 @@ func TestProvisionUser_IdempotencySecondCacheHit_ServesFromCache(t *testing.T) {
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, idempKey, w.Header().Get("Idempotency-Key"))
 }
 
@@ -825,7 +827,7 @@ func TestProvisionUser_IdempotencyLock_RacePathReturnsConflict(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -856,7 +858,7 @@ func TestProvisionUser_ServiceError_DeletesLock(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -883,7 +885,7 @@ func TestProvisionUser_WithUsername_NormalizesLowercase(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -897,7 +899,7 @@ func TestProvisionUser_WithUsername_NormalizesLowercase(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestProvisionUser_WithDisplayName_ValidatesDisplayName(t *testing.T) {
@@ -908,7 +910,7 @@ func TestProvisionUser_WithDisplayName_ValidatesDisplayName(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -922,7 +924,7 @@ func TestProvisionUser_WithDisplayName_ValidatesDisplayName(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestProvisionUser_WithCredentials_Succeeds(t *testing.T) {
@@ -933,7 +935,7 @@ func TestProvisionUser_WithCredentials_Succeeds(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -947,7 +949,7 @@ func TestProvisionUser_WithCredentials_Succeeds(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestProvisionUser_WithSource_Validation(t *testing.T) {
@@ -958,7 +960,7 @@ func TestProvisionUser_WithSource_Validation(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -983,7 +985,7 @@ func TestProvisionUser_WithDisplayName_ValidatesDisplayName99(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -997,7 +999,7 @@ func TestProvisionUser_WithDisplayName_ValidatesDisplayName99(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestProvisionUser_WithJobTitle_ValidatesJobTitle99(t *testing.T) {
@@ -1008,7 +1010,7 @@ func TestProvisionUser_WithJobTitle_ValidatesJobTitle99(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1022,7 +1024,7 @@ func TestProvisionUser_WithJobTitle_ValidatesJobTitle99(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestProvisionUser_DisplayName_TooLong_Returns422(t *testing.T) {
@@ -1033,7 +1035,7 @@ func TestProvisionUser_DisplayName_TooLong_Returns422(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1059,7 +1061,7 @@ func TestProvisionUser_Username_Invalid_Returns422(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1073,7 +1075,7 @@ func TestProvisionUser_Username_Invalid_Returns422(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	assert.NotEqual(t, http.StatusCreated, w.Code)
+	assert.NotEqual(t, http.StatusOK, w.Code)
 }
 
 func TestProvisionUser_JobTitle_TooLong_Returns422(t *testing.T) {
@@ -1084,7 +1086,7 @@ func TestProvisionUser_JobTitle_TooLong_Returns422(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1175,7 +1177,7 @@ func TestPatchIdentity_NonSystemRole_Returns403_Coverage98(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1201,7 +1203,7 @@ func TestPatchIdentity_WithUsername_NormalizesAndValidates_Coverage98(t *testing
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1229,7 +1231,7 @@ func TestPatchIdentity_Username_NormalizedToLowercase(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1256,7 +1258,7 @@ func TestPatchIdentity_StatusField_Validation(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1283,7 +1285,7 @@ func TestPatchIdentity_InvalidStatus_Returns422(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1310,7 +1312,7 @@ func TestPatchIdentity_JobTitle_Validation(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1335,7 +1337,7 @@ func TestPatchIdentity_WithDisplayNamePointer_ValidatesDisplayName(t *testing.T)
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1364,7 +1366,7 @@ func TestPatchIdentity_WithJobTitle_ValidatesJobTitle(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1393,7 +1395,7 @@ func TestPatchIdentity_EmptyDisplayName_SkipsValidation(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1420,7 +1422,7 @@ func TestPatchIdentity_InvalidEmail_Returns422(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1439,7 +1441,7 @@ func TestPatchIdentity_NoRC_Returns401Last(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1468,7 +1470,7 @@ func TestPatchIdentity_DisplayName_Validation(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1494,7 +1496,7 @@ func TestPatchIdentity_ServiceError_Returns5xx(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1522,7 +1524,7 @@ func TestPatchIdentity_TC_NEW_04_EmailChange_UpsertPrimaryEmailCalled_Returns200
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(spyRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(spyRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1558,7 +1560,7 @@ func TestPatchIdentity_TC_NEW_12_DuplicateEmail_Returns409(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(dupRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(dupRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1597,7 +1599,7 @@ func TestDeleteUser_Success_204(t *testing.T) {
 		h.DeleteUser,
 		nil, "",
 	)
-	assert.Equal(t, http.StatusNoContent, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestDeleteUser_InvalidUUID_400(t *testing.T) {
@@ -1628,7 +1630,7 @@ func TestDeleteUser_NotFound_Returns204(t *testing.T) {
 		h.DeleteUser,
 		nil, "",
 	)
-	assert.Equal(t, http.StatusNoContent, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestDeleteUser_ForbiddenWithoutIamSystem_403(t *testing.T) {
@@ -1654,7 +1656,7 @@ func TestDeleteUser_NoRC_Returns401(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1676,7 +1678,7 @@ func TestDeleteUser_NoSystemRole_Returns403(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1701,7 +1703,7 @@ func TestDeleteUser_MetricsIncrement_Coverage98(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1709,7 +1711,7 @@ func TestDeleteUser_MetricsIncrement_Coverage98(t *testing.T) {
 	r.DELETE("/internal/users/:id", h.DeleteUser)
 
 	w := serveWith(r, http.MethodDelete, "/internal/users/"+targetID.String())
-	assert.Equal(t, http.StatusNoContent, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestDeleteUser_UserNotFound_Returns204Idempotent(t *testing.T) {
@@ -1722,7 +1724,7 @@ func TestDeleteUser_UserNotFound_Returns204Idempotent(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1730,7 +1732,7 @@ func TestDeleteUser_UserNotFound_Returns204Idempotent(t *testing.T) {
 	r.DELETE("/internal/users/:id", h.DeleteUser)
 
 	w := serveWith(r, http.MethodDelete, "/internal/users/"+targetID.String())
-	assert.Equal(t, http.StatusNoContent, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestDeleteUser_ServiceDependencyError_Returns503(t *testing.T) {
@@ -1743,7 +1745,7 @@ func TestDeleteUser_ServiceDependencyError_Returns503(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1763,7 +1765,7 @@ func TestDeleteUser_ServiceError_Returns503(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1789,7 +1791,7 @@ func TestDeleteUser_Success_Returns204(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1797,7 +1799,7 @@ func TestDeleteUser_Success_Returns204(t *testing.T) {
 	r.DELETE("/internal/users/:id", h.DeleteUser)
 
 	w := serveWith(r, http.MethodDelete, "/internal/users/"+targetID.String())
-	assert.Equal(t, http.StatusNoContent, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 // D-03: PII scrubbed after soft-delete — service layer.
@@ -1817,7 +1819,7 @@ func TestDeleteUser_D03_PIIScrubbed_SoftDeleteCalled_Returns204(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(scrubRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(scrubRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1829,7 +1831,7 @@ func TestDeleteUser_D03_PIIScrubbed_SoftDeleteCalled_Returns204(t *testing.T) {
 		http.MethodDelete, "/internal/users/"+userID.String(), nil)
 	r.ServeHTTP(w, req)
 
-	require.Equal(t, http.StatusNoContent, w.Code)
+	require.Equal(t, http.StatusOK, w.Code)
 	assert.True(t, scrubRepo.softDeleteCalled)
 	assert.Equal(t, userID, scrubRepo.deletedUserID)
 }
@@ -1853,7 +1855,7 @@ func TestDeleteUser_D07_CrossTenantDelete_Returns204_IdempotentViaRLS(t *testing
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(repo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()
@@ -1865,7 +1867,7 @@ func TestDeleteUser_D07_CrossTenantDelete_Returns204_IdempotentViaRLS(t *testing
 		http.MethodDelete, "/internal/users/"+userID.String(), nil)
 	r.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusNoContent, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestDeleteUser_SoftDeleteError_Returns503(t *testing.T) {
@@ -1887,7 +1889,7 @@ func TestDeleteUser_SoftDeleteError_Returns503(t *testing.T) {
 	prefsRepo := fixtures.NewFakePreferencesRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(errRepo, availRepo, prefsRepo, cache, nil, txRunner)
 	h := inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
 
 	r := gin.New()

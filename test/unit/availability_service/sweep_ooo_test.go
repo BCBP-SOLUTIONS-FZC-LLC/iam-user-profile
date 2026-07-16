@@ -5,8 +5,12 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/google/uuid"
@@ -16,7 +20,9 @@ import (
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-// expiredOOORepo overrides ResetExpiredOOO so we can inject test rows.
+// expiredOOORepo overrides ResetExpiredOOOAtomic so we can inject test rows.
+// The atomic method invokes enqueueFn per expired row; when enqueueFn errors
+// the row is not counted (production transaction would roll back).
 type expiredOOORepo struct {
 	*fixtures.FakeAvailabilityRepo
 	expired  []*domain.Availability
@@ -25,6 +31,27 @@ type expiredOOORepo struct {
 
 func (r *expiredOOORepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
 	return r.expired, r.resetErr
+}
+
+func (r *expiredOOORepo) ResetExpiredOOOAtomic(
+	ctx context.Context,
+	enqueueFn func(context.Context, pgx.Tx, *domain.Availability) error,
+) (int, error) {
+	if r.resetErr != nil {
+		return 0, r.resetErr
+	}
+	count := 0
+	var firstErr error
+	for _, a := range r.expired {
+		if err := enqueueFn(ctx, nil, a); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue // row rolls back — not counted
+		}
+		count++
+	}
+	return count, firstErr
 }
 
 // sweepUserRepo is a minimal port.UserRepository stub (SweepExpiredOOO never calls it).
@@ -42,34 +69,58 @@ func (r *sweepUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ 
 	return nil
 }
 func (r *sweepUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
-
-// errorTxRunner always returns the given error from RunInTx.
-type errorTxRunner struct{ err error }
-
-func (r *errorTxRunner) RunInTx(_ context.Context, _ func(context.Context) error) error {
-	return r.err
+func (r *sweepUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *sweepUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *sweepUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *sweepUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
 }
 
-// firstCallErrorTxRunner errors only on the first RunInTx call; subsequent calls succeed.
-type firstCallErrorTxRunner struct {
-	mu       sync.Mutex
-	calls    int
-	firstErr error
+func (r *sweepUserRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
 }
 
-func (r *firstCallErrorTxRunner) RunInTx(ctx context.Context, fn func(context.Context) error) error {
-	r.mu.Lock()
-	r.calls++
-	n := r.calls
-	r.mu.Unlock()
-	if n == 1 {
-		return r.firstErr
+// sweepPublisher is a simple port.EventPublisher for testing the atomic sweep.
+// It records every event that would be enqueued and can be configured to fail
+// on the first call, always, or never.
+type sweepPublisher struct {
+	mu        sync.Mutex
+	events    []*domain.DomainEvent
+	firstErr  error
+	alwaysErr error
+	calls     int
+}
+
+func (p *sweepPublisher) Enqueue(_ context.Context, _ pgx.Tx, e *domain.DomainEvent) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	if p.alwaysErr != nil {
+		return p.alwaysErr
 	}
-	return fn(ctx)
+	if p.calls == 1 && p.firstErr != nil {
+		return p.firstErr
+	}
+	p.events = append(p.events, e)
+	return nil
 }
 
-func newSweepSvc(availRepo *expiredOOORepo, txRunner service.TxRunner) *service.AvailabilityService {
-	return service.NewAvailabilityService(availRepo, &sweepUserRepo{}, fixtures.NewMockCache(), txRunner)
+func (p *sweepPublisher) Events() []*domain.DomainEvent {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]*domain.DomainEvent, len(p.events))
+	copy(out, p.events)
+	return out
+}
+
+func newSweepSvc(availRepo *expiredOOORepo, pub *sweepPublisher) *service.AvailabilityService {
+	return service.NewAvailabilityService(availRepo, &sweepUserRepo{}, fixtures.NewMockCache(), pub, &fixtures.FakeTxRunner{})
 }
 
 // ── TestSweepExpiredOOO_NoExpiredRows ─────────────────────────────────────────
@@ -77,7 +128,7 @@ func newSweepSvc(availRepo *expiredOOORepo, txRunner service.TxRunner) *service.
 func TestSweepExpiredOOO_NoExpiredRows(t *testing.T) {
 	t.Parallel()
 	repo := &expiredOOORepo{FakeAvailabilityRepo: fixtures.NewFakeAvailabilityRepo()}
-	svc := newSweepSvc(repo, &fixtures.FakeTxRunner{})
+	svc := newSweepSvc(repo, &sweepPublisher{})
 
 	count, err := svc.SweepExpiredOOO(context.Background())
 	require.NoError(t, err)
@@ -93,7 +144,7 @@ func TestSweepExpiredOOO_ResetError_Propagated(t *testing.T) {
 		FakeAvailabilityRepo: fixtures.NewFakeAvailabilityRepo(),
 		resetErr:             resetErr,
 	}
-	svc := newSweepSvc(repo, &fixtures.FakeTxRunner{})
+	svc := newSweepSvc(repo, &sweepPublisher{})
 
 	count, err := svc.SweepExpiredOOO(context.Background())
 	assert.Equal(t, int64(0), count)
@@ -113,8 +164,8 @@ func TestSweepExpiredOOO_WithExpiredRows_EmitsEvents(t *testing.T) {
 			{UserID: id2, TenantID: tenantID, Status: domain.AvailabilityOOO},
 		},
 	}
-	pub := fixtures.NewMockContextEventPublisher()
-	svc := newSweepSvc(repo, &fixtures.FakeTxRunner{Publisher: pub})
+	pub := &sweepPublisher{}
+	svc := newSweepSvc(repo, pub)
 
 	count, err := svc.SweepExpiredOOO(context.Background())
 	require.NoError(t, err)
@@ -126,11 +177,11 @@ func TestSweepExpiredOOO_WithExpiredRows_EmitsEvents(t *testing.T) {
 	assert.Equal(t, domain.EventUserAvailabilityChanged, events[1].Type)
 }
 
-// ── TestSweepExpiredOOO_NoPublisher_CountsRows ────────────────────────────────
-// FakeTxRunner.Publisher == nil → port.EventPublisherFromContext returns ok=false;
-// the inner fn returns nil, rows are still counted.
+// ── TestSweepExpiredOOO_NoPublisher_LegacyPath ────────────────────────────────
+// When pub is nil, the service falls back to the legacy non-atomic path
+// (ResetExpiredOOO) and emits no events, but still counts and cache-invalidates.
 
-func TestSweepExpiredOOO_NoPublisher_CountsRows(t *testing.T) {
+func TestSweepExpiredOOO_NoPublisher_LegacyPath(t *testing.T) {
 	t.Parallel()
 	tenantID := uuid.New()
 	repo := &expiredOOORepo{
@@ -140,16 +191,18 @@ func TestSweepExpiredOOO_NoPublisher_CountsRows(t *testing.T) {
 			{UserID: uuid.New(), TenantID: tenantID, Status: domain.AvailabilityOOO},
 		},
 	}
-	svc := newSweepSvc(repo, &fixtures.FakeTxRunner{}) // Publisher is nil
+	svc := service.NewAvailabilityService(repo, &sweepUserRepo{}, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 
 	count, err := svc.SweepExpiredOOO(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), count)
 }
 
-// ── TestSweepExpiredOOO_EmitError_RecordsFirstError ───────────────────────────
+// ── TestSweepExpiredOOO_EmitError_RowRollsBack ────────────────────────────────
+// When enqueueFn returns an error the row's transaction rolls back — the row is
+// not counted as reset. The first error is returned so the sweep can log it.
 
-func TestSweepExpiredOOO_EmitError_RecordsFirstError(t *testing.T) {
+func TestSweepExpiredOOO_EmitError_RowRollsBack(t *testing.T) {
 	t.Parallel()
 	emitErr := errors.New("outbox full")
 	repo := &expiredOOORepo{
@@ -158,16 +211,14 @@ func TestSweepExpiredOOO_EmitError_RecordsFirstError(t *testing.T) {
 			{UserID: uuid.New(), TenantID: uuid.New(), Status: domain.AvailabilityOOO},
 		},
 	}
-	svc := newSweepSvc(repo, &errorTxRunner{err: emitErr})
+	svc := newSweepSvc(repo, &sweepPublisher{alwaysErr: emitErr})
 
 	count, err := svc.SweepExpiredOOO(context.Background())
-	assert.Equal(t, int64(1), count)
+	assert.Equal(t, int64(0), count, "failed row must not be counted (transaction rolled back)")
 	assert.ErrorIs(t, err, emitErr)
 }
 
 // ── TestSweepExpiredOOO_MultipleRows_FirstEmitError_OthersSucceed ─────────────
-// Only the first RunInTx call errors; subsequent calls succeed (fn runs with no publisher,
-// returns nil). firstErr is captured from the first failure only.
 
 func TestSweepExpiredOOO_MultipleRows_FirstEmitError_OthersSucceed(t *testing.T) {
 	t.Parallel()
@@ -181,38 +232,42 @@ func TestSweepExpiredOOO_MultipleRows_FirstEmitError_OthersSucceed(t *testing.T)
 			{UserID: uuid.New(), TenantID: tenantID, Status: domain.AvailabilityOOO},
 		},
 	}
-	runner := &firstCallErrorTxRunner{firstErr: firstErr}
-	svc := newSweepSvc(repo, runner)
+	pub := &sweepPublisher{firstErr: firstErr}
+	svc := newSweepSvc(repo, pub)
 
 	count, err := svc.SweepExpiredOOO(context.Background())
-	assert.Equal(t, int64(3), count)
+	// First row rolls back (not counted); rows 2 and 3 succeed.
+	assert.Equal(t, int64(2), count)
 	assert.ErrorIs(t, err, firstErr)
 }
 
-// ── SweepExpiredOOO: cache.Delete failure sets firstErr (line 122-124) ────────
+// ── TestSweepExpiredOOO_CacheDeleteError_LoggedNotReturned ────────────────────
+// Cache is a soft dependency (LLD §6.4). A cache.Delete failure after the
+// atomic UPDATE+enqueue commit must NOT surface as an error — the row is
+// already reset and the event is already durably queued. The short TTL will
+// self-heal any stale cache entry.
 
-// When the event is published but the subsequent cache.Delete fails,
-// the error is recorded as firstErr and returned.
-func TestSweepExpiredOOO_CacheDeleteError_ReturnedAsFirstErr(t *testing.T) {
+func TestSweepExpiredOOO_CacheDeleteError_LoggedNotReturned(t *testing.T) {
 	t.Parallel()
 	tenantID := uuid.New()
 	userID := uuid.New()
 	repo := &expiredOOORepo{
+		FakeAvailabilityRepo: fixtures.NewFakeAvailabilityRepo(),
 		expired: []*domain.Availability{
 			{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityAvailable},
 		},
 	}
-	pub := fixtures.NewMockContextEventPublisher()
 	cacheErr := errors.New("cache delete failed")
 	cache := fixtures.NewFailingOnDeleteMockCache(cacheErr)
+	pub := &sweepPublisher{}
 	svc := service.NewAvailabilityService(
 		repo,
 		&fakeUserRepo{users: make(map[uuid.UUID]*domain.User)},
-		cache,
-		&fixtures.FakeTxRunner{Publisher: pub},
+		cache, pub,
+		&fixtures.FakeTxRunner{},
 	)
 
 	count, err := svc.SweepExpiredOOO(context.Background())
 	assert.Equal(t, int64(1), count)
-	assert.ErrorIs(t, err, cacheErr, "cache delete error must be returned as firstErr")
+	assert.NoError(t, err, "cache delete errors must be logged, not returned")
 }

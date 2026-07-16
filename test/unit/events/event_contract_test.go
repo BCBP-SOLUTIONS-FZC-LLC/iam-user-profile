@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/google/uuid"
@@ -99,9 +100,8 @@ func TestProvision_PublishesUserProvisioned_CorrectType(t *testing.T) {
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewProvisioningService(
 		newFakeUserRepo(), fixtures.NewFakeAvailabilityRepo(),
-		fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(),
-		&fixtures.FakeTxRunner{Publisher: pub},
-	)
+		fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub})
 
 	_, err := svc.Provision(context.Background(), service.ProvisionInput{
 		UserID: userID, TenantID: tenantID, Email: "evt-test@example.com", Source: domain.UserSourceLocal,
@@ -123,9 +123,8 @@ func TestProvision_UserProvisionedPayload_RequiredFields(t *testing.T) {
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewProvisioningService(
 		newFakeUserRepo(), fixtures.NewFakeAvailabilityRepo(),
-		fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(),
-		&fixtures.FakeTxRunner{Publisher: pub},
-	)
+		fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub})
 
 	_, err := svc.Provision(context.Background(), service.ProvisionInput{
 		UserID: userID, TenantID: tenantID,
@@ -184,8 +183,7 @@ func TestPatchIdentity_Email_PublishesUserUpdated_WithEmailInPayload(t *testing.
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewProvisioningService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
-	)
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
 
 	newEmail := "newemail@example.com"
 	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
@@ -275,7 +273,7 @@ func TestSetAvailability_PublishesUserAvailabilityChanged(t *testing.T) {
 	userRepo.users[userID] = &domain.User{ID: userID, TenantID: tenantID, Status: domain.UserStatusActive}
 
 	pub := fixtures.NewMockContextEventPublisher()
-	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(),
+	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil,
 		&fixtures.FakeTxRunner{Publisher: pub})
 
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
@@ -300,7 +298,7 @@ func TestSetAvailability_OOO_PayloadIncludesOOOFields(t *testing.T) {
 	userRepo.users[userID] = &domain.User{ID: userID, TenantID: tenantID, Status: domain.UserStatusActive}
 
 	pub := fixtures.NewMockContextEventPublisher()
-	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(),
+	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil,
 		&fixtures.FakeTxRunner{Publisher: pub})
 
 	from := time.Now().UTC()
@@ -330,7 +328,7 @@ func TestSetAvailability_Available_PayloadHasNoOOOFields(t *testing.T) {
 	userRepo.users[userID] = &domain.User{ID: userID, TenantID: tenantID, Status: domain.UserStatusActive}
 
 	pub := fixtures.NewMockContextEventPublisher()
-	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(),
+	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil,
 		&fixtures.FakeTxRunner{Publisher: pub})
 
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
@@ -358,8 +356,7 @@ func TestSoftDelete_PublishesUserDeleted_WithRequiredPayloadFields(t *testing.T)
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewProvisioningService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
-	)
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
 
 	err := svc.SoftDelete(context.Background(), tenantID, userID)
 	require.NoError(t, err)
@@ -387,8 +384,7 @@ func TestSoftDelete_AlreadyDeleted_NoSecondUserDeletedEvent(t *testing.T) {
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewProvisioningService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
-	)
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
 
 	err := svc.SoftDelete(context.Background(), tenantID, userID)
 	require.NoError(t, err, "second soft-delete must be a silent no-op")
@@ -517,7 +513,7 @@ func TestSetAvailability_OOO_WithDelegate_PayloadIncludesDelegateID(t *testing.T
 	userRepo.users[delegateID] = &domain.User{ID: delegateID, TenantID: tenantID, Status: domain.UserStatusActive}
 
 	pub := fixtures.NewMockContextEventPublisher()
-	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(),
+	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil,
 		&fixtures.FakeTxRunner{Publisher: pub})
 
 	from := time.Now().UTC()
@@ -568,8 +564,7 @@ func TestPatchIdentity_Username_ChangedFieldsContainsUsername(t *testing.T) {
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewProvisioningService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
-	)
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
 
 	newUsername := "newusername"
 	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
@@ -594,8 +589,7 @@ func TestPatchIdentity_StatusDisabled_ChangedFieldsContainsStatus(t *testing.T) 
 	pub := fixtures.NewMockContextEventPublisher()
 	svc := service.NewProvisioningService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
-	)
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
 
 	status := domain.UserStatusDisabled
 	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
@@ -655,4 +649,21 @@ func (r *fakeUserRepo) SoftDelete(_ context.Context, _, userID uuid.UUID) error 
 		u.Status = domain.UserStatusDeleted
 	}
 	return nil
+}
+
+func (r *fakeUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *fakeUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *fakeUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *fakeUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *fakeUserRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
 }

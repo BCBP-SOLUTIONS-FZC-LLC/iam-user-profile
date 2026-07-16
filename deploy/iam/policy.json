@@ -1,0 +1,121 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SignatureObjectReadWrite",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:DeleteObject"
+      ],
+      "Resource": "arn:aws:s3:::${signatures_bucket}/*"
+    },
+    {
+      "Sid": "SignatureVersionedListRequiredByReconciler",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucketVersions",
+        "s3:ListBucket"
+      ],
+      "Resource": "arn:aws:s3:::${signatures_bucket}"
+    },
+    {
+      "Sid": "SignatureVersionedDeleteForGDPRErasure",
+      "Effect": "Allow",
+      "Action": [
+        "s3:DeleteObjectVersion",
+        "s3:GetObjectVersion"
+      ],
+      "Resource": "arn:aws:s3:::${signatures_bucket}/*"
+    },
+    {
+      "Sid": "SignatureReplicaListForGDPRErasure",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucketVersions",
+        "s3:ListBucket"
+      ],
+      "Resource": "arn:aws:s3:::${signatures_replica_bucket}",
+      "Condition": {
+        "StringLike": {
+          "aws:ResourceTag/GDPRErasureReplica": "true"
+        }
+      }
+    },
+    {
+      "Sid": "SignatureReplicaDeleteForGDPRErasure",
+      "Effect": "Allow",
+      "Action": [
+        "s3:DeleteObjectVersion",
+        "s3:GetObjectVersion"
+      ],
+      "Resource": "arn:aws:s3:::${signatures_replica_bucket}/*",
+      "Condition": {
+        "StringLike": {
+          "aws:ResourceTag/GDPRErasureReplica": "true"
+        }
+      }
+    },
+    {
+      "Sid": "KMSForSignatureBucketSSE",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Encrypt",
+        "kms:Decrypt",
+        "kms:GenerateDataKey",
+        "kms:DescribeKey"
+      ],
+      "Resource": "${signatures_kms_key_arn}",
+      "Condition": {
+        "StringEquals": {
+          "kms:ViaService": "s3.${aws_region}.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "PublishUserEvents",
+      "Effect": "Allow",
+      "Action": [
+        "sns:Publish"
+      ],
+      "Resource": "${user_events_topic_arn}"
+    },
+    {
+      "Sid": "ConsumeUserEvents",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:ChangeMessageVisibility"
+      ],
+      "Resource": "${user_profile_queue_arn}"
+    },
+    {
+      "Sid": "GlueSchemaRegistryReadOnly",
+      "Effect": "Allow",
+      "Action": [
+        "glue:GetRegistry",
+        "glue:GetSchema",
+        "glue:GetSchemaVersion",
+        "glue:GetSchemaByDefinition",
+        "glue:ListSchemas",
+        "glue:QuerySchemaVersionMetadata"
+      ],
+      "Resource": [
+        "${glue_registry_arn}",
+        "${glue_registry_arn}/*"
+      ]
+    },
+    {
+      "Sid": "CloudWatchLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:${aws_region}:${aws_account_id}:log-group:/aws/eks/*:*"
+    }
+  ]
+}

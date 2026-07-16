@@ -1,0 +1,485 @@
+//go:build integration
+
+package postgres_test
+
+// LLD v10 postgres-layer integration tests. Every method that lives in
+// internal/adapter/outbound/postgres/*.go and was added or extended for the
+// v10 alignment gets exercised against a real testcontainers Postgres so
+// coverage lifts to 100% for the LLD v10 additions.
+//
+// Tests covered here (T-61 .. T-71):
+//   • TouchLastIdpSync                                — user_repository.go:279
+//   • ListSignatureErasurePending                     — user_repository.go:293
+//   • ClearSignatureErasurePending                    — user_repository.go:320
+//   • CountSignatureErasurePending                    — user_repository.go:331
+//   • ClearInboundDelegates                           — availability_repository.go:249
+//   • RLSViolationCounts                              — maintenance.go:47
+//   • ResetExpiredOOOAtomic                           — availability_repository.go:164
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// ── LLD-v10 T-61: TouchLastIdpSync stamps the event_time ─────────────────────
+
+func TestUserRepository_TouchLastIdpSync_StampsColumn(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	repo := pgadapter.NewUserRepository(pool)
+
+	tenantID, userID := uuid.New(), uuid.New()
+	now := time.Now().UTC()
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO users (id, tenant_id, email, status, record_version, created_at, updated_at)
+		VALUES ($1, $2, $3, 'active', 1, $4, $4)`,
+		userID, tenantID, fmt.Sprintf("u-%s@example.com", userID), now,
+	)
+	require.NoError(t, err)
+
+	rc := &requestctx.RequestContext{UserID: userID, TenantID: tenantID}
+	ctxWithGUC := withGUC(ctx, rc)
+	eventTime := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, repo.TouchLastIdpSync(ctxWithGUC, tenantID, userID, eventTime))
+
+	u, err := repo.FindByID(ctxWithGUC, tenantID, userID)
+	require.NoError(t, err)
+	require.NotNil(t, u.LastIdpSyncAt)
+	assert.True(t, u.LastIdpSyncAt.Equal(eventTime),
+		"stored last_idp_sync_at must equal the input event_time (got %v, want %v)",
+		u.LastIdpSyncAt, eventTime)
+}
+
+// ── LLD-v10 T-62..64: signature-erasure lifecycle on a real row ──────────────
+
+func TestUserRepository_SignatureErasureLifecycle(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	repo := pgadapter.NewUserRepository(pool)
+
+	tenantID, userID := uuid.New(), uuid.New()
+	key := fmt.Sprintf("%s/%s/signature", tenantID, userID)
+	now := time.Now().UTC()
+	// Seed a user with signature_erasure_pending=true (via superuser to
+	// bypass RLS during setup).
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO users (id, tenant_id, email, status, signature_key,
+		                    signature_erasure_pending, record_version, created_at, updated_at)
+		VALUES ($1, $2, $3, 'active', $4, true, 1, $5, $5)`,
+		userID, tenantID, fmt.Sprintf("erase-%s@example.com", userID), key, now,
+	)
+	require.NoError(t, err)
+
+	// The reconciler runs with a BYPASSRLS role in production. In this test
+	// the pgcommon pool is the app role (RLS enforced), so we set the
+	// tenant GUC via a RequestContext to allow reads. Cross-tenant
+	// enumeration is a deployment concern verified separately (see
+	// deploy/iam/policy.json + Helm ServiceAccount setup).
+	rc := &requestctx.RequestContext{UserID: userID, TenantID: tenantID}
+	ctxWithGUC := withGUC(ctx, rc)
+
+	// T-62: List returns the row with all three fields populated.
+	pending, err := repo.ListSignatureErasurePending(ctxWithGUC, 10)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	assert.Equal(t, tenantID, pending[0].TenantID)
+	assert.Equal(t, userID, pending[0].UserID)
+	assert.Equal(t, key, pending[0].SignatureKey)
+
+	// T-63: Count matches list size.
+	count, err := repo.CountSignatureErasurePending(ctxWithGUC)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, count)
+
+	// T-64: Clear flips the flag; subsequent list is empty.
+	require.NoError(t, repo.ClearSignatureErasurePending(ctxWithGUC, tenantID, userID))
+	pending, err = repo.ListSignatureErasurePending(ctxWithGUC, 10)
+	require.NoError(t, err)
+	assert.Empty(t, pending, "flag must be cleared → list empty")
+	count, err = repo.CountSignatureErasurePending(ctxWithGUC)
+	require.NoError(t, err)
+	assert.EqualValues(t, 0, count)
+}
+
+// ── LLD-v10 T-65..66: ClearInboundDelegates sweep ────────────────────────────
+
+func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	availRepo := pgadapter.NewAvailabilityRepository(pool)
+
+	tenantID := uuid.New()
+	target := uuid.New()
+	delegatorA := uuid.New()
+	delegatorB := uuid.New()
+	unrelatedTarget := uuid.New()
+	unrelatedDelegator := uuid.New()
+	now := time.Now().UTC()
+
+	// Seed target + two delegators + unrelated pair via superuser.
+	for _, id := range []uuid.UUID{target, delegatorA, delegatorB, unrelatedTarget, unrelatedDelegator} {
+		_, err := rawPool.Exec(ctx, `
+			INSERT INTO users (id, tenant_id, email, status, record_version, created_at, updated_at)
+			VALUES ($1, $2, $3, 'active', 1, $4, $4)`,
+			id, tenantID, fmt.Sprintf("u-%s@example.com", id), now,
+		)
+		require.NoError(t, err)
+	}
+	// Both delegatorA and delegatorB point at `target`; unrelatedDelegator points at unrelatedTarget.
+	for _, row := range []struct {
+		user, delegate uuid.UUID
+	}{
+		{delegatorA, target},
+		{delegatorB, target},
+		{unrelatedDelegator, unrelatedTarget},
+	} {
+		_, err := rawPool.Exec(ctx, `
+			INSERT INTO user_availability (user_id, tenant_id, status, delegate_id, ooo_from, ooo_until)
+			VALUES ($1, $2, 'ooo', $3, $4, $5)`,
+			row.user, tenantID, row.delegate, now, now.Add(24*time.Hour),
+		)
+		require.NoError(t, err)
+	}
+
+	rc := &requestctx.RequestContext{UserID: uuid.New(), TenantID: tenantID}
+	ctxWithGUC := withGUC(ctx, rc)
+
+	// T-65: Sweep returns exactly the two delegators that pointed at target.
+	affected, err := availRepo.ClearInboundDelegates(ctxWithGUC, tenantID, target)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []uuid.UUID{delegatorA, delegatorB}, affected,
+		"ClearInboundDelegates must return every user_id whose delegate_id was cleared")
+
+	// T-66: unrelated delegator's pointer is untouched.
+	var stillDelegating uuid.UUID
+	err = rawPool.QueryRow(ctx, `SELECT delegate_id FROM user_availability WHERE user_id = $1`,
+		unrelatedDelegator).Scan(&stillDelegating)
+	require.NoError(t, err)
+	assert.Equal(t, unrelatedTarget, stillDelegating,
+		"delegators pointing at a different user must not be swept")
+
+	// Verify the affected rows' delegate_id is now NULL.
+	for _, uid := range []uuid.UUID{delegatorA, delegatorB} {
+		var d *uuid.UUID
+		err = rawPool.QueryRow(ctx, `SELECT delegate_id FROM user_availability WHERE user_id = $1`, uid).Scan(&d)
+		require.NoError(t, err)
+		assert.Nil(t, d, "delegator %s must have delegate_id=NULL after sweep", uid)
+	}
+}
+
+// ── LLD-v10 T-67..69: RLSViolationCounts scrape ──────────────────────────────
+
+func TestMaintenanceSweeper_RLSViolationCounts(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	sw := pgadapter.NewMaintenanceSweeper(pool)
+
+	// Insert a handful of violation-log rows directly (via superuser to
+	// bypass any grants — the exporter should count these).
+	now := time.Now().UTC()
+	rows := []struct {
+		vType string
+	}{
+		{"missing_or_invalid_guc"},
+		{"missing_or_invalid_guc"},
+		{"cross_tenant_access"},
+	}
+	for _, r := range rows {
+		_, err := rawPool.Exec(ctx, `
+			INSERT INTO rls_violation_log (table_name, row_tenant_id, app_tenant_id, violation_type, occurred_at)
+			VALUES ($1, $2, $3, $4, $5)`,
+			"users", uuid.New(), uuid.New(), r.vType, now,
+		)
+		require.NoError(t, err)
+	}
+
+	// T-67: query over the last 5 minutes must include all seeded rows.
+	counts, err := sw.RLSViolationCounts(ctx, 5*time.Minute)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, counts["missing_or_invalid_guc"],
+		"two missing_or_invalid_guc rows seeded")
+	assert.EqualValues(t, 1, counts["cross_tenant_access"],
+		"one cross_tenant_access row seeded")
+
+	// T-68: query over a tiny past window (1 ns) returns zero — proves the
+	// window filter is applied.
+	old, err := sw.RLSViolationCounts(ctx, time.Nanosecond)
+	require.NoError(t, err)
+	assert.Empty(t, old, "no rows fall inside a 1-ns window")
+
+	// T-69: empty violation log returns an empty map, not an error.
+	_, err = rawPool.Exec(ctx, `DELETE FROM rls_violation_log`)
+	require.NoError(t, err)
+	empty, err := sw.RLSViolationCounts(ctx, time.Hour)
+	require.NoError(t, err)
+	assert.Empty(t, empty)
+}
+
+// ── LLD-v10 T-72: ListSignatureErasurePending default limit branch ──────────
+
+func TestUserRepository_ListSignatureErasurePending_ZeroLimitUsesDefault(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	repo := pgadapter.NewUserRepository(pool)
+
+	tenantID, userID := uuid.New(), uuid.New()
+	now := time.Now().UTC()
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO users (id, tenant_id, email, status, signature_key,
+		                    signature_erasure_pending, record_version, created_at, updated_at)
+		VALUES ($1, $2, $3, 'active', 'k', true, 1, $4, $4)`,
+		userID, tenantID, fmt.Sprintf("z-%s@example.com", userID), now,
+	)
+	require.NoError(t, err)
+
+	rc := &requestctx.RequestContext{UserID: userID, TenantID: tenantID}
+	ctxWithGUC := withGUC(ctx, rc)
+
+	// limit=0 → guard fires and internal default (100) is applied. Row still returned.
+	pending, err := repo.ListSignatureErasurePending(ctxWithGUC, 0)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+}
+
+// ── LLD-v10 T-73: ResetExpiredOOOAtomic without sysPool errors ──────────────
+
+func TestAvailabilityRepository_ResetExpiredOOOAtomic_NoSysPool_ReturnsError(t *testing.T) {
+	pool, _ := setupTestDB(t)
+	ctx := context.Background()
+
+	// Build the repo via the non-sysPool constructor so the guard fires.
+	availRepo := pgadapter.NewAvailabilityRepository(pool)
+	count, err := availRepo.ResetExpiredOOOAtomic(ctx, func(context.Context, pgx.Tx, *domain.Availability) error {
+		return nil
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "sysPool required")
+	assert.Equal(t, 0, count)
+}
+
+// ── LLD-v10 T-74: ResetExpiredOOOAtomic — enqueueFn error rolls back the row ─
+
+func TestAvailabilityRepository_ResetExpiredOOOAtomic_EnqueueError_KeepsRowOOO(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, rawPool)
+
+	tenantID, userID := uuid.New(), uuid.New()
+	now := time.Now().UTC()
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO users (id, tenant_id, email, status, record_version, created_at, updated_at)
+		VALUES ($1, $2, $3, 'active', 1, $4, $4)`,
+		userID, tenantID, fmt.Sprintf("e-%s@example.com", userID), now,
+	)
+	require.NoError(t, err)
+	_, err = rawPool.Exec(ctx, `
+		INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until)
+		VALUES ($1, $2, 'ooo', $3, $4)`,
+		userID, tenantID, now.Add(-2*time.Hour), now.Add(-1*time.Minute),
+	)
+	require.NoError(t, err)
+
+	// enqueueFn returns an error → the per-row tx rolls back → the row must
+	// remain OOO for the next sweep tick.
+	enqErr := fmt.Errorf("outbox insert failed")
+	count, sweepErr := availRepo.ResetExpiredOOOAtomic(ctx, func(context.Context, pgx.Tx, *domain.Availability) error {
+		return enqErr
+	})
+	require.Error(t, sweepErr)
+	assert.ErrorIs(t, sweepErr, enqErr)
+	assert.Equal(t, 0, count, "no rows should be counted as reset when enqueue fails")
+
+	var status string
+	err = rawPool.QueryRow(ctx, `SELECT status FROM user_availability WHERE user_id = $1`, userID).Scan(&status)
+	require.NoError(t, err)
+	assert.Equal(t, "ooo", status, "rolled-back row must remain OOO")
+}
+
+// ── LLD-v10 T-88: ResetExpiredOOOAtomic — concurrent update → pgx.ErrNoRows ──
+//
+// Deterministically triggers the "row is no longer expired between candidate
+// SELECT and per-row UPDATE" branch. The enqueueFn callback runs INSIDE the
+// per-row transaction for row A — before that tx commits, we use the raw
+// superuser pool to flip row B's ooo_until to a future timestamp. When the
+// sweep loop then processes B, its UPDATE ... WHERE ooo_until < now() matches
+// 0 rows and pgx returns ErrNoRows, hitting the errors.Is(err, pgx.ErrNoRows)
+// branch. Result: count = 1 (row A only), no error surfaced.
+
+func TestAvailabilityRepository_ResetExpiredOOOAtomic_ConcurrentUpdate_SilentSkip(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, rawPool)
+
+	tenantID := uuid.New()
+	userA, userB := uuid.New(), uuid.New()
+	now := time.Now().UTC()
+
+	// Seed two users + two expired OOO rows.
+	for _, u := range []uuid.UUID{userA, userB} {
+		_, err := rawPool.Exec(ctx, `
+			INSERT INTO users (id, tenant_id, email, status, record_version, created_at, updated_at)
+			VALUES ($1, $2, $3, 'active', 1, $4, $4)`,
+			u, tenantID, fmt.Sprintf("u-%s@example.com", u), now,
+		)
+		require.NoError(t, err)
+		_, err = rawPool.Exec(ctx, `
+			INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until)
+			VALUES ($1, $2, 'ooo', $3, $4)`,
+			u, tenantID, now.Add(-2*time.Hour), now.Add(-1*time.Minute),
+		)
+		require.NoError(t, err)
+	}
+
+	// enqueueFn: when row A is being processed, flip row B's ooo_until into
+	// the future via the raw pool. This runs inside A's per-row tx BUT
+	// affects B's row through a separate connection (rawPool), so the flip
+	// commits immediately.
+	var enqueued []uuid.UUID
+	flipped := false
+	enqueueFn := func(cbCtx context.Context, tx pgx.Tx, a *domain.Availability) error {
+		enqueued = append(enqueued, a.UserID)
+		if !flipped {
+			_, err := rawPool.Exec(cbCtx, `
+				UPDATE user_availability SET ooo_until = $1
+				WHERE tenant_id = $2 AND user_id != $3`,
+				now.Add(1*time.Hour), tenantID, a.UserID,
+			)
+			require.NoError(t, err)
+			flipped = true
+		}
+		return nil
+	}
+
+	count, err := availRepo.ResetExpiredOOOAtomic(ctx, enqueueFn)
+	require.NoError(t, err, "concurrent-update path must be silent (no error surfaced)")
+	assert.Equal(t, 1, count,
+		"only the first row is reset; second returns pgx.ErrNoRows and is skipped")
+	assert.Len(t, enqueued, 1, "enqueueFn fires once — for the row that actually updated")
+}
+
+// ── LLD-v10 T-80: postgres methods surface query errors on cancelled ctx ────
+//
+// A cancelled context makes every pgx query return an error, which lets us
+// exercise the `if err != nil { return err }` branches in every repository
+// method without introducing a mock DB driver.
+
+func TestPostgres_CancelledCtx_QueryErrors(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	userRepo := pgadapter.NewUserRepository(pool)
+	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, rawPool)
+	sw := pgadapter.NewMaintenanceSweeper(pool)
+
+	// Cancelled parent → every query aborts before hitting the wire.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	rc := &requestctx.RequestContext{UserID: uuid.New(), TenantID: uuid.New()}
+	ctxWithGUC := withGUC(cancelledCtx, rc)
+
+	t.Run("ListSignatureErasurePending", func(t *testing.T) {
+		_, err := userRepo.ListSignatureErasurePending(ctxWithGUC, 10)
+		require.Error(t, err)
+	})
+	t.Run("CountSignatureErasurePending", func(t *testing.T) {
+		_, err := userRepo.CountSignatureErasurePending(ctxWithGUC)
+		require.Error(t, err)
+	})
+	t.Run("ClearInboundDelegates", func(t *testing.T) {
+		_, err := availRepo.ClearInboundDelegates(ctxWithGUC, rc.TenantID, uuid.New())
+		require.Error(t, err)
+	})
+	t.Run("RLSViolationCounts", func(t *testing.T) {
+		_, err := sw.RLSViolationCounts(cancelledCtx, time.Minute)
+		require.Error(t, err)
+	})
+	t.Run("ResetExpiredOOOAtomic", func(t *testing.T) {
+		_, err := availRepo.ResetExpiredOOOAtomic(cancelledCtx, func(context.Context, pgx.Tx, *domain.Availability) error {
+			return nil
+		})
+		require.Error(t, err)
+	})
+	t.Run("TouchLastIdpSync", func(t *testing.T) {
+		err := userRepo.TouchLastIdpSync(ctxWithGUC, rc.TenantID, uuid.New(), time.Now())
+		require.Error(t, err)
+	})
+	t.Run("ClearSignatureErasurePending", func(t *testing.T) {
+		err := userRepo.ClearSignatureErasurePending(ctxWithGUC, rc.TenantID, uuid.New())
+		require.Error(t, err)
+	})
+}
+
+// ── LLD-v10 T-70..71: ResetExpiredOOOAtomic (transactional outbox contract) ──
+
+func TestAvailabilityRepository_ResetExpiredOOOAtomic(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	// ResetExpiredOOOAtomic needs the sysPool constructor variant so it can
+	// run cross-tenant reads. Use the superuser pgxpool as the sysPool.
+	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, rawPool)
+
+	tenantID := uuid.New()
+	expiredUser := uuid.New()
+	activeUser := uuid.New()
+	now := time.Now().UTC()
+
+	// Seed both users' availability rows: one already-expired, one still current.
+	for _, u := range []uuid.UUID{expiredUser, activeUser} {
+		_, err := rawPool.Exec(ctx, `
+			INSERT INTO users (id, tenant_id, email, status, record_version, created_at, updated_at)
+			VALUES ($1, $2, $3, 'active', 1, $4, $4)`,
+			u, tenantID, fmt.Sprintf("u-%s@example.com", u), now,
+		)
+		require.NoError(t, err)
+	}
+	// expiredUser: ooo_until = 1 minute ago → sweep-eligible.
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until)
+		VALUES ($1, $2, 'ooo', $3, $4)`,
+		expiredUser, tenantID, now.Add(-2*time.Hour), now.Add(-1*time.Minute),
+	)
+	require.NoError(t, err)
+	// activeUser: ooo_until = 1 hour in the future → skip.
+	_, err = rawPool.Exec(ctx, `
+		INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until)
+		VALUES ($1, $2, 'ooo', $3, $4)`,
+		activeUser, tenantID, now, now.Add(1*time.Hour),
+	)
+	require.NoError(t, err)
+
+	// T-70: sweep resets exactly the expired row and calls enqueueFn for it.
+	var enqueued []uuid.UUID
+	count, err := availRepo.ResetExpiredOOOAtomic(ctx,
+		func(_ context.Context, _ pgx.Tx, a *domain.Availability) error {
+			enqueued = append(enqueued, a.UserID)
+			return nil
+		})
+	require.NoError(t, err)
+	assert.Equal(t, 1, count, "one row was expired → one reset")
+	assert.Equal(t, []uuid.UUID{expiredUser}, enqueued,
+		"enqueueFn must be invoked exactly for the reset row")
+
+	// T-71: expired row is now `available` with ooo fields nulled; active row untouched.
+	var expiredStatus string
+	var expiredOOOUntil *time.Time
+	err = rawPool.QueryRow(ctx, `SELECT status, ooo_until FROM user_availability WHERE user_id = $1`,
+		expiredUser).Scan(&expiredStatus, &expiredOOOUntil)
+	require.NoError(t, err)
+	assert.Equal(t, "available", expiredStatus)
+	assert.Nil(t, expiredOOOUntil)
+
+	var activeStatus string
+	err = rawPool.QueryRow(ctx, `SELECT status FROM user_availability WHERE user_id = $1`,
+		activeUser).Scan(&activeStatus)
+	require.NoError(t, err)
+	assert.Equal(t, "ooo", activeStatus, "non-expired row must remain OOO")
+}

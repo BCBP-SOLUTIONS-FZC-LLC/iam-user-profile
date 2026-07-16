@@ -1,29 +1,35 @@
 graph TD
-    subgraph cmd["Composition Root  —  cmd/server/"]
-        main["main.go\nwire all dependencies · pool setup\ngraceful shutdown · router registration"]
-        swagger_info["swagger_info.go\nSwaggo API metadata annotations"]
+    subgraph cmd["Composition Roots  —  cmd/"]
+        main["server/main.go\nwire all dependencies\napp pool + sysPool (BYPASSRLS from SYSTEM_DATABASE_URL)\nrouter registration + RequireJSONContentType middleware\nbackground workers: runOOOSweep · runMaintenanceSweep\nrunRLSViolationExporter · runProvisionalStaleExporter\nrunSignatureErasurePendingExporter\ngraceful shutdown order: HTTP → outbox.Stop → cancelBg → SQS → cache"]
+        swagger_info["server/swagger_info.go\nSwaggo API metadata annotations"]
+        reconciler["reconciler/main.go\nsignature-erasure reconciler binary\n(CronJob every 5 min — sibling of cmd/server/)\nsysPool + optional S3 replica client\nwalks users where signature_erasure_pending = true,\ncalls DeleteAllVersions on PRIMARY + REPLICA, clears the flag\nclassifies failures by error_reason label"]
     end
 
     subgraph adapters_in["Inbound Adapters  —  internal/adapter/inbound/"]
-        http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — HandlerLogger · RegisterValidators · respondValidationErrors\ndto.go — request/response DTOs · ValidationErrorsResponse"]
+        http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — respondValidationErrors · checkRateLimit · checkPresignRateLimit\nerrors.go — mustRC · unwrapDomainError\ndto.go — ErrorResponse · ValidationError · request/response DTOs"]
         consumer["consumer/\nUserEventConsumer\n(wired, empty subscription at MVP)"]
     end
 
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
-        postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository\nmigrations/ (golang-migrate SQL)"]
-        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only)"]
+        postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository · OutboxPublisher (legacy)\nTxRunner · MaintenanceSweeper\nWithSysPool() on each cross-tenant repo\nSystemDSNFromEnv() (LLD §4.4)\nmigrations/ 000001-000031 (golang-migrate SQL)"]
+        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only) · RateLimitIncr"]
         eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec · ValidatingCodec"]
-        s3["s3/\nObjectStore — PresignPut · PresignGet\nComputeHash · Delete"]
+        s3["s3/\nObjectStore — PresignPut · PresignGet · ComputeHash · Delete\nDeleteAllVersions (paginated, primary + replica)\nWithReplica(client, bucket) — LLD §8.7 K2 CRR erasure"]
+        metrics["metrics/\nbusiness.go — 11 series:\niam_users_provisioned_total · iam_users_deleted_total\niam_availability_changes_total\niam_signatures_uploaded_total · iam_signatures_deleted_total\niam_stale_idp_sync_skipped_total\niam_provisional_users_stale (gauge)\niam_signature_erasure_pending (gauge)\niam_signature_erasure_pending_stale (gauge)\niam_signature_erasure_failed_total{error_reason}\niam_rls_violations_total{violation_type}"]
+    end
+
+    subgraph eventschema_grp["Generated Schemas  —  internal/eventschema/"]
+        eventschema["eventschema/\nJSON Schemas derived from api/asyncapi.yaml\n(make extract-schemas)"]
     end
 
     subgraph core["Core  —  internal/core/"]
-        service["service/\nUserService · AvailabilityService\nPreferencesService · LLMContextService\nProvisioningService\nvalidator.go — ValidateEmail · ValidatePhone\nValidateUsername · ValidateDisplayName\nValidateTimezone · ValidateLocale\nValidateCredentials · ValidateOOOWindow\nValidateLLMTone · ValidateSignatureHash\nValidateSignatureKey"]
+        service["service/\nUserService · AvailabilityService\nPreferencesService · LLMContextService\nProvisioningService\nvalidator.go — ValidateDisplayName · ValidatePhone\nValidateTimezone · ValidateLocale · ValidateCredentials\nValidateOOOWindow · ValidateLLMTone\nValidateContextDocuments · ValidateTemplates\n(+ ~10 more — see validator.go)"]
         port["port/\nUserRepository · AvailabilityRepository\nPreferencesRepository · Cache\nObjectStore · EventPublisher"]
         domain["domain/\nUser · Availability · LLMPreferences\nNotificationPreference · LLMContext\nDomainEvent · DomainError\nUserStatus · AvailabilityStatus\nUserProvisioned · UserUpdated\nUserAvailabilityChanged · UserDeleted"]
     end
 
     subgraph pkg["Shared Packages  —  pkg/"]
-        requestctx["requestctx/\nRequestContext{UserID,TenantID,Roles}\nWithContext · FromContext · IsAdmin"]
+        requestctx["requestctx/\nRequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}\nWithContext · FromContext · HasRole · IsAdmin"]
     end
 
     subgraph tests["Tests  —  test/"]
@@ -39,9 +45,14 @@ graph TD
     main        --> valkey
     main        --> eventbus
     main        --> s3
+    main        --> metrics
+    reconciler  --> postgres
+    reconciler  --> s3
+    reconciler  --> metrics
     http_h      --> service
     http_h      --> port
     http_h      --> requestctx
+    http_h      --> metrics
     consumer    --> service
     service     --> port
     service     --> domain
@@ -50,6 +61,7 @@ graph TD
     postgres    --> domain
     valkey      --> port
     eventbus    --> port
+    eventbus    --> eventschema
     s3          --> port
     port        --> domain
     unit        -.->|"imports"| service

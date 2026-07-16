@@ -3,17 +3,41 @@
 ## Provisioning (Endpoints 15–16)
 
 1. **Event Consumer** (after HMAC verify + dedupe of Keycloak webhook) calls `POST /internal/users` with Keycloak `sub`, tenant, email, username, SAML attributes.
-2. **User Profile:** `ON CONFLICT (id) DO UPDATE` — enriches lazily-created rows, clears `provisional` flag.
+2. **User Profile:** `ON CONFLICT (id, tenant_id) DO UPDATE` — enriches lazily-created rows, clears `provisional=false` on enrichment (one-way flip), one-way `source` promotion (`local → federated`, never reversed). Overridden fields (`display_name_overridden`, `job_title_overridden`) gate the diff so replayed IdP events against locally-overridden fields are true no-ops. `WHERE users.deleted_at IS NULL` prevents resurrecting soft-deleted users.
 3. Seeds defaults: `user_llm_preferences`, `user_availability`.
 4. Enqueues `user.provisioned` in **same transaction**.
 5. On **subsequent** federated logins, Event Consumer calls `PATCH /internal/users/:id` to refresh SAML attributes (email always follows IdP; `display_name`/`job_title` respect per-field `_overridden` flags).
+6. **Response is `200 OK`** (LLD §8.8.15) — 200 whether the row was created or an existing enrichment returned. `POST` does not return 201 for this endpoint.
+
+### PATCH `status=deleted` rejection (LLD v10)
+
+`PATCH /internal/users/:id` with `{"status": "deleted"}` is rejected with **422 `invalid_status_transition`**. Deletion must go through `DELETE /internal/users/:id` which runs the PII scrub + inbound-delegate sweep in a single transaction. A PATCH would flip the flag without scrubbing, leaving the row identifiable and other users still delegated to it.
+
+## PatchIdentity recency guard (LLD v10)
+
+`PATCH /internal/users/:id` accepts an optional `event_time` (RFC 3339) representing when the IdP produced the change. `PatchIdentity` returns `PatchIdentityResult{User, Skipped}`:
+
+1. Load the current row (RLS-scoped).
+2. If `event_time` is present AND `event_time < users.last_idp_sync_at`, return `{User: current, Skipped: true}` — the patch is stale (out-of-order Keycloak webhook delivery).
+3. Otherwise apply the patch and `TouchLastIdpSync` (bumps `last_idp_sync_at`) in the same transaction.
+4. Handler translates `Skipped=true` into HTTP 200 with the current record and increments `iam_stale_idp_sync_skipped_total`; the client sees an idempotent no-op, not an error.
+
+## Inbound-delegate sweep — transactional (LLD v10)
+
+Whenever a user becomes non-usable as a delegate — soft-delete (endpoint 17) **and** status → `disabled` (via PATCH) — the service calls `sweepInboundDelegatesTx` **inside** the same `RunInTx` block that owns the users UPDATE. Everything commits atomically:
+
+1. `availabilityRepo.ClearInboundDelegates(txCtx, tenantID, userID)` — UPDATEs every `user_availability` row where `delegate_id = userID` to `NULL` (partial index `idx_user_avail_delegate` scopes the scan) and returns the affected user IDs via `RETURNING`.
+2. For each affected delegator, `pub.EnqueueCtx(txCtx, UserAvailabilityChanged)` — enqueued via the **tx-bound publisher** so events commit atomically with the write.
+3. Only after the tx commits: `invalidateDelegatorCaches(ctx, ...)` deletes `up:user:{tenant}:{delegator}` and `up:llmctx:{tenant}:{delegator}` for each affected delegator. Post-commit is deliberate — cache invalidation before commit could cache stale reads.
+
+A crash between the primary write and the sweep is impossible: they're the same transaction. The old design ran the sweep post-commit with the parent `ctx` (no tx-bound publisher), silently dropping events.
 
 ## Lazy self-provisioning (Endpoint 1, 9.1a)
 
 When user requests `GET /api/v1/users/:id` (self) before Event Consumer has run:
 1. Handler creates minimal row from trusted identity headers (`id`, `tenant_id`, `email`) with `provisional=true`.
 2. Seeds defaults; enqueues `user.provisioned`.
-3. Event Consumer's later `POST /internal/users` enriches the row via `DO UPDATE`.
+3. Event Consumer's later `POST /internal/users` enriches the row via `DO UPDATE` (and clears `provisional=false`).
 4. Request for someone else's not-yet-provisioned id returns `404` (lazy creation is self-only).
 
 ## OOO with delegate (Endpoint 18, Org & Membership coordinator)
@@ -29,37 +53,67 @@ When user requests `GET /api/v1/users/:id` (self) before Event Consumer has run:
 
 ## OOO expiry sweep (background, runOOOSweep)
 
-`runOOOSweep` runs on `OOO_SWEEP_INTERVAL_SECONDS` (default 60 s) in a background goroutine started by `main.go`.
+`runOOOSweep` runs on `OOO_SWEEP_INTERVAL_SECONDS` (default 60 s) in a background goroutine started by `main.go`. **Requires the `sysPool` (BYPASSRLS) — set `SYSTEM_DATABASE_URL` in production** or the sweep degrades to a no-op with an error log per tick.
 
-1. `availSvc.SweepExpiredOOO(ctx)` calls `repo.ResetExpiredOOO(ctx)`, which atomically sets `status='available'` for all rows where `status='ooo' AND ooo_until < now()`, returning the affected `(user_id, tenant_id)` pairs via `RETURNING`.
-2. For each returned row, `SweepExpiredOOO` opens a new transaction and enqueues `user.availability.changed` (status=available, no delegate).
-3. Each row is processed independently — one failing publish does not block the others.
+1. `availSvc.SweepExpiredOOO(ctx)` calls `repo.ResetExpiredOOOAtomic(ctx, enqueueFn)`, which:
+   - Uses `sysPool.Query` to SELECT expired candidates cross-tenant.
+   - Opens a per-row `sysPool.BeginTx`, UPDATEs the row with a CAS predicate that re-checks expiry (so a concurrent user PUT flipping back to `available` doesn't double-emit), then invokes `enqueueFn(ctx, tx, &Availability{})` — publisher enqueues the event on the same transaction, commits together.
+2. Each row is processed independently — one failing publish does not block the others.
+3. Returns the count of successfully reset rows plus the first error (if any).
 
 **Event envelope fields emitted:** `id` (UUID), `type` = `"user.availability.changed"`, `time`, `specversion` = `"1"`, `actor` (system), `tenant_id`, `subject` (user_id).
 
 ## GDPR soft-delete (Endpoint 17, 8.7)
 
-Reached only after HLD §8.9 active-workflow reconciliation passes upstream.
+Reached only after HLD §8.9 active-workflow reconciliation passes upstream. Returns **200 OK** (LLD §8.8.17) — idempotent, so repeated deletes for the same user id also return 200.
 
 1. Handler checks if `status='deleted'` already; if so, 200 no-op (idempotent, replay-safe).
 2. `RunInTx{`
-   - `UPDATE users SET status='deleted', deleted_at=now(), email='deleted+{id}@invalid', username=NULL, display_name='Deleted user', credentials='{}', signature_key=NULL, phone=NULL`.
-   - `DELETE user_availability, user_llm_preferences, user_notification_preferences, user_emails` (explicit; triggers don't fire on soft-delete).
-   - `Enqueue user.deleted`.
-3. Delete S3 signature object (best-effort, post-commit).
-4. `DEL` all cache keys for the user.
-5. User `id` retained for audit FK; PII scrubbed.
+   - `UPDATE users SET status='deleted', deleted_at=now(), email='deleted+{id}@invalid', username=NULL, display_name='Deleted user', display_name_overridden=false, job_title=NULL, job_title_overridden=false, timezone='UTC', locale='en-US', credentials='{}', signature_key=NULL, phone=NULL, signature_erasure_pending=(signature_key IS NOT NULL)` — full PII scrub (see `user_repository.go:SoftDelete`; GDPR Art. 17). **`job_title` is scrubbed to `NULL` per LLD §8.7 (column was made nullable in migration 000031); `signature_erasure_pending=true` hands S3 version deletion off to the out-of-band reconciler; do not call S3 inline.**
+   - `DELETE user_availability, user_llm_preferences, user_notification_preferences, user_emails` (explicit; triggers don't fire on soft-delete). Scoped by `(user_id, tenant_id)` because `user_id` is no longer globally unique after migration 008.
+   - `Enqueue user.deleted` via the tx-bound publisher.
+   - `sweepInboundDelegatesTx(txCtx, tenantID, userID, "soft_delete")` — clears every row where this user was someone else's delegate + enqueues `user.availability.changed` per affected delegator (LLD v10; see "Inbound-delegate sweep" above). ALL of this commits atomically.
+   `}`
+3. Post-commit: `invalidateDelegatorCaches` for affected delegators; `DEL` all cache keys for the deleted user (`up:user`, `up:llmctx`, `up:sig`, `up:notif`).
+4. User `id` retained for audit FK; PII scrubbed.
+5. **S3 signature erasure runs out-of-band** — see next flow.
 
-## Soft-deleted user visibility (LLD §5.4)
+## Signature erasure reconciler (LLD v10)
 
-`FindByID` and `FindManyByIDs` both return soft-deleted users with `status: "deleted"`. Callers decide what to show — e.g. `GET /users/:id` returns the scrubbed record (`display_name = "Deleted user"`, `email = "deleted+{id}@invalid"`) so downstream callers can distinguish "not found" from "deleted". `user_not_found` is returned only when the record does not exist at all (cross-tenant or never provisioned).
+The signature S3 bucket has versioning enabled; deleting every historic version can require dozens of `DeleteObjectVersion` calls per user. Doing this inside the soft-delete transaction extends the request tail latency and couples DB commit to S3 availability. The LLD v10 design moves it to an out-of-band CronJob and — since LLD §8.7 K2 requires cross-region erasure — sweeps both primary and replica buckets:
+
+1. **SoftDelete (in transaction):** sets `signature_erasure_pending=true` on `users` when the row had a `signature_key`.
+2. **Reconciler CronJob** (`cmd/reconciler/`, every 5 minutes; see `deploy/helm/templates/signature-erasure-cronjob.yaml`) — **uses the sysPool (`SYSTEM_DATABASE_URL`, BYPASSRLS) for the cross-tenant enumeration**:
+   1. `ListSignatureErasurePending(ctx, batch=SIGNATURE_ERASURE_RECONCILE_BATCH)` returns `[]port.PendingErasure{UserID, TenantID, SignatureKey}` from `sysPool`.
+   2. For each row: `objectStore.DeleteAllVersions(ctx, signatureKey)` — walks `s3.ListObjectVersions(prefix=signatureKey)` (paginated), issues `DeleteObjects` per page against the **primary** bucket. When `S3_REPLICA_BUCKET` is set, repeats against the **replica** bucket. A replica-side failure is wrapped with the prefix `"replica bucket %q:"` so the reconciler classifies by `error_reason=delete_replica`.
+   3. On both-buckets success: `ClearSignatureErasurePending(userID)` via `sysPool` — sets the flag to false.
+   4. On any failure: leave the flag set; the next tick retries. `iam_signature_erasure_failed_total{error_reason=...}` is incremented with the reason label (`list_error`, `delete_primary`, `delete_replica`, `clear_flag`).
+3. **Server-side gauge exporter** (`runSignatureErasurePendingExporter` in `cmd/server/main.go`, 5-min tick): scrapes `CountSignatureErasurePending` → sets `iam_signature_erasure_pending` gauge, and `CountSignatureErasurePendingStale` (default 15 min threshold) → sets `iam_signature_erasure_pending_stale` gauge. Both run from long-running server pods so Prometheus always sees a live series (the reconciler pod exits between scrapes, so scraping it directly would leave gaps).
+
+The reconciler requires the v1.1 IAM SIDs `SignatureVersionedListRequiredByReconciler` (`s3:ListBucketVersions`) and `SignatureVersionedDeleteForGDPRErasure` (`s3:DeleteObjectVersion`, `s3:GetObjectVersion`) on the **primary** signature bucket, plus `SignatureReplicaListForGDPRErasure` + `SignatureReplicaDeleteForGDPRErasure` on the **replica** bucket ARN (scoped by `GDPRErasureReplica` tag condition — see `deploy/iam/policy.json`).
+
+## Soft-deleted user invisibility (LLD §8.7 GDPR Art. 17)
+
+`FindByID` and `FindManyByIDs` **filter out** soft-deleted users (both apply `WHERE status <> 'deleted' AND deleted_at IS NULL`). A caller cannot re-read a scrubbed row through the normal API. The batch endpoint (`POST /users:batch`) surfaces filtered IDs through the `missing[]` response array so callers can distinguish "gone" from "never existed" — the response body itself never contains a scrubbed record.
+
+The reconciler bypasses this filter because it uses `ListSignatureErasurePending` (a dedicated method that reads the pending set directly, on the BYPASSRLS `sysPool`).
 
 ## Maintenance sweep (background, runMaintenanceSweep)
 
 `runMaintenanceSweep` runs once every 24 hours:
 
-1. `sweeper.CleanOldRows(ctx, processedEventsTTL, rlsLogTTL)` deletes rows from `processed_events` older than `PROCESSED_EVENTS_TTL_DAYS` (default 7 days) and rows from `rls_violation_log` older than 30 days.
+1. `sweeper.CleanOldRows(ctx, processedEventsTTL, rlsLogTTL)` deletes rows from `processed_events` older than `PROCESSED_EVENTS_TTL_DAYS` (default 7 days) and rows from `rls_violation_log` older than 30 days. Queries the **`occurred_at`** column (renamed from `logged_at` in migration 000028).
 2. `runner.PrunePublished(ctx, processedEventsTTL, 1000)` deletes rows from `outbox_events` where `published_at IS NOT NULL` and the row is older than `PROCESSED_EVENTS_TTL_DAYS`. Deletes at most 1000 rows per call to keep lock hold time bounded.
+
+## Compliance-metric exporters (background)
+
+Three server-side goroutines populate the compliance gauges from the long-running pods so Prometheus sees stable series:
+
+- `runProvisionalStaleExporter` (5-min tick, 15-min staleness threshold) → `iam_provisional_users_stale`.
+- `runSignatureErasurePendingExporter` (5-min tick, 15-min stale threshold) → `iam_signature_erasure_pending` + `iam_signature_erasure_pending_stale`.
+- `runRLSViolationExporter` (5-min window) → `iam_rls_violations_total{violation_type}` counter.
+
+All three use the `sysPool` (`SYSTEM_DATABASE_URL`, BYPASSRLS role) so the queries see every tenant.
 
 # Concurrency & Consistency
 
@@ -76,3 +130,27 @@ Version is optional; omitting it is last-writer-wins. Reads return current versi
 ## Transaction discipline (9.2)
 
 All writes that emit an event use `pgcommon.RunInTx` → atomicity (business row + outbox row commit together, no dual-write risk). Contended paths may use `pgcommon.RunInTxWithRetry` for `40001`/`40P01` retries.
+
+**Split tx / post-commit pattern.** For cross-aggregate side effects (like the inbound-delegate sweep), the correctness-critical work happens inside `RunInTx`:
+
+- DB writes across the aggregate boundary (`ClearInboundDelegates`).
+- Outbox event enqueues via the tx-bound publisher (`port.EventPublisherFromContext(txCtx)`).
+
+Cache invalidation happens **after** `RunInTx` returns successfully, because:
+
+- Cache DEL before commit would race with concurrent reads and re-populate stale data.
+- Cache DEL failures are recoverable (next TTL expiry heals) and must not roll back the primary write.
+
+Callers use two symmetric methods: `sweepInboundDelegatesTx(txCtx, ...)` inside the tx returns the affected IDs; `invalidateDelegatorCaches(ctx, ..., affected, op)` runs after commit.
+
+## Shutdown ordering (LLD §15.3, corrected)
+
+`cmd/server/main.go` orders shutdown deliberately:
+
+1. `srv.Shutdown(shutdownCtx)` — stop accepting new HTTP requests, drain in-flight (30 s max).
+2. `outboxRunner.Stop()` — publishes events committed before shutdown; honours `OUTBOX_DRAIN_TIMEOUT` (30 s).
+3. `cancelBackgroundWork()` — cancels the ctx used by OOO sweep, model fetcher, exporters, SQS consumer.
+4. `sqsConsumer.Stop()` — waits for in-flight handlers to finish.
+5. `cache.Close()` — after every HTTP-driven cache read has completed.
+
+Step 2 MUST come before step 3. The outbox Runner respects the ctx passed to `Start()`, so cancelling before `Stop()` would make the runner exit its poll loop immediately and turn `DrainTimeout` into a no-op — events committed during HTTP drain would be lost on pod rollover.

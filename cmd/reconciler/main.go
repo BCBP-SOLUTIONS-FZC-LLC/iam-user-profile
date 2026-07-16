@@ -1,0 +1,133 @@
+// Package main is the signature-erasure reconciler entry point (LLD §8.7 K2, §13).
+//
+// Invoked periodically by a Kubernetes CronJob. Each run enumerates users
+// with signature_erasure_pending=true, deletes every S3 version + delete
+// marker of their signature object (primary + CRR replica via bucket
+// replication), and clears the flag. Exits 0 on completion regardless of
+// per-row failures — those are surfaced via the iam_signature_erasure_failed_total
+// counter and re-attempted on the next tick.
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+
+	"strconv"
+	"time"
+
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
+	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
+	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	batchSize, _ := strconv.Atoi(envOr("SIGNATURE_ERASURE_RECONCILE_BATCH", "100"))
+	if batchSize <= 0 {
+		batchSize = 100
+	}
+
+	pool, err := pgcommon.NewPool(ctx, pgcommon.Config{
+		DSN:           pgadapter.DSNFromEnv(),
+		MaxConns:      4,
+		MinConns:      0,
+		PGBouncerMode: os.Getenv("PG_BOUNCER_MODE") == "true",
+		GUCProvider:   pgcommon.GUCSetFromContext,
+	})
+	if err != nil {
+		die("connect to postgres: %v", err)
+	}
+	defer pool.Close()
+
+	// LLD §4.4: reconciler enumerates users across every tenant, which
+	// requires BYPASSRLS. SYSTEM_DATABASE_URL must point to that privileged
+	// role in production. Falls back to DSNFromEnv() in dev; the list query
+	// will then be RLS-filtered and return 0 rows (safe no-op).
+	sysPool, err := pgxpool.New(ctx, pgadapter.SystemDSNFromEnv())
+	if err != nil {
+		die("connect sysPool: %v", err)
+	}
+	defer sysPool.Close()
+
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(envOr("AWS_REGION", "us-east-1")))
+	if err != nil {
+		die("load aws config: %v", err)
+	}
+	var s3Opts []func(*s3.Options)
+	if ep := os.Getenv("AWS_ENDPOINT_URL"); ep != "" {
+		s3Opts = append(s3Opts, func(o *s3.Options) { o.BaseEndpoint = &ep; o.UsePathStyle = true })
+	}
+	s3Client := s3.NewFromConfig(awsCfg, s3Opts...)
+	presignExpiry := 5 * time.Minute
+	store := s3adapter.New(s3Client, envOr("S3_BUCKET", "user-profile-signatures"), presignExpiry)
+
+	// LLD §8.7 K2: when a CRR replica is configured, purge both primary and
+	// replica before clearing signature_erasure_pending. Reconciler and server
+	// share the same env var contract so a single deployment config drives both.
+	if replicaBucket := os.Getenv("S3_REPLICA_BUCKET"); replicaBucket != "" {
+		replicaClient := s3Client
+		if replicaRegion := os.Getenv("S3_REPLICA_REGION"); replicaRegion != "" {
+			replicaCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(replicaRegion))
+			if err != nil {
+				die("load aws config for replica region: %v", err)
+			}
+			replicaClient = s3.NewFromConfig(replicaCfg, s3Opts...)
+		}
+		store.WithReplica(replicaClient, replicaBucket)
+	}
+
+	users := pgadapter.NewUserRepository(pool).WithSysPool(sysPool)
+
+	metrics.Register()
+
+	svc := service.NewSignatureErasureService(users, store)
+	res, err := svc.Reconcile(ctx, batchSize)
+
+	// Emit metrics so the CronJob's success shows up on the dashboard even
+	// when Prometheus scrapes only the long-running server pods (Push Gateway
+	// is out of scope here — operators track via kube state + counters
+	// published on the next server-side gauge refresh).
+	if metrics.SignatureErasurePending != nil {
+		if remaining, cErr := users.CountSignatureErasurePending(ctx); cErr == nil {
+			metrics.SignatureErasurePending.Set(float64(remaining))
+		}
+	}
+	if metrics.SignatureErasureFailed != nil {
+		version := envOr("BUILD_VERSION", "dev")
+		for reason, count := range res.FailuresByReason {
+			if count > 0 {
+				metrics.SignatureErasureFailed.WithLabelValues(version, reason).Add(float64(count))
+			}
+		}
+	}
+
+	slog.Info("signature erasure reconcile complete",
+		"attempted", res.Attempted, "cleared", res.Cleared, "failed", res.Failed)
+	if err != nil {
+		// Non-fatal: individual row failures do not fail the CronJob.
+		slog.Warn("signature erasure reconcile encountered errors", "error", err.Error())
+	}
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func die(format string, a ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", a...)
+	os.Exit(1)
+}

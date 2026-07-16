@@ -102,32 +102,42 @@ definitions:
         maxLength: 500
         minLength: 1
         type: string
-      signature_image_hash:
+      sha256:
         example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
         type: string
     required:
     - object_key
-    - signature_image_hash
+    - sha256
     type: object
   http.ErrorResponse:
     properties:
       code:
+        description: Legacy / backwards-compatible fields.
         example: user_not_found
         type: string
       details:
         items:
           $ref: '#/definitions/http.ValidationError'
         type: array
+      error:
+        description: LLD §17 fields.
+        example: user_not_found
+        type: string
       message:
         example: user not found
+        type: string
+      request_id:
+        example: 01H8XYZ...
+        type: string
+      status:
+        example: 404
+        type: integer
+      trace_id:
+        example: a3f1b2c8d4e5f60718293a4b5c6d7e8f
         type: string
     type: object
   http.LLMContextResponse:
     properties:
-      availability_status:
-        allOf:
-        - $ref: '#/definitions/http.AvailabilityStatus'
-        example: ooo
       context_documents:
         items:
           type: string
@@ -152,10 +162,6 @@ definitions:
         items:
           type: string
         type: array
-      tenant_id:
-        example: f0e1d2c3-b4a5-6789-0fed-cba987654321
-        format: uuid
-        type: string
       timezone:
         example: America/New_York
         type: string
@@ -272,6 +278,10 @@ definitions:
         example: alice.smith@acmecorp.com
         maxLength: 254
         type: string
+      event_time:
+        example: "2026-06-01T12:00:00Z"
+        format: date-time
+        type: string
       job_title:
         example: Staff Engineer
         maxLength: 200
@@ -335,20 +345,23 @@ definitions:
     type: object
   http.PresignRequest:
     properties:
+      byte_size:
+        example: 48213
+        maximum: 1048576
+        minimum: 1
+        type: integer
       content_type:
         allOf:
         - $ref: '#/definitions/http.SignatureContentType'
         example: image/png
     required:
+    - byte_size
     - content_type
     type: object
   http.PresignResponse:
     properties:
-      expires_in_seconds:
+      expires_in:
         example: 300
-        type: integer
-      max_file_size_bytes:
-        example: 1048576
         type: integer
       object_key:
         example: f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png
@@ -479,6 +492,10 @@ definitions:
       signature_key:
         example: f0e1d2c3-b4a5-6789-0fed-cba987654321/signatures/sig.png
         type: string
+      updated_at:
+        example: "2026-06-01T12:00:00Z"
+        format: date-time
+        type: string
       user_id:
         example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
         format: uuid
@@ -494,14 +511,19 @@ definitions:
     - SignatureContentTypeJPEG
   http.SignatureURLResponse:
     properties:
-      expires_in_seconds:
-        example: 300
-        type: integer
       signature_image_hash:
         example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
         type: string
-      url:
+      signature_url:
         example: https://s3.amazonaws.com/bucket/key?X-Amz-Signature=...
+        type: string
+      updated_at:
+        example: "2026-06-01T12:00:00Z"
+        format: date-time
+        type: string
+      user_id:
+        example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+        format: uuid
         type: string
     type: object
   http.UrgencyThreshold:
@@ -632,12 +654,13 @@ paths:
         event. Returns 409 if a profile for the given user_id already exists. email
         must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars
         with no control characters (optional). Supply Idempotency-Key to make the
-        call safe for event-retry: the first successful 201 response is cached for
-        24h and returned verbatim on subsequent calls with the same key.'
+        call safe for event-retry: the first successful 200 response is cached for
+        24h and returned verbatim on subsequent calls with the same key. Response
+        status is 200 OK (LLD §8.8.15 sequence).'
       parameters:
       - description: Client-generated idempotency key (UUID recommended, max 128 chars).
           Successful responses are cached for 24h; retries with the same key return
-          the original 201 without re-executing.
+          the original 200 without re-executing.
         format: uuid
         in: header
         name: Idempotency-Key
@@ -651,8 +674,8 @@ paths:
       produces:
       - application/json
       responses:
-        "201":
-          description: Created
+        "200":
+          description: OK
           schema:
             $ref: '#/definitions/http.UserResponse'
         "400":
@@ -682,7 +705,8 @@ paths:
     delete:
       description: Soft-deletes the user profile and replaces PII fields with anonymous
         placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted
-        event.
+        event. Returns 200 OK per LLD §8.8.17 (idempotent — repeated deletes for the
+        same user id also return 200).
       parameters:
       - description: User UUID
         format: uuid
@@ -693,8 +717,8 @@ paths:
       produces:
       - application/json
       responses:
-        "204":
-          description: No Content
+        "200":
+          description: OK
         "400":
           description: Bad Request
           schema:
@@ -1368,7 +1392,7 @@ paths:
       summary: Confirm signature upload
       tags:
       - Signature
-  /users/batch:
+  /users:batch:
     post:
       consumes:
       - application/json

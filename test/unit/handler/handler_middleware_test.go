@@ -41,7 +41,7 @@ func TestMustRC_Returns401WhenContextAbsent(t *testing.T) {
 	r.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "missing_context", body["code"])
 }
@@ -93,7 +93,7 @@ func TestIamSystemRoleGuard_Returns403ForRegularUser(t *testing.T) {
 	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil))
 
 	assert.Equal(t, http.StatusForbidden, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "insufficient_permissions", body["code"])
 }
@@ -146,7 +146,7 @@ func TestBodySizeLimit_RejectsOversizedPayload(t *testing.T) {
 func TestBodySizeLimit_AcceptsNormalPayload(t *testing.T) {
 	t.Parallel()
 	r := makeRouter(func(c *gin.Context) {
-		var body map[string]string
+		var body map[string]any
 		if err := c.ShouldBindJSON(&body); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
@@ -320,7 +320,7 @@ func TestHandler_NoRC_Returns401(t *testing.T) {
 	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil))
 
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "missing_context", body["code"])
 }
@@ -345,7 +345,7 @@ func TestInternalEndpoint_RegularUser_Returns403(t *testing.T) {
 	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/test", nil))
 
 	assert.Equal(t, http.StatusForbidden, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "insufficient_permissions", body["code"])
 }
@@ -371,7 +371,7 @@ func TestRequireSystemRole_NonSystemRole_Returns403(t *testing.T) {
 	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil))
 
 	assert.Equal(t, http.StatusForbidden, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "insufficient_permissions", body["code"])
 }
@@ -530,7 +530,7 @@ func TestBindJSONStrict_UnknownField_Returns400(t *testing.T) {
 	r.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var resp map[string]string
+	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Equal(t, "invalid_request", resp["code"])
 }
@@ -628,7 +628,7 @@ func TestCheckRateLimit_BurstExceeded_Returns429WithHeaders(t *testing.T) {
 	r.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusTooManyRequests, w.Code)
-	var body map[string]string
+	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, "rate_limited", body["code"])
 }
@@ -942,15 +942,18 @@ func TestSwaggerThemeHandler_Returns200WithCSS(t *testing.T) {
 
 // ── RegisterValidators ────────────────────────────────────────────────────────
 
+// RegisterValidators mutates the go-playground/validator's global engine.
+// The library's registerValidation writes to a sync.Map-free map internally,
+// so calling it concurrently with any parallel test that reads the validator
+// (e.g. any handler test that binds a request struct) races. Deliberately
+// NOT t.Parallel() here.
 func TestRegisterValidators_DoesNotPanic(t *testing.T) {
-	t.Parallel()
 	assert.NotPanics(t, func() {
 		inboundhttp.RegisterValidators()
 	})
 }
 
 func TestRegisterValidators_IdempotentSecondCall(t *testing.T) {
-	t.Parallel()
 	assert.NotPanics(t, func() {
 		inboundhttp.RegisterValidators()
 		inboundhttp.RegisterValidators()

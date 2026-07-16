@@ -42,6 +42,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/logger"
 	pgmigrate "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/migrate"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func main() {
@@ -111,6 +112,22 @@ func main() {
 		panic(fmt.Sprintf("connect to postgres: %v", err))
 	}
 	defer pool.Close()
+
+	// sysPool (LLD §4.4) — a small BYPASSRLS pool used for the OOO expiry
+	// sweep, the erasure reconciler queries, and the cross-tenant compliance
+	// gauge exporters. In production SYSTEM_DATABASE_URL must point to a
+	// separate role with BYPASSRLS (e.g. user_profile_migrator or a dedicated
+	// reconciler role); in dev it falls back to DSNFromEnv() so a single-role
+	// setup keeps working.
+	sysDSN := pgadapter.SystemDSNFromEnv()
+	sysPool, err := pgxpool.New(context.Background(), sysDSN)
+	if err != nil {
+		panic(fmt.Sprintf("connect sysPool: %v", err))
+	}
+	defer sysPool.Close()
+	if sysDSN == dsn {
+		log.Warn("SYSTEM_DATABASE_URL not set — sysPool reuses app DSN; cross-tenant queries will be RLS-filtered", nil)
+	}
 
 	// Create a cancellable root context for background goroutines (OOO sweep,
 	// model fetcher, SQS consumer). Cancelled during graceful shutdown after the
@@ -233,7 +250,7 @@ func main() {
 			outboxStartupJitter = d
 		}
 	}
-	var outboxClaimLeaseDuration time.Duration
+	outboxClaimLeaseDuration := 10 * time.Minute // LLD §12 default; must match runner's re-claim window
 	if s := os.Getenv("OUTBOX_CLAIM_LEASE_DURATION"); s != "" {
 		if d, err := time.ParseDuration(s); err == nil && d > 0 {
 			outboxClaimLeaseDuration = d
@@ -260,8 +277,10 @@ func main() {
 	if n, err := strconv.Atoi(os.Getenv("CACHE_TTL_SECONDS")); err == nil && n > 0 {
 		service.CacheBaseTTL = time.Duration(n) * time.Second
 	}
-	userRepo := pgadapter.NewUserRepository(pool)
-	availRepo := pgadapter.NewAvailabilityRepository(pool)
+	// LLD §4.4: attach sysPool to the two repositories that run cross-tenant
+	// under BYPASSRLS (compliance reconciler + OOO expiry sweep).
+	userRepo := pgadapter.NewUserRepository(pool).WithSysPool(sysPool)
+	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, sysPool)
 	prefsRepo := pgadapter.NewPreferencesRepository(pool)
 	presignExpiry := 5 * time.Minute
 	if s := os.Getenv("S3_PRESIGN_EXPIRY_SECONDS"); s != "" {
@@ -271,13 +290,30 @@ func main() {
 	}
 	objectStore := s3adapter.New(s3Client, envOr("S3_BUCKET", "user-profile-signatures"), presignExpiry)
 
+	// LLD §8.7 K2: wire the CRR replica bucket for GDPR erasure when configured.
+	// The replica may live in a different region — build a second S3 client with
+	// that region if S3_REPLICA_REGION is set, otherwise reuse the primary
+	// client's region resolver (works when replica is in the same region under
+	// a different bucket name, or when running against LocalStack).
+	if replicaBucket := os.Getenv("S3_REPLICA_BUCKET"); replicaBucket != "" {
+		replicaClient := s3Client
+		if replicaRegion := os.Getenv("S3_REPLICA_REGION"); replicaRegion != "" {
+			replicaCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(replicaRegion))
+			if err != nil {
+				panic(fmt.Sprintf("load aws config for replica region: %v", err))
+			}
+			replicaClient = s3.NewFromConfig(replicaCfg, s3Opts...)
+		}
+		objectStore.WithReplica(replicaClient, replicaBucket)
+	}
+
 	allowedModels := startModelFetcher(ctx, log)
 
 	userSvc := service.NewUserService(userRepo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, outboxPublisher, txRunner)
 	prefsSvc := service.NewPreferencesService(prefsRepo, cache, txRunner, allowedModels)
 	llmCtxSvc := service.NewLLMContextService(userRepo, availRepo, prefsRepo, cache)
-	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, txRunner)
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, objectStore, txRunner)
 
 	// 8. Background workers — probe the queue before creating the consumer.
 	// A missing queue (LocalStack not yet initialised, wrong URL) would cause the
@@ -324,7 +360,11 @@ func main() {
 		processedEventsTTL = time.Duration(n) * 24 * time.Hour
 	}
 	go runOOOSweep(ctx, availSvc, log)
-	go runMaintenanceSweep(ctx, pgadapter.NewMaintenanceSweeper(pool), outboxRunner, processedEventsTTL, log)
+	sweeper := pgadapter.NewMaintenanceSweeper(pool).WithSysPool(sysPool)
+	go runMaintenanceSweep(ctx, sweeper, outboxRunner, processedEventsTTL, log)
+	go runRLSViolationExporter(ctx, sweeper, log)
+	go runProvisionalStaleExporter(ctx, sweeper, log)
+	go runSignatureErasurePendingExporter(ctx, userRepo, log)
 	// Only start the SQS consumer goroutine when a queue URL is configured.
 	// An empty URL means MVP idle mode — no goroutine, no queue probe spam.
 	if sqsQueueURL != "" {
@@ -451,13 +491,17 @@ func main() {
 	protected := append(
 		gincommon.ProtectedMiddlewares(cfg),
 		httpadapter.GUCBridgeMiddleware(),
+		httpadapter.RequireJSONContentType(),
 	)
 
 	v1 := r.Group("/api/v1", protected...)
 	{
 		u := v1.Group("/users")
 		u.GET("/:id", userH.GetUser)
-		u.POST("/batch", userH.BatchGetUsers)
+		// LLD §5.4 (2): Google custom-method colon syntax — /users:batch (not /users/batch).
+		// A mid-segment colon is a literal in httprouter/gin (only a leading `:` is a param
+		// prefix), so this registers the exact "POST /api/v1/users:batch" path.
+		v1.POST("/users:batch", userH.BatchGetUsers)
 		u.PATCH("/:id", userH.PatchUser)
 		u.GET("/:id/availability", availH.GetAvailability)
 		u.PUT("/:id/availability", availH.PutAvailability)
@@ -514,6 +558,17 @@ func main() {
 	<-quit
 	log.Info("shutdown signal received — draining", nil)
 
+	// Shutdown order matters. The outbox Runner respects the ctx passed to
+	// Start(), so cancelling the background ctx BEFORE calling Stop() makes
+	// the runner exit its poll loop immediately and turns Stop's DrainTimeout
+	// into a no-op — any events committed during HTTP drain are lost on pod
+	// rollover. Correct order:
+	//   1. HTTP Shutdown  — stop accepting new requests, drain in-flight
+	//   2. outbox.Stop    — its own DrainTimeout publishes committed events
+	//   3. cancelBg       — OOO sweep, model fetcher, exporters stop
+	//   4. SQS Stop       — wait for in-flight handlers
+	//   5. Close caches / flush tracing
+
 	// 1. Stop accepting new requests; drain in-flight ones (30 s max).
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -521,18 +576,18 @@ func main() {
 		log.Error("HTTP server shutdown error", map[string]interface{}{"error": err.Error()})
 	}
 
-	// 2. Cancel background goroutines (OOO sweep, model fetcher, SQS consumer).
-	//    Called after HTTP drains so goroutines remain available during request handling.
-	cancelBackgroundWork()
-
-	// 3. Drain SQS consumer — waits for any in-flight handlers to finish.
-	if err := sqsConsumer.Stop(); err != nil {
-		log.Error("SQS consumer stop error", map[string]interface{}{"error": err.Error()})
-	}
-
-	// 4. Drain outbox runner — publishes any events committed before shutdown.
+	// 2. Drain outbox BEFORE cancelling the background ctx — Stop() honours
+	//    the runner's DrainTimeout only while its Start() ctx is still live.
 	if err := outboxRunner.Stop(); err != nil {
 		log.Error("outbox runner drain error", map[string]interface{}{"error": err.Error()})
+	}
+
+	// 3. Cancel background goroutines (OOO sweep, model fetcher, exporters).
+	cancelBackgroundWork()
+
+	// 4. Drain SQS consumer — waits for any in-flight handlers to finish.
+	if err := sqsConsumer.Stop(); err != nil {
+		log.Error("SQS consumer stop error", map[string]interface{}{"error": err.Error()})
 	}
 
 	// 5. Close Valkey client — drains the connection pool after all cache reads
@@ -768,6 +823,117 @@ func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSwee
 			} else {
 				log.Info("outbox prune completed", map[string]any{"rows_deleted": pruned})
 			}
+		}
+	}
+}
+
+// runRLSViolationExporter scrapes rls_violation_log every 5 minutes and
+// increments iam_rls_violations_total by the delta observed in the window.
+// The counter is monotone (never decreases), so alerts use rate()/increase()
+// over the same window and get a stable signal even across pod restarts —
+// the audit table is the source of truth, not the counter's in-memory value.
+func runRLSViolationExporter(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log consumer.Logger) {
+	const window = 5 * time.Minute
+	ticker := time.NewTicker(window)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			counts, err := sweeper.RLSViolationCounts(ctx, window)
+			if err != nil {
+				log.Warn("rls violation exporter query failed", map[string]any{"error": err.Error()})
+				continue
+			}
+			for vType, n := range counts {
+				if n > 0 && metrics.RLSViolations != nil {
+					metrics.RLSViolations.WithLabelValues(vType).Add(float64(n))
+				}
+			}
+		}
+	}
+}
+
+// runProvisionalStaleExporter polls the provisional-users stale count and
+// updates the iam_provisional_users_stale gauge every 5 minutes. LLD §11.2 J3
+// requires this metric so the operator alert
+// `IAMUserProfileProvisionalUsersStale` can fire on lingering provisional rows
+// that never received an identity backfill (a symptom of a broken Event
+// Consumer or Keycloak webhook loop). Threshold: 15 minutes old, matching the
+// PrometheusRule window.
+func runProvisionalStaleExporter(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log consumer.Logger) {
+	const (
+		interval  = 5 * time.Minute
+		threshold = 15 * time.Minute
+	)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	// Emit once immediately so the gauge is populated before the first tick.
+	if n, err := sweeper.CountProvisionalStale(ctx, threshold); err == nil {
+		if metrics.ProvisionalUsersStale != nil {
+			metrics.ProvisionalUsersStale.Set(float64(n))
+		}
+	} else {
+		log.Warn("provisional stale exporter initial query failed", map[string]any{"error": err.Error()})
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			n, err := sweeper.CountProvisionalStale(ctx, threshold)
+			if err != nil {
+				log.Warn("provisional stale exporter query failed", map[string]any{"error": err.Error()})
+				continue
+			}
+			if metrics.ProvisionalUsersStale != nil {
+				metrics.ProvisionalUsersStale.Set(float64(n))
+			}
+		}
+	}
+}
+
+// runSignatureErasurePendingExporter mirrors the reconciler-side gauges from
+// the long-running server pods. LLD §11.2 K2 requires the pending and
+// pending-stale gauges to be scrapable by Prometheus on the same 5-minute
+// cadence; the CronJob-only path is unreliable because the pod exits between
+// scrapes, leaving both gauges as "no data" and breaking the compliance
+// alert. This exporter reads both counts from the users table so operator
+// dashboards see a stable series regardless of reconciler cadence.
+//
+// stale threshold defaults to 15 min — anything pending longer than one
+// reconciler cycle should be considered stuck and paged on.
+func runSignatureErasurePendingExporter(ctx context.Context, users *pgadapter.UserRepository, log consumer.Logger) {
+	const (
+		interval       = 5 * time.Minute
+		staleThreshold = 15 * time.Minute
+	)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	emit := func() {
+		if n, err := users.CountSignatureErasurePending(ctx); err == nil {
+			if metrics.SignatureErasurePending != nil {
+				metrics.SignatureErasurePending.Set(float64(n))
+			}
+		} else {
+			log.Warn("signature erasure pending exporter query failed", map[string]any{"error": err.Error()})
+		}
+		if n, err := users.CountSignatureErasurePendingStale(ctx, staleThreshold); err == nil {
+			if metrics.SignatureErasurePendingStale != nil {
+				metrics.SignatureErasurePendingStale.Set(float64(n))
+			}
+		} else {
+			log.Warn("signature erasure pending-stale exporter query failed", map[string]any{"error": err.Error()})
+		}
+	}
+	emit() // one immediate call so the gauge is populated before the first tick
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			emit()
 		}
 	}
 }

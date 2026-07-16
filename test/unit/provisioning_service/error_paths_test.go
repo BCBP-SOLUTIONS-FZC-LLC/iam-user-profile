@@ -3,9 +3,12 @@ package provisioning_service_test
 import (
 	"context"
 	"errors"
+	"github.com/jackc/pgx/v5"
 	"testing"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/google/uuid"
@@ -24,7 +27,7 @@ func TestPatchIdentity_UpdateFails(t *testing.T) {
 		updateErr: updateErr,
 	}
 	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 
 	email := "new@example.com"
 	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
@@ -45,7 +48,7 @@ func TestSoftDelete_SoftDeleteFails(t *testing.T) {
 		deleteErr: softDeleteErr,
 	}
 	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 
 	err := svc.SoftDelete(context.Background(), tenantID, userID)
 	require.Error(t, err)
@@ -60,7 +63,7 @@ func TestProvision_AvailUpsertFails(t *testing.T) {
 	availErr := errors.New("avail upsert failed")
 	availRepo := &errorAvailUpsertRepo{err: availErr}
 	svc := service.NewProvisioningService(newFakeUserRepo(), availRepo, fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 
 	_, err := svc.Provision(context.Background(), service.ProvisionInput{
 		UserID: userID, TenantID: tenantID, Email: "a@b.com",
@@ -96,6 +99,22 @@ func (r *errorOnUpdateUserRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.
 	return nil
 }
 func (r *errorOnUpdateUserRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
+func (r *errorOnUpdateUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *errorOnUpdateUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *errorOnUpdateUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *errorOnUpdateUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *errorOnUpdateUserRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
 
 type errorOnSoftDeleteRepo struct {
 	users     map[uuid.UUID]*domain.User
@@ -125,6 +144,22 @@ func (r *errorOnSoftDeleteRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.
 func (r *errorOnSoftDeleteRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error {
 	return r.deleteErr
 }
+func (r *errorOnSoftDeleteRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *errorOnSoftDeleteRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *errorOnSoftDeleteRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *errorOnSoftDeleteRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *errorOnSoftDeleteRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
 
 type errorAvailUpsertRepo struct {
 	err error
@@ -139,6 +174,12 @@ func (r *errorAvailUpsertRepo) Upsert(_ context.Context, _ *domain.Availability,
 func (r *errorAvailUpsertRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
 	return nil, nil
 }
+func (r *errorAvailUpsertRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, pgx.Tx, *domain.Availability) error) (int, error) {
+	return 0, nil
+}
+func (r *errorAvailUpsertRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
+	return nil, nil
+}
 
 // ── Provision: prefs.UpsertLLMPrefs error ─────────────────────────────────────
 
@@ -148,7 +189,7 @@ func TestProvision_PrefsUpsertFails(t *testing.T) {
 	prefsErr := errors.New("prefs upsert failed")
 	prefsRepo := &errorOnUpsertPrefsRepo{FakePreferencesRepo: fixtures.NewFakePreferencesRepo(), err: prefsErr}
 	svc := service.NewProvisioningService(newFakeUserRepo(), fixtures.NewFakeAvailabilityRepo(), prefsRepo,
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 
 	_, err := svc.Provision(context.Background(), service.ProvisionInput{
 		UserID: userID, TenantID: tenantID, Email: "prefs-err@example.com",
@@ -176,7 +217,7 @@ func TestProvision_FindByIDNonUserNotFoundError(t *testing.T) {
 	dbErr := errors.New("connection refused")
 	repo := &errorOnFindByIDRepo{err: dbErr}
 	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 
 	_, err := svc.Provision(context.Background(), service.ProvisionInput{
 		UserID: userID, TenantID: tenantID, Email: "err@example.com",
@@ -196,7 +237,7 @@ func TestProvision_UpsertPrimaryEmailFails(t *testing.T) {
 		emailErr: emailErr,
 	}
 	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 
 	_, err := svc.Provision(context.Background(), service.ProvisionInput{
 		UserID: userID, TenantID: tenantID, Email: "email-err@example.com",
@@ -222,7 +263,7 @@ func TestPatchIdentity_UserWithNilCredentials_InitializesMap(t *testing.T) {
 		Credentials: map[string]string{"new_key": "new_value"},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "new_value", result.Credentials["new_key"])
+	assert.Equal(t, "new_value", result.User.Credentials["new_key"])
 }
 
 // ── PatchIdentity: UpsertPrimaryEmail error inside transaction (line 184-186) ─
@@ -236,7 +277,7 @@ func TestPatchIdentity_UpsertPrimaryEmailFails(t *testing.T) {
 		emailErr: emailErr,
 	}
 	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 
 	newEmail := "newemail@example.com"
 	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
@@ -254,7 +295,7 @@ func TestSoftDelete_FindByIDNonUserNotFoundError(t *testing.T) {
 	dbErr := errors.New("connection refused")
 	repo := &errorOnFindByIDRepo{err: dbErr}
 	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 
 	err := svc.SoftDelete(context.Background(), tenantID, userID)
 	require.Error(t, err)
@@ -280,6 +321,22 @@ func (r *errorOnFindByIDRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UU
 	return nil
 }
 func (r *errorOnFindByIDRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error { return nil }
+func (r *errorOnFindByIDRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *errorOnFindByIDRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *errorOnFindByIDRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *errorOnFindByIDRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *errorOnFindByIDRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
+}
 
 // Succeeds on Upsert but fails on UpsertPrimaryEmail
 type errorOnUpsertPrimaryEmailRepo struct {
@@ -309,4 +366,20 @@ func (r *errorOnUpsertPrimaryEmailRepo) UpsertPrimaryEmail(_ context.Context, _,
 }
 func (r *errorOnUpsertPrimaryEmailRepo) SoftDelete(_ context.Context, _, _ uuid.UUID) error {
 	return nil
+}
+func (r *errorOnUpsertPrimaryEmailRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time.Time) error {
+	return nil
+}
+func (r *errorOnUpsertPrimaryEmailRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
+	return nil, nil
+}
+func (r *errorOnUpsertPrimaryEmailRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+	return nil
+}
+func (r *errorOnUpsertPrimaryEmailRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (r *errorOnUpsertPrimaryEmailRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
+	return 0, nil
 }
