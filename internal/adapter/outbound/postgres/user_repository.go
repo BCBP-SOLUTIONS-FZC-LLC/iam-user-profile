@@ -201,6 +201,11 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 	credRaw, _ := json.Marshal(user.Credentials)
 	credJSON := string(credRaw)
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		// NULLIF on the nullable text columns (phone, signature_key, signature_image_hash)
+		// preserves NULL for absent values. Without it, a domain object read from a NULL
+		// column round-trips to '' on write, and OLD (NULL) IS DISTINCT FROM NEW ('') fires
+		// the touch_row trigger — spuriously bumping record_version on idempotent replays
+		// (LLD §4.5).
 		const baseSQL = `UPDATE users SET
 			email                  = $1,
 			username               = $2,
@@ -210,10 +215,10 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 			job_title_overridden   = $6,
 			timezone               = $7,
 			locale                 = $8,
-			phone                  = $9,
+			phone                  = NULLIF($9, ''),
 			credentials            = $10::jsonb,
-			signature_key          = $11,
-			signature_image_hash   = $12,
+			signature_key          = NULLIF($11, ''),
+			signature_image_hash   = NULLIF($12, ''),
 			status                 = $13`
 
 		var usernameArg *string
