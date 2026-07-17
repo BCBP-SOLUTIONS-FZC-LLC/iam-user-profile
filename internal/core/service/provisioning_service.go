@@ -399,6 +399,7 @@ func (s *ProvisioningService) SoftDelete(ctx context.Context, tenantID, userID u
 	keys := []string{
 		s.cache.UserKey(tenantID, userID),
 		s.cache.LLMContextKey(tenantID, userID),
+		s.cache.LLMPrefsKey(tenantID, userID),
 		s.cache.SignatureKey(tenantID, userID),
 		s.cache.NotifPrefsKey(tenantID, userID),
 	}

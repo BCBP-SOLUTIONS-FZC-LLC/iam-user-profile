@@ -149,8 +149,12 @@ func TestGetUser_NoRC_Returns401(t *testing.T) {
 	assert.Equal(t, "missing_context", body["code"])
 }
 
-// HDL-UA-46: GetUser — deleted user is not found.
-func TestGetUser_DeletedUser_Returns404(t *testing.T) {
+// HDL-UA-46: GetUser — soft-deleted user is RETURNED with status:deleted per LLD §5.4.
+// Dashboards and audit views reference historical assignees; omitting deleted rows
+// would break "Approved by <deleted user>" surfaces. The row comes back with its
+// scrubbed fields (display_name="Deleted user", email="deleted+<id>@invalid",
+// job_title/credentials/phone null) and status="deleted".
+func TestGetUser_DeletedUser_ReturnsScrubbedRow(t *testing.T) {
 	t.Parallel()
 	tenantID, callerID, targetID := uuid.New(), uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
@@ -166,10 +170,13 @@ func TestGetUser_DeletedUser_Returns404(t *testing.T) {
 		"/users/"+targetID.String(), nil)
 	w := doRequest(r, req)
 
-	assert.Equal(t, http.StatusNotFound, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "user_not_found", body["code"])
+	assert.Equal(t, "deleted", body["status"])
+	assert.Equal(t, targetID.String(), body["id"])
+	// Availability is nil for deleted users — user_availability is hard-deleted (LLD §8.7).
+	assert.Nil(t, body["availability"])
 }
 
 func TestGetUser_NilAvailService_ReturnsUserWithoutAvail(t *testing.T) {

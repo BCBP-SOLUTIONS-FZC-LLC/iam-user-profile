@@ -48,24 +48,34 @@ func TestUserRepository_FindByID_NotFound(t *testing.T) {
 	assert.ErrorIs(t, err, domain.ErrUserNotFound)
 }
 
-// LLD §8.7 (GDPR Art. 17): soft-deleted users must be invisible to normal
-// APIs. FindByID filters `status <> 'deleted' AND deleted_at IS NULL` so
-// callers cannot re-read scrubbed identities. The reconciler uses
-// ListSignatureErasurePending which reads directly and is unaffected.
-func TestUserRepository_FindByID_HidesSoftDeletedUser(t *testing.T) {
+// LLD §5.4: soft-deleted users ARE returned by FindByID with their scrubbed
+// row so historical audit / assignee dashboards can render deleted users in
+// a muted style. §8.7 mandates the PII scrub (email = 'deleted+<id>@invalid',
+// display_name = 'Deleted user', etc.); this test asserts the read side of
+// that contract. The reconciler uses a dedicated ListSignatureErasurePending
+// read path on the BYPASSRLS sysPool and is unaffected by this behavior.
+func TestUserRepository_FindByID_ReturnsSoftDeletedUser(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
 	defer cleanup()
 
 	tenantID, userID := uuid.New(), uuid.New()
-	seedUser(ctx, t, rawPool, tenantID, userID, "deleted@example.com")
-	_, err := rawPool.Exec(ctx, `UPDATE users SET status = 'deleted', deleted_at = now() WHERE id = $1`, userID)
-	require.NoError(t, err)
+	seedUser(ctx, t, rawPool, tenantID, userID, "toscrub@example.com")
 
+	// Use the real SoftDelete path so the scrub UPDATE (email sentinel,
+	// display_name='Deleted user', PII nulled) actually runs.
 	repo := pgadapter.NewUserRepository(pool)
-	_, err = repo.FindByID(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), tenantID, userID)
-	require.Error(t, err, "LLD §8.7: soft-deleted users must NOT be returned by FindByID")
-	assert.ErrorIs(t, err, domain.ErrUserNotFound)
+	require.NoError(t, repo.SoftDelete(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), tenantID, userID))
+
+	u, err := repo.FindByID(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID)), tenantID, userID)
+	require.NoError(t, err, "LLD §5.4: soft-deleted users MUST be returned")
+	assert.Equal(t, userID, u.ID)
+	assert.Equal(t, domain.UserStatusDeleted, u.Status)
+	require.NotNil(t, u.Email)
+	assert.Equal(t, "deleted+"+userID.String()+"@invalid", *u.Email,
+		"LLD §8.7: email must be scrubbed to the deleted+<id>@invalid sentinel")
+	assert.Equal(t, "Deleted user", u.DisplayName)
+	assert.NotNil(t, u.DeletedAt, "deleted_at must be set")
 }
 
 func TestUserRepository_FindManyByIDs(t *testing.T) {
@@ -86,12 +96,11 @@ func TestUserRepository_FindManyByIDs(t *testing.T) {
 	assert.Len(t, users, 3)
 }
 
-// LLD §8.7 + §5.4(2): FindManyByIDs filters out soft-deleted users. The
-// batch endpoint places IDs that resolve to no visible row into the
-// `missing[]` response array (handler-layer), which is how callers see that
-// a previously-known ID is now scrubbed. The repo layer just enforces the
-// GDPR invisibility contract.
-func TestUserRepository_FindManyByIDs_HidesSoftDeletedUser(t *testing.T) {
+// LLD §5.4 (2) + §8.8.2: FindManyByIDs INCLUDES soft-deleted users with their
+// scrubbed row. Only truly-absent IDs (foreign-tenant or never-existed) fall
+// into the missing[] response array. Callers rely on this to distinguish
+// "was deleted" (shows up with status:deleted) from "never existed".
+func TestUserRepository_FindManyByIDs_IncludesSoftDeletedUser(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
 	defer cleanup()
@@ -100,19 +109,28 @@ func TestUserRepository_FindManyByIDs_HidesSoftDeletedUser(t *testing.T) {
 	activeID := uuid.New()
 	deletedID := uuid.New()
 	seedUser(ctx, t, rawPool, tenantID, activeID, "active@example.com")
-	seedUser(ctx, t, rawPool, tenantID, deletedID, "deleted@example.com")
-	_, err := rawPool.Exec(ctx, `UPDATE users SET status = 'deleted', deleted_at = now() WHERE id = $1`, deletedID)
-	require.NoError(t, err)
+	seedUser(ctx, t, rawPool, tenantID, deletedID, "toscrub@example.com")
 
 	repo := pgadapter.NewUserRepository(pool)
+	// Use the real SoftDelete path so the scrub UPDATE runs.
+	require.NoError(t, repo.SoftDelete(fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, deletedID)), tenantID, deletedID))
+
 	users, err := repo.FindManyByIDs(
 		fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, activeID)),
 		tenantID, []uuid.UUID{activeID, deletedID},
 	)
 	require.NoError(t, err)
-	require.Len(t, users, 1, "LLD §8.7: soft-deleted users must be hidden; handler surfaces them via missing[]")
-	assert.Equal(t, activeID, users[0].ID)
-	assert.Equal(t, domain.UserStatusActive, users[0].Status)
+	require.Len(t, users, 2, "LLD §5.4: both active AND deleted users must be returned")
+
+	byID := map[uuid.UUID]*domain.User{}
+	for _, u := range users {
+		byID[u.ID] = u
+	}
+	assert.Equal(t, domain.UserStatusActive, byID[activeID].Status)
+	assert.Equal(t, domain.UserStatusDeleted, byID[deletedID].Status)
+	require.NotNil(t, byID[deletedID].Email)
+	assert.Equal(t, "deleted+"+deletedID.String()+"@invalid", *byID[deletedID].Email,
+		"LLD §8.7: deleted user's email must be the scrubbed sentinel")
 }
 
 func TestUserRepository_FindManyByIDs_PartialMatch(t *testing.T) {
@@ -200,40 +218,105 @@ func TestUserRepository_Update_VersionConflict(t *testing.T) {
 	assert.ErrorIs(t, err, domain.ErrVersionConflict)
 }
 
-// LLD §8.7: SoftDelete scrubs PII and marks status='deleted'. Post-delete
-// reads must return ErrUserNotFound per the GDPR invisibility contract.
-// Verify the row IS scrubbed by reading it back through the raw sysPool
-// (which bypasses RLS + the deleted filter) — we want to confirm the write
-// happened, not that it's visible via FindByID.
-func TestUserRepository_SoftDelete(t *testing.T) {
+// TestUserRepository_SoftDelete_ScrubsAllPIIFields exhaustively verifies the
+// LLD §8.7 (GDPR Art. 17) PII scrub. Every field carrying identifying data
+// must be nulled/anonymized on the users row. Child rows in user_availability,
+// user_llm_preferences, user_notification_preferences, and user_emails must
+// be hard-deleted (line 518 of the LLD: those singleton-shadow tables carry
+// no soft-delete semantics — a marker would mislead future readers).
+//
+// LLD §5.4: the scrubbed row IS returned by FindByID with status='deleted'
+// (asserted in TestUserRepository_FindByID_ReturnsSoftDeletedUser). This
+// test focuses on the DB-level completeness of the scrub write.
+func TestUserRepository_SoftDelete_ScrubsAllPIIFields(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
 	defer cleanup()
 
 	tenantID, userID := uuid.New(), uuid.New()
-	seedUser(ctx, t, rawPool, tenantID, userID, "del@example.com")
+	seedUser(ctx, t, rawPool, tenantID, userID, "toscrub@example.com")
+
+	// Populate PII fields so the scrub has something to null.
+	_, err := rawPool.Exec(ctx, `
+		UPDATE users SET
+			username = 'toscrub',
+			display_name = 'To Scrub',
+			display_name_overridden = true,
+			job_title = 'Approver',
+			job_title_overridden = true,
+			phone = '+12125551234',
+			signature_key = 'sig/toscrub',
+			signature_image_hash = 'abcd1234',
+			credentials = '{"department":"Engineering"}'::jsonb
+		WHERE id = $1`, userID)
+	require.NoError(t, err)
+
 	repo := pgadapter.NewUserRepository(pool)
-
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
-	err := repo.SoftDelete(appCtx, tenantID, userID)
-	require.NoError(t, err)
+	require.NoError(t, repo.SoftDelete(appCtx, tenantID, userID))
 
-	// FindByID must NOT return the scrubbed row (LLD §8.7 invisibility).
-	_, err = repo.FindByID(appCtx, tenantID, userID)
-	require.Error(t, err)
-	assert.ErrorIs(t, err, domain.ErrUserNotFound)
+	// Exhaustive assertion on every PII column.
+	var (
+		status, displayName, timezone, locale string
+		email                                 string
+		username, jobTitle, phone             *string
+		signatureKey, signatureImageHash      *string
+		displayOverridden, jobOverridden      bool
+		credentials                           string
+		sigErasurePending                     bool
+		deletedAt                             *time.Time
+	)
+	err = rawPool.QueryRow(ctx, `
+		SELECT status, email, username, display_name, display_name_overridden,
+		       job_title, job_title_overridden, timezone, locale, phone,
+		       signature_key, signature_image_hash, credentials::text,
+		       signature_erasure_pending, deleted_at
+		FROM users WHERE id = $1 AND tenant_id = $2`, userID, tenantID,
+	).Scan(&status, &email, &username, &displayName, &displayOverridden,
+		&jobTitle, &jobOverridden, &timezone, &locale, &phone,
+		&signatureKey, &signatureImageHash, &credentials, &sigErasurePending, &deletedAt,
+	)
+	require.NoError(t, err, "scrubbed row must still exist (soft-delete, not hard-delete)")
 
-	// Verify the underlying row was actually scrubbed and marked deleted.
-	var status, email string
-	var deletedAt *time.Time
-	err = rawPool.QueryRow(ctx,
-		`SELECT status, email, deleted_at FROM users WHERE id = $1 AND tenant_id = $2`,
-		userID, tenantID,
-	).Scan(&status, &email, &deletedAt)
-	require.NoError(t, err)
 	assert.Equal(t, "deleted", status)
-	assert.Contains(t, email, "deleted+", "email must be scrubbed to deleted+id@invalid form")
-	assert.NotNil(t, deletedAt)
+	assert.NotNil(t, deletedAt, "deleted_at must be set")
+
+	// PII sentinels per LLD §8.7.
+	assert.Equal(t, "deleted+"+userID.String()+"@invalid", email,
+		"email sentinel — non-null so audit views distinguish scrubbed from empty-primary")
+	assert.Equal(t, "Deleted user", displayName)
+	assert.False(t, displayOverridden, "*_overridden flags reset — they reveal user customized their profile")
+	assert.False(t, jobOverridden)
+
+	// PII columns nulled.
+	assert.Nil(t, username, "username must be NULL")
+	assert.Nil(t, jobTitle, "job_title must be NULL (LLD §8.7: NULL, not empty string)")
+	assert.Nil(t, phone, "phone must be NULL")
+	assert.Nil(t, signatureKey, "signature_key must be NULL")
+	assert.Nil(t, signatureImageHash, "signature_image_hash must be NULL")
+	assert.Equal(t, "{}", credentials, "credentials jsonb must be empty object")
+
+	// Non-PII defaults.
+	assert.Equal(t, "UTC", timezone)
+	assert.Equal(t, "en-US", locale)
+
+	// signature_erasure_pending must be TRUE — user had a signature_key.
+	assert.True(t, sigErasurePending,
+		"LLD §8.7 K2: signature_erasure_pending must be set when the deleted user had a signature")
+
+	// Child rows must be hard-deleted (LLD line 518).
+	for _, table := range []string{"user_availability", "user_llm_preferences",
+		"user_notification_preferences", "user_emails"} {
+		var count int
+		q := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE user_id = $1 AND tenant_id = $2", table)
+		require.NoError(t, rawPool.QueryRow(ctx, q, userID, tenantID).Scan(&count))
+		assert.Zero(t, count, "LLD §8.7: %s rows must be hard-deleted on soft-delete", table)
+	}
+
+	// FindByID DOES return the scrubbed row per LLD §5.4.
+	u, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err, "LLD §5.4: soft-deleted user must be returned via FindByID")
+	assert.Equal(t, domain.UserStatusDeleted, u.Status)
 }
 
 // TestUserRepository_Update_BumpsRecordVersion verifies the touch_row DB trigger
@@ -260,6 +343,38 @@ func TestUserRepository_Update_BumpsRecordVersion(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, after.RecordVersion, "touch_row trigger must increment record_version on update")
 	assert.Equal(t, "After Bump", after.DisplayName)
+}
+
+// TestUserRepository_Update_NoOpReplay_DoesNotBumpRecordVersion verifies LLD §4.5:
+// the touch_row trigger's WHEN (OLD.* IS DISTINCT FROM NEW.*) guard prevents an
+// idempotent replay (identical field values) from bumping record_version or
+// updated_at. Without this, a redelivered outbox event would invalidate any
+// concurrent optimistic-lock holder's expected_version.
+func TestUserRepository_Update_NoOpReplay_DoesNotBumpRecordVersion(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "noop@example.com")
+	repo := pgadapter.NewUserRepository(pool)
+
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+	before, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, before.RecordVersion)
+
+	// Update with the SAME values — trigger's WHEN clause must skip the row.
+	err = repo.Update(appCtx, before, nil)
+	require.NoError(t, err)
+
+	after, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, after.RecordVersion,
+		"LLD §4.5: no-op UPDATE (identical values) must NOT bump record_version — "+
+			"replayed at-least-once events must be idempotent so a concurrent optimistic-lock holder is never spuriously invalidated")
+	assert.Equal(t, before.UpdatedAt, after.UpdatedAt,
+		"LLD §4.5: no-op UPDATE must NOT bump updated_at")
 }
 
 func TestUserRepository_UpsertPrimaryEmail_SetsEmail(t *testing.T) {

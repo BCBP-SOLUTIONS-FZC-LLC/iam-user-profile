@@ -44,10 +44,10 @@ func (r *UserRepository) WithSysPool(sysPool *pgxpool.Pool) *UserRepository {
 func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, error) {
 	var u domain.User
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
-		// Filter out soft-deleted rows so callers never see a scrubbed
-		// user (LLD §8.7). SoftDelete flips status→'deleted' and sets
-		// deleted_at; either check is sufficient but both make the intent
-		// obvious and let the planner use whichever index is cheapest.
+		// LLD §5.4: soft-deleted rows ARE returned with their scrubbed fields
+		// (status='deleted', email='deleted+<id>@invalid', display_name='Deleted user',
+		// phone/job_title/credentials null). Dashboards and audit views reference
+		// historical assignees; omitting deleted rows would break those surfaces.
 		row := tx.QueryRow(ctx, `
 			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
 			       job_title, job_title_overridden, timezone, locale, phone,
@@ -55,8 +55,7 @@ func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUI
 			       signature_erasure_pending, last_idp_sync_at,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
-			WHERE id = $1 AND tenant_id = $2
-			  AND status <> 'deleted' AND deleted_at IS NULL`, userID, tenantID)
+			WHERE id = $1 AND tenant_id = $2`, userID, tenantID)
 		return scanUser(row, &u)
 	})
 	if err != nil {
@@ -83,6 +82,10 @@ func (r *UserRepository) FindManyByIDs(ctx context.Context, tenantID uuid.UUID, 
 
 	var users []*domain.User
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		// LLD §5.4: soft-deleted rows ARE included in batch reads with scrubbed
+		// fields (status='deleted'). Callers rely on this to distinguish "was
+		// deleted" (present in `users` with status:deleted) from "never existed"
+		// (present in `missing`). See §8.8.2 sequence and §16 test matrix.
 		rows, err := tx.Query(ctx, `
 			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
 			       job_title, job_title_overridden, timezone, locale, phone,
@@ -90,8 +93,7 @@ func (r *UserRepository) FindManyByIDs(ctx context.Context, tenantID uuid.UUID, 
 			       signature_erasure_pending, last_idp_sync_at,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
-			WHERE id = ANY($1::uuid[]) AND tenant_id = $2
-			  AND status <> 'deleted' AND deleted_at IS NULL`, pgArrayLiteral, tenantID)
+			WHERE id = ANY($1::uuid[]) AND tenant_id = $2`, pgArrayLiteral, tenantID)
 		if err != nil {
 			return err
 		}

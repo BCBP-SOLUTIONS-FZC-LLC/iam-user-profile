@@ -70,6 +70,11 @@ func (s *UserService) GetUser(ctx context.Context, tenantID, userID uuid.UUID) (
 	if err != nil {
 		return nil, nil, err
 	}
+	// Child endpoints (LLM prefs, notif prefs, signature, availability) call this
+	// method as a "does the user exist?" gate. Their child rows are hard-deleted
+	// on soft-delete (LLD §8.7), so returning 404 here is correct for them.
+	// The directory read endpoint (GET /users/:id, LLD §5.4) uses
+	// GetUserForDirectory below, which does NOT convert deleted → 404.
 	if user.Status == domain.UserStatusDeleted {
 		return nil, nil, domain.NewError(domain.ErrUserNotFound, "user not found")
 	}
@@ -82,6 +87,26 @@ func (s *UserService) GetUser(ctx context.Context, tenantID, userID uuid.UUID) (
 		if err := s.cache.Set(ctx, cacheKey, data, cacheUserTTL()); err != nil {
 			logCtx(ctx).Warn("cache set failed", "op", "get_user", "error", err.Error())
 		}
+	}
+	return user, avail, nil
+}
+
+// GetUserForDirectory returns the user profile for the LLD §5.4 directory read
+// (GET /users/:id and POST /users:batch). Unlike GetUser, soft-deleted users
+// are returned with their scrubbed row (status='deleted', email='deleted+<id>@invalid',
+// display_name='Deleted user'). Their user_availability row is hard-deleted
+// (LLD §8.7) so availability is nil for deleted users.
+func (s *UserService) GetUserForDirectory(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, *domain.Availability, error) {
+	user, err := s.users.FindByID(ctx, tenantID, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if user.Status == domain.UserStatusDeleted {
+		return user, nil, nil
+	}
+	avail, err := s.avail.FindByUserID(ctx, tenantID, userID)
+	if err != nil {
+		return nil, nil, err
 	}
 	return user, avail, nil
 }

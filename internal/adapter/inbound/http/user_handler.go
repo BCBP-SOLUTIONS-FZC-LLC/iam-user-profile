@@ -167,13 +167,22 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 			handleError(c, err, h.log)
 			return
 		}
-		avail, _, _ := h.getAvailability(c, rc.TenantID, userID)
+		// LLD §5.4/§8.7: deleted users are returned with their scrubbed row;
+		// their user_availability row is hard-deleted, so skip the lookup and
+		// omit `availability` from the response.
+		var avail *domain.Availability
+		if user.Status != domain.UserStatusDeleted {
+			avail, _, _ = h.getAvailability(c, rc.TenantID, userID)
+		}
 		resp := toUserResponse(user, avail, true) // self read — always show phone
 		c.JSON(http.StatusOK, resp)
 		return
 	}
 
-	user, avail, err := h.svc.GetUser(ctx, rc.TenantID, userID)
+	// LLD §5.4: soft-deleted users are returned with their scrubbed row so
+	// dashboards can render historical assignees. Use the directory variant
+	// (not the "does the user exist?" GetUser used by child endpoints).
+	user, avail, err := h.svc.GetUserForDirectory(ctx, rc.TenantID, userID)
 	if err != nil {
 		handleError(c, err, h.log)
 		return
