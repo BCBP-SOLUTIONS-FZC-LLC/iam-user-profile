@@ -246,10 +246,15 @@ func TestUpdateUser_MultipleFields_AllInChangedFields(t *testing.T) {
 		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
 	)
 
+	// Every value differs from fixtures.NewUser's defaults (DisplayName="Test
+	// User", JobTitle="Engineer", Timezone="UTC", Phone=""). Value-equality
+	// diff in UpdateUser only records changed_fields for actual changes, so
+	// re-supplying identical defaults would drop the field silently — the
+	// point of this test is that all *four* changes surface in one event.
 	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
 		DisplayName: strPtr("Multi"),
-		JobTitle:    strPtr("Engineer"),
-		Timezone:    strPtr("UTC"),
+		JobTitle:    strPtr("Staff Engineer"),
+		Timezone:    strPtr("Asia/Dubai"),
 		Phone:       strPtr("+971501234567"),
 	})
 	require.NoError(t, err)
@@ -262,6 +267,36 @@ func TestUpdateUser_MultipleFields_AllInChangedFields(t *testing.T) {
 	assert.Contains(t, payload.ChangedFields, domain.FieldJobTitle)
 	assert.Contains(t, payload.ChangedFields, domain.FieldTimezone)
 	assert.Contains(t, payload.ChangedFields, domain.FieldPhone)
+}
+
+// ── EVT-09b: UpdateUser with identical values emits NO user.updated event ────
+// Regression guard for the value-equality diff (memory: project-user-updated-
+// diff-gap). A PATCH resending stored values must not fabricate false-change
+// entries — downstream Audit Log + cache invalidation key off changed_fields.
+func TestUpdateUser_IdenticalValues_NoEventEmitted(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	pub := fixtures.NewMockContextEventPublisher()
+	svc := service.NewUserService(
+		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	// Every value is identical to fixtures.NewUser's defaults. With
+	// value-equality diff, changedFields stays empty, no write happens, no
+	// event is emitted.
+	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
+		DisplayName: strPtr("Test User"),
+		JobTitle:    strPtr("Engineer"),
+		Timezone:    strPtr("UTC"),
+		Locale:      strPtr("en-US"),
+	})
+	require.NoError(t, err)
+	assert.Empty(t, pub.Events(),
+		"identical-value PATCH must not emit user.updated (false-change guard)")
 }
 
 // ── EVT-10: SetAvailability → publishes user.availability.changed ─────────────
@@ -484,8 +519,11 @@ func TestUserUpdated_EnvelopeFields_CorrectTenantAndUser(t *testing.T) {
 		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
 	)
 
+	// Use a job_title value different from the fixture's default ("Engineer")
+	// so the value-equality diff in UpdateUser actually flags a change and
+	// emits an event to assert against.
 	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
-		JobTitle: strPtr("Engineer"),
+		JobTitle: strPtr("Staff Engineer"),
 	})
 	require.NoError(t, err)
 

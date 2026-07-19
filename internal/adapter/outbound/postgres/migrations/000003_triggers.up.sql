@@ -1,3 +1,9 @@
+
+
+
+
+
+
 -- Trigger functions + trigger attachments.
 --
 -- touch_row: BEFORE UPDATE guard that bumps updated_at + record_version
@@ -19,34 +25,55 @@ END;
 $$;
 
 -- ── sync_primary_email ────────────────────────────────────────────────────
+-- Mirrors user_emails.email → users.email whenever primary/deleted status
+-- flips, per LLD §4.5 invariant: "users.email must always equal the email
+-- of the active primary row in user_emails (is_primary = true AND deleted_at
+-- IS NULL), or NULL if none exists."
+--
+-- The tenant_id filter on every UPDATE users is load-bearing (LLD §4.5 close):
+-- users.PK is composite (id, tenant_id) so the same user_id can exist in ≥2
+-- tenants; without the filter a trigger firing for tenant A could mutate
+-- tenant B's users.email. Case 2's `RETURNING INTO` variant would also raise
+-- SQLSTATE P0003 (TOO_MANY_ROWS) without it.
 CREATE OR REPLACE FUNCTION public.sync_primary_email() RETURNS trigger
     LANGUAGE plpgsql AS $$
 DECLARE
-    v_cleared boolean := false;
+    v_next_email public.citext;
 BEGIN
-    -- Case 1: primary email inserted or promoted → mirror to users.email.
+    -- Case 1: row is (or becomes) the active primary → push email to users.
     IF NEW.is_primary = true AND NEW.deleted_at IS NULL THEN
         UPDATE users SET email = NEW.email
-        WHERE id = NEW.user_id AND email IS DISTINCT FROM NEW.email;
-
-    -- Case 2: primary email demoted or soft-deleted → clear users.email when
-    -- no other active primary exists, so the column reflects the true state.
-    ELSIF OLD.is_primary = true AND (NEW.deleted_at IS NOT NULL OR NEW.is_primary = false) THEN
-        UPDATE users SET email = NULL
         WHERE id = NEW.user_id
-          AND NOT EXISTS (
-              SELECT 1 FROM user_emails
-              WHERE user_id = NEW.user_id
-                AND is_primary = true
-                AND deleted_at IS NULL
-                AND id != NEW.id
-          )
-        RETURNING true INTO v_cleared;
+          AND tenant_id = NEW.tenant_id
+          AND email IS DISTINCT FROM NEW.email;
 
-        -- If we actually cleared users.email (no fallback primary exists),
-        -- log a sampled audit event. v_cleared is NULL when the UPDATE
-        -- affected zero rows (another primary still exists), which is fine.
-        IF v_cleared IS TRUE THEN
+    -- Case 2: row was primary but is now demoted or soft-deleted → find next
+    -- primary and promote it. Per LLD §4.5: SELECT the next active primary
+    -- ORDER BY verified_at DESC NULLS LAST (deterministic: most recently
+    -- verified wins; unverified secondaries are last resort). If no other
+    -- active primary exists, next_email is NULL — set users.email to NULL
+    -- and log a data-quality alert. Do NOT COALESCE to the old value; a
+    -- NULL email is a real alert condition (LLD §4.5) and must not be masked.
+    -- idx_user_emails_primary_lookup covers this SELECT (see 000002_indexes).
+    ELSIF OLD.is_primary = true AND (NEW.deleted_at IS NOT NULL OR NEW.is_primary = false) THEN
+        -- id != NEW.id is not needed: this fires AFTER UPDATE, so NEW has
+        -- is_primary=false OR deleted_at IS NOT NULL — it can't match the
+        -- WHERE clause below anyway. Matches LLD §4.5 SELECT exactly.
+        SELECT email INTO v_next_email
+        FROM   user_emails
+        WHERE  user_id    = NEW.user_id
+          AND  tenant_id  = NEW.tenant_id
+          AND  is_primary = true
+          AND  deleted_at IS NULL
+        ORDER BY verified_at DESC NULLS LAST
+        LIMIT 1;
+
+        UPDATE users SET email = v_next_email
+        WHERE id = NEW.user_id
+          AND tenant_id = NEW.tenant_id
+          AND email IS DISTINCT FROM v_next_email;
+
+        IF v_next_email IS NULL THEN
             PERFORM log_rls_violation('user_emails', NEW.tenant_id, 'missing_primary_email');
         END IF;
     END IF;

@@ -206,6 +206,12 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 		// column round-trips to '' on write, and OLD (NULL) IS DISTINCT FROM NEW ('') fires
 		// the touch_row trigger — spuriously bumping record_version on idempotent replays
 		// (LLD §4.5).
+		// last_idp_sync_at uses COALESCE so a nil user.LastIdpSyncAt leaves the
+		// column untouched: nil means "caller isn't advancing the IdP-sync
+		// high-water mark," non-nil means "advance to this timestamp."
+		// PatchIdentity uses this to fold TouchLastIdpSync into Update and
+		// halve the record_version bump count for identity-plus-event_time
+		// PATCHes (LLD §4.5 touch_row is per-UPDATE).
 		const baseSQL = `UPDATE users SET
 			email                  = $1,
 			username               = $2,
@@ -219,7 +225,8 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 			credentials            = $10::jsonb,
 			signature_key          = NULLIF($11, ''),
 			signature_image_hash   = NULLIF($12, ''),
-			status                 = $13`
+			status                 = $13,
+			last_idp_sync_at       = COALESCE($14::timestamptz, last_idp_sync_at)`
 
 		var usernameArg *string
 		if user.Username != "" {
@@ -231,15 +238,15 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 			user.JobTitle, user.JobTitleOverridden,
 			user.Timezone, user.Locale, user.Phone,
 			credJSON, user.SignatureKey, user.SignatureImageHash,
-			user.Status,
+			user.Status, user.LastIdpSyncAt,
 		}
 
 		var q string
 		if expectedVersion != nil {
-			q = baseSQL + ` WHERE id = $14 AND tenant_id = $15 AND record_version = $16`
+			q = baseSQL + ` WHERE id = $15 AND tenant_id = $16 AND record_version = $17`
 			args = append(args, user.ID, user.TenantID, *expectedVersion)
 		} else {
-			q = baseSQL + ` WHERE id = $14 AND tenant_id = $15`
+			q = baseSQL + ` WHERE id = $15 AND tenant_id = $16`
 			args = append(args, user.ID, user.TenantID)
 		}
 

@@ -173,10 +173,14 @@ type ProvisionRequest struct {
 // email must be a valid RFC 5322 address in lowercase (optional).
 // display_name must be 1-200 chars with no control characters (optional, LLD §5.1).
 // Credentials are merged with existing values (not replaced). To delete a credential key, pass it in delete_credentials.
-// event_time is the IdP webhook envelope timestamp — required by the recency
-// guard (LLD §8.8.16). The Event Consumer forwards this from the SQS envelope;
-// updates where event_time <= users.last_idp_sync_at are silently skipped so
-// out-of-order webhooks cannot regress email/display fields.
+//
+// event_time is the source webhook's CloudEvents timestamp used by the LLD
+// §8.8.16 recency guard. The Event Consumer forwards this from the SQS envelope
+// so out-of-order Keycloak webhooks cannot regress email/display fields. Direct
+// callers (manual API tests, ad-hoc integrations) should OMIT event_time — when
+// supplied but <= users.last_idp_sync_at, the patch is silently accepted as a
+// no-op (HTTP 200 with the unchanged record + response header
+// X-IdP-Sync-Skipped: true; iam_stale_idp_sync_skipped_total is incremented).
 type PatchIdentityRequest struct {
 	Email             *string           `json:"email"                binding:"omitempty,max=254"               example:"alice.smith@acmecorp.com"`
 	Username          *string           `json:"username"            binding:"omitempty,min=3,max=64"         example:"alice_smith"`
@@ -185,7 +189,11 @@ type PatchIdentityRequest struct {
 	Status            *string           `json:"status"              binding:"omitempty,max=20"                example:"disabled"`
 	Credentials       map[string]string `json:"credentials"         example:"department:Engineering,employee_id:E-1042,org:BCBP"`
 	DeleteCredentials []string          `json:"delete_credentials"  binding:"omitempty,max=100,dive,min=1,max=100" example:"certifications"`
-	EventTime         *time.Time        `json:"event_time"          format:"date-time" example:"2026-06-01T12:00:00Z"`
+	// EventTime is the source webhook's CloudEvents timestamp used by the
+	// LLD §8.8.16 recency guard. Intended for Event Consumer forwarding only;
+	// direct callers should omit. Stale values (<= users.last_idp_sync_at)
+	// silently no-op the patch and set X-IdP-Sync-Skipped: true on the response.
+	EventTime *time.Time `json:"event_time"          format:"date-time" example:"2026-06-01T12:00:00Z"`
 }
 
 // ── Error responses ───────────────────────────────────────────────────────────

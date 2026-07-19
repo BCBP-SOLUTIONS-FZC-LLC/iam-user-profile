@@ -843,6 +843,32 @@ func TestPatchUser_EmptyBody_Returns400(t *testing.T) {
 	assert.Equal(t, "empty_patch", resp["code"])
 }
 
+// HDL-UA-19b: PatchUser — body containing only expected_version returns 400
+// with empty_patch. expected_version is a concurrency-control token, not a
+// mutating field, so a request with no other fields set has nothing to write.
+func TestPatchUser_OnlyExpectedVersion_Returns400EmptyPatch(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	r, h := makeUserRouter(repo)
+	r.Use(withRC(userID, tenantID, "tenant_user"))
+	r.PATCH("/users/:id", h.PatchUser)
+
+	body := jsonBody(map[string]any{"expected_version": 2})
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPatch,
+		"/users/"+userID.String(), body)
+	req.Header.Set("Content-Type", "application/json")
+	w := doRequest(r, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code,
+		"expected_version alone is not a mutating field — must be rejected as empty_patch")
+	var resp map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal(t, "empty_patch", resp["code"])
+}
+
 // HDL-UA-20: PatchUser — invalid timezone returns 422.
 func TestPatchUser_InvalidTimezone_Returns422(t *testing.T) {
 	t.Parallel()

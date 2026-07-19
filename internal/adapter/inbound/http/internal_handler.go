@@ -180,7 +180,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 // PatchIdentity applies a Keycloak-sourced identity change to a user profile.
 //
 // @Summary      Patch user identity (internal)
-// @Description  Updates identity fields (email, username, display name, job title, attributes) derived from a Keycloak user-updated event. If provided, email must be a valid lowercase RFC 5322 address and display_name must be 1-255 chars with no control characters.
+// @Description  Updates identity fields (email, username, display name, job title, attributes) derived from a Keycloak user-updated event. If provided, email must be a valid lowercase RFC 5322 address and display_name must be 1-255 chars with no control characters. `event_time` is intended for the Event Consumer only — it is the Keycloak webhook envelope timestamp used by the recency guard (LLD §8.8.16); direct callers should omit it. When `event_time` is supplied but is <= `users.last_idp_sync_at`, the patch is silently accepted as a no-op (HTTP 200 with the unchanged record) and the response carries `X-IdP-Sync-Skipped: true`.
 // @Tags         Internal
 // @Accept       json
 // @Produce      json
@@ -282,9 +282,14 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 	}
 	// Recency-guard skip: emit the counter so operators can see webhook
 	// reordering rates in Grafana. Return 200 with the unchanged record so
-	// the caller (Event Consumer) does not retry.
-	if result.Skipped && metrics.StaleIdpSyncSkipped != nil {
-		metrics.StaleIdpSyncSkipped.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
+	// the caller (Event Consumer) does not retry. Surface the skip via a
+	// response header so direct callers can distinguish "applied" from
+	// "silently rejected as stale".
+	if result.Skipped {
+		c.Header("X-IdP-Sync-Skipped", "true")
+		if metrics.StaleIdpSyncSkipped != nil {
+			metrics.StaleIdpSyncSkipped.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
+		}
 	}
 	c.JSON(http.StatusOK, toUserResponse(result.User, nil, true))
 }

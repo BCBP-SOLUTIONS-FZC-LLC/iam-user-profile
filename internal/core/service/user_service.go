@@ -174,6 +174,14 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 
 	changed := false
 	var changedFields []string
+	// Value-equality diff: only surface a field name in changedFields when the
+	// incoming value actually differs from the stored value. Downstream Audit
+	// Log + cache-invalidation consumers key off changed_fields, so a PATCH
+	// that re-supplies stored values must not fabricate false-change entries.
+	// The internal `changed` flag governs whether we need a DB write at all —
+	// it can be true (e.g. federated override flag flipped) even when
+	// changedFields is empty; in that case we UPDATE without emitting an event.
+
 	// Federated auto-override (LLD §8.8.3): when a federated user PATCHes their
 	// display_name or job_title, the corresponding _overridden flag is set to
 	// true automatically unless the caller explicitly overrides it. Without
@@ -181,27 +189,33 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 	// Local-source users are unaffected — their PATCH is authoritative anyway.
 	isFederated := user.Source == domain.UserSourceFederated
 	if input.DisplayName != nil {
-		user.DisplayName = *input.DisplayName
-		if isFederated && input.DisplayNameOverridden == nil {
-			user.DisplayNameOverridden = true
+		if *input.DisplayName != user.DisplayName {
+			user.DisplayName = *input.DisplayName
+			changedFields = append(changedFields, domain.FieldDisplayName)
+			changed = true
 		}
-		changed = true
-		changedFields = append(changedFields, domain.FieldDisplayName)
+		if isFederated && input.DisplayNameOverridden == nil && !user.DisplayNameOverridden {
+			user.DisplayNameOverridden = true
+			changed = true
+		}
 	}
-	if input.DisplayNameOverridden != nil {
+	if input.DisplayNameOverridden != nil && *input.DisplayNameOverridden != user.DisplayNameOverridden {
 		user.DisplayNameOverridden = *input.DisplayNameOverridden
 		changed = true
 		// internal flag — not surfaced in changed_fields
 	}
 	if input.JobTitle != nil {
-		user.JobTitle = *input.JobTitle
-		if isFederated && input.JobTitleOverridden == nil {
-			user.JobTitleOverridden = true
+		if *input.JobTitle != user.JobTitle {
+			user.JobTitle = *input.JobTitle
+			changedFields = append(changedFields, domain.FieldJobTitle)
+			changed = true
 		}
-		changed = true
-		changedFields = append(changedFields, domain.FieldJobTitle)
+		if isFederated && input.JobTitleOverridden == nil && !user.JobTitleOverridden {
+			user.JobTitleOverridden = true
+			changed = true
+		}
 	}
-	if input.JobTitleOverridden != nil {
+	if input.JobTitleOverridden != nil && *input.JobTitleOverridden != user.JobTitleOverridden {
 		user.JobTitleOverridden = *input.JobTitleOverridden
 		changed = true
 		// internal flag — not surfaced in changed_fields
@@ -210,37 +224,48 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 		if err := validateTimezone(*input.Timezone); err != nil {
 			return nil, err
 		}
-		user.Timezone = *input.Timezone
-		changed = true
-		changedFields = append(changedFields, domain.FieldTimezone)
+		if *input.Timezone != user.Timezone {
+			user.Timezone = *input.Timezone
+			changedFields = append(changedFields, domain.FieldTimezone)
+			changed = true
+		}
 	}
 	if input.Locale != nil {
 		if err := validateLocale(*input.Locale); err != nil {
 			return nil, err
 		}
-		user.Locale = *input.Locale
-		changed = true
-		changedFields = append(changedFields, domain.FieldLocale)
+		if *input.Locale != user.Locale {
+			user.Locale = *input.Locale
+			changedFields = append(changedFields, domain.FieldLocale)
+			changed = true
+		}
 	}
-	if input.Phone != nil {
+	if input.Phone != nil && *input.Phone != user.Phone {
 		user.Phone = *input.Phone
-		changed = true
 		changedFields = append(changedFields, domain.FieldPhone)
+		changed = true
 	}
 	if input.Credentials != nil || len(input.DeleteCredentials) > 0 {
 		if user.Credentials == nil {
 			user.Credentials = make(map[string]string)
 		}
-		// Merge new credentials
+		credChanged := false
 		for k, v := range input.Credentials {
-			user.Credentials[k] = v
+			if existing, ok := user.Credentials[k]; !ok || existing != v {
+				user.Credentials[k] = v
+				credChanged = true
+			}
 		}
-		// Delete specified keys
 		for _, k := range input.DeleteCredentials {
-			delete(user.Credentials, k)
+			if _, ok := user.Credentials[k]; ok {
+				delete(user.Credentials, k)
+				credChanged = true
+			}
 		}
-		changed = true
-		changedFields = append(changedFields, domain.FieldCredentials)
+		if credChanged {
+			changedFields = append(changedFields, domain.FieldCredentials)
+			changed = true
+		}
 	}
 
 	if !changed {

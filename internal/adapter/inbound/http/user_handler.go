@@ -307,11 +307,15 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 		return
 	}
 
+	// expected_version is an optimistic-concurrency token, not a mutating field
+	// — treat a body containing only expected_version as empty_patch. Otherwise
+	// the request would fall through to UpdateUser with no fields set, either
+	// silently no-oping or spuriously bumping the record via touch_row on an
+	// unrelated column write.
 	if req.DisplayName == nil && req.DisplayNameOverridden == nil &&
 		req.JobTitle == nil && req.JobTitleOverridden == nil &&
 		req.Timezone == nil && req.Locale == nil && req.Phone == nil &&
-		req.Credentials == nil && len(req.DeleteCredentials) == 0 &&
-		req.ExpectedVersion == nil {
+		req.Credentials == nil && len(req.DeleteCredentials) == 0 {
 		c.JSON(http.StatusBadRequest, newErrorResponse(c, "empty_patch", "request body must contain at least one field to update", nil))
 		return
 	}

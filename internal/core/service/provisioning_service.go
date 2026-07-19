@@ -172,21 +172,37 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 	// sweep on that transition.
 	prevStatus := user.Status
 
+	// Value-equality diff: only surface a field in changedFields when the
+	// incoming value actually differs from the stored value. Prevents
+	// user.updated events with false-change entries when an IdP webhook
+	// replays identical attributes (LLD §8.8.16 already dedupes exact
+	// replays via last_idp_sync_at, but two distinct webhooks can still
+	// carry overlapping unchanged fields).
+	//
+	// emailChanged also gates UpsertPrimaryEmail below — without it, an
+	// identical-value email PATCH still soft-deletes the current user_emails
+	// row and reinserts it, causing the sync_primary_email trigger to fire
+	// two spurious mirror UPDATEs (Case 2 → NULL, Case 1 → same value) and
+	// bump record_version by 2 for a no-op change.
 	var changedFields []string
+	emailChanged := false
 	if input.Email != nil {
-		user.Email = input.Email
-		changedFields = append(changedFields, domain.FieldEmail)
+		if user.Email == nil || *input.Email != *user.Email {
+			user.Email = input.Email
+			changedFields = append(changedFields, domain.FieldEmail)
+			emailChanged = true
+		}
 	}
-	if input.Username != nil {
+	if input.Username != nil && *input.Username != user.Username {
 		user.Username = *input.Username
 		changedFields = append(changedFields, domain.FieldUsername)
 	}
 	// Respect _overridden flags: only record a change when the value was actually applied.
-	if input.DisplayName != nil && !user.DisplayNameOverridden {
+	if input.DisplayName != nil && !user.DisplayNameOverridden && *input.DisplayName != user.DisplayName {
 		user.DisplayName = *input.DisplayName
 		changedFields = append(changedFields, domain.FieldDisplayName)
 	}
-	if input.JobTitle != nil && !user.JobTitleOverridden {
+	if input.JobTitle != nil && !user.JobTitleOverridden && *input.JobTitle != user.JobTitle {
 		user.JobTitle = *input.JobTitle
 		changedFields = append(changedFields, domain.FieldJobTitle)
 	}
@@ -194,24 +210,33 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 		if user.Credentials == nil {
 			user.Credentials = make(map[string]string)
 		}
-		// Merge new credentials
+		credChanged := false
 		for k, v := range input.Credentials {
-			user.Credentials[k] = v
+			if existing, ok := user.Credentials[k]; !ok || existing != v {
+				user.Credentials[k] = v
+				credChanged = true
+			}
 		}
-		// Delete specified keys
 		for _, k := range input.DeleteCredentials {
-			delete(user.Credentials, k)
+			if _, ok := user.Credentials[k]; ok {
+				delete(user.Credentials, k)
+				credChanged = true
+			}
 		}
-		changedFields = append(changedFields, domain.FieldCredentials)
+		if credChanged {
+			changedFields = append(changedFields, domain.FieldCredentials)
+		}
 	}
-	if input.Status != nil {
+	if input.Status != nil && *input.Status != user.Status {
 		user.Status = *input.Status
 		changedFields = append(changedFields, domain.FieldStatus)
 	}
 
 	// Skip the write entirely when nothing changed — avoids spurious user.updated
 	// events with empty changed_fields that would confuse downstream consumers.
-	if len(changedFields) == 0 && input.Email == nil && input.EventTime == nil {
+	// A same-value email PATCH now short-circuits here (previously input.Email
+	// != nil forced the tx to run and UpsertPrimaryEmail to fire).
+	if len(changedFields) == 0 && input.EventTime == nil {
 		return &PatchIdentityResult{User: user}, nil
 	}
 
@@ -223,19 +248,29 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 	sweepDelegates := input.Status != nil && *input.Status == domain.UserStatusDisabled && prevStatus != domain.UserStatusDisabled
 	var affectedDelegators []uuid.UUID
 
+	// Fold last_idp_sync_at into the Update statement when the same PATCH also
+	// carries identity changes — halves the record_version bump count for the
+	// common "IdP webhook applies email + display_name + event_time" flow.
+	// Update's SQL uses COALESCE on last_idp_sync_at so nil = don't touch;
+	// setting it here advances the high-water mark in the same statement that
+	// writes the identity fields, so touch_row fires once instead of twice.
+	if input.EventTime != nil && len(changedFields) > 0 {
+		user.LastIdpSyncAt = input.EventTime
+	}
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
 		if len(changedFields) > 0 {
 			if err := s.users.Update(txCtx, user, nil); err != nil {
 				return err
 			}
 		}
-		if input.Email != nil {
+		if emailChanged {
 			if err := s.users.UpsertPrimaryEmail(txCtx, input.TenantID, input.UserID, *input.Email); err != nil {
 				return err
 			}
 		}
-		// Stamp the applied event_time so subsequent stale webhooks are rejected.
-		if input.EventTime != nil {
+		// Only stamp separately when Update didn't already advance it — i.e.
+		// when there were no identity-column changes to fold into.
+		if input.EventTime != nil && len(changedFields) == 0 {
 			if err := s.users.TouchLastIdpSync(txCtx, input.TenantID, input.UserID, *input.EventTime); err != nil {
 				return err
 			}

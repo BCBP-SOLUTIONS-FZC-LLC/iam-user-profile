@@ -104,8 +104,12 @@ func TestPatchIdentity_RecencyGuard_AppliesNewer(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.False(t, res.Skipped, "fresh event_time must apply")
-	require.NotNil(t, repo.touchedAt, "TouchLastIdpSync must stamp the applied event_time")
-	assert.True(t, repo.touchedAt.Equal(fresh), "stamped value must equal input event_time")
+	// PatchIdentity folds last_idp_sync_at into the Update statement when
+	// identity fields also change (avoids double touch_row bumps), so the
+	// advance is observable on the returned user rather than via a separate
+	// TouchLastIdpSync call. Check outcome, not implementation.
+	require.NotNil(t, res.User.LastIdpSyncAt, "last_idp_sync_at must be advanced")
+	assert.True(t, res.User.LastIdpSyncAt.Equal(fresh), "advanced value must equal input event_time")
 }
 
 // ── LLD-v10 T-03: recency guard on first IdP webhook (NULL last_idp_sync_at) ─
@@ -136,8 +140,10 @@ func TestPatchIdentity_RecencyGuard_FirstEventApplies(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.False(t, res.Skipped)
-	require.NotNil(t, repo.touchedAt)
-	assert.True(t, repo.touchedAt.Equal(first))
+	// See T-02 note: last_idp_sync_at is folded into Update when identity
+	// fields change; observe the outcome on the returned user object.
+	require.NotNil(t, res.User.LastIdpSyncAt)
+	assert.True(t, res.User.LastIdpSyncAt.Equal(first))
 }
 
 // ── LLD-v10 T-04: recency guard replay of exact event_time is a skip ─────────
