@@ -212,21 +212,25 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 		// PatchIdentity uses this to fold TouchLastIdpSync into Update and
 		// halve the record_version bump count for identity-plus-event_time
 		// PATCHes (LLD §4.5 touch_row is per-UPDATE).
+		// signature_erasure_pending is written every time so ClearSignature can
+		// flip it to true (LLD §8.7 K2 — the reconciler CronJob then performs
+		// version-aware S3 erasure across primary + replica buckets).
 		const baseSQL = `UPDATE users SET
-			email                  = $1,
-			username               = $2,
-			display_name           = $3,
-			display_name_overridden= $4,
-			job_title              = $5,
-			job_title_overridden   = $6,
-			timezone               = $7,
-			locale                 = $8,
-			phone                  = NULLIF($9, ''),
-			credentials            = $10::jsonb,
-			signature_key          = NULLIF($11, ''),
-			signature_image_hash   = NULLIF($12, ''),
-			status                 = $13,
-			last_idp_sync_at       = COALESCE($14::timestamptz, last_idp_sync_at)`
+			email                     = $1,
+			username                  = $2,
+			display_name              = $3,
+			display_name_overridden   = $4,
+			job_title                 = $5,
+			job_title_overridden      = $6,
+			timezone                  = $7,
+			locale                    = $8,
+			phone                     = NULLIF($9, ''),
+			credentials               = $10::jsonb,
+			signature_key             = NULLIF($11, ''),
+			signature_image_hash      = NULLIF($12, ''),
+			status                    = $13,
+			last_idp_sync_at          = COALESCE($14::timestamptz, last_idp_sync_at),
+			signature_erasure_pending = $15`
 
 		var usernameArg *string
 		if user.Username != "" {
@@ -238,15 +242,15 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 			user.JobTitle, user.JobTitleOverridden,
 			user.Timezone, user.Locale, user.Phone,
 			credJSON, user.SignatureKey, user.SignatureImageHash,
-			user.Status, user.LastIdpSyncAt,
+			user.Status, user.LastIdpSyncAt, user.SignatureErasurePending,
 		}
 
 		var q string
 		if expectedVersion != nil {
-			q = baseSQL + ` WHERE id = $15 AND tenant_id = $16 AND record_version = $17`
+			q = baseSQL + ` WHERE id = $16 AND tenant_id = $17 AND record_version = $18`
 			args = append(args, user.ID, user.TenantID, *expectedVersion)
 		} else {
-			q = baseSQL + ` WHERE id = $15 AND tenant_id = $16`
+			q = baseSQL + ` WHERE id = $16 AND tenant_id = $17`
 			args = append(args, user.ID, user.TenantID)
 		}
 

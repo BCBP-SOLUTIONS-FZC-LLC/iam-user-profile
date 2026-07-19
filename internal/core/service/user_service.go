@@ -371,6 +371,13 @@ func (s *UserService) ClearSignature(ctx context.Context, tenantID, userID uuid.
 	if err != nil {
 		return err
 	}
+	// LLD §8.7 K2: mark for reconciler-driven version-aware S3 erasure.
+	// Only flip the flag when there was actually a signature to erase — a
+	// no-op DELETE on a user with no signature must not enqueue a spurious
+	// erasure task.
+	if user.SignatureKey != "" {
+		user.SignatureErasurePending = true
+	}
 	user.SignatureKey = ""
 	user.SignatureImageHash = ""
 
