@@ -73,8 +73,26 @@ BEGIN
           AND tenant_id = NEW.tenant_id
           AND email IS DISTINCT FROM v_next_email;
 
+        -- LLD §4.5: when the last active primary is gone, emit a data-quality
+        -- alert (semantic overload of rls_violation_log — see LLD line 949-950).
+        -- Dedupe on 5-min-per-user window so a burst of rotations on the same
+        -- user doesn't flood alerts. This bypasses the sampled log_rls_violation
+        -- helper (which is meant for actual RLS violations) and inlines the
+        -- INSERT so we can (a) populate user_id, (b) apply the per-user dedupe
+        -- the helper doesn't do.
         IF v_next_email IS NULL THEN
-            PERFORM log_rls_violation('user_emails', NEW.tenant_id, 'missing_primary_email');
+            INSERT INTO rls_violation_log (
+                violation_type, app_tenant_id, row_tenant_id, user_id, table_name, query_text
+            )
+            SELECT 'missing_primary_email', NULL, NEW.tenant_id, NEW.user_id, 'user_emails',
+                   format('user_id=%s lost its last primary email', NEW.user_id)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM rls_violation_log
+                WHERE  violation_type = 'missing_primary_email'
+                  AND  user_id        = NEW.user_id
+                  AND  row_tenant_id  = NEW.tenant_id
+                  AND  occurred_at    > now() - interval '5 minutes'
+            );
         END IF;
     END IF;
     RETURN NEW;
