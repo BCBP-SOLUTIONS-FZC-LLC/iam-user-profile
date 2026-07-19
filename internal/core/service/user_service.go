@@ -321,6 +321,13 @@ func (s *UserService) GetSignatureRef(ctx context.Context, tenantID, userID uuid
 	if err != nil {
 		return SignatureRef{}, err
 	}
+	// LLD §8.7 K2: signature_key stays populated while signature_erasure_pending=true
+	// so the reconciler CronJob can version-erase the S3 object. Read-path gate:
+	// mask the key from callers during the erasure window so no one can retrieve
+	// the object between DELETE and the reconciler run.
+	if user.SignatureErasurePending {
+		return SignatureRef{}, nil
+	}
 	ref := SignatureRef{ObjectKey: user.SignatureKey, Hash: user.SignatureImageHash, UpdatedAt: user.UpdatedAt}
 
 	// Only cache populated refs — a missing signature does not need a cache
@@ -371,15 +378,20 @@ func (s *UserService) ClearSignature(ctx context.Context, tenantID, userID uuid.
 	if err != nil {
 		return err
 	}
-	// LLD §8.7 K2: mark for reconciler-driven version-aware S3 erasure.
-	// Only flip the flag when there was actually a signature to erase — a
-	// no-op DELETE on a user with no signature must not enqueue a spurious
-	// erasure task.
-	if user.SignatureKey != "" {
-		user.SignatureErasurePending = true
+	// LLD §8.7 K2: preserve signature_key + signature_image_hash while
+	// signature_erasure_pending=true so the reconciler CronJob knows which S3
+	// object to erase (version-aware, primary + replica). Both fields are
+	// cleared by ClearSignatureErasurePending only after the S3 erasure is
+	// confirmed. Read-path gating (signature_handler + LLM-context service)
+	// treats pending=true as "signature is gone" so callers can't retrieve
+	// the object during the erasure window.
+	//
+	// Guard: no-op DELETE on a user with no signature must not enqueue a
+	// spurious erasure task.
+	if user.SignatureKey == "" {
+		return nil
 	}
-	user.SignatureKey = ""
-	user.SignatureImageHash = ""
+	user.SignatureErasurePending = true
 
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
 		if err := s.users.Update(txCtx, user, nil); err != nil {

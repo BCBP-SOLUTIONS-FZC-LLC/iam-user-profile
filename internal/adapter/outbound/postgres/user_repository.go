@@ -319,9 +319,11 @@ func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.U
 				timezone                  = 'UTC',
 				locale                    = 'en-US',
 				credentials               = '{}',
+				-- LLD §8.7 K2: preserve signature_key + signature_image_hash while
+				-- signature_erasure_pending=true so the reconciler knows which S3
+				-- object to version-erase. ClearSignatureErasurePending clears
+				-- both fields on confirmed erasure.
 				signature_erasure_pending = signature_key IS NOT NULL,
-				signature_key             = NULL,
-				signature_image_hash      = NULL,
 				phone                     = NULL
 			WHERE id = $2 AND tenant_id = $3`,
 			now, userID, tenantID,
@@ -402,11 +404,19 @@ func (r *UserRepository) ListSignatureErasurePending(ctx context.Context, limit 
 }
 
 func (r *UserRepository) ClearSignatureErasurePending(ctx context.Context, tenantID, userID uuid.UUID) error {
+	// LLD §8.7 K2: on confirmed S3 erasure, clear signature_key +
+	// signature_image_hash AND the pending flag together. ClearSignature and
+	// SoftDelete deliberately leave signature_key populated so the reconciler
+	// knows which object to version-erase — this call closes the loop.
+	//
 	// The reconciler runs cross-tenant; the app-pool UPDATE would be filtered
 	// out by RLS (no tenant GUC set). Prefer sysPool when available.
 	if r.sysPool != nil {
 		_, err := r.sysPool.Exec(ctx, `
-			UPDATE users SET signature_erasure_pending = false
+			UPDATE users SET
+				signature_erasure_pending = false,
+				signature_key             = NULL,
+				signature_image_hash      = NULL
 			WHERE id = $1 AND tenant_id = $2`,
 			userID, tenantID,
 		)
@@ -414,7 +424,10 @@ func (r *UserRepository) ClearSignatureErasurePending(ctx context.Context, tenan
 	}
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
-			UPDATE users SET signature_erasure_pending = false
+			UPDATE users SET
+				signature_erasure_pending = false,
+				signature_key             = NULL,
+				signature_image_hash      = NULL
 			WHERE id = $1 AND tenant_id = $2`,
 			userID, tenantID,
 		)
