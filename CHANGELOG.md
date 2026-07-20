@@ -357,6 +357,18 @@ sanitises `json.Decoder` errors before returning them to the client
   passed. Merged into the `build-image` row instead. Also corrected a stale
   "linux/amd64 + linux/arm64" claim in the same file's footer (image caching
   has been amd64-only since an earlier change).
+- **`ci.yml`: `paths-ignore: ['**.md', 'docs/architecture/**']`** on `push`/
+  `pull_request` — commits that only touch Markdown docs or the mermaid
+  diagrams no longer trigger the full pipeline (Postgres/Valkey
+  testcontainers, race-detector suite, Docker build, 3 Trivy scans). A commit
+  touching both docs and code still runs normally.
+- **`freeze-watchdog.yml`: collapsed the `[staging, production]` matrix into
+  one sequential job** — same per-environment checks, Step Summary, and
+  three-tier alerting, but half the billed job-runs for this every-4-hours
+  cron workflow (~360 → ~180 job-minutes/month). The job now fails if *any*
+  environment hits the critical tier, after checking both (matches the prior
+  `fail-fast: false` behavior); Slack escalation now loops over just the
+  critical environment(s).
 
 ## [1.0.0] - 2026-07-08
 

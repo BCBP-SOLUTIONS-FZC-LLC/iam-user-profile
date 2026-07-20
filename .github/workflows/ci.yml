@@ -15,13 +15,20 @@
 # validate-quality gates push/release only (style + lint).
 # pr-summary posts a status table on pull_request events (skipped if upstream jobs fail).
 #
+# paths-ignore skips this entire (expensive) pipeline for commits that only
+# touch Markdown docs or the mermaid diagrams — those can't affect test/build
+# outcomes. A commit that touches both docs and code still runs normally
+# (paths-ignore only skips when EVERY changed file matches).
+#
 name: CI
 
 "on":
   push:
     branches: [main, master]
+    paths-ignore: ['**.md', 'docs/architecture/**']
   pull_request:
     branches: [main, master]
+    paths-ignore: ['**.md', 'docs/architecture/**']
   workflow_dispatch:
 
 permissions:
