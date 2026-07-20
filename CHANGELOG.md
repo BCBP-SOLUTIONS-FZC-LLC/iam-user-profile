@@ -342,6 +342,22 @@ sanitises `json.Decoder` errors before returning them to the client
   `Testing/User-Profile-Testing(new).xlsx`, sheet `10-July-2026`: 87 delta
   rows (T-01…T-87), every one green.
 
+### Changed — CI job-minute optimization
+
+- **`ci.yml`: removed the standalone `lint-dockerfile` job** — Hadolint and the
+  `.dockerignore` existence check now run as the first two steps of
+  `build-image` instead. A lint failure now exits before the (much more
+  expensive) build step ever starts, and there's no separate job/job-minute
+  spent on a ~15-30s check. `trivy`, `smoke`, and `pr-summary`'s `needs:`
+  simplified accordingly (now depend on `build-image` directly).
+- Fixed a latent bug this surfaced: `.github/scripts/pr-summary.js`'s `rows`
+  still referenced the removed `lint-dockerfile` job key — since `allPassed`
+  requires every row's `result === 'success'`, an unresolvable key would have
+  permanently forced the "some checks failed" headline even when everything
+  passed. Merged into the `build-image` row instead. Also corrected a stale
+  "linux/amd64 + linux/arm64" claim in the same file's footer (image caching
+  has been amd64-only since an earlier change).
+
 ## [1.0.0] - 2026-07-08
 
 First tagged release.

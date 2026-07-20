@@ -1007,8 +1007,7 @@ GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 11. Module integrity — `go mod verify`
 
 **Additional CI jobs:**
-- `lint-dockerfile` — Hadolint best-practice check
-- `build-image` — Docker Buildx build cached to GHA + GHCR registry cache (fork-safe); `linux/amd64` only
+- `build-image` — lints the Dockerfile (Hadolint + `.dockerignore` check) as its first steps, then a Docker Buildx build cached to GHA + GHCR registry cache (fork-safe); `linux/amd64` only. A lint failure exits before the build starts — no separate lint job/job-minute.
 - `changelog-check` — fails the PR if `CHANGELOG.md` is not updated when files under `internal/`, `api/`, `deploy/`, or `cmd/` change
 - `trivy` — CVE scan (CRITICAL/HIGH/UNKNOWN); SARIF uploaded to Security tab; CycloneDX SBOM artifact retained 90 days
 - `smoke` — smoke tests against the cached image
