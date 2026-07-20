@@ -1,7 +1,10 @@
 name: Schema Freeze Watchdog
-# Runs every 4 hours and alerts when SCHEMA_FREEZE has been active longer than
+# Runs daily and alerts when SCHEMA_FREEZE has been active longer than
 # FREEZE_MAX_HOURS.  A forgotten freeze silently blocks all schema registration
 # without surfacing any CI failure — this workflow is the only async guard.
+# Daily (rather than every 4h) trades detection latency (up to ~24h instead of
+# ~4h) for a large cut in billed cron minutes; kept daily rather than weekly so
+# the warn_hours=24 tier still has a chance to fire before fail_hours=72.
 #
 # staging and production are checked sequentially in one job (not a matrix)
 # to halve the billed job count — this is a background cron check with no
@@ -28,7 +31,7 @@ name: Schema Freeze Watchdog
 
 on:
   schedule:
-    - cron: '0 */4 * * *'   # every 4 hours — catches forgotten freezes within half a business day
+    - cron: '0 9 * * *'   # daily at 09:00 UTC — catches forgotten freezes within ~24h
   workflow_dispatch:
     inputs:
       warn_hours:

@@ -364,11 +364,16 @@ sanitises `json.Decoder` errors before returning them to the client
   touching both docs and code still runs normally.
 - **`freeze-watchdog.yml`: collapsed the `[staging, production]` matrix into
   one sequential job** — same per-environment checks, Step Summary, and
-  three-tier alerting, but half the billed job-runs for this every-4-hours
-  cron workflow (~360 → ~180 job-minutes/month). The job now fails if *any*
-  environment hits the critical tier, after checking both (matches the prior
-  `fail-fast: false` behavior); Slack escalation now loops over just the
-  critical environment(s).
+  three-tier alerting, but half the billed job-runs for this cron workflow.
+  The job now fails if *any* environment hits the critical tier, after
+  checking both (matches the prior `fail-fast: false` behavior); Slack
+  escalation now loops over just the critical environment(s).
+- **`freeze-watchdog.yml`: cron cadence `every 4h` → `daily` (09:00 UTC)** —
+  cuts this workflow from ~180 to ~30 job-minutes/month. Kept daily rather
+  than weekly: detection latency goes from ~4h to ~24h (still inside the
+  `warn_hours=24` tier, so a warning can still fire before `fail_hours=72`
+  escalates to critical) rather than up to 7 days, which would have let a
+  forgotten freeze block schema registration silently for most of a week.
 
 ## [1.0.0] - 2026-07-08
 
