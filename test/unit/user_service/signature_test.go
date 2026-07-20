@@ -170,7 +170,12 @@ func TestClearSignature_CacheDeleteError_Succeeds(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
-	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	// SignatureKey must be non-empty so ClearSignature bypasses the no-op
+	// early-return and reaches the cache.Delete branch under test.
+	u := fixtures.NewUser(tenantID, userID)
+	u.SignatureKey = "t/u/sig"
+	u.SignatureImageHash = "abc"
+	repo.users[userID] = u
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), nil,
 		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),

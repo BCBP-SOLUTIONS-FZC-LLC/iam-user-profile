@@ -292,8 +292,14 @@ func TestUserRepository_SoftDelete_ScrubsAllPIIFields(t *testing.T) {
 	assert.Nil(t, username, "username must be NULL")
 	assert.Nil(t, jobTitle, "job_title must be NULL (LLD §8.7: NULL, not empty string)")
 	assert.Nil(t, phone, "phone must be NULL")
-	assert.Nil(t, signatureKey, "signature_key must be NULL")
-	assert.Nil(t, signatureImageHash, "signature_image_hash must be NULL")
+	// LLD §8.7 K2: signature_key + signature_image_hash are preserved past
+	// SoftDelete so the erasure reconciler CronJob can enumerate S3 versions.
+	// ClearSignatureErasurePending nulls both together with the pending flag
+	// once S3 erasure is confirmed.
+	require.NotNil(t, signatureKey, "signature_key must be preserved for the reconciler (LLD §8.7 K2)")
+	require.NotNil(t, signatureImageHash, "signature_image_hash must be preserved for the reconciler (LLD §8.7 K2)")
+	assert.Equal(t, "sig/toscrub", *signatureKey)
+	assert.Equal(t, "abcd1234", *signatureImageHash)
 	assert.Equal(t, "{}", credentials, "credentials jsonb must be empty object")
 
 	// Non-PII defaults.

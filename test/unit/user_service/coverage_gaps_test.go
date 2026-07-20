@@ -203,6 +203,33 @@ func TestGetSignatureRef_CacheSetError_ReturnsRef(t *testing.T) {
 	assert.Equal(t, "t/u/signature", ref.ObjectKey)
 }
 
+// ── LLD §8.7 K2: GetSignatureRef masks key while erasure is pending ─────────
+
+// SignatureErasurePending=true means the row is between DELETE and the
+// reconciler's confirmed S3 erasure. Read-path must return an empty ref so
+// callers can't retrieve the object during the erasure window.
+func TestGetSignatureRef_ErasurePending_ReturnsEmptyRef(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	u := fixtures.NewUser(tenantID, userID)
+	u.SignatureKey = "t/u/signature"
+	u.SignatureImageHash = "abc"
+	u.SignatureErasurePending = true
+
+	repo := newFakeUserRepo()
+	repo.users[userID] = u
+
+	svc := service.NewUserService(
+		repo, fixtures.NewFakeAvailabilityRepo(), nil,
+		fixtures.NewMockCache(), &fixtures.FakeTxRunner{},
+	)
+
+	ref, err := svc.GetSignatureRef(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Empty(t, ref.ObjectKey, "erasure-pending row must not leak the S3 key")
+	assert.Empty(t, ref.Hash)
+}
+
 // ── LLD-v10 T-45: GetSignatureRef propagates FindByID error ─────────────────
 
 func TestGetSignatureRef_FindByIDError_Propagates(t *testing.T) {
