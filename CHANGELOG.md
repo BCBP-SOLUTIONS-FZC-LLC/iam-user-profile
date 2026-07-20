@@ -342,6 +342,39 @@ sanitises `json.Decoder` errors before returning them to the client
   `Testing/User-Profile-Testing(new).xlsx`, sheet `10-July-2026`: 87 delta
   rows (T-01…T-87), every one green.
 
+### Changed — CI job-minute optimization
+
+- **`ci.yml`: removed the standalone `lint-dockerfile` job** — Hadolint and the
+  `.dockerignore` existence check now run as the first two steps of
+  `build-image` instead. A lint failure now exits before the (much more
+  expensive) build step ever starts, and there's no separate job/job-minute
+  spent on a ~15-30s check. `trivy`, `smoke`, and `pr-summary`'s `needs:`
+  simplified accordingly (now depend on `build-image` directly).
+- Fixed a latent bug this surfaced: `.github/scripts/pr-summary.js`'s `rows`
+  still referenced the removed `lint-dockerfile` job key — since `allPassed`
+  requires every row's `result === 'success'`, an unresolvable key would have
+  permanently forced the "some checks failed" headline even when everything
+  passed. Merged into the `build-image` row instead. Also corrected a stale
+  "linux/amd64 + linux/arm64" claim in the same file's footer (image caching
+  has been amd64-only since an earlier change).
+- **`ci.yml`: `paths-ignore: ['**.md', 'docs/architecture/**']`** on `push`/
+  `pull_request` — commits that only touch Markdown docs or the mermaid
+  diagrams no longer trigger the full pipeline (Postgres/Valkey
+  testcontainers, race-detector suite, Docker build, 3 Trivy scans). A commit
+  touching both docs and code still runs normally.
+- **`freeze-watchdog.yml`: collapsed the `[staging, production]` matrix into
+  one sequential job** — same per-environment checks, Step Summary, and
+  three-tier alerting, but half the billed job-runs for this cron workflow.
+  The job now fails if *any* environment hits the critical tier, after
+  checking both (matches the prior `fail-fast: false` behavior); Slack
+  escalation now loops over just the critical environment(s).
+- **`freeze-watchdog.yml`: cron cadence `every 4h` → `daily` (09:00 UTC)** —
+  cuts this workflow from ~180 to ~30 job-minutes/month. Kept daily rather
+  than weekly: detection latency goes from ~4h to ~24h (still inside the
+  `warn_hours=24` tier, so a warning can still fire before `fail_hours=72`
+  escalates to critical) rather than up to 7 days, which would have let a
+  forgotten freeze block schema registration silently for most of a week.
+
 ## [1.0.0] - 2026-07-08
 
 First tagged release.

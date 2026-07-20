@@ -13,8 +13,7 @@ const coveragePct = needs['validate-test']?.outputs?.pct;
 
 const rows = [
   ['Tests & race detector', 'validate-test'],
-  ['Dockerfile lint',        'lint-dockerfile'],
-  ['Image build (cache)',    'build-image'],
+  ['Image build + Dockerfile lint', 'build-image'],
   ['Coverage ≥ 95%',         'validate-test'],
   ['Trivy CVE scan',         'trivy'],
   ['Smoke tests',            'smoke'],
@@ -49,7 +48,7 @@ const body = [
   '|---|---|---|',
   table,
   '',
-  '📦 Image cached for `linux/amd64` + `linux/arm64` · merges to `main` are signed with Cosign',
+  '📦 Image cached for `linux/amd64` · merges to `main` are signed with Cosign',
   '🔍 [Security tab](https://github.com/' +
     context.repo.owner +
     '/' +

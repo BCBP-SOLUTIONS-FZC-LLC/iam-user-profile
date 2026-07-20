@@ -193,8 +193,7 @@ GitHub Actions (`.github/workflows/`):
    - `go mod verify`
 
 3. **Additional workflows / jobs:**
-   - `lint-dockerfile` — Hadolint
-   - `build-image` — Docker Buildx build + GHCR cache; `linux/amd64` only
+   - `build-image` — Hadolint + `.dockerignore` check as its first steps (fail-fast, no separate job), then Docker Buildx build + GHCR cache; `linux/amd64` only
    - `changelog-check` — fails if CHANGELOG.md not updated when source changes
    - `trivy` — CVE scan (CRITICAL/HIGH); SARIF + CycloneDX SBOM
    - `smoke` — smoke tests run via `.github/scripts/smoke-tests.sh` against the built image (not a Go test suite)
