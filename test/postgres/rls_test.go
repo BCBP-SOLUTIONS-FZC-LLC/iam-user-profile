@@ -236,6 +236,70 @@ func TestRLSOnAvailability_CrossTenantPUT(t *testing.T) {
 		"AV-26: error must be ErrUserNotFound (RLS filtered the user row), got: %v", err)
 }
 
+// TestRLSForceEnabledOnTenantTables is the durable schema-level guard behind
+// RLS-1. The behavioral tests above (TestRLSPolicyEnforcement etc.) all run
+// as the app role, so they only prove ENABLE ROW LEVEL SECURITY is working —
+// ENABLE alone already blocks a non-owner role. FORCE additionally closes the
+// table-owner/superuser bypass, and nothing behavioral would notice if a
+// future migration silently dropped it (e.g. a table rewrite, or someone
+// running `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` by mistake). This
+// test asserts the actual pg_class catalog flags directly, so a regression
+// fails CI regardless of which role a behavioral test happens to run as.
+//
+// processed_events is intentionally excluded: it has no tenant_id column
+// (global idempotency/dedup table, migration 000001), so it is not
+// tenant-scoped and correctly has no RLS applied.
+func TestRLSForceEnabledOnTenantTables(t *testing.T) {
+	_, rawPool := setupTestDB(t)
+	ctx := context.Background()
+
+	tenantScopedTables := []string{
+		"users",
+		"user_availability",
+		"user_llm_preferences",
+		"user_notification_preferences",
+		"user_emails",
+	}
+
+	rows, err := rawPool.Query(ctx, `
+		SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relkind = 'r'`)
+	require.NoError(t, err)
+	defer rows.Close()
+
+	type flags struct{ rowsecurity, forceRowsecurity bool }
+	byTable := make(map[string]flags)
+	for rows.Next() {
+		var relname string
+		var f flags
+		require.NoError(t, rows.Scan(&relname, &f.rowsecurity, &f.forceRowsecurity))
+		byTable[relname] = f
+	}
+	require.NoError(t, rows.Err())
+
+	for _, table := range tenantScopedTables {
+		t.Run(table, func(t *testing.T) {
+			f, ok := byTable[table]
+			require.True(t, ok, "table %q not found in pg_class — did migrations run?", table)
+			assert.True(t, f.rowsecurity, "table %q: rowsecurity must be true (RLS-1)", table)
+			assert.True(t, f.forceRowsecurity,
+				"table %q: forcerowsecurity must be true (RLS-1) — table owner/superuser bypass must stay closed", table)
+		})
+	}
+
+	// rls_violation_log deliberately has RLS disabled — enabling it would make
+	// log_rls_violation() (which fires from inside an RLS-check context)
+	// recurse into itself via its own INSERT. This asserts that stays true.
+	t.Run("rls_violation_log stays RLS-disabled (recursion guard)", func(t *testing.T) {
+		f, ok := byTable["rls_violation_log"]
+		require.True(t, ok, "rls_violation_log not found in pg_class")
+		assert.False(t, f.rowsecurity, "rls_violation_log: rowsecurity must stay false")
+		assert.False(t, f.forceRowsecurity, "rls_violation_log: forcerowsecurity must stay false")
+	})
+}
+
 // noopCache satisfies port.Cache for RLS tests (no caching needed).
 type noopCache struct{}
 

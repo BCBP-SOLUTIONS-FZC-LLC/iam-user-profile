@@ -375,6 +375,22 @@ sanitises `json.Decoder` errors before returning them to the client
   escalates to critical) rather than up to 7 days, which would have let a
   forgotten freeze block schema registration silently for most of a week.
 
+### Added — RLS-1 durable schema check
+
+- **`TestRLSForceEnabledOnTenantTables`** (`test/postgres/rls_test.go`) —
+  queries `pg_class.relrowsecurity`/`relforcerowsecurity` directly for all 5
+  tenant-scoped tables (`users`, `user_availability`, `user_llm_preferences`,
+  `user_notification_preferences`, `user_emails`) and asserts both are true,
+  plus asserts `rls_violation_log` stays RLS-disabled (recursion guard). The
+  existing behavioral RLS tests all run as the app role, so they only prove
+  `ENABLE ROW LEVEL SECURITY` works — `ENABLE` alone already blocks a
+  non-owner role, so those tests would not notice if a future migration
+  silently dropped `FORCE ROW LEVEL SECURITY` (which specifically closes the
+  table-owner/superuser bypass). Verified the test actually catches the
+  regression: temporarily removed one `FORCE` statement from migration
+  000004, confirmed the test failed with a clear message on exactly that
+  table (and only that table), then reverted.
+
 ## [1.0.0] - 2026-07-08
 
 First tagged release.
