@@ -390,6 +390,16 @@ sanitises `json.Decoder` errors before returning them to the client
   regression: temporarily removed one `FORCE` statement from migration
   000004, confirmed the test failed with a clear message on exactly that
   table (and only that table), then reverted.
+- **`TestAppRoleLacksBypassRLS`** (`test/postgres/rls_test.go`) — the
+  enforcement gate behind MIG-3/RLS-4: queries `pg_roles` and asserts
+  `user_profile_app` (the role serving live multi-tenant traffic) has neither
+  `BYPASSRLS` nor `SUPERUSER`. Includes `admin_readonly` as a positive
+  control — it legitimately *must* have `BYPASSRLS` (LLD §4.3 compliance
+  reader) — so the test provably distinguishes true from false rather than
+  passing trivially. Verified the regression path: temporarily added
+  `BYPASSRLS` to the test fixture's `CREATE ROLE user_profile_app`
+  statement, confirmed the new test failed with a clear message, then
+  reverted.
 
 ## [1.0.0] - 2026-07-08
 
