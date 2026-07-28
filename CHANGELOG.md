@@ -8,6 +8,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-07-29
+
+Note on numbering: `CHANGELOG.md` already documented a `[1.0.0]` section below
+(dated 2026-07-08) as the "first tagged release," but no `v1.0.0` git tag was
+ever actually pushed. `v0.1.0` is the first version tag this repo has
+actually created; the `[1.0.0]` entry remains below as historical record of
+work done prior to this tag.
+
+### Changed — dependency bumps & test/tooling fixes
+
+- **`platform-pgcommon` v1.1.1 → v1.1.2, `platform-gincommon` v1.2.0 → v1.2.1,
+  `platform-events` v1.3.0 → v1.3.1.** All three close outstanding
+  `govulncheck` findings (Go toolchain, `golang.org/x/text`, `grpc`).
+  `platform-events` v1.3.1 additionally fixes `OutboxRecord.Payload`'s
+  `[]byte`/JSONB encoding mismatch under `PGBouncerMode` (SQLSTATE 22P02) at
+  the source.
+- **New `test/postgres/outbox_pgbouncer_test.go`** — regression test that
+  exercises `eventbus.Publisher.Enqueue` against a real Postgres with
+  `PGBouncerMode: true` (`pgx.QueryExecModeSimpleProtocol`), the one protocol
+  mode no existing test covered. Verified it reproduces the SQLSTATE 22P02
+  failure when `insertEnvelope`'s payload param is reverted to `[]byte`.
+- **Fixed `TestE2E_DLQ_PoisonMessage_E2E13`** — LocalStack evaluates a queue's
+  `RedrivePolicy` lazily, only when a receive is next attempted against the
+  source queue, unlike real AWS SQS's background sweep. The test now resets
+  visibility after every attempt (including the last) and issues one explicit
+  receive to trigger the evaluation before checking the DLQ.
+- **`make test-smoke`** now builds `iam-user-profile-ci-test` locally first
+  (mirroring CI's `smoke` job) instead of failing with "No such image" —
+  the script only inspects/runs an already-built image, it never makes an
+  HTTP request.
+
 Aligns implementation with LLD v10 (iam-lld-user-profile-v10-updated). All
 changes are grouped by the LLD sign-off item (§16 C) they resolve, followed by
 non-C-item alignment work.
