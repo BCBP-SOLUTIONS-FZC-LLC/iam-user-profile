@@ -182,10 +182,14 @@ func TestPatchIdentity_TouchLastIdpSyncError_Propagates(t *testing.T) {
 		fixtures.NewMockCache(), nil,
 		&fixtures.FakeTxRunner{},
 	)
+	// Input carries only EventTime — with no identity fields to fold into,
+	// PatchIdentity still uses the separate TouchLastIdpSync path (only the
+	// identity-plus-event_time flow folds it into Update to save a
+	// record_version bump). This exercises the standalone TouchLastIdpSync
+	// error branch.
 	et := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
-	email := "x@x.com"
 	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
-		UserID: userID, TenantID: tenantID, Email: &email, EventTime: &et,
+		UserID: userID, TenantID: tenantID, EventTime: &et,
 	})
 	require.Error(t, err, "TouchLastIdpSync error must abort the tx")
 	assert.ErrorIs(t, err, repo.touchErr)

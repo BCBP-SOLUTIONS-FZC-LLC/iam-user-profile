@@ -149,8 +149,12 @@ func TestGetUser_NoRC_Returns401(t *testing.T) {
 	assert.Equal(t, "missing_context", body["code"])
 }
 
-// HDL-UA-46: GetUser — deleted user is not found.
-func TestGetUser_DeletedUser_Returns404(t *testing.T) {
+// HDL-UA-46: GetUser — soft-deleted user is RETURNED with status:deleted per LLD §5.4.
+// Dashboards and audit views reference historical assignees; omitting deleted rows
+// would break "Approved by <deleted user>" surfaces. The row comes back with its
+// scrubbed fields (display_name="Deleted user", email="deleted+<id>@invalid",
+// job_title/credentials/phone null) and status="deleted".
+func TestGetUser_DeletedUser_ReturnsScrubbedRow(t *testing.T) {
 	t.Parallel()
 	tenantID, callerID, targetID := uuid.New(), uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
@@ -166,10 +170,13 @@ func TestGetUser_DeletedUser_Returns404(t *testing.T) {
 		"/users/"+targetID.String(), nil)
 	w := doRequest(r, req)
 
-	assert.Equal(t, http.StatusNotFound, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "user_not_found", body["code"])
+	assert.Equal(t, "deleted", body["status"])
+	assert.Equal(t, targetID.String(), body["id"])
+	// Availability is nil for deleted users — user_availability is hard-deleted (LLD §8.7).
+	assert.Nil(t, body["availability"])
 }
 
 func TestGetUser_NilAvailService_ReturnsUserWithoutAvail(t *testing.T) {
@@ -831,6 +838,32 @@ func TestPatchUser_EmptyBody_Returns400(t *testing.T) {
 	w := doRequest(r, req)
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
+	var resp map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal(t, "empty_patch", resp["code"])
+}
+
+// HDL-UA-19b: PatchUser — body containing only expected_version returns 400
+// with empty_patch. expected_version is a concurrency-control token, not a
+// mutating field, so a request with no other fields set has nothing to write.
+func TestPatchUser_OnlyExpectedVersion_Returns400EmptyPatch(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	r, h := makeUserRouter(repo)
+	r.Use(withRC(userID, tenantID, "tenant_user"))
+	r.PATCH("/users/:id", h.PatchUser)
+
+	body := jsonBody(map[string]any{"expected_version": 2})
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPatch,
+		"/users/"+userID.String(), body)
+	req.Header.Set("Content-Type", "application/json")
+	w := doRequest(r, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code,
+		"expected_version alone is not a mutating field — must be rejected as empty_patch")
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Equal(t, "empty_patch", resp["code"])

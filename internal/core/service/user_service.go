@@ -70,6 +70,11 @@ func (s *UserService) GetUser(ctx context.Context, tenantID, userID uuid.UUID) (
 	if err != nil {
 		return nil, nil, err
 	}
+	// Child endpoints (LLM prefs, notif prefs, signature, availability) call this
+	// method as a "does the user exist?" gate. Their child rows are hard-deleted
+	// on soft-delete (LLD §8.7), so returning 404 here is correct for them.
+	// The directory read endpoint (GET /users/:id, LLD §5.4) uses
+	// GetUserForDirectory below, which does NOT convert deleted → 404.
 	if user.Status == domain.UserStatusDeleted {
 		return nil, nil, domain.NewError(domain.ErrUserNotFound, "user not found")
 	}
@@ -82,6 +87,26 @@ func (s *UserService) GetUser(ctx context.Context, tenantID, userID uuid.UUID) (
 		if err := s.cache.Set(ctx, cacheKey, data, cacheUserTTL()); err != nil {
 			logCtx(ctx).Warn("cache set failed", "op", "get_user", "error", err.Error())
 		}
+	}
+	return user, avail, nil
+}
+
+// GetUserForDirectory returns the user profile for the LLD §5.4 directory read
+// (GET /users/:id and POST /users:batch). Unlike GetUser, soft-deleted users
+// are returned with their scrubbed row (status='deleted', email='deleted+<id>@invalid',
+// display_name='Deleted user'). Their user_availability row is hard-deleted
+// (LLD §8.7) so availability is nil for deleted users.
+func (s *UserService) GetUserForDirectory(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, *domain.Availability, error) {
+	user, err := s.users.FindByID(ctx, tenantID, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if user.Status == domain.UserStatusDeleted {
+		return user, nil, nil
+	}
+	avail, err := s.avail.FindByUserID(ctx, tenantID, userID)
+	if err != nil {
+		return nil, nil, err
 	}
 	return user, avail, nil
 }
@@ -149,6 +174,14 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 
 	changed := false
 	var changedFields []string
+	// Value-equality diff: only surface a field name in changedFields when the
+	// incoming value actually differs from the stored value. Downstream Audit
+	// Log + cache-invalidation consumers key off changed_fields, so a PATCH
+	// that re-supplies stored values must not fabricate false-change entries.
+	// The internal `changed` flag governs whether we need a DB write at all —
+	// it can be true (e.g. federated override flag flipped) even when
+	// changedFields is empty; in that case we UPDATE without emitting an event.
+
 	// Federated auto-override (LLD §8.8.3): when a federated user PATCHes their
 	// display_name or job_title, the corresponding _overridden flag is set to
 	// true automatically unless the caller explicitly overrides it. Without
@@ -156,27 +189,33 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 	// Local-source users are unaffected — their PATCH is authoritative anyway.
 	isFederated := user.Source == domain.UserSourceFederated
 	if input.DisplayName != nil {
-		user.DisplayName = *input.DisplayName
-		if isFederated && input.DisplayNameOverridden == nil {
-			user.DisplayNameOverridden = true
+		if *input.DisplayName != user.DisplayName {
+			user.DisplayName = *input.DisplayName
+			changedFields = append(changedFields, domain.FieldDisplayName)
+			changed = true
 		}
-		changed = true
-		changedFields = append(changedFields, domain.FieldDisplayName)
+		if isFederated && input.DisplayNameOverridden == nil && !user.DisplayNameOverridden {
+			user.DisplayNameOverridden = true
+			changed = true
+		}
 	}
-	if input.DisplayNameOverridden != nil {
+	if input.DisplayNameOverridden != nil && *input.DisplayNameOverridden != user.DisplayNameOverridden {
 		user.DisplayNameOverridden = *input.DisplayNameOverridden
 		changed = true
 		// internal flag — not surfaced in changed_fields
 	}
 	if input.JobTitle != nil {
-		user.JobTitle = *input.JobTitle
-		if isFederated && input.JobTitleOverridden == nil {
-			user.JobTitleOverridden = true
+		if *input.JobTitle != user.JobTitle {
+			user.JobTitle = *input.JobTitle
+			changedFields = append(changedFields, domain.FieldJobTitle)
+			changed = true
 		}
-		changed = true
-		changedFields = append(changedFields, domain.FieldJobTitle)
+		if isFederated && input.JobTitleOverridden == nil && !user.JobTitleOverridden {
+			user.JobTitleOverridden = true
+			changed = true
+		}
 	}
-	if input.JobTitleOverridden != nil {
+	if input.JobTitleOverridden != nil && *input.JobTitleOverridden != user.JobTitleOverridden {
 		user.JobTitleOverridden = *input.JobTitleOverridden
 		changed = true
 		// internal flag — not surfaced in changed_fields
@@ -185,37 +224,48 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 		if err := validateTimezone(*input.Timezone); err != nil {
 			return nil, err
 		}
-		user.Timezone = *input.Timezone
-		changed = true
-		changedFields = append(changedFields, domain.FieldTimezone)
+		if *input.Timezone != user.Timezone {
+			user.Timezone = *input.Timezone
+			changedFields = append(changedFields, domain.FieldTimezone)
+			changed = true
+		}
 	}
 	if input.Locale != nil {
 		if err := validateLocale(*input.Locale); err != nil {
 			return nil, err
 		}
-		user.Locale = *input.Locale
-		changed = true
-		changedFields = append(changedFields, domain.FieldLocale)
+		if *input.Locale != user.Locale {
+			user.Locale = *input.Locale
+			changedFields = append(changedFields, domain.FieldLocale)
+			changed = true
+		}
 	}
-	if input.Phone != nil {
+	if input.Phone != nil && *input.Phone != user.Phone {
 		user.Phone = *input.Phone
-		changed = true
 		changedFields = append(changedFields, domain.FieldPhone)
+		changed = true
 	}
 	if input.Credentials != nil || len(input.DeleteCredentials) > 0 {
 		if user.Credentials == nil {
 			user.Credentials = make(map[string]string)
 		}
-		// Merge new credentials
+		credChanged := false
 		for k, v := range input.Credentials {
-			user.Credentials[k] = v
+			if existing, ok := user.Credentials[k]; !ok || existing != v {
+				user.Credentials[k] = v
+				credChanged = true
+			}
 		}
-		// Delete specified keys
 		for _, k := range input.DeleteCredentials {
-			delete(user.Credentials, k)
+			if _, ok := user.Credentials[k]; ok {
+				delete(user.Credentials, k)
+				credChanged = true
+			}
 		}
-		changed = true
-		changedFields = append(changedFields, domain.FieldCredentials)
+		if credChanged {
+			changedFields = append(changedFields, domain.FieldCredentials)
+			changed = true
+		}
 	}
 
 	if !changed {
@@ -271,6 +321,13 @@ func (s *UserService) GetSignatureRef(ctx context.Context, tenantID, userID uuid
 	if err != nil {
 		return SignatureRef{}, err
 	}
+	// LLD §8.7 K2: signature_key stays populated while signature_erasure_pending=true
+	// so the reconciler CronJob can version-erase the S3 object. Read-path gate:
+	// mask the key from callers during the erasure window so no one can retrieve
+	// the object between DELETE and the reconciler run.
+	if user.SignatureErasurePending {
+		return SignatureRef{}, nil
+	}
 	ref := SignatureRef{ObjectKey: user.SignatureKey, Hash: user.SignatureImageHash, UpdatedAt: user.UpdatedAt}
 
 	// Only cache populated refs — a missing signature does not need a cache
@@ -321,8 +378,20 @@ func (s *UserService) ClearSignature(ctx context.Context, tenantID, userID uuid.
 	if err != nil {
 		return err
 	}
-	user.SignatureKey = ""
-	user.SignatureImageHash = ""
+	// LLD §8.7 K2: preserve signature_key + signature_image_hash while
+	// signature_erasure_pending=true so the reconciler CronJob knows which S3
+	// object to erase (version-aware, primary + replica). Both fields are
+	// cleared by ClearSignatureErasurePending only after the S3 erasure is
+	// confirmed. Read-path gating (signature_handler + LLM-context service)
+	// treats pending=true as "signature is gone" so callers can't retrieve
+	// the object during the erasure window.
+	//
+	// Guard: no-op DELETE on a user with no signature must not enqueue a
+	// spurious erasure task.
+	if user.SignatureKey == "" {
+		return nil
+	}
+	user.SignatureErasurePending = true
 
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
 		if err := s.users.Update(txCtx, user, nil); err != nil {

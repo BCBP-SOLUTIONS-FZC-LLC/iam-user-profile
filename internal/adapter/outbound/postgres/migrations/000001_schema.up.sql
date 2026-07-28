@@ -81,7 +81,14 @@ CREATE TABLE public.user_availability (
     CONSTRAINT chk_ooo_window CHECK (
         status <> 'ooo'
         OR (ooo_from IS NOT NULL AND ooo_until IS NOT NULL AND ooo_until >= ooo_from)
-    )
+    ),
+    -- Composite FK to users (LLD §4.2): DB-level referential integrity forbids
+    -- child rows referencing a users row in a different tenant. ON DELETE CASCADE
+    -- means child rows follow the parent when SoftDelete's explicit deletes lag
+    -- behind a hard delete (belt-and-suspenders with the service-layer DELETE).
+    CONSTRAINT fk_user_availability_user
+        FOREIGN KEY (user_id, tenant_id)
+        REFERENCES public.users (id, tenant_id) ON DELETE CASCADE
 );
 
 -- ── user_llm_preferences ──────────────────────────────────────────────────
@@ -99,7 +106,10 @@ CREATE TABLE public.user_llm_preferences (
     CONSTRAINT chk_templates_max_20                      CHECK (cardinality(templates) <= 20),
     CONSTRAINT chk_templates_no_nulls                    CHECK (array_position(templates, NULL::text) IS NULL),
     CONSTRAINT chk_context_documents_max_10              CHECK (cardinality(context_documents) <= 10),
-    CONSTRAINT chk_context_documents_no_nulls            CHECK (array_position(context_documents, NULL::text) IS NULL)
+    CONSTRAINT chk_context_documents_no_nulls            CHECK (array_position(context_documents, NULL::text) IS NULL),
+    CONSTRAINT fk_user_llm_preferences_user
+        FOREIGN KEY (user_id, tenant_id)
+        REFERENCES public.users (id, tenant_id) ON DELETE CASCADE
 );
 
 -- ── user_notification_preferences ─────────────────────────────────────────
@@ -116,7 +126,10 @@ CREATE TABLE public.user_notification_preferences (
     CONSTRAINT user_notification_preferences_pkey                 PRIMARY KEY (user_id, tenant_id, event_type),
     CONSTRAINT user_notification_preferences_record_version_check CHECK (record_version > 0),
     CONSTRAINT chk_channels_max_4                                 CHECK (cardinality(channels) <= 4),
-    CONSTRAINT chk_channels_no_nulls                              CHECK (array_position(channels, NULL::text) IS NULL)
+    CONSTRAINT chk_channels_no_nulls                              CHECK (array_position(channels, NULL::text) IS NULL),
+    CONSTRAINT fk_user_notification_preferences_user
+        FOREIGN KEY (user_id, tenant_id)
+        REFERENCES public.users (id, tenant_id) ON DELETE CASCADE
 );
 
 -- ── user_emails ───────────────────────────────────────────────────────────
@@ -134,7 +147,10 @@ CREATE TABLE public.user_emails (
     updated_at     timestamp with time zone NOT NULL DEFAULT now(),
     CONSTRAINT user_emails_pkey                 PRIMARY KEY (id),
     CONSTRAINT user_emails_record_version_check CHECK (record_version > 0),
-    CONSTRAINT chk_primary_must_be_verified     CHECK ((NOT is_primary) OR (verified_at IS NOT NULL))
+    CONSTRAINT chk_primary_must_be_verified     CHECK ((NOT is_primary) OR (verified_at IS NOT NULL)),
+    CONSTRAINT fk_user_emails_user
+        FOREIGN KEY (user_id, tenant_id)
+        REFERENCES public.users (id, tenant_id) ON DELETE CASCADE
 );
 
 -- ── processed_events (SQS consumer idempotency) ───────────────────────────

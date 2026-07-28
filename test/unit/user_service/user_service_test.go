@@ -2,6 +2,7 @@ package user_service_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -16,6 +17,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// encodeUserForCache mirrors the (unexported) cachedUserProfile envelope in
+// internal/core/service/helpers.go so tests can pre-populate the cache for
+// hit-vs-miss ordering scenarios.
+func encodeUserForCache(u *domain.User) ([]byte, error) {
+	return json.Marshal(struct {
+		User  *domain.User         `json:"user"`
+		Avail *domain.Availability `json:"avail,omitempty"`
+	}{User: u})
+}
 
 // ── fakes ─────────────────────────────────────────────────────────────────────
 
@@ -201,6 +212,38 @@ func TestBatchGetUsers_PreservesRequestOrder(t *testing.T) {
 	for i, u := range users {
 		assert.Equal(t, ids[i], u.ID, "order must match request")
 	}
+}
+
+// TestBatchGetUsers_PreservesOrder_MixedCacheHitsAndMisses covers LLD §8.8.2
+// hot-path: the batch response must preserve request order even when SOME IDs
+// are cache hits (served via MGET) and OTHERS are DB misses (fetched via
+// FindManyByIDs and back-filled). The two paths converge in a single results
+// map, so a naive iteration would return DB-hit order, not request order.
+func TestBatchGetUsers_PreservesOrder_MixedCacheHitsAndMisses(t *testing.T) {
+	t.Parallel()
+	tenantID := uuid.New()
+	cachedID := uuid.New() // will be pre-populated in cache
+	dbID := uuid.New()     // will be fetched from DB
+	// Request order: DB-miss first, cache-hit second — force the merge
+	// step to interleave results, not blindly append DB rows.
+	ids := []uuid.UUID{dbID, cachedID}
+
+	repo := newFakeUserRepo()
+	repo.users[cachedID] = fixtures.NewUser(tenantID, cachedID)
+	repo.users[dbID] = fixtures.NewUser(tenantID, dbID)
+
+	cache := fixtures.NewMockCache()
+	// Pre-populate cache for cachedID only — dbID must miss and be fetched from repo.
+	encoded, err := encodeUserForCache(repo.users[cachedID])
+	require.NoError(t, err)
+	require.NoError(t, cache.Set(context.Background(), cache.UserKey(tenantID, cachedID), encoded, time.Minute))
+
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, cache, &fixtures.FakeTxRunner{})
+	users, err := svc.BatchGetUsers(context.Background(), tenantID, ids)
+	require.NoError(t, err)
+	require.Len(t, users, 2)
+	assert.Equal(t, dbID, users[0].ID, "position 0 must be the DB-miss ID from the request order")
+	assert.Equal(t, cachedID, users[1].ID, "position 1 must be the cache-hit ID from the request order")
 }
 
 // ── UpdateUser ────────────────────────────────────────────────────────────────

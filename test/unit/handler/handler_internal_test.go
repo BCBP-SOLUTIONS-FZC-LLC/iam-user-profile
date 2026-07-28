@@ -1123,6 +1123,11 @@ func TestPatchIdentity_Success_200(t *testing.T) {
 		body, "application/json",
 	)
 	assert.Equal(t, http.StatusOK, w.Code)
+	// Regression guard: X-IdP-Sync-Skipped must only be set on the recency-guard
+	// skip path (see internal_handler_recency_metric_test.go). An applied patch
+	// must not carry the header.
+	assert.Empty(t, w.Header().Get("X-IdP-Sync-Skipped"),
+		"apply path must not set X-IdP-Sync-Skipped")
 }
 
 func TestPatchIdentity_InvalidUUID_400(t *testing.T) {

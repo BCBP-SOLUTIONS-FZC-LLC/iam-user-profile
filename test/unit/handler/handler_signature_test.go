@@ -1176,9 +1176,12 @@ func TestDeleteSignature_ClearSignatureError_Returns5xx(t *testing.T) {
 	email := "e@x.com"
 
 	repo := newOneErrUserRepo(domain.NewError(domain.ErrDependencyUnavailable, "db down"))
+	// SignatureKey required — ClearSignature short-circuits on empty (LLD §8.7 K2:
+	// no signature = no erasure task; the DB-error path only fires when we reach Update).
 	repo.users[userID] = &domain.User{
 		ID: userID, TenantID: tenantID, Email: &email,
 		Status: domain.UserStatusActive, RecordVersion: 1, Credentials: map[string]string{},
+		SignatureKey: tenantID.String() + "/" + userID.String() + "/signature",
 	}
 
 	availRepo := fixtures.NewFakeAvailabilityRepo()
@@ -1205,6 +1208,7 @@ func TestDeleteSignature_ClearSignatureError_ServiceUnavailable(t *testing.T) {
 	repo.users[userID] = &domain.User{
 		ID: userID, TenantID: tenantID, Email: &email,
 		Status: domain.UserStatusActive, RecordVersion: 1, Credentials: map[string]string{},
+		SignatureKey: tenantID.String() + "/" + userID.String() + "/signature",
 	}
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	prefsRepo := fixtures.NewFakePreferencesRepo()
@@ -1222,7 +1226,11 @@ func TestDeleteSignature_ClearSignatureError_ServiceUnavailable(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 }
 
-func TestDeleteSignature_StoreDeleteError_Returns5xx(t *testing.T) {
+// LLD §8.7 K2: DELETE does not call S3 synchronously; erasure is performed
+// asynchronously by the signature-erasure reconciler CronJob (version-aware,
+// primary + replica). A "store down" state must NOT surface to callers of
+// DELETE — the marker is set and the reconciler retries until success.
+func TestDeleteSignature_StoreErrorDoesNotSurface_Returns204(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	email := "e@x.com"
@@ -1241,6 +1249,7 @@ func TestDeleteSignature_StoreDeleteError_Returns5xx(t *testing.T) {
 	txRunner := &fixtures.FakeTxRunner{}
 	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
 
+	// deleteErr is now moot — handler no longer calls store.Delete on DELETE.
 	store := &mockObjectStore{deleteErr: domain.NewError(domain.ErrDependencyUnavailable, "s3 down")}
 	h := inboundhttp.NewSignatureHandler(userSvc, store, cache, nopLogger{})
 
@@ -1249,7 +1258,16 @@ func TestDeleteSignature_StoreDeleteError_Returns5xx(t *testing.T) {
 	r.DELETE("/users/:id/signature", h.DeleteSignature)
 
 	w := serveWith(r, http.MethodDelete, "/users/"+userID.String()+"/signature")
-	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.Equal(t, http.StatusNoContent, w.Code,
+		"DELETE returns 204 regardless of S3 state — reconciler owns erasure")
+
+	// signature_key + signature_image_hash are PRESERVED so the reconciler
+	// knows which S3 object to version-erase; the erasure marker flips true.
+	// ClearSignatureErasurePending clears both fields only after S3 succeeds.
+	assert.NotEmpty(t, repo.users[userID].SignatureKey,
+		"signature_key must be preserved for the reconciler (LLD §8.7 K2)")
+	assert.True(t, repo.users[userID].SignatureErasurePending,
+		"signature_erasure_pending must flip true so the reconciler CronJob picks it up (LLD §8.7 K2)")
 }
 
 func TestDeleteSignature_UserHasKey_StoreDeleteCalled(t *testing.T) {

@@ -3,6 +3,10 @@ package handler_test
 // LLD v10 T-52: PATCH /internal/users/:id with stale event_time skips the
 // update AND increments iam_stale_idp_sync_skipped_total. Exercises the
 // handler-level metric emission branch (internal_handler.go:279-281).
+//
+// Also asserts the X-IdP-Sync-Skipped response header — an additive extension
+// beyond LLD §8.8.16 so direct callers can distinguish "applied" from
+// "silently rejected as stale" without scraping the Prometheus counter.
 
 import (
 	"bytes"
@@ -67,6 +71,8 @@ func TestInternalPatchIdentity_StaleEventTime_IncrementsMetric(t *testing.T) {
 	w := doRequest(r, req)
 
 	require.Equal(t, http.StatusOK, w.Code, "stale recency skip must return 200 (idempotent)")
+	require.Equal(t, "true", w.Header().Get("X-IdP-Sync-Skipped"),
+		"skip path must set X-IdP-Sync-Skipped: true so direct callers can distinguish it from an apply")
 	// After the request, the counter must have advanced. We can't easily read
 	// the counter directly without wiring a registry, but incrementing does
 	// not panic — enough to close the branch.

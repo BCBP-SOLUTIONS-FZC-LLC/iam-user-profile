@@ -77,6 +77,39 @@ func TestBatchGetUsers_CorruptCachePartial(t *testing.T) {
 	assert.Len(t, users, 2, "both users must be returned even when cache for id1 is corrupt")
 }
 
+// TestUpdateUser_PhoneOnly_EventPayloadOmitsEmail verifies LLD PII-minimization
+// (asyncapi UserUpdatedPayload — Email present ONLY when email changed): a PATCH
+// touching phone must NOT leak the user's email into the wire event. changed_fields
+// must contain "phone" only, and payload.Email must be nil.
+func TestUpdateUser_PhoneOnly_EventPayloadOmitsEmail(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	email := "alice@example.com"
+	u.Email = &email
+	repo.users[userID] = u
+
+	captor := &captureContextPublisher{}
+	txRunner := &publisherInjectingTxRunner{pub: captor}
+	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), txRunner)
+
+	phone := "+12125551234"
+	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{
+		Phone: &phone,
+	})
+	require.NoError(t, err)
+
+	require.NotNil(t, captor.last, "an event must be published")
+	assert.Equal(t, domain.EventUserUpdated, captor.last.Type)
+	payload, ok := captor.last.Data.(domain.UserUpdatedPayload)
+	require.True(t, ok, "event data must be UserUpdatedPayload, got %T", captor.last.Data)
+	assert.ElementsMatch(t, []string{domain.FieldPhone}, payload.ChangedFields,
+		"changed_fields must contain only 'phone' — no other fields leaked")
+	assert.Nil(t, payload.Email,
+		"PII minimization: Email must be omitted when email did not change (LLD §5.4, asyncapi UserUpdatedPayload)")
+}
+
 // ── helper fakes ──────────────────────────────────────────────────────────────
 
 type mockContextPublisher struct {
@@ -85,6 +118,17 @@ type mockContextPublisher struct {
 
 func (m *mockContextPublisher) EnqueueCtx(_ context.Context, _ *domain.DomainEvent) error {
 	m.calls++
+	return nil
+}
+
+// captureContextPublisher captures the last enqueued event so tests can assert
+// on payload shape (not just call count).
+type captureContextPublisher struct {
+	last *domain.DomainEvent
+}
+
+func (c *captureContextPublisher) EnqueueCtx(_ context.Context, e *domain.DomainEvent) error {
+	c.last = e
 	return nil
 }
 

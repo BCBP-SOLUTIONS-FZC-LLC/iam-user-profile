@@ -67,8 +67,16 @@ func TestClearSignature_Success(t *testing.T) {
 
 	err := svc.ClearSignature(context.Background(), tenantID, userID)
 	require.NoError(t, err)
-	assert.Equal(t, "", repo.users[userID].SignatureKey)
-	assert.Equal(t, "", repo.users[userID].SignatureImageHash)
+	// LLD §8.7 K2: signature_key + signature_image_hash are preserved so the
+	// reconciler CronJob knows which S3 object to version-erase.
+	// signature_erasure_pending is set true; both fields are cleared by
+	// ClearSignatureErasurePending on confirmed S3 erasure.
+	assert.Equal(t, "existing-key", repo.users[userID].SignatureKey,
+		"signature_key must be preserved for the reconciler")
+	assert.Equal(t, "existing-hash", repo.users[userID].SignatureImageHash,
+		"signature_image_hash must be preserved for the reconciler")
+	assert.True(t, repo.users[userID].SignatureErasurePending,
+		"signature_erasure_pending must flip true so the reconciler picks it up")
 }
 
 func TestClearSignature_UserNotFound(t *testing.T) {
@@ -162,7 +170,12 @@ func TestClearSignature_CacheDeleteError_Succeeds(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
-	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	// SignatureKey must be non-empty so ClearSignature bypasses the no-op
+	// early-return and reaches the cache.Delete branch under test.
+	u := fixtures.NewUser(tenantID, userID)
+	u.SignatureKey = "t/u/sig"
+	u.SignatureImageHash = "abc"
+	repo.users[userID] = u
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), nil,
 		fixtures.NewFailingOnDeleteMockCache(errors.New("cache down")),
