@@ -12,7 +12,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/glue v1.145.0
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.97.3
 	github.com/aws/aws-sdk-go-v2/service/sns v1.40.0
-	github.com/aws/aws-sdk-go-v2/service/sqs v1.43.2
+	github.com/aws/aws-sdk-go-v2/service/sqs v1.46.1
 	github.com/aws/smithy-go v1.27.5
 	github.com/gin-gonic/gin v1.12.0
 	github.com/go-playground/validator/v10 v10.30.3
