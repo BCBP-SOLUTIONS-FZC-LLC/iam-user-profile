@@ -92,11 +92,16 @@ The signature S3 bucket has versioning enabled; deleting every historic version 
 
 The reconciler requires the v1.1 IAM SIDs `SignatureVersionedListRequiredByReconciler` (`s3:ListBucketVersions`) and `SignatureVersionedDeleteForGDPRErasure` (`s3:DeleteObjectVersion`, `s3:GetObjectVersion`) on the **primary** signature bucket, plus `SignatureReplicaListForGDPRErasure` + `SignatureReplicaDeleteForGDPRErasure` on the **replica** bucket ARN (scoped by `GDPRErasureReplica` tag condition — see `deploy/iam/policy.json`).
 
-## Soft-deleted user invisibility (LLD §8.7 GDPR Art. 17)
+## Soft-deleted user reads (LLD §5.4 + §8.7 GDPR Art. 17)
 
-`FindByID` and `FindManyByIDs` **filter out** soft-deleted users (both apply `WHERE status <> 'deleted' AND deleted_at IS NULL`). A caller cannot re-read a scrubbed row through the normal API. The batch endpoint (`POST /users:batch`) surfaces filtered IDs through the `missing[]` response array so callers can distinguish "gone" from "never existed" — the response body itself never contains a scrubbed record.
+`FindByID` and `FindManyByIDs` **return** soft-deleted users with their scrubbed row (`status='deleted'`, `email='deleted+<id>@invalid'`, `display_name='Deleted user'`, `phone`/`job_title`/`credentials` null). LLD §5.4 mandates this: dashboards and audit views reference historical assignees (e.g. `"Approved by <deleted user>"`), so omitting deleted rows would break those surfaces. The `email` sentinel is a non-null value so historical audit views can distinguish a scrubbed row from a live user with no primary email.
 
-The reconciler bypasses this filter because it uses `ListSignatureErasurePending` (a dedicated method that reads the pending set directly, on the BYPASSRLS `sysPool`).
+Endpoint behavior:
+- **`GET /users/:id`** (directory read, LLD §5.4): returns `200 OK` with the scrubbed row and `status="deleted"`. `availability` is omitted (`user_availability` is hard-deleted per LLD §8.7). Uses `UserService.GetUserForDirectory`.
+- **`POST /users:batch`**: deleted users appear in the `users` array with scrubbed fields; only truly-absent IDs land in `missing[]`.
+- **Child endpoints** (`/llm-preferences`, `/notification-preferences`, `/availability`, `/signature` mutations): still return `404 user_not_found` for deleted users. Their child rows are hard-deleted (LLD §8.7), so there is nothing to operate on. These endpoints use `UserService.GetUser` which converts `status='deleted'` → `ErrUserNotFound`.
+
+The reconciler bypasses even the LLD §5.4 read path — it uses `ListSignatureErasurePending` (a dedicated method that reads the pending set directly on the BYPASSRLS `sysPool`).
 
 ## Maintenance sweep (background, runMaintenanceSweep)
 

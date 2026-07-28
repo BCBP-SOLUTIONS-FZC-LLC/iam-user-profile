@@ -190,12 +190,25 @@ test-postgres:
 test-e2e:
 	$(GO) test $(TEST_E2E_PKGS) -tags=e2e -count=1 -timeout 300s -v
 
-# test-smoke: HTTP-level smoke tests against a running deployment.
-# Uses .github/scripts/smoke-tests.sh (same script the CI 'smoke' job runs against the built image).
-# Requires the service to be reachable at APP_URL (default: http://localhost:8080).
+# test-smoke: image size + startup gate checks against the CI-built image.
+# Uses .github/scripts/smoke-tests.sh (same script the CI 'smoke' job runs). CI's
+# 'smoke' job builds iam-user-profile-ci-test via docker/build-push-action before
+# invoking the script; this target does the equivalent build locally first since
+# the script itself only inspects/runs an already-loaded image — it never makes
+# an HTTP request, so no running deployment or APP_URL is required.
 .PHONY: test-smoke
 test-smoke:
-	APP_URL="$${APP_URL:-http://localhost:8080}" bash .github/scripts/smoke-tests.sh
+	@if [ -z "$$GO_PRIVATE_TOKEN" ]; then \
+		echo "GO_PRIVATE_TOKEN must be set to a GitHub token with read access to BCBP-SOLUTIONS-FZC-LLC private repos (used by the Dockerfile's go_private_token build secret)."; \
+		exit 1; \
+	fi
+	docker buildx build \
+	  --load \
+	  --tag iam-user-profile-ci-test \
+	  --build-arg BUILD_VERSION=smoke-local \
+	  --secret id=go_private_token,env=GO_PRIVATE_TOKEN \
+	  .
+	bash .github/scripts/smoke-tests.sh
 
 # -----------------------------
 # RUN

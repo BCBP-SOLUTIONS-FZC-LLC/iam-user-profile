@@ -220,25 +220,12 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 		return
 	}
 
-	user, _, err := h.users.GetUser(ctx, rc.TenantID, userID)
-	if err != nil {
-		handleError(c, err, h.log)
-		return
-	}
-
-	// S3 delete FIRST: if this fails, the DB record is preserved and the caller
-	// can retry. The reverse order (DB clear then S3 delete) would orphan the S3
-	// object permanently on goroutine failure, breaking GDPR erasure.
-	if user.SignatureKey != "" {
-		delCtx, cancel := context.WithTimeout(ctx, s3OpTimeout)
-		defer cancel()
-		if err := h.store.Delete(delCtx, user.SignatureKey); err != nil {
-			handleError(c, err, h.log)
-			return
-		}
-	}
-
-	// DB clear only after S3 succeeds (or there was no object to delete).
+	// Clear signature_key + signature_image_hash and flip
+	// signature_erasure_pending=true so the reconciler CronJob (LLD §8.7 K2)
+	// performs version-aware S3 erasure across primary + replica buckets.
+	// A sync DeleteObject here would only add a delete-marker version in a
+	// versioned bucket — the actual signature bytes would linger, breaking
+	// GDPR erasure. The reconciler uses DeleteAllVersions for durable erasure.
 	if err := h.users.ClearSignature(ctx, rc.TenantID, userID); err != nil {
 		handleError(c, err, h.log)
 		return

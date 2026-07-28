@@ -313,7 +313,7 @@ const docTemplate = `{
                         "TenantRoles": []
                     }
                 ],
-                "description": "Updates identity fields (email, username, display name, job title, attributes) derived from a Keycloak user-updated event. If provided, email must be a valid lowercase RFC 5322 address and display_name must be 1-255 chars with no control characters.",
+                "description": "Updates identity fields (email, username, display name, job title, attributes) derived from a Keycloak user-updated event. If provided, email must be a valid lowercase RFC 5322 address and display_name must be 1-255 chars with no control characters. ` + "`" + `event_time` + "`" + ` is intended for the Event Consumer only — it is the Keycloak webhook envelope timestamp used by the recency guard (LLD §8.8.16); direct callers should omit it. When ` + "`" + `event_time` + "`" + ` is supplied but is \u003c= ` + "`" + `users.last_idp_sync_at` + "`" + `, the patch is silently accepted as a no-op (HTTP 200 with the unchanged record) and the response carries ` + "`" + `X-IdP-Sync-Skipped: true` + "`" + `.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1772,6 +1772,7 @@ const docTemplate = `{
                     "example": "alice.smith@acmecorp.com"
                 },
                 "event_time": {
+                    "description": "EventTime is the source webhook's CloudEvents timestamp used by the\nLLD §8.8.16 recency guard. Intended for Event Consumer forwarding only;\ndirect callers should omit. Stale values (\u003c= users.last_idp_sync_at)\nsilently no-op the patch and set X-IdP-Sync-Skipped: true on the response.",
                     "type": "string",
                     "format": "date-time",
                     "example": "2026-06-01T12:00:00Z"

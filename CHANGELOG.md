@@ -8,6 +8,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-07-29
+
+Note on numbering: `CHANGELOG.md` already documented a `[1.0.0]` section below
+(dated 2026-07-08) as the "first tagged release," but no `v1.0.0` git tag was
+ever actually pushed. `v0.1.0` is the first version tag this repo has
+actually created; the `[1.0.0]` entry remains below as historical record of
+work done prior to this tag.
+
+### Changed — dependency bumps & test/tooling fixes
+
+- **`platform-pgcommon` v1.1.1 → v1.1.2, `platform-gincommon` v1.2.0 → v1.2.1,
+  `platform-events` v1.3.0 → v1.3.1.** All three close outstanding
+  `govulncheck` findings (Go toolchain, `golang.org/x/text`, `grpc`).
+  `platform-events` v1.3.1 additionally fixes `OutboxRecord.Payload`'s
+  `[]byte`/JSONB encoding mismatch under `PGBouncerMode` (SQLSTATE 22P02) at
+  the source.
+- **New `test/postgres/outbox_pgbouncer_test.go`** — regression test that
+  exercises `eventbus.Publisher.Enqueue` against a real Postgres with
+  `PGBouncerMode: true` (`pgx.QueryExecModeSimpleProtocol`), the one protocol
+  mode no existing test covered. Verified it reproduces the SQLSTATE 22P02
+  failure when `insertEnvelope`'s payload param is reverted to `[]byte`.
+- **Fixed `TestE2E_DLQ_PoisonMessage_E2E13`** — LocalStack evaluates a queue's
+  `RedrivePolicy` lazily, only when a receive is next attempted against the
+  source queue, unlike real AWS SQS's background sweep. The test now resets
+  visibility after every attempt (including the last) and issues one explicit
+  receive to trigger the evaluation before checking the DLQ.
+- **`make test-smoke`** now builds `iam-user-profile-ci-test` locally first
+  (mirroring CI's `smoke` job) instead of failing with "No such image" —
+  the script only inspects/runs an already-built image, it never makes an
+  HTTP request.
+
 Aligns implementation with LLD v10 (iam-lld-user-profile-v10-updated). All
 changes are grouped by the LLD sign-off item (§16 C) they resolve, followed by
 non-C-item alignment work.
@@ -341,6 +372,65 @@ sanitises `json.Decoder` errors before returning them to the client
 - Cross-repository documentation in Excel workbook
   `Testing/User-Profile-Testing(new).xlsx`, sheet `10-July-2026`: 87 delta
   rows (T-01…T-87), every one green.
+
+### Changed — CI job-minute optimization
+
+- **`ci.yml`: removed the standalone `lint-dockerfile` job** — Hadolint and the
+  `.dockerignore` existence check now run as the first two steps of
+  `build-image` instead. A lint failure now exits before the (much more
+  expensive) build step ever starts, and there's no separate job/job-minute
+  spent on a ~15-30s check. `trivy`, `smoke`, and `pr-summary`'s `needs:`
+  simplified accordingly (now depend on `build-image` directly).
+- Fixed a latent bug this surfaced: `.github/scripts/pr-summary.js`'s `rows`
+  still referenced the removed `lint-dockerfile` job key — since `allPassed`
+  requires every row's `result === 'success'`, an unresolvable key would have
+  permanently forced the "some checks failed" headline even when everything
+  passed. Merged into the `build-image` row instead. Also corrected a stale
+  "linux/amd64 + linux/arm64" claim in the same file's footer (image caching
+  has been amd64-only since an earlier change).
+- **`ci.yml`: `paths-ignore: ['**.md', 'docs/architecture/**']`** on `push`/
+  `pull_request` — commits that only touch Markdown docs or the mermaid
+  diagrams no longer trigger the full pipeline (Postgres/Valkey
+  testcontainers, race-detector suite, Docker build, 3 Trivy scans). A commit
+  touching both docs and code still runs normally.
+- **`freeze-watchdog.yml`: collapsed the `[staging, production]` matrix into
+  one sequential job** — same per-environment checks, Step Summary, and
+  three-tier alerting, but half the billed job-runs for this cron workflow.
+  The job now fails if *any* environment hits the critical tier, after
+  checking both (matches the prior `fail-fast: false` behavior); Slack
+  escalation now loops over just the critical environment(s).
+- **`freeze-watchdog.yml`: cron cadence `every 4h` → `daily` (09:00 UTC)** —
+  cuts this workflow from ~180 to ~30 job-minutes/month. Kept daily rather
+  than weekly: detection latency goes from ~4h to ~24h (still inside the
+  `warn_hours=24` tier, so a warning can still fire before `fail_hours=72`
+  escalates to critical) rather than up to 7 days, which would have let a
+  forgotten freeze block schema registration silently for most of a week.
+
+### Added — RLS-1 durable schema check
+
+- **`TestRLSForceEnabledOnTenantTables`** (`test/postgres/rls_test.go`) —
+  queries `pg_class.relrowsecurity`/`relforcerowsecurity` directly for all 5
+  tenant-scoped tables (`users`, `user_availability`, `user_llm_preferences`,
+  `user_notification_preferences`, `user_emails`) and asserts both are true,
+  plus asserts `rls_violation_log` stays RLS-disabled (recursion guard). The
+  existing behavioral RLS tests all run as the app role, so they only prove
+  `ENABLE ROW LEVEL SECURITY` works — `ENABLE` alone already blocks a
+  non-owner role, so those tests would not notice if a future migration
+  silently dropped `FORCE ROW LEVEL SECURITY` (which specifically closes the
+  table-owner/superuser bypass). Verified the test actually catches the
+  regression: temporarily removed one `FORCE` statement from migration
+  000004, confirmed the test failed with a clear message on exactly that
+  table (and only that table), then reverted.
+- **`TestAppRoleLacksBypassRLS`** (`test/postgres/rls_test.go`) — the
+  enforcement gate behind MIG-3/RLS-4: queries `pg_roles` and asserts
+  `user_profile_app` (the role serving live multi-tenant traffic) has neither
+  `BYPASSRLS` nor `SUPERUSER`. Includes `admin_readonly` as a positive
+  control — it legitimately *must* have `BYPASSRLS` (LLD §4.3 compliance
+  reader) — so the test provably distinguishes true from false rather than
+  passing trivially. Verified the regression path: temporarily added
+  `BYPASSRLS` to the test fixture's `CREATE ROLE user_profile_app`
+  statement, confirmed the new test failed with a clear message, then
+  reverted.
 
 ## [1.0.0] - 2026-07-08
 
