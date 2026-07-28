@@ -8,6 +8,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-07-29
+
+Note on numbering: `CHANGELOG.md` already documented a `[1.0.0]` section below
+(dated 2026-07-08) as the "first tagged release," but no `v1.0.0` git tag was
+ever actually pushed. `v0.1.0` is the first version tag this repo has
+actually created; the `[1.0.0]` entry remains below as historical record of
+work done prior to this tag.
+
+### Changed — dependency bumps & test/tooling fixes
+
+- **`platform-pgcommon` v1.1.1 → v1.1.2, `platform-gincommon` v1.2.0 → v1.2.1,
+  `platform-events` v1.3.0 → v1.3.1.** All three close outstanding
+  `govulncheck` findings (Go toolchain, `golang.org/x/text`, `grpc`).
+  `platform-events` v1.3.1 additionally fixes `OutboxRecord.Payload`'s
+  `[]byte`/JSONB encoding mismatch under `PGBouncerMode` (SQLSTATE 22P02) at
+  the source.
+- **New `test/postgres/outbox_pgbouncer_test.go`** — regression test that
+  exercises `eventbus.Publisher.Enqueue` against a real Postgres with
+  `PGBouncerMode: true` (`pgx.QueryExecModeSimpleProtocol`), the one protocol
+  mode no existing test covered. Verified it reproduces the SQLSTATE 22P02
+  failure when `insertEnvelope`'s payload param is reverted to `[]byte`.
+- **Fixed `TestE2E_DLQ_PoisonMessage_E2E13`** — LocalStack evaluates a queue's
+  `RedrivePolicy` lazily, only when a receive is next attempted against the
+  source queue, unlike real AWS SQS's background sweep. The test now resets
+  visibility after every attempt (including the last) and issues one explicit
+  receive to trigger the evaluation before checking the DLQ.
+- **`make test-smoke`** now builds `iam-user-profile-ci-test` locally first
+  (mirroring CI's `smoke` job) instead of failing with "No such image" —
+  the script only inspects/runs an already-built image, it never makes an
+  HTTP request.
+
 Aligns implementation with LLD v10 (iam-lld-user-profile-v10-updated). All
 changes are grouped by the LLD sign-off item (§16 C) they resolve, followed by
 non-C-item alignment work.
@@ -374,6 +405,32 @@ sanitises `json.Decoder` errors before returning them to the client
   `warn_hours=24` tier, so a warning can still fire before `fail_hours=72`
   escalates to critical) rather than up to 7 days, which would have let a
   forgotten freeze block schema registration silently for most of a week.
+
+### Added — RLS-1 durable schema check
+
+- **`TestRLSForceEnabledOnTenantTables`** (`test/postgres/rls_test.go`) —
+  queries `pg_class.relrowsecurity`/`relforcerowsecurity` directly for all 5
+  tenant-scoped tables (`users`, `user_availability`, `user_llm_preferences`,
+  `user_notification_preferences`, `user_emails`) and asserts both are true,
+  plus asserts `rls_violation_log` stays RLS-disabled (recursion guard). The
+  existing behavioral RLS tests all run as the app role, so they only prove
+  `ENABLE ROW LEVEL SECURITY` works — `ENABLE` alone already blocks a
+  non-owner role, so those tests would not notice if a future migration
+  silently dropped `FORCE ROW LEVEL SECURITY` (which specifically closes the
+  table-owner/superuser bypass). Verified the test actually catches the
+  regression: temporarily removed one `FORCE` statement from migration
+  000004, confirmed the test failed with a clear message on exactly that
+  table (and only that table), then reverted.
+- **`TestAppRoleLacksBypassRLS`** (`test/postgres/rls_test.go`) — the
+  enforcement gate behind MIG-3/RLS-4: queries `pg_roles` and asserts
+  `user_profile_app` (the role serving live multi-tenant traffic) has neither
+  `BYPASSRLS` nor `SUPERUSER`. Includes `admin_readonly` as a positive
+  control — it legitimately *must* have `BYPASSRLS` (LLD §4.3 compliance
+  reader) — so the test provably distinguishes true from false rather than
+  passing trivially. Verified the regression path: temporarily added
+  `BYPASSRLS` to the test fixture's `CREATE ROLE user_profile_app`
+  statement, confirmed the new test failed with a clear message, then
+  reverted.
 
 ## [1.0.0] - 2026-07-08
 

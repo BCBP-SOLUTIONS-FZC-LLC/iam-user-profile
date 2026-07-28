@@ -86,8 +86,14 @@ func TestClearSignature_UpdateError_Propagated(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	updateErr := errors.New("update failed")
+	// Fixture user needs a signature_key so ClearSignature reaches the Update
+	// call path (LLD §8.7 K2 early-return short-circuits when no signature
+	// exists to erase).
+	fixture := fixtures.NewUser(tenantID, userID)
+	fixture.SignatureKey = "existing-key"
+	fixture.SignatureImageHash = "existing-hash"
 	repo := &errorOnUpdateRepoWithUsers{
-		users:     map[uuid.UUID]*domain.User{userID: fixtures.NewUser(tenantID, userID)},
+		users:     map[uuid.UUID]*domain.User{userID: fixture},
 		updateErr: updateErr,
 	}
 	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})

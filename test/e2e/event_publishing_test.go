@@ -648,22 +648,33 @@ func TestE2E_DLQ_PoisonMessage_E2E13(t *testing.T) {
 		t.Logf("E2E-13: attempt %d/%d — received message, NOT deleting (simulating failure)",
 			attempt, maxReceiveCount)
 
-		if attempt < maxReceiveCount {
-			// Make message immediately visible for the next receive (skip the visibility timeout).
-			_, visErr := ls.SQSClient.ChangeMessageVisibility(ctx, &sqs.ChangeMessageVisibilityInput{
-				QueueUrl:          aws.String(ls.AuditQueueURL),
-				ReceiptHandle:     receiptHandle,
-				VisibilityTimeout: 0,
-			})
-			require.NoError(t, visErr, "E2E-13: must reset visibility for next attempt")
-		}
-		// On the 5th attempt, let the visibility timeout expire naturally (1s).
-		// LocalStack will then move the message to the DLQ.
+		// Make the message immediately visible again rather than waiting out the
+		// timeout — including after the final attempt. Unlike real AWS SQS,
+		// LocalStack does not run a background sweep that redrives a message
+		// once it becomes visible again; it only evaluates the RedrivePolicy
+		// lazily, when something next attempts to receive it from the source
+		// queue. So the redrive still needs one more explicit receive below.
+		_, visErr := ls.SQSClient.ChangeMessageVisibility(ctx, &sqs.ChangeMessageVisibilityInput{
+			QueueUrl:          aws.String(ls.AuditQueueURL),
+			ReceiptHandle:     receiptHandle,
+			VisibilityTimeout: 0,
+		})
+		require.NoError(t, visErr, "E2E-13: must reset visibility for next attempt")
 	}
 
-	// ── 4. Wait briefly for LocalStack to move message to DLQ ─────────────────
-	// After the 5th receive + 1s visibility timeout, the DLQ redrive fires.
-	time.Sleep(3 * time.Second)
+	// ── 4. Trigger LocalStack's redrive evaluation ────────────────────────────
+	// ReceiveCount is now at maxReceiveCount; LocalStack only checks it against
+	// the RedrivePolicy when a receive is attempted against the source queue,
+	// so issue one more receive here. It must come back empty — the message
+	// should be redirected to the DLQ instead of being redelivered.
+	triggerOut, err := ls.SQSClient.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
+		QueueUrl:            aws.String(ls.AuditQueueURL),
+		MaxNumberOfMessages: 1,
+		WaitTimeSeconds:     3,
+	})
+	require.NoError(t, err, "E2E-13: receive attempt that triggers the redrive must not error")
+	assert.Empty(t, triggerOut.Messages,
+		"E2E-13: message must not be redelivered from the main queue once ReceiveCount reaches maxReceiveCount")
 
 	// ── 5. Assert: message is in the DLQ ─────────────────────────────────────
 	dlqMessages := ls.PollQueue(ctx, t, dlqURL, 1, 10*time.Second)

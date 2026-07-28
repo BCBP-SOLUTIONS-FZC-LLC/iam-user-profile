@@ -167,13 +167,22 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 			handleError(c, err, h.log)
 			return
 		}
-		avail, _, _ := h.getAvailability(c, rc.TenantID, userID)
+		// LLD §5.4/§8.7: deleted users are returned with their scrubbed row;
+		// their user_availability row is hard-deleted, so skip the lookup and
+		// omit `availability` from the response.
+		var avail *domain.Availability
+		if user.Status != domain.UserStatusDeleted {
+			avail, _, _ = h.getAvailability(c, rc.TenantID, userID)
+		}
 		resp := toUserResponse(user, avail, true) // self read — always show phone
 		c.JSON(http.StatusOK, resp)
 		return
 	}
 
-	user, avail, err := h.svc.GetUser(ctx, rc.TenantID, userID)
+	// LLD §5.4: soft-deleted users are returned with their scrubbed row so
+	// dashboards can render historical assignees. Use the directory variant
+	// (not the "does the user exist?" GetUser used by child endpoints).
+	user, avail, err := h.svc.GetUserForDirectory(ctx, rc.TenantID, userID)
 	if err != nil {
 		handleError(c, err, h.log)
 		return
@@ -298,11 +307,15 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 		return
 	}
 
+	// expected_version is an optimistic-concurrency token, not a mutating field
+	// — treat a body containing only expected_version as empty_patch. Otherwise
+	// the request would fall through to UpdateUser with no fields set, either
+	// silently no-oping or spuriously bumping the record via touch_row on an
+	// unrelated column write.
 	if req.DisplayName == nil && req.DisplayNameOverridden == nil &&
 		req.JobTitle == nil && req.JobTitleOverridden == nil &&
 		req.Timezone == nil && req.Locale == nil && req.Phone == nil &&
-		req.Credentials == nil && len(req.DeleteCredentials) == 0 &&
-		req.ExpectedVersion == nil {
+		req.Credentials == nil && len(req.DeleteCredentials) == 0 {
 		c.JSON(http.StatusBadRequest, newErrorResponse(c, "empty_patch", "request body must contain at least one field to update", nil))
 		return
 	}

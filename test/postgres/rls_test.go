@@ -236,6 +236,125 @@ func TestRLSOnAvailability_CrossTenantPUT(t *testing.T) {
 		"AV-26: error must be ErrUserNotFound (RLS filtered the user row), got: %v", err)
 }
 
+// TestRLSForceEnabledOnTenantTables is the durable schema-level guard behind
+// RLS-1. The behavioral tests above (TestRLSPolicyEnforcement etc.) all run
+// as the app role, so they only prove ENABLE ROW LEVEL SECURITY is working —
+// ENABLE alone already blocks a non-owner role. FORCE additionally closes the
+// table-owner/superuser bypass, and nothing behavioral would notice if a
+// future migration silently dropped it (e.g. a table rewrite, or someone
+// running `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` by mistake). This
+// test asserts the actual pg_class catalog flags directly, so a regression
+// fails CI regardless of which role a behavioral test happens to run as.
+//
+// processed_events is intentionally excluded: it has no tenant_id column
+// (global idempotency/dedup table, migration 000001), so it is not
+// tenant-scoped and correctly has no RLS applied.
+func TestRLSForceEnabledOnTenantTables(t *testing.T) {
+	_, rawPool := setupTestDB(t)
+	ctx := context.Background()
+
+	tenantScopedTables := []string{
+		"users",
+		"user_availability",
+		"user_llm_preferences",
+		"user_notification_preferences",
+		"user_emails",
+	}
+
+	rows, err := rawPool.Query(ctx, `
+		SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relkind = 'r'`)
+	require.NoError(t, err)
+	defer rows.Close()
+
+	type flags struct{ rowsecurity, forceRowsecurity bool }
+	byTable := make(map[string]flags)
+	for rows.Next() {
+		var relname string
+		var f flags
+		require.NoError(t, rows.Scan(&relname, &f.rowsecurity, &f.forceRowsecurity))
+		byTable[relname] = f
+	}
+	require.NoError(t, rows.Err())
+
+	for _, table := range tenantScopedTables {
+		t.Run(table, func(t *testing.T) {
+			f, ok := byTable[table]
+			require.True(t, ok, "table %q not found in pg_class — did migrations run?", table)
+			assert.True(t, f.rowsecurity, "table %q: rowsecurity must be true (RLS-1)", table)
+			assert.True(t, f.forceRowsecurity,
+				"table %q: forcerowsecurity must be true (RLS-1) — table owner/superuser bypass must stay closed", table)
+		})
+	}
+
+	// rls_violation_log deliberately has RLS disabled — enabling it would make
+	// log_rls_violation() (which fires from inside an RLS-check context)
+	// recurse into itself via its own INSERT. This asserts that stays true.
+	t.Run("rls_violation_log stays RLS-disabled (recursion guard)", func(t *testing.T) {
+		f, ok := byTable["rls_violation_log"]
+		require.True(t, ok, "rls_violation_log not found in pg_class")
+		assert.False(t, f.rowsecurity, "rls_violation_log: rowsecurity must stay false")
+		assert.False(t, f.forceRowsecurity, "rls_violation_log: forcerowsecurity must stay false")
+	})
+}
+
+// TestAppRoleLacksBypassRLS is the enforcement gate behind MIG-3 / RLS-4.
+// user_profile_app is the role that serves live multi-tenant HTTP traffic —
+// if it ever acquired BYPASSRLS (or SUPERUSER), every policy asserted by
+// TestRLSForceEnabledOnTenantTables above would become irrelevant to it,
+// silently reopening cross-tenant access regardless of what the tables'
+// catalog flags say. The risk isn't hypothetical: two other roles in this
+// schema (admin_readonly here, and user_profile_migrator in
+// scripts/init-db.sql, not created by these migrations) legitimately DO
+// carry BYPASSRLS for their own distinct purposes, so a copy-paste mistake
+// or an over-broad grant statement is a realistic way for the app role to
+// pick it up.
+//
+// admin_readonly is checked too, as a positive control: it MUST have
+// BYPASSRLS (LLD §4.3 compliance/audit reader). If that ever assert-false
+// instead, it means the query below is broken in a way that would make the
+// user_profile_app assertion pass trivially.
+func TestAppRoleLacksBypassRLS(t *testing.T) {
+	_, rawPool := setupTestDB(t)
+	ctx := context.Background()
+
+	rows, err := rawPool.Query(ctx, `
+		SELECT rolname, rolbypassrls, rolsuper
+		FROM pg_roles
+		WHERE rolname IN ('user_profile_app', 'admin_readonly')`)
+	require.NoError(t, err)
+	defer rows.Close()
+
+	type flags struct{ bypassrls, super bool }
+	byRole := make(map[string]flags)
+	for rows.Next() {
+		var rolname string
+		var f flags
+		require.NoError(t, rows.Scan(&rolname, &f.bypassrls, &f.super))
+		byRole[rolname] = f
+	}
+	require.NoError(t, rows.Err())
+
+	t.Run("user_profile_app has no BYPASSRLS or SUPERUSER", func(t *testing.T) {
+		f, ok := byRole["user_profile_app"]
+		require.True(t, ok, "user_profile_app role not found")
+		assert.False(t, f.bypassrls,
+			"user_profile_app must NOT have BYPASSRLS (MIG-3/RLS-4) — a migration or grant conferred it, "+
+				"which would let the live application bypass tenant isolation entirely")
+		assert.False(t, f.super, "user_profile_app must NOT be SUPERUSER")
+	})
+
+	t.Run("admin_readonly retains BYPASSRLS (positive control)", func(t *testing.T) {
+		f, ok := byRole["admin_readonly"]
+		require.True(t, ok, "admin_readonly role not found — did migration 000005 run?")
+		assert.True(t, f.bypassrls,
+			"admin_readonly should have BYPASSRLS (LLD §4.3 compliance reader) — "+
+				"if this is ever false, the check above may be passing for the wrong reason")
+	})
+}
+
 // noopCache satisfies port.Cache for RLS tests (no caching needed).
 type noopCache struct{}
 

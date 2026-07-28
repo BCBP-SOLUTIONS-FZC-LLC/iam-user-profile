@@ -714,3 +714,44 @@ func TestSoftDelete_CacheDeleteError_Succeeds(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, domain.UserStatusDeleted, repo.users[userID].Status)
 }
+
+// TestSoftDelete_EvictsAllUserScopedCacheKeys covers LLD §4.2/§14 — after a
+// soft-delete, every user-scoped cache key must be evicted so no stale
+// pre-deletion data can be served during the 300s TTL window. This includes
+// up:llm_prefs (regression guard: earlier revisions missed this key, meaning
+// stale LLM preferences could be served for a scrubbed user).
+func TestSoftDelete_EvictsAllUserScopedCacheKeys(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	cache := fixtures.NewMockCache()
+
+	// Prime every cache key that the service is expected to evict.
+	ctx := context.Background()
+	keys := []string{
+		cache.UserKey(tenantID, userID),
+		cache.LLMContextKey(tenantID, userID),
+		cache.LLMPrefsKey(tenantID, userID),
+		cache.SignatureKey(tenantID, userID),
+		cache.NotifPrefsKey(tenantID, userID),
+	}
+	for _, k := range keys {
+		require.NoError(t, cache.Set(ctx, k, []byte("stale"), time.Minute))
+	}
+
+	svc := service.NewProvisioningService(
+		repo,
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		cache, nil,
+		&fixtures.FakeTxRunner{})
+
+	require.NoError(t, svc.SoftDelete(ctx, tenantID, userID))
+
+	for _, k := range keys {
+		got, err := cache.Get(ctx, k)
+		require.NoError(t, err)
+		assert.Nil(t, got, "expected key %q to be evicted after SoftDelete", k)
+	}
+}
