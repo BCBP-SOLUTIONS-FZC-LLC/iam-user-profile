@@ -205,7 +205,7 @@ func TestRLSOnAvailability_CrossTenantPUT(t *testing.T) {
 	userRepo := pgadapter.NewUserRepository(pool)
 	availRepo := pgadapter.NewAvailabilityRepository(pool)
 	cache := &noopCache{}
-	publisher := eventbusadapter.New("iam-user-profile", eventbusadapter.NoopCodec{})
+	publisher := eventbusadapter.New("iam-user-profile", noopValidator{})
 	txRunner := pgadapter.NewTxRunner(pool, publisher)
 	svc := service.NewAvailabilityService(availRepo, userRepo, cache, nil, txRunner)
 

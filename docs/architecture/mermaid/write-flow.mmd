@@ -3,7 +3,7 @@ sequenceDiagram
     participant SVC as service (e.g. UserService)
     participant TX as pgcommon.RunInTx
     participant DB as PostgreSQL
-    participant Codec as ValidatingCodec → GlueCodec/NoopCodec
+    participant Validator as eventbus.SchemaValidator
     participant OB as outbox_events table
     participant Cache as Valkey
     participant Runner as OutboxRunner
@@ -25,9 +25,9 @@ sequenceDiagram
     else update succeeds
         DB -->>- TX: 1 row updated
 
-        TX ->>+ Codec: Encode(ctx, event.Type, jsonPayload)
-        Note over Codec: ValidatingCodec validates payload against registered JSON Schema (fail-closed).<br/>On invalid/unknown type → error → whole TX rolls back.<br/>GlueCodec prepends 18-byte header when GLUE_REGISTRY_NAME set;<br/>NoopCodec passes through for dev/test.
-        Codec -->>- TX: (encoded bytes, schemaVersionID)
+        TX ->>+ Validator: Validate(ctx, event.Type, jsonPayload)
+        Note over Validator: validates payload against registered JSON Schema (fail-closed).<br/>On invalid/unknown type → error → whole TX rolls back.<br/>No wire-format encoding here — Glue encoding (if GLUE_REGISTRY_NAME set)<br/>happens later, at SNS-publish time, via events.WithCodec.
+        Validator -->>- TX: nil
 
         TX ->>+ OB: INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)
         Note over OB: envelope written as json.RawMessage (PgBouncer-safe JSONB — see publisher.go)

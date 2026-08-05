@@ -533,13 +533,13 @@ func TestUserUpdated_EnvelopeFields_CorrectTenantAndUser(t *testing.T) {
 	assert.Equal(t, tenantID, events[0].TenantID, "event.TenantID must equal the caller's tenant")
 }
 
-// ── EVT-19: ValidatingCodec — user.provisioned valid payload passes through ────
-// Already covered in validating_codec_test.go but included here for completeness
+// ── EVT-19: SchemaValidator — user.provisioned valid payload passes through ────
+// Already covered in schema_validator_test.go but included here for completeness
 // of the contract test suite.
 
-// ── EVT-20: ValidatingCodec — missing required field is rejected (fail-closed) ─
+// ── EVT-20: SchemaValidator — missing required field is rejected (fail-closed) ─
 // AsyncAPI required fields: user.provisioned needs user_id, email, source, created_at.
-// ValidatingCodec must reject before calling inner codec.
+// SchemaValidator must reject before the payload is enqueued.
 
 // ── EVT-21: user.availability.changed with delegate → delegate_user_id in payload ──
 func TestSetAvailability_OOO_WithDelegate_PayloadIncludesDelegateID(t *testing.T) {

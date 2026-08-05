@@ -122,9 +122,9 @@ iam-user-profile/
 │       │   └── consumer/              # SQS consumer (wired, empty subscription at MVP)
 │       │       └── user_event_consumer.go
 │       └── outbound/
-│           ├── eventbus/              # event publishing: validate → Glue encode → insertEnvelope (PgBouncer-safe JSONB)
-│           │   ├── codec.go           # Codec interface, GlueCodec (18-byte header), NoopCodec
-│           │   ├── validating_codec.go # ValidatingCodec — wraps inner codec; validates against JSON Schema; fail-closed
+│           ├── eventbus/              # event publishing: validate → insertEnvelope (PgBouncer-safe JSONB); wire-format (Glue) encoding happens later, at SNS-publish time
+│           │   ├── codec.go           # GlueCodec (18-byte header), NoopCodec — both implement platform-events' events.Codec directly, used via events.WithCodec at SNS-publish time
+│           │   ├── validator.go       # SchemaValidator — validates payload against JSON Schema before it is enqueued; no wire-format codec involved
 │           │   └── publisher.go       # Publisher (implements port.EventPublisher)
 │           ├── postgres/              # repository impls + migrations/
 │           │   ├── user_repository.go
@@ -182,7 +182,7 @@ iam-user-profile/
 ```go
 require (
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon  v1.2.0
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events     v1.3.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events     v1.4.0
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon   v1.1.1
 )
 ```
@@ -216,9 +216,9 @@ require (
 - **`internal/adapter/outbound/postgres/user_repository.go`** — `Upsert`/`Update` pre-serialize `Credentials` via `json.Marshal` before passing to pgx (required for PgBouncer simple-protocol mode). `Upsert` `ON CONFLICT` clause includes: `provisional=false` on enrichment, one-way `source` promotion (`local→federated`), overridden-field gate in the diff, `WHERE users.deleted_at IS NULL` (prevents resurrection). `FindByID` / `FindManyByIDs` **return** soft-deleted rows with scrubbed fields (`status='deleted'`, `email='deleted+<id>@invalid'`, `display_name='Deleted user'`, `phone/job_title/credentials` null/empty) — per LLD §5.4 line 1078, dashboards and audit views reference historical assignees, so omitting them would break those surfaces. Only rows that truly don't exist appear in `POST /users:batch`'s `missing[]`. `SoftDelete` scrubs `job_title = NULL` (migration 000031 dropped NOT NULL). Implements the LLD v10 additions to `port.UserRepository`: `TouchLastIdpSync`, `ListSignatureErasurePending` / `ClearSignatureErasurePending` / `CountSignatureErasurePending` / `CountSignatureErasurePendingStale`, and `WithSysPool()` — the last five prefer the BYPASSRLS pool when it's wired.
 - **`internal/adapter/outbound/postgres/availability_repository.go`** — implements `port.AvailabilityRepository.ClearInboundDelegates` (LLD v10): on soft-delete AND on status→disabled, clears every row where `delegate_id = $userID` so a deactivated user is never anyone's delegate.
 - **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam-user-events`: channel, all four message types, Glue wire-format trait, per-event payload schemas.
-- **`internal/adapter/outbound/eventbus/codec.go`** — `Codec` interface; `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup keyed by `domain.GlueSchemaName(eventType)` — PascalCase registry names per LLD §7.3.1); `NoopCodec` (dev/test).
-- **`internal/adapter/outbound/eventbus/validating_codec.go`** — `ValidatingCodec` wraps an inner `Codec`; validates the JSON payload against the registered JSON Schema before calling the inner codec. Returns an error for any unregistered event type (fail-closed). All 4 domain event types must be registered in `NewValidatingCodec`.
-- **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → Glue-encodes → `insertEnvelope` (PgBouncer-safe JSONB insert; bypasses `platform-events/outbox.Enqueue` which passes `[]byte` — invalid JSONB in simple-protocol mode).
+- **`internal/adapter/outbound/eventbus/codec.go`** — `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup keyed by `domain.GlueSchemaName(eventType)` — PascalCase registry names per LLD §7.3.1) and `NoopCodec` (dev/test) both implement platform-events' `events.Codec` directly (no local `Codec` interface). Injected via `events.WithCodec` into the SNS publisher in `cmd/server/main.go` — used only at SNS-publish time, never at outbox-enqueue time.
+- **`internal/adapter/outbound/eventbus/validator.go`** — `SchemaValidator` validates the JSON payload against the registered JSON Schema before it is enqueued. Returns an error for any unregistered event type (fail-closed). All 4 domain event types must be registered in `NewSchemaValidator`. It does not wrap or delegate to a wire-format codec — wire-format encoding happens later, at SNS-publish time.
+- **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → `Validator.Validate` → `insertEnvelope` (PgBouncer-safe JSONB insert; bypasses `platform-events/outbox.Enqueue` which passes `[]byte` — invalid JSONB in simple-protocol mode). Always stores plain JSON — no wire-format encoding at this stage.
 - **`internal/adapter/outbound/postgres/outbox_publisher.go`** — legacy `EventPublisher` impl; superseded by `eventbus/publisher.go` (kept for reference).
 - **`internal/adapter/outbound/valkey/cache.go`** — cache implementation (go-redis/v9).
 - **`pkg/requestctx/context.go`** — typed `RequestContext{UserID, TenantID uuid.UUID; Roles []string; ClientIP, UserAgent string}`, `HasRole()`, `IsAdmin()`.

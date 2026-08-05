@@ -31,7 +31,7 @@ graph TD
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
         postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository · OutboxPublisher (legacy)\nTxRunner · MaintenanceSweeper\nmigrations/ (golang-migrate SQL)"]
         valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only) · RateLimitIncr"]
-        eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec · ValidatingCodec\n(fail-closed: unknown schema → error)"]
+        eventbus["eventbus/\nPublisher (port.EventPublisher) · SchemaValidator\n(fail-closed: unknown schema → error)\nGlueCodec · NoopCodec (events.Codec, wired via events.WithCodec\nat SNS-publish time — not used by Publisher)"]
         s3["s3/\nObjectStore — PresignPut · PresignGet\nComputeHash · Delete"]
         metrics["metrics/\nbusiness.go — iam_users_provisioned_total\niam_users_deleted_total · iam_availability_changes_total\niam_signatures_uploaded_total · iam_signatures_deleted_total"]
     end
@@ -233,7 +233,7 @@ sequenceDiagram
     else update succeeds
         DB -->>- TX: 1 row updated
         TX ->>+ PUB: Enqueue(ctx, tx, DomainEvent)
-        Note over PUB: json.Marshal(payload)<br/>codec.Encode() — Glue header if GLUE_REGISTRY_NAME set, noop otherwise<br/>events.NewEnvelope(...)
+        Note over PUB: json.Marshal(payload)<br/>validator.Validate(ctx, eventType, payload) — plain JSON, no wire-format encoding here<br/>events.NewEnvelope(...)
         PUB ->>+ OB: insertEnvelope — INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)
         OB -->>- PUB: inserted (same transaction)
         PUB -->>- TX: nil
@@ -248,6 +248,7 @@ sequenceDiagram
     loop every 500ms
         Runner ->>+ OB: SELECT ... WHERE published_at IS NULL LIMIT 50 FOR UPDATE SKIP LOCKED
         OB -->>- Runner: batch
+        Note over Runner,SNS: platform-events' SNS publisher applies the configured events.Codec<br/>(GlueCodec if GLUE_REGISTRY_NAME set, NoopCodec otherwise) here — immediately<br/>before publish, never touching outbox_events.payload
         Runner ->>+ SNS: Publish(topicARN, event JSON)
         SNS -->>- Runner: MessageID
         Runner ->>+ OB: UPDATE SET published_at = now()
@@ -479,9 +480,10 @@ Events are published via a **transactional outbox** — the event row is written
 sequenceDiagram
     participant SVC as core/service
     participant TX as pgcommon.RunInTx
-    participant Codec as GlueCodec (prod) · NoopCodec (dev)
+    participant Validator as eventbus.SchemaValidator
     participant OB as outbox_events table
     participant Runner as OutboxRunner (goroutine)
+    participant Codec as GlueCodec (prod) · NoopCodec (dev) — events.Codec via events.WithCodec
     participant SNS as AWS SNS  iam-user-events
     participant SQS as AWS SQS (subscriber)
     participant Consumer as Downstream Consumer
@@ -489,10 +491,10 @@ sequenceDiagram
     SVC ->>+ TX: RunInTx(ctx, func)
     TX ->>+ OB: UPDATE / INSERT business row — same transaction
     OB -->>- TX: row affected
-    SVC ->> Codec: Encode(ctx, event.Type, jsonPayload)
-    Note over Codec: ValidatingCodec: validate payload against JSON Schema (fail-closed — unknown type → error)<br/>GlueCodec: prepend 18-byte Glue header [0x03][0x00][16-byte schema version UUID]<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
-    Codec -->> SVC: (encoded bytes, schemaVersionID)
-    TX ->>+ OB: INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)\n— Glue-encoded, same transaction as business UPDATE
+    SVC ->> Validator: Validate(ctx, event.Type, jsonPayload)
+    Note over Validator: validate payload against JSON Schema (fail-closed — unknown type → error)<br/>no wire-format encoding here — payload stays plain JSON
+    Validator -->> SVC: nil (or error — event never enqueued)
+    TX ->>+ OB: INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)\n— plain JSON, same transaction as business UPDATE
     OB -->>- TX: inserted
     TX ->>+ OB: COMMIT — both rows durable
     OB -->>- TX: committed
@@ -501,6 +503,9 @@ sequenceDiagram
     loop every 500ms
         Runner ->>+ OB: SELECT ... WHERE published_at IS NULL LIMIT 50\nFOR UPDATE SKIP LOCKED
         OB -->>- Runner: batch
+        Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher
+        Note over Codec: GlueCodec: prepend 18-byte Glue header [0x03][0x00][16-byte schema version UUID]<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
+        Codec -->> Runner: (encoded bytes, schemaID)
         Runner ->>+ SNS: Publish(TopicArn, Message, MessageAttributes{event_type})
         SNS -->>- Runner: MessageID
         Runner ->>+ OB: UPDATE SET published_at = now()
@@ -762,7 +767,7 @@ The `outbox_events` table is the durability backstop for all three options — e
 | GUC context required for tenant-scoped repository calls | All code paths outside `GUCBridgeMiddleware` (SQS consumer, cron) must check `pgcommon.GUCSetFromContext(ctx)` before calling tenant-scoped repos; `ResetExpiredOOO` is the only sanctioned bypass (uses `sysPool`) |
 | Batch rate limiting is per caller, not per process | `perUserLimiter` in `user_handler.go` — `get(userID)` returns an independent `*rate.Limiter` per `x-user-id`; idle entries are evicted after 1 hour when the map exceeds 10 000 entries. User A exhausting their bucket has zero effect on user B |
 | Events are informational, not authorization grants | Consumers must re-read authoritative state from User Profile (or their own storage) before making decision-critical access-control changes; event payloads are at-least-once, point-in-time snapshots |
-| ValidatingCodec is fail-closed | `ValidatingCodec.Encode` returns an error for any event type not registered at startup — inner codec is never called, event is never enqueued. Prevents silent publishing of schema-less events. |
+| SchemaValidator is fail-closed | `SchemaValidator.Validate` returns an error for any event type not registered at startup — the event is never enqueued. Prevents silent publishing of schema-less events. |
 | SoftDelete is idempotent | `ProvisioningService.SoftDelete` returns `nil` when the user is not found — Keycloak may retry `user.deleted` events after the row is already gone; treating not-found as success prevents event-processing loops. |
 | Soft-deleted users are visible via FindByID and FindManyByIDs | `user_repository.go` — no `status != 'deleted'` filter; callers receive `status: "deleted"` rows (LLD §5.4) |
 | `touch_row()` only bumps `record_version` when data actually changes | Migration 016 WHEN guard — no-op UPDATE leaves `record_version` unchanged; prevents spurious event publishing on idempotent writes |

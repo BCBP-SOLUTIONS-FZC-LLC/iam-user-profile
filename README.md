@@ -150,7 +150,7 @@ iam-user-profile/
 │       └── outbound/
 │           ├── postgres/              # Repository implementations + golang-migrate migrations + MaintenanceSweeper
 │           ├── valkey/                # Cache (go-redis/v9)
-│           ├── eventbus/              # ValidatingCodec → GlueCodec/NoopCodec → Publisher (transactional outbox)
+│           ├── eventbus/              # SchemaValidator → Publisher (transactional outbox, plain JSON); GlueCodec/NoopCodec used later, at SNS-publish time via events.WithCodec
 │           ├── s3/                    # Signature object store (aws-sdk-go-v2)
 │           └── metrics/               # Custom Prometheus counters (iam_users_*, iam_signatures_*, …)
 ├── pkg/requestctx/                    # Typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}
@@ -890,7 +890,7 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `outbox_events` row has `last_error` containing `404 NotFound` | Topic ARN in `SNS_TOPIC_ARN` does not match the created topic | Verify topic exists; recreate with Step 2 commands |
 | `outbox_events` is empty after a write | Event was published and the row was pruned, **or** the write did not go through | Re-check the HTTP response code; a `2xx` guarantees the outbox row was committed |
 | Messages keep reappearing after `receive-message` | Normal — `receive-message` only hides messages (visibility timeout). Use `delete-message` to remove them permanently |
-| `GLUE_REGISTRY_NAME` is set and inserts fail with `invalid input syntax for type json` | Glue-encoded bytes are not valid JSONB. **Always leave `GLUE_REGISTRY_NAME` empty in local dev.** Glue encoding happens at the outbox-runner layer, not at enqueue time |
+| `NewGlueCodec` fails at startup with `prefetch glue schema ... EntityNotFoundException` | The Glue registry does not have the expected schema registered (common when `GLUE_REGISTRY_NAME` is set but LocalStack Pro / the Glue registry wasn't bootstrapped) | Run `scripts/init-localstack.sh` (dev) or `make schema-verify` (any env) to confirm the four expected schemas exist, or leave `GLUE_REGISTRY_NAME` empty to use `NoopCodec` |
 | LocalStack logs `"Header host contains invalid value"` and SNS→SQS fan-out does not work | LocalStack 3.x defaults to virtual-hosted-style queue URLs (`sqs.ap-south-1.localhost.localstack.cloud:4566`); its own SNS delivery rejects them. Fixed by `LOCALSTACK_HOST=localhost` in `docker-compose.yml` (already set) — recreate containers with `make docker-down && make docker-up` if upgrading from an older compose file |
 
 ---

@@ -162,15 +162,20 @@ byte 1     : 0x00  (no compression)
 bytes 2-17 : schema version UUID (big-endian)
 ```
 
-**Encoding flow (inside `pgcommon.RunInTx`, executed by `eventbus.Publisher.Enqueue`):**
+**Encoding flow — validation at enqueue time, wire-format encoding at publish time:**
 ```
-json.Marshal(payload) → codec.Encode(ctx, eventType, rawJSON) → events.NewEnvelope(...) → insertEnvelope(ctx, tx, env)
+json.Marshal(payload) → validator.Validate(ctx, eventType, rawJSON) → events.NewEnvelope(...) → insertEnvelope(ctx, tx, env)   [eventbus.Publisher.Enqueue]
+                                                                                                        ↓
+                                                                                          outbox.Runner polls outbox_events
+                                                                                                        ↓
+                                                       events.WithCodec(codec) → codec.Encode(ctx, eventType, plainJSON) → SNS Publish   [platform-events SNS publisher]
 ```
-`insertEnvelope` is a PgBouncer-safe private function in `eventbus/publisher.go`. It passes the envelope as `json.RawMessage` (not `[]byte`) to avoid pgx encoding it as bytea hex (`\x…`) in simple-protocol mode, which is invalid JSONB. The upstream `platform-events/outbox.Enqueue` has this bug and is not used.
+`insertEnvelope` is a PgBouncer-safe private function in `eventbus/publisher.go`. It passes the envelope as `json.RawMessage` (not `[]byte`) to avoid pgx encoding it as bytea hex (`\x…`) in simple-protocol mode, which is invalid JSONB. The upstream `platform-events/outbox.Enqueue` has this bug and is not used. Because encoding now happens at SNS-publish time (platform-events v1.4.0's `events.WithCodec` hook), `outbox_events.payload` always contains plain, schema-validated JSON — never a Glue-encoded binary header — regardless of whether `GLUE_REGISTRY_NAME` is set.
 
-**Codec selection at startup:**
-- `GLUE_REGISTRY_NAME` set → `GlueCodec` (fetches latest schema version IDs from Glue at startup; fails fast if any lookup fails).
-- `GLUE_REGISTRY_NAME` unset → `NoopCodec` (payload passes through unchanged; used in dev/test).
+**Codec selection at startup (`cmd/server/main.go`):**
+- `GLUE_REGISTRY_NAME` set → `GlueCodec` (fetches latest schema version IDs from Glue at startup; fails fast if any lookup fails). Passed to `events.NewSNSPublisher(..., events.WithCodec(rawCodec))` — used only at SNS-publish time.
+- `GLUE_REGISTRY_NAME` unset → `NoopCodec` (payload passes through unchanged, empty schema ID; used in dev/test).
+- Enqueue-time validation is independent of this choice: `eventbusadapter.NewSchemaValidator()` always validates the plain-JSON payload against its JSON Schema before the outbox INSERT, whether or not a Glue codec is configured.
 
 **Pod IAM role** must have on `GLUE_REGISTRY_ARN`:
 - `glue:GetRegistry`, `glue:GetSchema`, `glue:GetSchemaVersion`, `glue:QuerySchemaVersionMetadata`
@@ -178,11 +183,11 @@ json.Marshal(payload) → codec.Encode(ctx, eventType, rawJSON) → events.NewEn
 
 **Failure mode:** Schema version IDs are cached in memory after the first fetch. A cold-start failure (Glue unreachable) panics the process rather than silently dropping events. Alert on `outbox_dead_letters_total` for delivery failures after startup.
 
-**Known limitation — Glue encoding is architecturally incompatible with the current JSONB outbox:** `Publisher.Enqueue` calls `codec.Encode` which for `GlueCodec` produces `[18-byte header][JSON bytes]`. Those binary bytes then flow into the envelope's `Data` field (`json.RawMessage`), and the whole envelope is JSON-marshaled into the `outbox_events.payload` JSONB column. Binary bytes at the start of `Data` are not valid JSON, so PostgreSQL rejects the insert. `main.go:790` guards against this by panicking at startup if `GLUE_REGISTRY_NAME` is set alongside `PG_BOUNCER_MODE=true` (the default in Helm). **Consequence:** production events currently ship un-Glue-encoded via `NoopCodec`; downstream consumers must validate against static schema files in `internal/eventschema/` rather than fetching schema versions from the registry at consume time. Tracked for a follow-up refactor that moves Glue encoding out of the transactional outbox path into the SNS publish path (LLD §7 §7.3.1 full compliance requires this).
+**Resolved — Glue encoding now happens at SNS-publish time, not at outbox-enqueue time:** Prior to platform-events v1.4.0, `Publisher.Enqueue` called `codec.Encode` directly, producing `[18-byte header][JSON bytes]` that flowed into the envelope's `Data` field and broke `json.Marshal` when writing to the JSONB `outbox_events.payload` column under PgBouncer simple-protocol mode. `main.go` used to guard against this by panicking at startup if `GLUE_REGISTRY_NAME` was set alongside `PG_BOUNCER_MODE=true` (the default in Helm), forcing production onto `NoopCodec`. This refactor moves wire-format encoding to the SNS publisher via platform-events v1.4.0's `events.WithCodec` hook (`internal/core/port/codec.go`'s `Codec.Encode`/`Decode`): the transactional outbox now always stores plain JSON (validated by `eventbus.SchemaValidator`, `internal/adapter/outbound/eventbus/validator.go`), and Glue encoding is applied transiently by the SNS publisher immediately before publish — never touching Postgres. `GLUE_REGISTRY_NAME` and `PG_BOUNCER_MODE=true` are now fully compatible; the startup panic has been removed.
 
 **Config vars:**
 | Variable | Required in prod | Description |
 |----------|------------------|-------------|
-| `GLUE_REGISTRY_NAME` | **Must remain empty** while the outbox writes JSONB via PgBouncer simple-protocol. Setting it with `PG_BOUNCER_MODE=true` panics `main.go` at startup because Glue-encoded payloads are binary (18-byte header + JSON) and cannot round-trip through the current JSONB outbox writer. See `.env-example` for the runbook | Registry name (e.g. `iam-events`) — enable once the outbox is migrated off JSONB |
+| `GLUE_REGISTRY_NAME` | Safe to set in any environment, including with `PG_BOUNCER_MODE=true` — encoding happens at SNS-publish time, never touching the JSONB outbox. See `.env-example` | Registry name (e.g. `iam-events`) |
 | `GLUE_REGISTRY_ARN` | Yes (for IAM scoping even when name is empty in prod-with-outbox-on-JSONB) | Full ARN — used by `schema-gov register` CD jobs |
 | `AWS_REGION` | Yes | `ap-south-1` for the Glue registry (prod and local dev) |

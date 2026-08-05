@@ -3,8 +3,9 @@ sequenceDiagram
     participant TX as pgcommon.RunInTx
     participant DB as PostgreSQL (business table)
     participant OB as outbox_events table
-    participant Codec as ValidatingCodec wrapping GlueCodec (prod) · NoopCodec (dev)
+    participant Validator as eventbus.SchemaValidator
     participant Runner as OutboxRunner (goroutine)
+    participant Codec as GlueCodec (prod) · NoopCodec (dev) — events.Codec via events.WithCodec
     participant SNS as AWS SNS  iam-user-events
     participant SQS as AWS SQS (subscriber)
     participant Consumer as Downstream Consumer
@@ -16,16 +17,15 @@ sequenceDiagram
     DB -->>- TX: row affected
 
     TX ->>+ SVC: pub.EnqueueCtx(txCtx, domainEvent)
-    SVC ->> Codec: Encode(ctx, event.Type, jsonPayload)
-    Note over Codec: ValidatingCodec validates jsonPayload against the event's\nregistered JSON Schema (draft-07) BEFORE delegating — fail-closed:\nan invalid payload or unregistered event type returns an error here\nand nothing is written to the outbox (whole TX rolls back).
+    SVC ->> Validator: Validate(ctx, event.Type, jsonPayload)
+    Note over Validator: validates jsonPayload against the event's\nregistered JSON Schema (draft-07) BEFORE the outbox INSERT — fail-closed:\nan invalid payload or unregistered event type returns an error here\nand nothing is written to the outbox (whole TX rolls back).\nNo wire-format encoding happens here — the outbox always stores plain JSON.
     alt schema validation fails
-        Codec -->> SVC: error
+        Validator -->> SVC: error
         SVC -->>- TX: error
         TX ->> DB: ROLLBACK (business row change discarded too)
     else validation passes
-        Note over Codec: GlueCodec: prepend 18-byte Glue header\n[0x03][0x00][16-byte schema version UUID (big-endian)]\nschemaVersionID fetched from GLUE_REGISTRY_NAME at startup.\nSchema names are PascalCase (UserProvisioned, UserUpdated,\nUserAvailabilityChanged, UserDeleted) — mapped from the\ndot-lowercase event_type via domain.GlueSchemaName().\nNoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
-        Codec -->> SVC: (encoded bytes, schemaVersionID)
-        SVC ->>+ OB: INSERT outbox_events(\n  id           UUID v7,\n  event_type   VARCHAR,\n  payload      JSONB  — envelope (Glue-encoded bytes + metadata),\n  tenant_id    UUID,\n  trace_id     TEXT,\n  created_at   TIMESTAMPTZ  NOW(),\n  scheduled_at TIMESTAMPTZ  NOW()\n)
+        Validator -->> SVC: nil
+        SVC ->>+ OB: INSERT outbox_events(\n  id           UUID v7,\n  event_type   VARCHAR,\n  payload      JSONB  — plain JSON envelope + metadata,\n  tenant_id    UUID,\n  trace_id     TEXT,\n  created_at   TIMESTAMPTZ  NOW(),\n  scheduled_at TIMESTAMPTZ  NOW()\n)
         OB -->>- SVC: inserted
 
         TX ->>+ DB: COMMIT
@@ -44,6 +44,9 @@ sequenceDiagram
         else events to publish
 
             loop for each event
+                Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher, via events.WithCodec
+                Note over Codec: GlueCodec: prepend 18-byte Glue header\n[0x03][0x00][16-byte schema version UUID (big-endian)]\nschemaVersionID fetched from GLUE_REGISTRY_NAME at startup.\nSchema names are PascalCase (UserProvisioned, UserUpdated,\nUserAvailabilityChanged, UserDeleted) — mapped from the\ndot-lowercase event_type via domain.GlueSchemaName().\nNoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)\nApplied transiently before publish — never written back to outbox_events.
+                Codec -->> Runner: (encoded bytes, schemaID)
                 Runner ->>+ SNS: Publish(\n  TopicArn: iam-user-events,\n  Message: JSON envelope,\n  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}\n)
                 SNS -->>- Runner: MessageID
 

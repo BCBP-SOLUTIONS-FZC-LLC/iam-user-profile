@@ -31,18 +31,21 @@ const glueHeaderSize = 18
 
 // ── TestE2E_EventPublishing_OutboxPipeline ────────────────────────────────────
 //
-// Full service → transactional outbox pipeline using NoopCodec.
-// NoopCodec passes the payload through as-is (plain JSON), which is compatible
-// with the JSONB outbox_events.payload column. GlueCodec prepends an 18-byte
-// binary header that is not valid JSONB; it is tested separately in
-// TestE2E_EventPublishing_GlueEncoding.
+// Full service → transactional outbox pipeline. The outbox stores plain,
+// schema-validated JSON regardless of which events.Codec (if any) is
+// eventually configured via events.WithCodec at SNS-publish time — wire
+// format encoding (e.g. GlueCodec's 18-byte binary header) never touches
+// outbox_events.payload. GlueCodec's own Encode contract is tested separately
+// in TestE2E_EventPublishing_GlueEncoding.
 func TestE2E_EventPublishing_OutboxPipeline(t *testing.T) {
 	ctx := context.Background()
 
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
 	defer cleanup()
 
-	publisher := eventbusadapter.New("iam-user-profile", eventbusadapter.NoopCodec{})
+	validator, verr := eventbusadapter.NewSchemaValidator()
+	require.NoError(t, verr, "must construct schema validator")
+	publisher := eventbusadapter.New("iam-user-profile", validator)
 	txRunner := pgadapter.NewTxRunner(pool, publisher)
 	cache := fixtures.NewMockCache()
 
@@ -198,7 +201,9 @@ func TestE2E_EventPublishing_OutboxSubjectAndActor(t *testing.T) {
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
 	defer cleanup()
 
-	publisher := eventbusadapter.New("iam-user-profile", eventbusadapter.NoopCodec{})
+	validator, verr := eventbusadapter.NewSchemaValidator()
+	require.NoError(t, verr, "must construct schema validator")
+	publisher := eventbusadapter.New("iam-user-profile", validator)
 	txRunner := pgadapter.NewTxRunner(pool, publisher)
 	cache := fixtures.NewMockCache()
 
@@ -302,10 +307,14 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 
 	ls := fixtures.NewLocalStackSNSSQS(ctx, t)
 
-	// ── Wire up services with NoopCodec (plain JSON outbox writes). ──────────
-	// The eventbus publisher writes JSON envelopes to outbox_events. The outbox
-	// runner (below) reads them and publishes to SNS.
-	outboxPublisher := eventbusadapter.New("iam-user-profile", eventbusadapter.NoopCodec{})
+	// ── Wire up services with a schema validator (plain JSON outbox writes). ──
+	// The eventbus publisher validates and writes JSON envelopes to
+	// outbox_events. The outbox runner (below) reads them and publishes to
+	// SNS; wire-format encoding (Glue, etc.) would be applied there via
+	// events.WithCodec, not here.
+	validator, verr := eventbusadapter.NewSchemaValidator()
+	require.NoError(t, verr, "must construct schema validator")
+	outboxPublisher := eventbusadapter.New("iam-user-profile", validator)
 	txRunner := pgadapter.NewTxRunner(pool, outboxPublisher)
 	cache := fixtures.NewMockCache()
 
@@ -445,7 +454,9 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 
 	ls := fixtures.NewLocalStackSNSSQS(ctx, t)
 
-	outboxPublisher := eventbusadapter.New("iam-user-profile", eventbusadapter.NoopCodec{})
+	validator, verr := eventbusadapter.NewSchemaValidator()
+	require.NoError(t, verr, "must construct schema validator")
+	outboxPublisher := eventbusadapter.New("iam-user-profile", validator)
 	txRunner := pgadapter.NewTxRunner(pool, outboxPublisher)
 	cache := fixtures.NewMockCache()
 
@@ -557,7 +568,7 @@ func decodeEnvelope(t *testing.T, payload []byte) events.Envelope[json.RawMessag
 	t.Helper()
 	var env events.Envelope[json.RawMessage]
 	require.NoError(t, json.Unmarshal(payload, &env),
-		"outbox payload must be a valid envelope JSON (NoopCodec path stores plain JSON)")
+		"outbox payload must be a valid envelope JSON (the outbox always stores plain JSON)")
 	require.NotEmpty(t, env.ID)
 	require.NotEmpty(t, env.Type)
 	return env

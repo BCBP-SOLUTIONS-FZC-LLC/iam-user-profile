@@ -9,12 +9,14 @@ import (
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-// ValidatingCodec wraps an inner Codec and validates each payload against its
-// JSON Schema before encoding. A payload that does not conform to the schema
-// is rejected before it reaches the outbox — preventing malformed events from
-// corrupting the iam-user-events SNS stream and all downstream consumers.
-type ValidatingCodec struct {
-	inner   Codec
+// SchemaValidator validates each event payload against its JSON Schema before
+// the plain-JSON payload is written to the outbox — preventing malformed
+// events from corrupting the iam-user-events SNS stream and all downstream
+// consumers. It performs schema validation only; it does not wrap or
+// delegate to a wire-format codec. Wire-format encoding (Glue Schema
+// Registry, etc.) happens later, at SNS-publish time, via a separate
+// events.Codec configured through events.WithCodec (see cmd/server/main.go).
+type SchemaValidator struct {
 	schemas map[string]*jsonschema.Schema
 }
 
@@ -32,16 +34,17 @@ var defaultSchemaEntries = []schemaEntry{
 	{"user.availability.changed", eventschema.UserAvailabilityChanged},
 }
 
-// NewValidatingCodec compiles the four event schemas from the embedded JSON files
-// and returns a codec that validates payloads before delegating to inner.
-func NewValidatingCodec(inner Codec) (*ValidatingCodec, error) {
-	return newValidatingCodecFromEntries(inner, defaultSchemaEntries)
+// NewSchemaValidator compiles the four event schemas from the embedded JSON
+// files and returns a validator ready to check payloads before they are
+// enqueued.
+func NewSchemaValidator() (*SchemaValidator, error) {
+	return newSchemaValidatorFromEntries(defaultSchemaEntries)
 }
 
-// newValidatingCodecFromEntries is the testable core of NewValidatingCodec.
+// newSchemaValidatorFromEntries is the testable core of NewSchemaValidator.
 // It accepts an explicit list of schema entries so tests can inject bad JSON,
 // duplicate names, or invalid schemas to exercise error paths.
-func newValidatingCodecFromEntries(inner Codec, entries []schemaEntry) (*ValidatingCodec, error) {
+func newSchemaValidatorFromEntries(entries []schemaEntry) (*SchemaValidator, error) {
 	c := jsonschema.NewCompiler()
 	compiled := make(map[string]*jsonschema.Schema, len(entries))
 	for _, e := range entries {
@@ -60,25 +63,25 @@ func newValidatingCodecFromEntries(inner Codec, entries []schemaEntry) (*Validat
 		}
 		compiled[e.name] = sch
 	}
-	return &ValidatingCodec{inner: inner, schemas: compiled}, nil
+	return &SchemaValidator{schemas: compiled}, nil
 }
 
-// Encode validates payload against the schema registered for schemaName, then
-// delegates to the inner Codec. Returns an error (without touching the outbox)
-// if validation fails or if schemaName is not registered — the latter prevents
-// silently publishing unvalidated events when a new event type is added to
-// domain/events.go but not added to the entries slice in NewValidatingCodec.
-func (v *ValidatingCodec) Encode(ctx context.Context, schemaName string, payload []byte) ([]byte, string, error) {
-	sch, ok := v.schemas[schemaName]
+// Validate checks payload against the schema registered for eventType.
+// Returns an error if validation fails or if eventType is not registered —
+// the latter prevents silently publishing unvalidated events when a new
+// event type is added to domain/events.go but not added to the entries
+// slice in NewSchemaValidator.
+func (v *SchemaValidator) Validate(_ context.Context, eventType string, payload json.RawMessage) error {
+	sch, ok := v.schemas[eventType]
 	if !ok {
-		return nil, "", fmt.Errorf("no schema registered for event type %q — add it to NewValidatingCodec entries", schemaName)
+		return fmt.Errorf("no schema registered for event type %q — add it to NewSchemaValidator entries", eventType)
 	}
 	var instance any
 	if err := json.Unmarshal(payload, &instance); err != nil {
-		return nil, "", fmt.Errorf("schema validation: unmarshal %q payload: %w", schemaName, err)
+		return fmt.Errorf("schema validation: unmarshal %q payload: %w", eventType, err)
 	}
 	if err := sch.Validate(instance); err != nil {
-		return nil, "", fmt.Errorf("event payload violates schema %q: %w", schemaName, err)
+		return fmt.Errorf("event payload violates schema %q: %w", eventType, err)
 	}
-	return v.inner.Encode(ctx, schemaName, payload)
+	return nil
 }

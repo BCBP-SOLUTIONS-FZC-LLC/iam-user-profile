@@ -2,12 +2,14 @@ package eventbus
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/aws/aws-sdk-go-v2/service/glue"
 	gluetypes "github.com/aws/aws-sdk-go-v2/service/glue/types"
 	"github.com/google/uuid"
@@ -22,14 +24,13 @@ const (
 	glueHeaderSize = 18
 )
 
-// Codec encodes event payloads before they are written to the transactional outbox.
-// Encode returns the encoded bytes and the schema version ID used (a Glue schema version
-// UUID for GlueCodec, empty string for NoopCodec). The caller uses the version ID to
-// populate the envelope's schema_version field so the JSON body carries the same UUID
-// that is already present in the 18-byte Glue wire-format header.
-type Codec interface {
-	Encode(ctx context.Context, schemaName string, payload []byte) (encoded []byte, schemaVersionID string, err error)
-}
+// GlueCodec and NoopCodec implement platform-events' events.Codec directly
+// (github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events) — no local
+// Codec interface is defined here. They are injected via events.WithCodec at
+// the SNS-publish step (see cmd/server/main.go), not at outbox-enqueue time:
+// the transactional outbox always stores plain, validated JSON regardless of
+// which codec is configured; wire-format encoding (e.g. the Glue header) is
+// applied transiently by the SNS publisher immediately before publish.
 
 // GlueCodec prepends the AWS Glue Schema Registry wire-format header to each payload:
 //
@@ -43,6 +44,8 @@ type GlueCodec struct {
 	mu           sync.RWMutex
 	versionCache map[string]string // schemaName → schema version UUID string
 }
+
+var _ events.Codec = (*GlueCodec)(nil)
 
 // NewGlueCodec creates a GlueCodec and pre-fetches the latest schema version ID for
 // each name in schemaNames. Fails fast at startup if any lookup fails — the alternative
@@ -74,7 +77,7 @@ func NewGlueCodec(ctx context.Context, client *glue.Client, registryName string,
 // Encode looks up the cached schema version ID for schemaName, prepends the
 // 18-byte Glue wire-format header to payload, and returns the schema version UUID
 // so the caller can echo it into the envelope's schema_version field.
-func (g *GlueCodec) Encode(ctx context.Context, schemaName string, payload []byte) ([]byte, string, error) {
+func (g *GlueCodec) Encode(ctx context.Context, schemaName string, payload json.RawMessage) ([]byte, string, error) {
 	versionID, err := g.versionID(ctx, schemaName)
 	if err != nil {
 		return nil, "", fmt.Errorf("get glue schema version %q: %w", schemaName, err)
@@ -84,6 +87,21 @@ func (g *GlueCodec) Encode(ctx context.Context, schemaName string, payload []byt
 		return nil, "", err
 	}
 	return out, versionID, nil
+}
+
+// Decode strips the 18-byte Glue wire-format header from encoded and returns
+// the remaining plain-JSON payload. The schemaID parameter is accepted for
+// events.Codec interface compatibility but is not needed to strip the
+// header — the schema version UUID is self-contained in the encoded bytes
+// at offset 2:18 — so it is not cross-checked against anything here.
+func (g *GlueCodec) Decode(_ context.Context, _ string, encoded []byte) (json.RawMessage, error) {
+	if len(encoded) < glueHeaderSize {
+		return nil, fmt.Errorf("glue codec: encoded payload is %d bytes — shorter than the %d-byte Glue header", len(encoded), glueHeaderSize)
+	}
+	if encoded[0] != glueHeaderVersion {
+		return nil, fmt.Errorf("glue codec: unexpected header version byte 0x%02x — want 0x%02x", encoded[0], glueHeaderVersion)
+	}
+	return json.RawMessage(encoded[glueHeaderSize:]), nil
 }
 
 func (g *GlueCodec) versionID(ctx context.Context, schemaName string) (string, error) {
@@ -179,6 +197,12 @@ func prependGlueHeader(schemaVersionID string, payload []byte) ([]byte, error) {
 // (dev/test environments without AWS).
 type NoopCodec struct{}
 
-func (NoopCodec) Encode(_ context.Context, _ string, payload []byte) ([]byte, string, error) {
+var _ events.Codec = NoopCodec{}
+
+func (NoopCodec) Encode(_ context.Context, _ string, payload json.RawMessage) ([]byte, string, error) {
 	return payload, "", nil
+}
+
+func (NoopCodec) Decode(_ context.Context, _ string, encoded []byte) (json.RawMessage, error) {
+	return json.RawMessage(encoded), nil
 }

@@ -166,7 +166,7 @@ Step 2 MUST come before step 3. The outbox Runner respects the ctx passed to `St
 | `S3_REPLICA_REGION` | — | Region of the replica bucket; if the replica lives in the same region as the primary, leave empty |
 | `AWS_ENDPOINT_URL` | — | LocalStack endpoint override for local dev/CI; leave empty in prod |
 | `LOCALSTACK_AUTH_TOKEN` | — | LocalStack Pro token (local dev only) |
-| `GLUE_REGISTRY_NAME` | `""` (NoopCodec) | Glue Schema Registry name. **Must remain empty** while the outbox writes JSONB via PgBouncer simple-protocol — `main.go` panics if set with `PG_BOUNCER_MODE=true`. See `api-and-events.md` for the wire-format constraint |
+| `GLUE_REGISTRY_NAME` | `""` (NoopCodec) | Glue Schema Registry name. Safe to set in any environment, including with `PG_BOUNCER_MODE=true` — Glue encoding happens at SNS-publish time via `events.WithCodec` (platform-events v1.4.0), never touching the JSONB outbox. See `api-and-events.md` for details |
 | `GLUE_REGISTRY_ARN` | — | Full registry ARN (used by `schema-gov register` CI job) |
 | `SCHEMA_GOV_IMAGE` | (workflow-pinned) | Container image for `schema-gov` CLI invocations in CI |
 | `BUILD_VERSION` | `dev` | Injected at build; used as the `version` label on all custom counters |

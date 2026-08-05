@@ -13,7 +13,7 @@ graph TD
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
         postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository · OutboxPublisher (legacy)\nTxRunner · MaintenanceSweeper\nWithSysPool() on each cross-tenant repo\nSystemDSNFromEnv() (LLD §4.4)\nmigrations/ 000001-000031 (golang-migrate SQL)"]
         valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only) · RateLimitIncr"]
-        eventbus["eventbus/\nPublisher (port.EventPublisher)\nGlueCodec · NoopCodec · ValidatingCodec"]
+        eventbus["eventbus/\nPublisher (port.EventPublisher) · SchemaValidator\nGlueCodec · NoopCodec (events.Codec, wired via events.WithCodec\nat SNS-publish time)"]
         s3["s3/\nObjectStore — PresignPut · PresignGet · ComputeHash · Delete\nDeleteAllVersions (paginated, primary + replica)\nWithReplica(client, bucket) — LLD §8.7 K2 CRR erasure"]
         metrics["metrics/\nbusiness.go — 11 series:\niam_users_provisioned_total · iam_users_deleted_total\niam_availability_changes_total\niam_signatures_uploaded_total · iam_signatures_deleted_total\niam_stale_idp_sync_skipped_total\niam_provisional_users_stale (gauge)\niam_signature_erasure_pending (gauge)\niam_signature_erasure_pending_stale (gauge)\niam_signature_erasure_failed_total{error_reason}\niam_rls_violations_total{violation_type}"]
     end

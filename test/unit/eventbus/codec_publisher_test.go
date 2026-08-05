@@ -1,10 +1,11 @@
 // Package eventbus_test provides unit tests for the eventbus adapter:
-// NoopCodec, ValidatingCodec, and Publisher.
+// NoopCodec, SchemaValidator, and Publisher.
 // Tests are fast, in-memory only — no Docker, no AWS, no Postgres.
 package eventbus_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -37,13 +38,20 @@ func (m *mockTx) Exec(_ context.Context, sql string, args ...any) (pgconn.Comman
 	return pgconn.CommandTag{}, m.execErr
 }
 
-// ── failingCodec ──────────────────────────────────────────────────────────────
-// failingCodec is a Codec that always returns an error from Encode.
-// It is used to exercise the error path in Publisher.Enqueue.
-type failingCodec struct{}
+// ── noopValidator ─────────────────────────────────────────────────────────────
+// noopValidator is a permissive eventbus.Validator test double for Publisher
+// tests that don't care about schema content.
+type noopValidator struct{}
 
-func (f *failingCodec) Encode(_ context.Context, _ string, _ []byte) ([]byte, string, error) {
-	return nil, "", fmt.Errorf("codec failure")
+func (noopValidator) Validate(_ context.Context, _ string, _ json.RawMessage) error { return nil }
+
+// ── failingValidator ──────────────────────────────────────────────────────────
+// failingValidator is a Validator that always returns an error from Validate.
+// It is used to exercise the validation-error path in Publisher.Enqueue.
+type failingValidator struct{}
+
+func (failingValidator) Validate(_ context.Context, _ string, _ json.RawMessage) error {
+	return fmt.Errorf("validation failure")
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -88,68 +96,79 @@ func TestNoopCodec_Encode_ArbitrarySchemaName(t *testing.T) {
 	assert.Equal(t, payload, encoded)
 }
 
-// ── ValidatingCodec ───────────────────────────────────────────────────────────
+// TestNoopCodec_Decode_ReturnsPayloadUnchanged: NoopCodec.Decode is the
+// identity function — it returns encoded bytes unchanged as json.RawMessage.
+func TestNoopCodec_Decode_ReturnsPayloadUnchanged(t *testing.T) {
+	codec := eventbus.NoopCodec{}
+	someBytes := []byte(`{"user_id":"abc"}`)
 
-// EB-04: NewValidatingCodec succeeds with a NoopCodec inner.
-func TestNewValidatingCodec_Success(t *testing.T) {
-	vc, err := eventbus.NewValidatingCodec(eventbus.NoopCodec{})
+	decoded, err := codec.Decode(context.Background(), "", someBytes)
 
 	require.NoError(t, err)
-	assert.NotNil(t, vc, "NewValidatingCodec must return a non-nil ValidatingCodec")
+	assert.Equal(t, json.RawMessage(someBytes), decoded)
 }
 
-// EB-05: Encoding with an unregistered schema name must return an error
+// ── SchemaValidator ───────────────────────────────────────────────────────────
+
+// EB-04: NewSchemaValidator succeeds.
+func TestNewSchemaValidator_Success(t *testing.T) {
+	v, err := eventbus.NewSchemaValidator()
+
+	require.NoError(t, err)
+	assert.NotNil(t, v, "NewSchemaValidator must return a non-nil SchemaValidator")
+}
+
+// EB-05: Validating an unregistered schema name must return an error
 // (fail-closed: prevents unvalidated events from reaching the outbox).
-func TestValidatingCodec_Encode_UnknownSchemaName_ReturnsError(t *testing.T) {
-	vc, err := eventbus.NewValidatingCodec(eventbus.NoopCodec{})
+func TestSchemaValidator_Validate_UnknownSchemaName_ReturnsError(t *testing.T) {
+	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
-	_, _, encErr := vc.Encode(context.Background(), "unknown.event.type", []byte(`{}`))
+	valErr := v.Validate(context.Background(), "unknown.event.type", []byte(`{}`))
 
-	require.Error(t, encErr)
-	assert.Contains(t, encErr.Error(), "no schema registered",
+	require.Error(t, valErr)
+	assert.Contains(t, valErr.Error(), "no schema registered",
 		"error must mention that no schema is registered for the event type")
 }
 
 // EB-06: Invalid (non-JSON) payload must be rejected before schema validation.
-func TestValidatingCodec_Encode_InvalidJSON_ReturnsError(t *testing.T) {
-	vc, err := eventbus.NewValidatingCodec(eventbus.NoopCodec{})
+func TestSchemaValidator_Validate_InvalidJSON_ReturnsError(t *testing.T) {
+	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
-	_, _, encErr := vc.Encode(context.Background(), "user.provisioned", []byte(`{bad json`))
+	valErr := v.Validate(context.Background(), "user.provisioned", []byte(`{bad json`))
 
-	require.Error(t, encErr, "non-JSON payload must produce an unmarshal error")
+	require.Error(t, valErr, "non-JSON payload must produce an unmarshal error")
 }
 
-// EB-07: A fully valid user.provisioned payload must pass through to the inner codec.
-func TestValidatingCodec_Encode_ValidPayload_Succeeds(t *testing.T) {
-	vc, err := eventbus.NewValidatingCodec(eventbus.NoopCodec{})
+// EB-07: A fully valid user.provisioned payload must pass validation.
+func TestSchemaValidator_Validate_ValidPayload_Succeeds(t *testing.T) {
+	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
 	// user.provisioned requires: user_id, email, source, created_at
 	payload := []byte(`{"user_id":"aabbccdd-0000-0000-0000-000000000001","email":"test@example.com","source":"local","created_at":"2024-01-01T00:00:00Z"}`)
 
-	encoded, _, encErr := vc.Encode(context.Background(), "user.provisioned", payload)
+	valErr := v.Validate(context.Background(), "user.provisioned", payload)
 
-	require.NoError(t, encErr)
-	assert.Equal(t, payload, encoded, "inner NoopCodec must return original bytes unchanged")
+	require.NoError(t, valErr)
 }
 
 // EB-08: A payload missing required fields must be rejected with a schema error.
-func TestValidatingCodec_Encode_MissingRequiredFields_ReturnsError(t *testing.T) {
-	vc, err := eventbus.NewValidatingCodec(eventbus.NoopCodec{})
+func TestSchemaValidator_Validate_MissingRequiredFields_ReturnsError(t *testing.T) {
+	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
 	// user.provisioned requires user_id, email, source, created_at — all absent.
-	_, _, encErr := vc.Encode(context.Background(), "user.provisioned", []byte(`{"display_name":"Test"}`))
+	valErr := v.Validate(context.Background(), "user.provisioned", []byte(`{"display_name":"Test"}`))
 
-	require.Error(t, encErr, "payload missing required fields must be rejected")
+	require.Error(t, valErr, "payload missing required fields must be rejected")
 }
 
 // EB-09: All four registered event types are known — an unrecognized type returns
 // "no schema registered", while a known type returns a different error for bad JSON.
-func TestValidatingCodec_AllFourEventTypes_AreRegistered(t *testing.T) {
-	vc, err := eventbus.NewValidatingCodec(eventbus.NoopCodec{})
+func TestSchemaValidator_AllFourEventTypes_AreRegistered(t *testing.T) {
+	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
 	registeredTypes := []string{
@@ -162,76 +181,73 @@ func TestValidatingCodec_AllFourEventTypes_AreRegistered(t *testing.T) {
 		t.Run(et, func(t *testing.T) {
 			// Invalid JSON triggers a parse error, not a "no schema registered" error,
 			// which proves the schema for this event type is compiled and loaded.
-			_, _, encErr := vc.Encode(context.Background(), et, []byte(`{bad json`))
-			require.Error(t, encErr)
-			assert.NotContains(t, encErr.Error(), "no schema registered",
-				"event type %q must be registered in NewValidatingCodec", et)
+			valErr := v.Validate(context.Background(), et, []byte(`{bad json`))
+			require.Error(t, valErr)
+			assert.NotContains(t, valErr.Error(), "no schema registered",
+				"event type %q must be registered in NewSchemaValidator", et)
 		})
 	}
 }
 
-// EB-10: ValidatingCodec is fail-closed — a fifth, unknown event type is rejected.
-func TestValidatingCodec_UnregisteredEventType_IsRejected(t *testing.T) {
-	vc, err := eventbus.NewValidatingCodec(eventbus.NoopCodec{})
+// EB-10: SchemaValidator is fail-closed — a fifth, unknown event type is rejected.
+func TestSchemaValidator_UnregisteredEventType_IsRejected(t *testing.T) {
+	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
-	_, _, encErr := vc.Encode(context.Background(), "user.future.event", []byte(`{"data":"x"}`))
+	valErr := v.Validate(context.Background(), "user.future.event", []byte(`{"data":"x"}`))
 
-	require.Error(t, encErr)
-	assert.Contains(t, encErr.Error(), "no schema registered")
+	require.Error(t, valErr)
+	assert.Contains(t, valErr.Error(), "no schema registered")
 }
 
-// EB-11: Valid user.updated payload passes through ValidatingCodec.
-func TestValidatingCodec_Encode_UserUpdated_ValidPayload(t *testing.T) {
-	vc, err := eventbus.NewValidatingCodec(eventbus.NoopCodec{})
+// EB-11: Valid user.updated payload passes SchemaValidator.
+func TestSchemaValidator_Validate_UserUpdated_ValidPayload(t *testing.T) {
+	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
 	payload := []byte(`{"user_id":"aabbccdd-0000-0000-0000-000000000001","changed_fields":["display_name"]}`)
 
-	encoded, _, encErr := vc.Encode(context.Background(), "user.updated", payload)
+	valErr := v.Validate(context.Background(), "user.updated", payload)
 
-	require.NoError(t, encErr)
-	assert.Equal(t, payload, encoded)
+	require.NoError(t, valErr)
 }
 
-// EB-12: Valid user.deleted payload passes through ValidatingCodec.
-func TestValidatingCodec_Encode_UserDeleted_ValidPayload(t *testing.T) {
-	vc, err := eventbus.NewValidatingCodec(eventbus.NoopCodec{})
+// EB-12: Valid user.deleted payload passes SchemaValidator.
+func TestSchemaValidator_Validate_UserDeleted_ValidPayload(t *testing.T) {
+	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
 	payload := []byte(`{"user_id":"aabbccdd-0000-0000-0000-000000000001","deleted_at":"2024-06-01T12:00:00Z"}`)
 
-	encoded, _, encErr := vc.Encode(context.Background(), "user.deleted", payload)
+	valErr := v.Validate(context.Background(), "user.deleted", payload)
 
-	require.NoError(t, encErr)
-	assert.Equal(t, payload, encoded)
+	require.NoError(t, valErr)
 }
 
-// EB-13: Valid user.availability.changed payload passes through ValidatingCodec.
-func TestValidatingCodec_Encode_UserAvailabilityChanged_ValidPayload(t *testing.T) {
-	vc, err := eventbus.NewValidatingCodec(eventbus.NoopCodec{})
+// EB-13: Valid user.availability.changed payload passes SchemaValidator.
+func TestSchemaValidator_Validate_UserAvailabilityChanged_ValidPayload(t *testing.T) {
+	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
 	payload := []byte(`{"user_id":"aabbccdd-0000-0000-0000-000000000001","status":"available"}`)
 
-	encoded, _, encErr := vc.Encode(context.Background(), "user.availability.changed", payload)
+	valErr := v.Validate(context.Background(), "user.availability.changed", payload)
 
-	require.NoError(t, encErr)
-	assert.Equal(t, payload, encoded)
+	require.NoError(t, valErr)
 }
 
 // ── Publisher ─────────────────────────────────────────────────────────────────
 
 // EB-14: New returns a non-nil Publisher.
 func TestPublisher_New_NotNil(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", noopValidator{})
 
 	assert.NotNil(t, pub, "New must return a non-nil Publisher")
 }
 
 // EB-15: Enqueue inserts into the outbox_events table on the happy path.
 func TestPublisher_Enqueue_Success(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", noopValidator{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -253,9 +269,9 @@ func TestPublisher_Enqueue_Success(t *testing.T) {
 		"Enqueue must INSERT into outbox_events")
 }
 
-// EB-16: Enqueue returns an error when the codec fails.
-func TestPublisher_Enqueue_CodecError(t *testing.T) {
-	pub := eventbus.New("test-service", &failingCodec{})
+// EB-16: Enqueue returns an error when the validator fails.
+func TestPublisher_Enqueue_ValidationError(t *testing.T) {
+	pub := eventbus.New("test-service", failingValidator{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -266,15 +282,15 @@ func TestPublisher_Enqueue_CodecError(t *testing.T) {
 	err := pub.Enqueue(context.Background(), tx, event)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "encode event",
-		"error must mention encode failure")
-	// tx.Exec must NOT have been called when encoding fails.
-	assert.Empty(t, tx.execSQL, "Exec must not be called when codec fails")
+	assert.Contains(t, err.Error(), "validate event",
+		"error must mention validation failure")
+	// tx.Exec must NOT have been called when validation fails.
+	assert.Empty(t, tx.execSQL, "Exec must not be called when validation fails")
 }
 
 // EB-17: Enqueue propagates the tx.Exec error back to the caller.
 func TestPublisher_Enqueue_TxExecError(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", noopValidator{})
 	tx := &mockTx{execErr: fmt.Errorf("tx exec failed")}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -294,7 +310,7 @@ func TestPublisher_Enqueue_TxExecError(t *testing.T) {
 
 // EB-18: Enqueue returns an error when the event payload cannot be marshaled to JSON.
 func TestPublisher_Enqueue_UnmarshalablePayload_Error(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", noopValidator{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -313,7 +329,7 @@ func TestPublisher_Enqueue_UnmarshalablePayload_Error(t *testing.T) {
 // EB-19: Enqueue returns an error when the envelope exceeds 240 KB (SNS hard limit).
 // insertEnvelope enforces a 240 KB guard before the INSERT.
 func TestPublisher_Enqueue_OversizedEnvelope_Error(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", noopValidator{})
 	tx := &mockTx{}
 
 	// 250 KB string embedded in Data ensures the marshaled envelope exceeds 240 KB.
@@ -336,7 +352,7 @@ func TestPublisher_Enqueue_OversizedEnvelope_Error(t *testing.T) {
 
 // EB-20: Enqueue with optional IPAddress and UserAgent does not panic.
 func TestPublisher_Enqueue_WithOptionalFields_NoError(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", noopValidator{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:      domain.EventUserUpdated,
@@ -359,7 +375,7 @@ func TestPublisher_Enqueue_WithOptionalFields_NoError(t *testing.T) {
 
 // EB-21: Two sequential Enqueue calls on independent mockTx values each INSERT once.
 func TestPublisher_Enqueue_TwoCalls_BothInsert(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", noopValidator{})
 
 	for i := 0; i < 2; i++ {
 		tx := &mockTx{}
@@ -385,7 +401,7 @@ func TestPublisher_Enqueue_WithOtelSpan_PopulatesTraceIDs(t *testing.T) {
 	ctx, span := tracer.Start(context.Background(), "test-operation")
 	defer span.End()
 
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", noopValidator{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,

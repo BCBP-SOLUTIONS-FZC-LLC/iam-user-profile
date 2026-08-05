@@ -18,7 +18,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	eventbus "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 )
 
 // ── mock HTTP transport ───────────────────────────────────────────────────────
@@ -245,31 +244,54 @@ func TestGlueCodec_FetchVersionID_NilSchemaVersionId_ReturnsError(t *testing.T) 
 	assert.Contains(t, err.Error(), "prefetch glue schema")
 }
 
-// ── Publisher.Enqueue with non-empty schemaVersionID path ────────────────────
+// ── GlueCodec.Decode tests ────────────────────────────────────────────────────
 
-// schemaIDCodec returns a non-empty schema version ID with the payload unchanged.
-// This tests the `if schemaVersionID != "" { opts = append(WithSchemaID) }` path in Enqueue.
-type schemaIDCodec struct{}
-
-func (s *schemaIDCodec) Encode(_ context.Context, _ string, payload []byte) ([]byte, string, error) {
-	return payload, "550e8400-e29b-41d4-a716-446655440099", nil
+// buildGlueHeader constructs a valid [0x03][0x00][16-byte UUID] header followed
+// by the given JSON payload, mirroring the wire format prependGlueHeader produces.
+func buildGlueHeader(payload []byte) []byte {
+	id := uuid.New()
+	out := make([]byte, 0, 18+len(payload))
+	out = append(out, 0x03, 0x00)
+	out = append(out, id[:]...)
+	out = append(out, payload...)
+	return out
 }
 
-func TestPublisher_Enqueue_NonEmptySchemaVersionID_SetsSchemaID(t *testing.T) {
-	pub := eventbus.New("test-service", &schemaIDCodec{})
-	tx := &mockTx{}
-	event := &domain.DomainEvent{
-		Type:     "user.provisioned",
-		TenantID: uuid.New(),
-		Subject:  uuid.New().String(),
-		Actor:    uuid.New().String(),
-		Data:     domain.UserProvisionedPayload{UserID: uuid.New(), Email: "test@example.com", Source: domain.UserSourceLocal},
-	}
-
-	err := pub.Enqueue(context.Background(), tx, event)
+func TestGlueCodec_Decode_StripsHeader(t *testing.T) {
+	transport := &mockGlueTransport{body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440000")}
+	client := newMockGlueClient(transport)
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
 	require.NoError(t, err)
-	// schemaVersionID != "" → opts includes WithSchemaID → envelope contains schema_id
-	assert.Contains(t, tx.execSQL, "outbox_events")
+
+	payload := []byte(`{"user_id":"abc"}`)
+	encoded := buildGlueHeader(payload)
+
+	decoded, err := codec.Decode(context.Background(), "any-schema-id", encoded)
+	require.NoError(t, err)
+	assert.Equal(t, payload, []byte(decoded))
+}
+
+func TestGlueCodec_Decode_TooShort_ReturnsError(t *testing.T) {
+	transport := &mockGlueTransport{body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440000")}
+	client := newMockGlueClient(transport)
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	require.NoError(t, err)
+
+	_, err = codec.Decode(context.Background(), "any-schema-id", []byte{0x03, 0x00, 0x01})
+	require.Error(t, err)
+}
+
+func TestGlueCodec_Decode_WrongVersionByte_ReturnsError(t *testing.T) {
+	transport := &mockGlueTransport{body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440000")}
+	client := newMockGlueClient(transport)
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	require.NoError(t, err)
+
+	encoded := buildGlueHeader([]byte(`{}`))
+	encoded[0] = 0x99 // wrong version byte
+
+	_, err = codec.Decode(context.Background(), "any-schema-id", encoded)
+	require.Error(t, err)
 }
 
 // ── GlueCodec with empty schema list ─────────────────────────────────────────
