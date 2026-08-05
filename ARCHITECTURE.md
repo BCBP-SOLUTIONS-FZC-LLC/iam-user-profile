@@ -344,7 +344,7 @@ sequenceDiagram
         end
     end
 
-    Note over AvailSVC,DB: Inbound-delegate sweep — runs on soft-delete AND on status→disabled<br/>UPDATE user_availability SET delegate_id = NULL<br/>WHERE tenant_id = X AND delegate_id = target RETURNING user_id;<br/>then per delegator: emit UserAvailabilityChanged + DEL up:user:{tenant}:{delegator}
+    Note over AvailSVC,DB: Inbound-delegate sweep — runs on soft-delete AND on status→disabled<br/>UPDATE user_availability SET delegate_id = NULL<br/>WHERE tenant_id = X AND delegate_id = target RETURNING user_id,<br/>then per delegator: emit UserAvailabilityChanged + DEL up:user:{tenant}:{delegator}
 ```
 
 ### Inbound-delegate sweep
