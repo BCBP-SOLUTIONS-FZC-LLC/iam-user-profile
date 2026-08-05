@@ -32,8 +32,8 @@ github.com/Antonboom/testifylint v1.6.4 h1:gs9fUEy+egzxkEbq9P4cpcMB6/G0DYdMeiFS8
 github.com/Antonboom/testifylint v1.6.4/go.mod h1:YO33FROXX2OoUfwjz8g+gUxQXio5i9qpVy7nXGbxDD4=
 github.com/Azure/go-ansiterm v0.0.0-20250102033503-faa5f7b0171c h1:udKWzYgxTojEKWjV8V+WSxDXJ4NFATAsZjh8iIbsQIg=
 github.com/Azure/go-ansiterm v0.0.0-20250102033503-faa5f7b0171c/go.mod h1:xomTg63KZ2rFqZQzSB4Vz2SUXa1BpHTVz9L5PTmPC4E=
-github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events v1.3.1 h1:UOJeugHOv7r5BBluHZP4lcAFq17nYZStW7TpLcCuhj4=
-github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events v1.3.1/go.mod h1:BhR5b8ugdBoWRxeKMSafTSHp8455B93REa+MjdOqfsU=
+github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events v1.4.0 h1:5cMum6oSaZiqhF8vtmU0AMyZleoFo4OCuNZ0b5G4Sjg=
+github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events v1.4.0/go.mod h1:BhR5b8ugdBoWRxeKMSafTSHp8455B93REa+MjdOqfsU=
 github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon v1.2.1 h1:paQLZYcqdCer4lwT7bSVMiHv23bii/EdCcEB4LeW3go=
 github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon v1.2.1/go.mod h1:r5pfSBAnADcKv+6S5Ih/hGEbLr08iu9fywko5k1KLA8=
 github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon v1.1.2 h1:0DqZ1/HTBRDXnk6hgZ8RwJQDLU7Ua5XdqY1Jst//K6k=

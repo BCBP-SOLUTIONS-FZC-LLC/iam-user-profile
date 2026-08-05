@@ -8,6 +8,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — Glue encoding moved from outbox-enqueue to SNS-publish time
+
+- **Bumped `platform-events` v1.3.x → v1.4.0.** Adopts the new `events.WithCodec` /
+  `events.WithConsumerCodec` publisher/consumer hooks (`pkg/events/publisher.go`,
+  `pkg/events/codec.go`) so wire-format encoding of an envelope's payload happens
+  immediately before SNS publish, not at outbox-enqueue time.
+- **Glue Schema Registry encoding now happens at SNS-publish time, not at
+  outbox-enqueue time.** `internal/adapter/outbound/eventbus/codec.go`'s
+  `GlueCodec` and `NoopCodec` now implement `events.Codec` directly (`Encode` takes
+  `json.RawMessage`; both gained a `Decode` method for interface completeness) and
+  are wired into `cmd/server/main.go`'s `events.NewSNSPublisher(..., events.WithCodec(rawCodec))`
+  call, rather than into the outbox publisher. `outbox_events.payload` now always
+  contains plain, schema-validated JSON — never a Glue-encoded binary header —
+  regardless of whether `GLUE_REGISTRY_NAME` is set. This resolves the
+  architectural limitation where `GlueCodec`'s binary 18-byte header broke
+  `outbox_events.payload` (JSONB) under `PGBouncerMode`.
+- **Removed the `main.go` startup panic** that forbade `GLUE_REGISTRY_NAME` and
+  `PG_BOUNCER_MODE=true` from being set simultaneously — the conflict no longer
+  exists, since Glue encoding never touches the transactional outbox.
+  `GLUE_REGISTRY_NAME` can now be safely set in every environment, including
+  production (where Helm defaults `PG_BOUNCER_MODE=true`).
+- **Renamed `ValidatingCodec` → `SchemaValidator`**
+  (`internal/adapter/outbound/eventbus/validating_codec.go` →
+  `.../validator.go`). It no longer wraps or delegates to a wire-format `Codec` —
+  it only validates a payload against its registered JSON Schema via the new
+  `Validate(ctx, eventType, payload) error` method (previously a three-return
+  `Encode` that delegated to an inner codec). `NewValidatingCodec(inner)` →
+  `NewSchemaValidator()` (no `inner` argument).
+- **`eventbus.Publisher`** now depends on a narrow `Validator` interface
+  (`Validate(ctx, eventType, payload) error`) instead of the local `Codec`
+  interface (removed — `Publisher` and `GlueCodec`/`NoopCodec` now use
+  `platform-events/pkg/events.Codec` directly where a codec is still needed).
+  `Publisher.Enqueue` no longer sets `SchemaID` on the envelope at enqueue
+  time — the SNS publisher's configured `events.Codec` sets it at publish time.
+
 ## [0.1.0] - 2026-07-29
 
 Note on numbering: `CHANGELOG.md` already documented a `[1.0.0]` section below

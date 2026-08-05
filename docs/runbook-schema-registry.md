@@ -95,7 +95,7 @@ Glue; without it the script logs and continues, and the app must run with
    mapping.
 3. Add the JSON schema file to `internal/eventschema/` using the snake_case
    filename convention (e.g. `user_approver_promoted.json`).
-4. Update `defaultSchemaEntries` in `eventbus/validating_codec.go`.
+4. Update `defaultSchemaEntries` in `eventbus/validator.go`.
 5. Update `scripts/init-localstack.sh` with the new `register_schema` call.
 6. Run `make schema-validate` locally.
 7. Merge, then run `make schema-register` in every environment before the
@@ -141,7 +141,7 @@ Set in `deploy/helm/values.yaml` (per environment) or `.env-example` (dev):
 | `DATABASE_URL` | App pool DSN, RLS-enforced | Points at PgBouncer (port 5433 in dev) |
 | `SYSTEM_DATABASE_URL` | **BYPASSRLS** pool DSN | Used by the erasure reconciler, OOO sweep, and compliance-metric exporters. Must target a role with `BYPASSRLS` (`user_profile_migrator` or `admin_readonly`). Falls back to `DATABASE_URL` in dev with a startup warning |
 | `MIGRATION_DATABASE_URL` | Direct-Postgres DSN | Migrations require `pg_advisory_lock` (session-scoped) so must bypass PgBouncer |
-| `GLUE_REGISTRY_NAME` | Glue registry name | Set to `iam-events` in production. Leave empty in dev (NoopCodec). Setting this alongside `PG_BOUNCER_MODE=true` panics at startup |
+| `GLUE_REGISTRY_NAME` | Glue registry name | Set to `iam-events` in production. Leave empty in dev (NoopCodec). Safe to combine with `PG_BOUNCER_MODE=true` — Glue encoding happens at SNS-publish time, not in the JSONB outbox |
 | `GLUE_REGISTRY_ARN` | Full registry ARN | For IAM policy scoping; used by `schema-gov register` |
 | `S3_BUCKET` | Signature bucket name | Required for signature endpoints |
 | `S3_REPLICA_BUCKET` | CRR replica bucket name | LLD §8.7 K2 — required only if primary has CRR enabled; leave empty otherwise |

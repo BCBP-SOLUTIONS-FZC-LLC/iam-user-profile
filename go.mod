@@ -3,7 +3,7 @@ module github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile
 go 1.26.5
 
 require (
-	github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events v1.3.1
+	github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events v1.4.0
 	github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon v1.2.1
 	github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon v1.1.2
 	github.com/aws/aws-sdk-go-v2 v1.43.1

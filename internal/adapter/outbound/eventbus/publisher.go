@@ -12,18 +12,29 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Publisher implements port.EventPublisher. It JSON-marshals the event payload,
-// encodes it with the configured Codec (Glue wire format in production, noop in dev),
-// wraps it in an events.Envelope, and enqueues it in the transactional outbox
-// within the caller's active pgx.Tx — atomically with the business write.
-type Publisher struct {
-	source string
-	codec  Codec
+// Validator validates an event payload against its registered JSON Schema
+// before it is written to the outbox. Publisher depends on this narrow
+// interface (rather than the concrete *SchemaValidator) so tests can supply
+// a lightweight double without constructing real compiled schemas.
+type Validator interface {
+	Validate(ctx context.Context, eventType string, payload json.RawMessage) error
 }
 
-// New creates a Publisher with the given source label and Codec.
-func New(source string, codec Codec) *Publisher {
-	return &Publisher{source: source, codec: codec}
+// Publisher implements port.EventPublisher. It JSON-marshals the event payload,
+// validates it against its registered JSON Schema, wraps it in an
+// events.Envelope, and enqueues it in the transactional outbox within the
+// caller's active pgx.Tx — atomically with the business write. Wire-format
+// encoding (e.g. AWS Glue Schema Registry) is not performed here — it happens
+// later, at SNS-publish time, via an events.Codec configured through
+// events.WithCodec (see cmd/server/main.go).
+type Publisher struct {
+	source    string
+	validator Validator
+}
+
+// New creates a Publisher with the given source label and Validator.
+func New(source string, validator Validator) *Publisher {
+	return &Publisher{source: source, validator: validator}
 }
 
 func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.DomainEvent) error {
@@ -31,23 +42,14 @@ func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.Domain
 	if err != nil {
 		return fmt.Errorf("marshal event payload: %w", err)
 	}
-	encoded, schemaVersionID, err := p.codec.Encode(ctx, event.Type, raw)
-	if err != nil {
-		return fmt.Errorf("encode event %s: %w", event.Type, err)
+	if err := p.validator.Validate(ctx, event.Type, raw); err != nil {
+		return fmt.Errorf("validate event %s: %w", event.Type, err)
 	}
 	opts := []events.EnvelopeOpt{
 		events.WithTenantID(event.TenantID.String()),
 		events.WithSubject(event.Subject),
 		events.WithActor(event.Actor),
 		events.WithSchemaVersion("1"),
-	}
-	// Echo the Glue schema version UUID as SchemaID so the JSON body carries the
-	// same registry pointer already present in the 18-byte Glue wire-format header.
-	// SchemaID is the technical registry pointer (UUID); SchemaVersion ("1") is the
-	// human-readable semantic version consumers use to gate business logic.
-	// Both are omitted for NoopCodec (dev/test) — schemaVersionID is empty.
-	if schemaVersionID != "" {
-		opts = append(opts, events.WithSchemaID(schemaVersionID))
 	}
 	// Populate ip_address and user_agent for user-initiated events only.
 	// helpers.ipAddressFromContext / userAgentFromContext return "" for
@@ -67,7 +69,7 @@ func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.Domain
 		opts = append(opts, events.WithTraceID(spanCtx.TraceID().String()))
 		opts = append(opts, events.WithCorrelationID(spanCtx.SpanID().String()))
 	}
-	env := events.NewEnvelope(event.Type, p.source, json.RawMessage(encoded), opts...)
+	env := events.NewEnvelope(event.Type, p.source, json.RawMessage(raw), opts...)
 	return insertEnvelope(ctx, tx, env)
 }
 
@@ -78,14 +80,18 @@ func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.Domain
 // json.RawMessage causes pgx to use the JSON text encoder regardless of protocol,
 // so the insert works with both direct Postgres and PgBouncer connections.
 func insertEnvelope(ctx context.Context, tx pgx.Tx, env events.Envelope[json.RawMessage]) error {
-	// json.Marshal on events.Envelope[json.RawMessage] never returns error:
-	// all fields are string/UUID/time.Time/json.RawMessage — all are serialisable.
-	b, _ := json.Marshal(env)
+	// json.Marshal validates env.Payload's bytes as part of encoding the
+	// json.RawMessage field — a non-JSON payload (e.g. a Glue-header-prefixed
+	// []byte reaching this function) makes Marshal itself fail here, before
+	// any bytes reach Postgres.
+	b, err := json.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("marshal envelope: %w", err)
+	}
 	const maxEnvelopeBytes = 240 * 1024
 	if len(b) > maxEnvelopeBytes {
 		return fmt.Errorf("outbox: envelope is %d bytes — exceeds SNS limit (%d bytes); reduce payload size", len(b), maxEnvelopeBytes)
 	}
-	var err error
 	_, err = tx.Exec(ctx, `
 		INSERT INTO outbox_events
 			(id, event_type, payload, tenant_id, trace_id, created_at, scheduled_at)

@@ -168,8 +168,10 @@ func main() {
 
 	// Build the event codec. When GLUE_REGISTRY_NAME is set, use the Glue Schema
 	// Registry wire format (production). Fall back to a noop codec in dev/test
-	// environments where no registry is configured.
-	var rawCodec eventbusadapter.Codec = eventbusadapter.NoopCodec{}
+	// environments where no registry is configured. This codec is used only at
+	// SNS-publish time (via events.WithCodec below) — the transactional outbox
+	// always stores plain JSON, so this choice has no bearing on PG_BOUNCER_MODE.
+	var rawCodec events.Codec = eventbusadapter.NoopCodec{}
 	if registryName := os.Getenv("GLUE_REGISTRY_NAME"); registryName != "" {
 		glueSchemas := []string{
 			domain.EventUserProvisioned,
@@ -186,14 +188,14 @@ func main() {
 		gc.StartRefresher(ctx, 5*time.Minute)
 		rawCodec = gc
 	}
-	// ValidatingCodec validates every event payload against its embedded JSON Schema
-	// before encoding — malformed events are rejected at the outbox boundary, not
-	// discovered by downstream consumers.
-	codec, err := eventbusadapter.NewValidatingCodec(rawCodec)
+	// SchemaValidator validates every event payload against its embedded JSON Schema
+	// before it is written to the outbox — malformed events are rejected at the
+	// outbox boundary, not discovered by downstream consumers.
+	validator, err := eventbusadapter.NewSchemaValidator()
 	if err != nil {
-		panic(fmt.Sprintf("init validating codec: %v", err))
+		panic(fmt.Sprintf("init event validator: %v", err))
 	}
-	outboxPublisher := eventbusadapter.New("iam-user-profile", codec)
+	outboxPublisher := eventbusadapter.New("iam-user-profile", validator)
 	txRunner := pgadapter.NewTxRunner(pool, outboxPublisher)
 
 	// 6. Events publisher + outbox runner
@@ -206,7 +208,7 @@ func main() {
 			TopicARN:    topicARN,
 			Region:      envOr("AWS_REGION", "us-east-1"),
 			EndpointURL: os.Getenv("AWS_ENDPOINT_URL"),
-		})
+		}, events.WithCodec(rawCodec))
 		if err != nil {
 			panic(fmt.Sprintf("create SNS publisher: %v", err))
 		}
@@ -781,17 +783,6 @@ func validateRequiredEnv(appEnv string) {
 			msg += "  • " + m + "\n"
 		}
 		panic(msg)
-	}
-
-	// GlueCodec writes a binary 18-byte header to outbox_events.payload.
-	// PgBouncer simple-protocol mode requires the payload to be valid JSONB text.
-	// These two settings are mutually exclusive — enabling both silently corrupts
-	// the outbox. Glue encoding belongs at the outbox runner level (before SNS publish).
-	if os.Getenv("GLUE_REGISTRY_NAME") != "" && os.Getenv("PG_BOUNCER_MODE") == "true" {
-		panic("startup aborted — GLUE_REGISTRY_NAME and PG_BOUNCER_MODE=true are mutually exclusive: " +
-			"GlueCodec writes a binary 18-byte Glue header that is not valid JSONB, " +
-			"corrupting outbox_events.payload under PgBouncer simple-protocol mode. " +
-			"Leave GLUE_REGISTRY_NAME empty (NoopCodec) when PG_BOUNCER_MODE=true.")
 	}
 }
 

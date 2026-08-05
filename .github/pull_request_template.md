@@ -92,7 +92,6 @@ encoding, or business meaning can change without any JSON Schema difference.
 ### Security
 - [ ] No secrets or DSNs hardcoded
 - [ ] GUC values are not logged (no credential leakage in slow-query output)
-- [ ] `GLUE_REGISTRY_NAME` and `PG_BOUNCER_MODE=true` not set simultaneously (mutually exclusive — startup panics if both are set)
 - [ ] New config fields documented in README env-vars table and `validateRequiredEnv`
 
 ### Documentation
