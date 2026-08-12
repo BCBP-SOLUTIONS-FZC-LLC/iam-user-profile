@@ -5,7 +5,9 @@ FROM golang:1.26.5-alpine@sha256:0178a641fbb4858c5f1b48e34bdaabe0350a330a1b1149a
 
 WORKDIR /build
 
+# hadolint ignore=DL3064
 ENV GOPRIVATE="github.com/BCBP-SOLUTIONS-FZC-LLC/*"
+# hadolint ignore=DL3064
 ENV GONOSUMDB="github.com/BCBP-SOLUTIONS-FZC-LLC/*"
 
 # hadolint ignore=DL3018
@@ -34,7 +36,7 @@ RUN CGO_ENABLED=0 GOOS=linux \
     -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION}" \
     -o bin/reconciler ./cmd/reconciler
 
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:f5b485ea962d9bd1186b2f6b3a061191539b905b82ec395de78cbfae51f20e35
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:aef9602f8710ec12bde19d593fed1f76c708531bb7aba205110f1029786ead7b
 
 ARG BUILD_VERSION=dev
 ENV BUILD_VERSION=${BUILD_VERSION}
