@@ -232,7 +232,7 @@ Detailed reference docs in `.claude/`:
 - [Database Schema](database.md) — tables, RLS, pool config, migrations, triggers
 - [API, Caching & Events](api-and-events.md) — endpoints, cache keys, event types
 - [Request Flows & Concurrency](flows-and-concurrency.md) — provisioning, OOO, GDPR, optimistic locking
-- [Operations](operations.md) — security, observability, configuration, CI/CD
+- [Operations](operations.md) — security, observability, configuration, CI/CD, schema governance (`platform-schemagov`/`schema-gov` CLI rules — read before touching `scripts/`, `.github/workflows/schema-registry.yml`, or any Glue/CloudWatch/event-schema-validation file)
 - [Development Guide](development-guide.md) — design decisions, extending, workflow, troubleshooting, error codes
 
 Supplementary docs in the repo root:

@@ -202,3 +202,163 @@ GitHub Actions (`.github/workflows/`):
 4. **Push to `main`** — builds + pushes `linux/amd64` image to GHCR; signs with Cosign keyless signing (Sigstore OIDC); self-verifies signature.
 
 5. **Release (`v*` tags)** — validate → build → CVE scan → SBOM → Cosign sign+verify → **`make schema-verify`** (LLD v10 pre-deploy gate: `schema-gov` verifies that every event type's registered schema name / latest version in Glue matches `api/asyncapi.yaml`; blocks the deploy on drift) → **deploy-gate** (Helm upgrade + rollout verify + 2-min error-rate check; auto-rollback via `helm rollback`) → GitHub Release with semver tags, checksums, SBOM, SLSA provenance. Schema registry jobs register event schemas to Glue via `schema-gov register`.
+
+# Schema Governance (`platform-schemagov`)
+
+Read this before touching anything in `scripts/`, `.github/workflows/schema-registry.yml`, or any
+file related to Glue, CloudWatch, or event schema validation.
+
+**Status: migration complete.** All schema-governance logic lives in
+`github.com/BCBP-SOLUTIONS-FZC-LLC/platform-schemagov` and is invoked from workflows via
+`docker run schema-gov <command>`. The nine scripts that previously implemented governance in
+`scripts/` have been removed.
+
+```
+platform-schemagov/
+  schemagov/core/       — pure validation and classification logic (no I/O, no AWS)
+  schemagov/adapters/   — AWS + filesystem I/O (boto3, git, filesystem)
+  schemagov/cli/        — CLI commands exposed as `schema-gov`
+```
+
+**Rule: keep governance logic out of `scripts/` and out of workflow `run:` blocks. Extend
+`platform-schemagov` instead.** When asked to add, extend, or fix schema-governance behavior, the
+answer is always: implement it in `platform-schemagov`, expose it as a CLI command, call it from
+the workflow via `docker run schema-gov <command>`.
+
+## Local scripts — what remains in `scripts/`
+
+These four files are local dev/build tooling, **not** governance logic, and are not subject to
+this migration:
+
+| File | Purpose |
+|---|---|
+| `scripts/init-db.sql` | Local dev DB setup (roles, extensions) |
+| `scripts/init-localstack.sh` | LocalStack S3 bucket + SNS topic bootstrap |
+| `scripts/patch-swagger-extensions.py` | Swagger post-processing during `make swag` |
+| `scripts/merge_coverage.py` | Merges per-suite coverage profiles for the CI gate |
+
+Do not add any new governance-related file to `scripts/`.
+
+## Rules
+
+**Do:**
+- Implement new governance behavior in `platform-schemagov` and call it from the workflow.
+- Delete scripts from `scripts/` once their CLI replacement is confirmed working in CI.
+- When a script has a bug, fix the `platform-schemagov` module — not the script.
+- If `schema-gov` is missing a command you need, say so explicitly and implement the command in
+  `platform-schemagov` before wiring it into the workflow.
+
+**Do not:**
+- Add new files to `scripts/` for governance logic.
+- Modify any script already replaced by a `schema-gov` command.
+- Add `pip install`, `python3 -c`, or inline Python governance logic to the workflow.
+- Add new `aws` CLI commands or `jq` pipelines inside workflow `run:` blocks.
+- Increase bash complexity in `scripts/*.sh` — those files are frozen pending deletion.
+- Copy validation logic from one place to another — if it exists in `platform-schemagov`, call it
+  from there.
+- Add new bash functions to the workflow to work around a missing CLI command.
+
+## Adding new governance behavior
+
+When governance logic is needed that `schema-gov` does not yet support, follow this sequence —
+do not skip steps:
+
+1. **Core module** (`platform-schemagov/schemagov/core/your_module.py`) — pure logic, no
+   `print()`/`sys.exit()`/`open()`/`boto3`; returns a result dataclass with `errors`/`warnings`
+   lists.
+2. **Adapter** (`platform-schemagov/schemagov/adapters/your_adapter.py`) — I/O and AWS, client
+   injected via `__init__` for testability; returns structured data, raises on failure, never
+   prints.
+3. **CLI command** (`platform-schemagov/schemagov/cli/commands/your_command.py`) — owns all
+   output and exit codes; calls the pure core function and returns `1 if result.errors else 0`.
+   Register it in `platform-schemagov/schemagov/cli/main.py`.
+4. **Workflow step** — call the new command via `docker run ... "$SCHEMA_GOV_IMAGE" your-command
+   [flags]` (see Docker Run Reference below).
+5. **Delete the old script** — if this replaces something in `scripts/`, remove it.
+
+### Extraction guidance
+
+When converting an existing `scripts/` file into a `platform-schemagov` module:
+
+| Original pattern | Target pattern |
+|---|---|
+| `argparse` / `sys.argv` | Remove — CLI layer owns argument parsing |
+| `print(...)` | Remove — CLI layer owns output via `cli/output.py` |
+| `sys.exit(1)` | Remove — return a result object with `errors: list[str]` |
+| `open(path)` / `json.load` | Remove — caller passes parsed dicts |
+| `boto3.client(...)` inline | Remove — adapter receives client in `__init__` |
+| `subprocess.run(["git", ...])` | Move to `adapters/git.py`, pass result as parameter |
+| Inline counters mutated in a loop | Replace with `summarise(results)` post-loop |
+| `exit 0` / `exit 1` in bash | Replace with return-value inspection in CLI command |
+
+The core module must be testable without Docker, AWS credentials, or filesystem access.
+
+## Anti-patterns
+
+These indicate the migration is moving in the wrong direction — do not do any of this:
+
+```bash
+# ✘  pip install in the workflow — the image has all deps
+pip install boto3 check-jsonschema pyyaml
+
+# ✘  inline Python in the workflow
+python3 - <<'EOF'
+import yaml; spec = yaml.safe_load(open("api/asyncapi.yaml"))
+# ... new governance logic ...
+EOF
+
+# ✘  new aws CLI command added to a workflow run: block
+aws glue list-schemas --registry-id "RegistryName=${REGISTRY_NAME}" ...
+
+# ✘  new file added to scripts/ that implements governance logic
+scripts/check-new-lifecycle-rule.py
+
+# ✘  re-introducing a governance script that was already removed
+scripts/check-schema-lifecycle.py    # deleted — logic now lives in `schema-gov validate`
+
+# ✘  calling a governance script from a workflow instead of the CLI
+python3 scripts/check-schema-lifecycle.py api/asyncapi.yaml
+# correct:
+docker run ... "$SCHEMA_GOV_IMAGE" validate --asyncapi api/asyncapi.yaml
+```
+
+## Docker Run Reference
+
+```yaml
+env:
+  SCHEMA_GOV_IMAGE: ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:0.4
+```
+
+```bash
+docker run --rm \
+  -v "${{ github.workspace }}":/workspace \    # repo root → /workspace
+  -v "${{ runner.temp }}":/tmp \               # metric JSON files shared between steps
+  -e AWS_ACCESS_KEY_ID \
+  -e AWS_SECRET_ACCESS_KEY \
+  -e AWS_SESSION_TOKEN \
+  -e AWS_REGION="${{ vars.AWS_REGION }}" \
+  -e GITHUB_ACTIONS \                          # enables ::error:: / ::warning:: annotations
+  "${{ env.SCHEMA_GOV_IMAGE }}" <command> [flags]
+```
+
+| Command | Fatal on failure | AWS required |
+|---|---|---|
+| `validate --asyncapi F --schema-dir D` | Yes | No — omit credential env vars |
+| `diff --current F --proposed F --schema-name N` | Yes | No |
+| `extract --asyncapi F --schema-dir D [--check]` | Yes (`--check` mode fails on drift) | No |
+| `changelog --asyncapi F ...` | Yes | No |
+| `usage-check --source prometheus --prometheus-url URL ...` | No (always exits 0) | No |
+| `usage-check --source disabled` | No (always exits 0) | No |
+| `enforce-lifecycle --usage-file F --asyncapi F` | Yes | No |
+| `register --registry R --schema-dir D` | Yes | Yes |
+| `prune --registry R --env E --output F` | No (dry-run orphan detection) | Yes |
+| `metrics --registry R --env E ...` | No (always exits 0) | Yes |
+
+`usage-check` source selection: set `PROMETHEUS_URL` variable to use Prometheus (no AWS
+credentials needed); leave it unset to use `--source disabled` (lifecycle enforcement is
+skipped). CloudWatch (`--source cloudwatch --namespace NS ...`) is a supported `schema-gov` flag
+but is deliberately not wired into this repo's workflow — CloudWatch usage metrics and the
+`USAGE_METRIC_NAMESPACE` variable were dropped in favor of Prometheus-only.
+
+The image is built and published from `platform-schemagov` CI. Pin to a digest for production
+stability; use `:latest` for development.
