@@ -22,8 +22,6 @@ import (
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	swaggerFiles "github.com/swaggo/files"
-	ginSwagger "github.com/swaggo/gin-swagger"
 
 	_ "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/docs/swagger"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/consumer"
@@ -84,30 +82,22 @@ func main() {
 		BuildVersion: envOr("BUILD_VERSION", "dev"),
 	}
 
-	// 3. Database
-	dsn := pgadapter.DSNFromEnv()
+	// 3. Database — pgcommon.ConfigFromEnv reads DATABASE_URL/PG_* directly so
+	// pool sizing, PgBouncer mode, and DSN assembly have exactly one
+	// implementation instead of a second one hand-rolled here.
+	pgCfg, pgWarnings := pgcommon.ConfigFromEnv()
+	for _, w := range pgWarnings {
+		log.Warn("postgres config warning", map[string]interface{}{"key": w.Key, "reason": w.Reason})
+	}
+	dsn := pgadapter.ApplyStatementTimeout(pgCfg.DSN)
 	// Migrations must bypass PgBouncer (transaction pooling) because golang-migrate
 	// uses pg_advisory_lock which is session-scoped and breaks in transaction pooling.
 	// MIGRATION_DATABASE_URL points directly at Postgres; falls back to dsn when unset.
 	migrationDSN := pgadapter.MigrationDSNFromEnv()
-	maxConns, _ := strconv.Atoi(envOr("PG_MAX_CONNS", "10"))
-	minConns, _ := strconv.Atoi(envOr("PG_MIN_CONNS", "0"))
-	slowQueryThreshold := 200 * time.Millisecond
-	if s := os.Getenv("PG_SLOW_QUERY_THRESHOLD"); s != "" {
-		if d, err := time.ParseDuration(s); err == nil && d > 0 {
-			slowQueryThreshold = d
-		}
-	}
 
-	pgBouncerMode := os.Getenv("PG_BOUNCER_MODE") == "true"
-	pool, err := pgcommon.NewPool(context.Background(), pgcommon.Config{
-		DSN:                dsn,
-		MaxConns:           int32(maxConns),
-		MinConns:           int32(minConns),
-		PGBouncerMode:      pgBouncerMode,
-		GUCProvider:        pgcommon.GUCSetFromContext,
-		SlowQueryThreshold: slowQueryThreshold,
-	})
+	pgCfg.DSN = dsn
+	pgCfg.GUCProvider = pgcommon.GUCSetFromContext
+	pool, err := pgcommon.NewPool(context.Background(), pgCfg)
 	if err != nil {
 		panic(fmt.Sprintf("connect to postgres: %v", err))
 	}
@@ -347,7 +337,8 @@ func main() {
 			}
 		}
 	}
-	sqsConsumer, err := consumer.New(sqsClient, sqsQueueURL, log)
+	processedEventsRepo := pgadapter.NewProcessedEventsRepository(pool)
+	sqsConsumer, err := consumer.New(sqsClient, sqsQueueURL, log, processedEventsRepo)
 	if err != nil {
 		panic(fmt.Sprintf("create SQS consumer: %v", err))
 	}
@@ -380,104 +371,6 @@ func main() {
 	// 9. Router — follow the middleware order from platform-gincommon README:
 	//    TimeoutMiddleware → ObservabilityMiddlewares → public routes
 	//    → ProtectedMiddlewares → GUCBridgeMiddleware → API routes
-	r := gin.New()
-
-	// Swagger UI and AsyncAPI are registered BEFORE any middleware so the timeout and
-	// observability wrappers don't interfere with their streaming response writers.
-	// API docs are served when not in production OR when explicitly opted in via
-	// DOCS_ENABLED=true. When enabled in production, set DOCS_AUTH_TOKEN to require
-	// a bearer token — otherwise the full API surface is exposed unauthenticated.
-	if appEnv != "production" || os.Getenv("DOCS_ENABLED") == "true" {
-		// Defense-in-depth security headers for the docs surface.
-		// Swagger UI requires 'unsafe-inline' and 'unsafe-eval' for its bundled JS.
-		docsSecHeaders := func(c *gin.Context) {
-			c.Header("X-Frame-Options", "DENY")
-			c.Header("X-Content-Type-Options", "nosniff")
-			c.Header("Content-Security-Policy",
-				"default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "+
-					"style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'")
-			c.Next()
-		}
-
-		var docsAuthMiddleware gin.HandlerFunc
-		if appEnv == "production" {
-			// In production, gate docs behind a static bearer token.
-			// Set DOCS_AUTH_TOKEN to a secret value; leave it empty to skip the guard
-			// (logged as a warning — ensure the deployment is not internet-reachable).
-			if docsToken := os.Getenv("DOCS_AUTH_TOKEN"); docsToken != "" {
-				docsAuthMiddleware = func(c *gin.Context) {
-					if c.GetHeader("Authorization") != "Bearer "+docsToken {
-						c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-							"code":    "unauthorized",
-							"message": "docs require Authorization: Bearer <DOCS_AUTH_TOKEN>",
-						})
-					}
-				}
-			} else {
-				log.Warn("DOCS_ENABLED in production without DOCS_AUTH_TOKEN — API surface is unauthenticated", nil)
-				docsAuthMiddleware = func(c *gin.Context) { c.Next() }
-			}
-		} else {
-			docsAuthMiddleware = func(c *gin.Context) { c.Next() }
-		}
-
-		stdSwagger := ginSwagger.WrapHandler(swaggerFiles.Handler)
-		r.GET("/swagger/*any", docsSecHeaders, docsAuthMiddleware, func(c *gin.Context) {
-			switch {
-			case strings.HasSuffix(c.Request.URL.Path, "/index.css"):
-				httpadapter.SwaggerThemeHandler(c)
-			case strings.HasSuffix(c.Request.URL.Path, "/swagger-initializer.js"):
-				httpadapter.SwaggerInitializerHandler(c)
-			default:
-				stdSwagger(c)
-			}
-		})
-		r.GET("/asyncapi", docsSecHeaders, docsAuthMiddleware, httpadapter.AsyncAPIHandler)
-	}
-
-	// Enforce a 1 MB body size limit on all routes to prevent memory exhaustion
-	// via oversized credentials maps, template arrays, or context-document lists.
-	r.Use(func(c *gin.Context) {
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20) // 1 MB
-		c.Next()
-	})
-
-	// Optional: 30 s hard deadline on every request (wrap the full chain).
-	r.Use(gincommon.TimeoutMiddleware(30 * time.Second))
-
-	// Observability on ALL routes: panic recovery, request-ID, OTel tracing,
-	// correlation headers, Prometheus metrics, structured logging.
-	r.Use(gincommon.ObservabilityMiddlewares(cfg)...)
-
-	// Public routes — registered BEFORE ProtectedMiddlewares.
-	// HealthHandler never requires auth (load-balancers + k8s probes send no headers).
-	r.GET("/healthz", gincommon.HealthHandler())
-	r.GET("/readyz", func(c *gin.Context) {
-		hs := pool.Health(c.Request.Context())
-		if !hs.Healthy {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not ready", "database": "down"})
-			return
-		}
-		if err := cache.Health(c.Request.Context()); err != nil {
-			// Return 503 so the pod is removed from the Service endpoint set —
-			// keeping it in rotation silently amplifies DB load on every cache miss.
-			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not ready", "cache": "down"})
-			return
-		}
-		// Gate readiness on the outbox runner completing its first successful poll
-		// cycle — signals the DB connection and outbox schema are healthy.
-		select {
-		case <-outboxRunner.Ready():
-		default:
-			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not ready", "outbox": "initialising"})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"status": "ready"})
-	})
-	// Prometheus scrape endpoint (restrict via NetworkPolicy in production).
-	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
-
-	// Protected API routes — RequireAuth + ContextMiddleware + GUC bridge.
 	userH := httpadapter.NewUserHandler(userSvc, availSvc, log)
 	availH := httpadapter.NewAvailabilityHandler(availSvc, log)
 	prefsH := httpadapter.NewPreferencesHandler(prefsSvc, userSvc, log)
@@ -490,43 +383,38 @@ func main() {
 	// (Presign rate limiting is now enforced via a shared Valkey counter — no sweep needed.)
 	userH.StartRateLimiterSweep(ctx)
 
-	protected := append(
-		gincommon.ProtectedMiddlewares(cfg),
-		httpadapter.GUCBridgeMiddleware(),
-		httpadapter.RequireJSONContentType(),
-	)
+	router := httpadapter.NewRouter(httpadapter.RouterConfig{
+		GinConfig: cfg,
+		Docs: httpadapter.DocsConfig{
+			Environment: appEnv,
+			Enabled:     os.Getenv("DOCS_ENABLED") == "true",
+			AuthToken:   os.Getenv("DOCS_AUTH_TOKEN"),
+		},
 
-	v1 := r.Group("/api/v1", protected...)
-	{
-		u := v1.Group("/users")
-		u.GET("/:id", userH.GetUser)
-		// LLD §5.4 (2): Google custom-method colon syntax — /users:batch (not /users/batch).
-		// A mid-segment colon is a literal in httprouter/gin (only a leading `:` is a param
-		// prefix), so this registers the exact "POST /api/v1/users:batch" path.
-		v1.POST("/users:batch", userH.BatchGetUsers)
-		u.PATCH("/:id", userH.PatchUser)
-		u.GET("/:id/availability", availH.GetAvailability)
-		u.PUT("/:id/availability", availH.PutAvailability)
-		u.GET("/:id/llm-preferences", prefsH.GetLLMPrefs)
-		u.PUT("/:id/llm-preferences", prefsH.PutLLMPrefs)
-		u.GET("/:id/notification-preferences", prefsH.GetNotifPrefs)
-		u.PUT("/:id/notification-preferences", prefsH.PutNotifPrefs)
-		u.POST("/:id/signature", sigH.PresignSignature)
-		u.PUT("/:id/signature", sigH.ConfirmSignature)
-		u.DELETE("/:id/signature", sigH.DeleteSignature)
-	}
-	{
-		// Internal routes — additionally gated to iam-system role callers.
-		// Network layer (Kubernetes NetworkPolicy) is the primary enforcement;
-		// RequireSystemRole is defense-in-depth.
-		i := v1.Group("/internal", httpadapter.RequireSystemRole())
-		i.GET("/users/:id/llm-context", llmH.GetLLMContext)
-		i.GET("/users/:id/signature", sigH.GetSignatureURL)
-		i.POST("/users", internalH.ProvisionUser)
-		i.PATCH("/users/:id", internalH.PatchIdentity)
-		i.DELETE("/users/:id", internalH.DeleteUser)
-		i.PUT("/users/:id/availability", availH.PutAvailability)
-	}
+		UserHandler:         userH,
+		AvailabilityHandler: availH,
+		PreferencesHandler:  prefsH,
+		LLMContextHandler:   llmH,
+		SignatureHandler:    sigH,
+		InternalHandler:     internalH,
+
+		Postgres: pingerFunc(func(ctx context.Context) error {
+			if hs := pool.Health(ctx); !hs.Healthy {
+				return errors.New("database down")
+			}
+			return nil
+		}),
+		Cache: cache,
+		Outbox: pingerFunc(func(context.Context) error {
+			select {
+			case <-outboxRunner.Ready():
+				return nil
+			default:
+				return errors.New("outbox initialising")
+			}
+		}),
+	})
+	r := router.Handler()
 
 	// 10. Graceful shutdown — README pattern:
 	//     wait for signal → Shutdown HTTP server → stop outbox → flush tracing + logs.
@@ -539,6 +427,19 @@ func main() {
 		// killed. 35 s = 30 s app timeout + 5 s buffer.
 		WriteTimeout: 35 * time.Second,
 		IdleTimeout:  60 * time.Second,
+	}
+
+	// Metrics on a dedicated port/listener, separate from the API server
+	// above — so a NetworkPolicy can grant the monitoring namespace scrape
+	// access without also granting it access to the tenant-facing/gateway
+	// API surface. Mirrors iam-org-membership's and iam-tender-acl's
+	// identical split.
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle("/metrics", promhttp.Handler())
+	metricsServer := &http.Server{
+		Addr:              ":" + envOr("METRICS_PORT", "9090"),
+		Handler:           metricsMux,
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	quit := make(chan os.Signal, 1)
@@ -554,6 +455,12 @@ func main() {
 		log.Info("server listening", map[string]interface{}{"addr": srv.Addr})
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("server error", map[string]interface{}{"error": err.Error()})
+		}
+	}()
+	go func() {
+		log.Info("metrics server starting", map[string]interface{}{"addr": metricsServer.Addr})
+		if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("metrics server error", map[string]interface{}{"error": err.Error()})
 		}
 	}()
 
@@ -576,6 +483,9 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("HTTP server shutdown error", map[string]interface{}{"error": err.Error()})
+	}
+	if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+		log.Error("metrics server shutdown error", map[string]interface{}{"error": err.Error()})
 	}
 
 	// 2. Drain outbox BEFORE cancelling the background ctx — Stop() honours
@@ -607,6 +517,13 @@ func main() {
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+
+// pingerFunc adapts a plain function to httpadapter.Pinger so /readyz checks
+// (Postgres, outbox) can be wired without the http package importing the
+// concrete pgcommon/outbox types.
+type pingerFunc func(ctx context.Context) error
+
+func (f pingerFunc) Health(ctx context.Context) error { return f(ctx) }
 
 // noopPublisher silently discards published events. Used when SNS_TOPIC_ARN is
 // unset (dev/test environments where no broker is running).

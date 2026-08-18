@@ -49,6 +49,6 @@ LABEL org.opencontainers.image.title="iam-user-profile" \
 COPY --from=builder /build/bin/iam-user-profile /iam-user-profile
 COPY --from=builder /build/bin/reconciler /reconciler
 
-EXPOSE 8080
+EXPOSE 8080 9090
 
 ENTRYPOINT ["/iam-user-profile"]

@@ -1,0 +1,265 @@
+// Package http's router.go is the single source of truth for this
+// service's HTTP surface: every path, method, middleware, and route group.
+// It mirrors iam-org-membership's own router.go — main.go's job is to
+// construct dependencies and call NewRouter, not to encode routing
+// decisions itself.
+package http
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	swaggerFiles "github.com/swaggo/files"
+	ginSwagger "github.com/swaggo/gin-swagger"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
+)
+
+// Pinger is satisfied by any dependency /readyz must check. The Postgres
+// pool, Valkey cache, and outbox runner are each wrapped to implement it by
+// the composition root (cmd/server/main.go) — this package never imports
+// those concrete outbound types directly.
+type Pinger interface {
+	Health(ctx context.Context) error
+}
+
+// DocsConfig controls whether — and how — the interactive docs surface
+// (Swagger UI, AsyncAPI catalog) is exposed. Outside production it's always
+// on; in production it's opt-in via Enabled and, if AuthToken is set, gated
+// behind a bearer token so the API surface isn't exposed to the open
+// internet by default.
+type DocsConfig struct {
+	Environment string
+	Enabled     bool
+	AuthToken   string
+}
+
+func (d DocsConfig) active() bool {
+	return d.Environment != "production" || d.Enabled
+}
+
+// RouterConfig bundles every dependency NewRouter needs: the already-built
+// handlers (composition root's job to construct), the three readiness
+// pingers, and the shared gincommon/docs configuration.
+type RouterConfig struct {
+	GinConfig gincommon.Config
+	Docs      DocsConfig
+
+	UserHandler         *UserHandler
+	AvailabilityHandler *AvailabilityHandler
+	PreferencesHandler  *PreferencesHandler
+	LLMContextHandler   *LLMContextHandler
+	SignatureHandler    *SignatureHandler
+	InternalHandler     *InternalHandler
+
+	Postgres Pinger
+	Cache    Pinger
+	Outbox   Pinger
+}
+
+// Router owns the Gin engine for this service.
+type Router struct {
+	engine *gin.Engine
+}
+
+// Handler returns the http.Handler to serve.
+func (r *Router) Handler() http.Handler { return r.engine }
+
+// NewRouter builds and wires every route this service exposes: the docs
+// surface, the unauthenticated infra probes, and the protected
+// /api/v1/* business + internal routes.
+func NewRouter(cfg RouterConfig) *Router {
+	r := gin.New()
+	// Return 405 Method Not Allowed (with Allow header) when a path exists
+	// but the HTTP method is not registered, instead of the default 404.
+	r.HandleMethodNotAllowed = true
+
+	// Docs surface is registered BEFORE any middleware so the timeout and
+	// observability wrappers don't interfere with their streaming response
+	// writers.
+	registerDocsRoutes(r, cfg)
+
+	// 1 MB body cap to prevent memory exhaustion via oversized credentials
+	// maps, template arrays, or context-document lists.
+	r.Use(func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+		c.Next()
+	})
+	// 30 s hard deadline on every request.
+	r.Use(gincommon.TimeoutMiddleware(30 * time.Second))
+	// Panic recovery, request-ID, tracing, correlation, metrics, logging.
+	r.Use(gincommon.ObservabilityMiddlewares(cfg.GinConfig)...)
+	// Normalize platform-gincommon 401 responses to include a "code" field,
+	// matching every other error path in this service.
+	r.Use(NormalizeAuthErrors())
+
+	registerInfraRoutes(r, cfg)
+	registerAPIRoutes(r, cfg)
+
+	return &Router{engine: r}
+}
+
+// ── Infra routes (unauthenticated, load balancers + k8s probes send no
+// headers) ───────────────────────────────────────────────────────────────
+
+type healthHandlers struct {
+	postgres Pinger
+	cache    Pinger
+	outbox   Pinger
+}
+
+func registerInfraRoutes(r *gin.Engine, cfg RouterConfig) {
+	h := &healthHandlers{postgres: cfg.Postgres, cache: cfg.Cache, outbox: cfg.Outbox}
+	r.GET("/healthz", gincommon.HealthHandler())
+	r.GET("/readyz", h.readyz)
+	// /metrics is served on its own dedicated port (METRICS_PORT, see
+	// cmd/server/main.go's metricsServer) — not on this router — so
+	// scraping never shares a listener with tenant-facing/gateway traffic.
+	// Mirrors iam-org-membership's and iam-tender-acl's identical split.
+}
+
+// readyz checks Postgres, Valkey, and the outbox runner, and reports 503
+// with a per-dependency breakdown if any of them is not ready.
+func (h *healthHandlers) readyz(c *gin.Context) {
+	ctx := c.Request.Context()
+	healthy := true
+	checks := gin.H{}
+
+	if err := h.postgres.Health(ctx); err != nil {
+		checks["database"] = "down"
+		healthy = false
+	} else {
+		checks["database"] = "ok"
+	}
+	// Cache is advisory everywhere else, but /readyz still fails so the
+	// pod is removed from rotation while Valkey is down — otherwise
+	// every cache miss silently amplifies DB load.
+	if err := h.cache.Health(ctx); err != nil {
+		checks["cache"] = "down"
+		healthy = false
+	} else {
+		checks["cache"] = "ok"
+	}
+	// Gate readiness on the outbox runner completing its first successful
+	// poll cycle — signals the DB connection and outbox schema are healthy.
+	if err := h.outbox.Health(ctx); err != nil {
+		checks["outbox"] = "initialising"
+		healthy = false
+	} else {
+		checks["outbox"] = "ok"
+	}
+
+	status := http.StatusOK
+	overall := "ready"
+	if !healthy {
+		status = http.StatusServiceUnavailable
+		overall = "not ready"
+	}
+	c.JSON(status, gin.H{"status": overall, "checks": checks})
+}
+
+// ── Docs surface ─────────────────────────────────────────────────────────
+
+func registerDocsRoutes(r *gin.Engine, cfg RouterConfig) {
+	if !cfg.Docs.active() {
+		return
+	}
+
+	// Defense-in-depth security headers for the docs surface. Swagger UI
+	// requires 'unsafe-inline' and 'unsafe-eval' for its bundled JS.
+	secHeaders := func(c *gin.Context) {
+		c.Header("X-Frame-Options", "DENY")
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("Content-Security-Policy",
+			"default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "+
+				"style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'")
+		c.Next()
+	}
+
+	var authMiddleware gin.HandlerFunc = func(c *gin.Context) { c.Next() }
+	if cfg.Docs.Environment == "production" {
+		// In production, gate docs behind a static bearer token. Leave
+		// AuthToken empty to skip the guard (logged as a warning — ensure
+		// the deployment is not internet-reachable).
+		if cfg.Docs.AuthToken != "" {
+			token := cfg.Docs.AuthToken
+			authMiddleware = func(c *gin.Context) {
+				if c.GetHeader("Authorization") != "Bearer "+token {
+					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+						"code":    "unauthorized",
+						"message": "docs require Authorization: Bearer <DOCS_AUTH_TOKEN>",
+					})
+				}
+			}
+		} else if cfg.GinConfig.Logger != nil {
+			cfg.GinConfig.Logger.Warn("DOCS_ENABLED in production without DOCS_AUTH_TOKEN — API surface is unauthenticated", nil)
+		}
+	}
+
+	stdSwagger := ginSwagger.WrapHandler(swaggerFiles.Handler)
+	r.GET("/swagger/*any", secHeaders, authMiddleware, func(c *gin.Context) {
+		switch {
+		case strings.HasSuffix(c.Request.URL.Path, "/index.css"):
+			SwaggerThemeHandler(c)
+		case strings.HasSuffix(c.Request.URL.Path, "/swagger-initializer.js"):
+			SwaggerInitializerHandler(c)
+		default:
+			stdSwagger(c)
+		}
+	})
+	r.GET("/asyncapi", secHeaders, authMiddleware, AsyncAPIHandler)
+	r.GET("/asyncapi.yaml", secHeaders, authMiddleware, AsyncAPIYAMLHandler)
+}
+
+// ── Business API routes ──────────────────────────────────────────────────
+
+func registerAPIRoutes(r *gin.Engine, cfg RouterConfig) {
+	userH := cfg.UserHandler
+	availH := cfg.AvailabilityHandler
+	prefsH := cfg.PreferencesHandler
+	llmH := cfg.LLMContextHandler
+	sigH := cfg.SignatureHandler
+	internalH := cfg.InternalHandler
+
+	// Protected API group — GUCBridge writes the tx-local RLS GUC on every
+	// checkout (RLS-6). Order: ProtectedMiddlewares (auth + context) →
+	// GUCBridge → RequireJSONContentType → handlers.
+	protected := append(
+		gincommon.ProtectedMiddlewares(cfg.GinConfig),
+		GUCBridgeMiddleware(),
+		RequireJSONContentType(),
+	)
+	v1 := r.Group("/api/v1", protected...)
+
+	u := v1.Group("/users")
+	u.GET("/:id", userH.GetUser)
+	// LLD §5.4 (2): Google custom-method colon syntax — /users:batch (not
+	// /users/batch). A mid-segment colon is a literal in httprouter/gin
+	// (only a leading `:` is a param prefix), so this registers the exact
+	// "POST /api/v1/users:batch" path.
+	v1.POST("/users:batch", userH.BatchGetUsers)
+	u.PATCH("/:id", userH.PatchUser)
+	u.GET("/:id/availability", availH.GetAvailability)
+	u.PUT("/:id/availability", availH.PutAvailability)
+	u.GET("/:id/llm-preferences", prefsH.GetLLMPrefs)
+	u.PUT("/:id/llm-preferences", prefsH.PutLLMPrefs)
+	u.GET("/:id/notification-preferences", prefsH.GetNotifPrefs)
+	u.PUT("/:id/notification-preferences", prefsH.PutNotifPrefs)
+	u.POST("/:id/signature", sigH.PresignSignature)
+	u.PUT("/:id/signature", sigH.ConfirmSignature)
+	u.DELETE("/:id/signature", sigH.DeleteSignature)
+
+	// Internal routes — additionally gated to iam-system role callers.
+	// Network layer (Kubernetes NetworkPolicy) is the primary enforcement;
+	// RequireSystemRole is defense-in-depth.
+	i := v1.Group("/internal", RequireSystemRole())
+	i.GET("/users/:id/llm-context", llmH.GetLLMContext)
+	i.GET("/users/:id/signature", sigH.GetSignatureURL)
+	i.POST("/users", internalH.ProvisionUser)
+	i.PATCH("/users/:id", internalH.PatchIdentity)
+	i.DELETE("/users/:id", internalH.DeleteUser)
+	i.PUT("/users/:id/availability", availH.PutAvailability)
+}

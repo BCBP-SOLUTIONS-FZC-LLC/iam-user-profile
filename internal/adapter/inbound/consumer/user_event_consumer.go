@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/google/uuid"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 )
 
@@ -26,22 +29,51 @@ func (l logAdapter) Warn(msg string, fields map[string]interface{})  { l.inner.W
 
 // New creates a platform-events–backed SQS consumer.
 //
-// At MVP the consumer has no registered handlers; it acknowledges all messages
-// immediately (no-op) to prevent the queue filling up with undelivered retries.
-// Wire handlers by swapping in a dispatch function before the first Start() call.
+// At MVP no event type has an actual handler wired up — the dispatch below
+// always takes the "no handler registered" branch. What IS wired is the
+// processed_events idempotency ledger (port.IdempotencyStore): every
+// delivery is checked against it before that branch runs, and marked
+// processed after, exactly as a real handler would be expected to. This
+// keeps repeated redeliveries of the same message from being re-logged on
+// every retry, and means the dedup plumbing is already correct end-to-end
+// (checked first, marked only after the "work" succeeds — see
+// port.IdempotencyStore's doc comment for why that order matters) once a
+// real handler replaces the no-op branch below.
 //
 // When queueURL is empty the returned consumer idles until the context is
 // cancelled — suitable for dev/test environments without a live SQS queue.
-func New(client events.SQSClientLike, queueURL string, log Logger) (events.Consumer, error) {
+func New(client events.SQSClientLike, queueURL string, log Logger, idempotency port.IdempotencyStore) (events.Consumer, error) {
 	if queueURL == "" {
 		return &idleConsumer{log: log}, nil
 	}
-	handler := func(_ context.Context, env events.Envelope[json.RawMessage]) error {
+	handler := func(ctx context.Context, env events.Envelope[json.RawMessage]) error {
+		eventID, err := uuid.Parse(env.ID)
+		if err != nil || eventID == uuid.Nil {
+			log.Error("envelope has invalid or missing id — cannot dedup, acknowledging to prevent redelivery loop", map[string]interface{}{
+				"event_type": env.Type,
+				"event_id":   env.ID,
+			})
+			return nil //nolint:nilerr // deliberate: a malformed id can never be fixed by redelivery, so ack rather than loop
+		}
+
+		processed, err := idempotency.IsProcessed(ctx, eventID)
+		if err != nil {
+			return err
+		}
+		if processed {
+			log.Info("duplicate event delivery, skipping", map[string]interface{}{
+				"event_type": env.Type,
+				"event_id":   env.ID,
+			})
+			return nil
+		}
+
 		log.Warn("no handler registered for event type — acknowledging to prevent re-delivery", map[string]interface{}{
 			"event_type": env.Type,
 			"event_id":   env.ID,
 		})
-		return nil
+
+		return idempotency.MarkProcessed(ctx, eventID)
 	}
 	return events.NewSQSConsumerWithClient(
 		events.SQSConfig{

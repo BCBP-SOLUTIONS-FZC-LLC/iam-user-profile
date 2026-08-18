@@ -1,6 +1,8 @@
 package http
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"os"
 
@@ -11,6 +13,62 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/trace"
 )
+
+// NormalizeAuthErrors patches 401 responses that platform-gincommon's own
+// RequireAuth/ContextMiddleware emit before GUCBridgeMiddleware ever runs —
+// those carry {error, status, trace_id, request_id} with no "code" field,
+// unlike every other error path in this service (see newErrorResponse),
+// which always includes one. Buffers the response so a missing "code" can
+// be injected without gincommon needing to change.
+func NormalizeAuthErrors() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		buf := &bufferedWriter{ResponseWriter: c.Writer, buf: &bytes.Buffer{}}
+		c.Writer = buf
+		c.Next()
+		if buf.status == http.StatusUnauthorized {
+			var raw map[string]any
+			if err := json.Unmarshal(buf.buf.Bytes(), &raw); err == nil {
+				if _, hasCode := raw["code"]; !hasCode {
+					raw["code"] = "missing_identity_headers"
+					raw["error"] = "missing_identity_headers"
+					rewritten, _ := json.Marshal(raw)
+					buf.ResponseWriter.Header().Set("Content-Type", "application/json; charset=utf-8")
+					buf.ResponseWriter.WriteHeader(http.StatusUnauthorized)
+					_, _ = buf.ResponseWriter.Write(rewritten)
+					return
+				}
+			}
+		}
+		if buf.status != 0 {
+			buf.ResponseWriter.WriteHeader(buf.status)
+		}
+		_, _ = buf.ResponseWriter.Write(buf.buf.Bytes())
+	}
+}
+
+type bufferedWriter struct {
+	gin.ResponseWriter
+	buf    *bytes.Buffer
+	status int
+}
+
+func (w *bufferedWriter) WriteHeader(code int) { w.status = code }
+func (w *bufferedWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.buf.Write(b)
+}
+func (w *bufferedWriter) Status() int {
+	if w.status == 0 {
+		return w.ResponseWriter.Status()
+	}
+	return w.status
+}
+func (w *bufferedWriter) Written() bool { return w.buf.Len() > 0 || w.status != 0 }
+func (w *bufferedWriter) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
 
 // GUCBridgeMiddleware must run after gincommon.ProtectedMiddlewares.
 // It reads the gincommon RequestContext and:
@@ -148,8 +206,14 @@ func errorLogFields(c *gin.Context, err error, code string, status int) map[stri
 		"method":   c.Request.Method,
 		"endpoint": c.FullPath(),
 	}
-	span := trace.SpanFromContext(c.Request.Context())
-	if span.SpanContext().IsValid() {
+	// Prefer gincommon's own cached trace ID (set by TracingMiddleware) so this
+	// doesn't redo the same span lookup; fall back to reading the span
+	// directly for callers that reach this function outside the full
+	// middleware chain (e.g. unit tests that attach a span without running
+	// TracingMiddleware).
+	if traceID := gincommon.TraceIDFromContext(c); traceID != "" {
+		fields["trace_id"] = traceID
+	} else if span := trace.SpanFromContext(c.Request.Context()); span.SpanContext().IsValid() {
 		fields["trace_id"] = span.SpanContext().TraceID().String()
 	}
 	if rc, ok := requestctx.FromContext(c.Request.Context()); ok {

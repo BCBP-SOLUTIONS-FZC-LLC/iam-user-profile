@@ -144,6 +144,29 @@ func AsyncAPIHandler(c *gin.Context) {
 	c.String(http.StatusOK, buf.String())
 }
 
+// asyncSpecRawOnce/asyncSpecRawVal cache the spec's raw bytes separately from
+// the parsed asyncSpec above — AsyncAPIYAMLHandler serves the file verbatim
+// and has no use for the parsed form.
+var (
+	asyncSpecRawOnce sync.Once
+	asyncSpecRawVal  []byte
+	asyncSpecRawErr  error
+)
+
+// AsyncAPIYAMLHandler serves the raw AsyncAPI 3.0 spec (api/asyncapi.yaml)
+// verbatim — consumers that want the machine-readable contract rather than
+// the rendered catalog page at /asyncapi.
+func AsyncAPIYAMLHandler(c *gin.Context) {
+	asyncSpecRawOnce.Do(func() {
+		asyncSpecRawVal, asyncSpecRawErr = os.ReadFile(asyncAPISpecPath)
+	})
+	if asyncSpecRawErr != nil {
+		c.JSON(http.StatusInternalServerError, newErrorResponse(c, "internal_error", "AsyncAPI spec unavailable", nil))
+		return
+	}
+	c.Data(http.StatusOK, "application/yaml; charset=utf-8", asyncSpecRawVal)
+}
+
 // ── Renderer ──────────────────────────────────────────────────────────────────
 
 func renderPage(w *bytes.Buffer, s *asyncSpec, env string) {

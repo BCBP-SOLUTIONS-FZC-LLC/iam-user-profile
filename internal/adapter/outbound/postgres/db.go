@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"time"
 
@@ -15,30 +14,41 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// DSNFromEnv builds a PostgreSQL connection URL for the application pool.
-// When PG_BOUNCER_MODE=true this should point at PgBouncer (typically port 5433).
-// URL format is required because the migration runner (pgmigrate.Runner) calls
-// url.Parse on the DSN after prepending "pgx5://"; a keyword/value DSN would
-// produce invalid URL escapes (%20 for spaces) and fail at startup.
+// DSNFromEnv builds a PostgreSQL connection URL for the application pool by
+// delegating host/port/user/password/dbname/sslmode parsing and DSN
+// assembly to pgcommon.ConfigFromEnv() — the same env vars
+// (DATABASE_URL/PG_HOST/PG_PORT/PG_USER/PG_PASSWORD/PG_DBNAME/PG_SSLMODE)
+// platform-pgcommon itself reads to build the pool Config used by main.go,
+// so there is exactly one DSN-assembly implementation instead of two drifting
+// in parallel. Warnings from ConfigFromEnv (invalid/insecure settings
+// replaced by defaults) are surfaced at the call site that owns a logger
+// (see main.go); this helper only returns the DSN string.
+//
+// URL format is required because the migration runner (pgmigrate.Runner)
+// calls url.Parse on the DSN after prepending "pgx5://"; a keyword/value DSN
+// would produce invalid URL escapes (%20 for spaces) and fail at startup.
+// pgcommon builds the DSN via net/url, which already produces this format.
 func DSNFromEnv() string {
-	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+	cfg, _ := pgcommon.ConfigFromEnv()
+	if os.Getenv("DATABASE_URL") != "" {
+		// DATABASE_URL is returned verbatim by pgcommon.ConfigFromEnv — set
+		// statement_timeout via its own query string, not appended here.
+		return cfg.DSN
+	}
+	return ApplyStatementTimeout(cfg.DSN)
+}
+
+// ApplyStatementTimeout appends a server-side statement_timeout option to dsn
+// so hung queries release pool connections instead of holding them for the
+// full 30 s HTTP deadline. PG_STATEMENT_TIMEOUT accepts a Go duration string
+// (e.g. "5s", "500ms"). This has no pgcommon equivalent — pgcommon.Config has
+// no statement-timeout field — so it remains a small extension layered on
+// top of the pgcommon-built DSN rather than a full DSN builder. Ignored when
+// dsn is empty or PG_STATEMENT_TIMEOUT is unset.
+func ApplyStatementTimeout(dsn string) string {
+	if dsn == "" {
 		return dsn
 	}
-	host := envOrDB("PG_HOST", "localhost")
-	port := envOrDB("PG_PORT", "5432")
-	user := os.Getenv("PG_USER")
-	pass := os.Getenv("PG_PASSWORD")
-	dbname := envOrDB("PG_DBNAME", "user_profile")
-	sslmode := envOrDB("PG_SSLMODE", "require")
-	// url.PathEscape encodes special chars (@ : / ?) in user/pass so that
-	// passwords containing those chars don't break the URL structure.
-	dsn := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s",
-		url.PathEscape(user), url.PathEscape(pass), host, port, dbname, sslmode)
-
-	// Apply a server-side statement timeout so hung queries release pool
-	// connections instead of holding them for the full 30 s HTTP deadline.
-	// PG_STATEMENT_TIMEOUT accepts a Go duration string (e.g. "5s", "500ms").
-	// Ignored when DATABASE_URL is used — set options there instead.
 	if t := os.Getenv("PG_STATEMENT_TIMEOUT"); t != "" {
 		if d, err := time.ParseDuration(t); err == nil && d > 0 {
 			// PostgreSQL expects milliseconds as an integer.
@@ -73,13 +83,6 @@ func MigrationDSNFromEnv() string {
 		return dsn
 	}
 	return DSNFromEnv()
-}
-
-func envOrDB(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
 }
 
 // TxRunner wraps pgcommon.Pool to implement service.TxRunner.

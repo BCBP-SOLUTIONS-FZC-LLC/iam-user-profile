@@ -8,6 +8,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — Metrics moved to a dedicated port
+
+- **`/metrics` no longer shares the API's gin router/port (`APP_PORT`, 8080)** — it now serves
+  from a second, independent `http.Server` on its own port (`METRICS_PORT`, default `9090`),
+  mirroring `iam-org-membership`'s and `iam-tender-acl`'s identical split. Previously a
+  `NetworkPolicy` grant for the monitoring namespace (`networkPolicy.metricsIngress`) had to open
+  the *same* port the tenant-facing/gateway API used, since NetworkPolicy filters by port, not
+  path — meaning any pod matching that selector had L3/L4 reach to the whole API surface, not
+  just `/metrics`. The split closes that gap: `networkpolicy.yaml`'s `metricsIngress` rule now
+  targets `service.metricsPort` exclusively.
+- `deploy/helm/values.yaml`: added `service.metricsPort: 9090` and `env.METRICS_PORT`;
+  `deployment.yaml`/`service.yaml` now declare a second `metrics` container/service port;
+  `servicemonitor.yaml`'s endpoint now scrapes the `metrics` port instead of `http`.
+  `Dockerfile` now `EXPOSE`s both `8080` and `9090`.
+
 ### Changed — Glue encoding moved from outbox-enqueue to SNS-publish time
 
 - **Bumped `platform-events` v1.3.x → v1.4.0.** Adopts the new `events.WithCodec` /

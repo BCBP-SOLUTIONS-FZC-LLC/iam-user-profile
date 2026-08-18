@@ -327,7 +327,7 @@ func TestPublisher_Enqueue_UnmarshalablePayload_Error(t *testing.T) {
 }
 
 // EB-19: Enqueue returns an error when the envelope exceeds 240 KB (SNS hard limit).
-// insertEnvelope enforces a 240 KB guard before the INSERT.
+// outbox.Enqueue enforces a 240 KB guard before the INSERT.
 func TestPublisher_Enqueue_OversizedEnvelope_Error(t *testing.T) {
 	pub := eventbus.New("test-service", noopValidator{})
 	tx := &mockTx{}

@@ -919,7 +919,8 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `APP_NAME` | `iam-user-profile` | `iam-user-profile` | Prometheus label, OTel service name |
 | `APP_ENV` | `dev` / `prod` | `dev` | Zap log format; OTLP insecure default; controls whether dev tools (`/swagger`, `/asyncapi`) are served |
 | `ENV` | `dev` / `staging` / `prod` | (empty → `DEV`) | AsyncAPI viewer environment badge colour: green (`DEV`) / amber (`STAGING`) / red (`PROD`) |
-| `APP_PORT` | `8080` | `8080` | HTTP listen port |
+| `APP_PORT` | `8080` | `8080` | HTTP listen port (API) |
+| `METRICS_PORT` | `9090` | `9090` | `/metrics` listen port — a separate `http.Server` from `APP_PORT`, so a NetworkPolicy can grant Prometheus scrape access without also granting API access |
 | `DATABASE_URL` | `postgres://...` | — | Full DSN (overrides individual `PG_*` vars) |
 | `PG_HOST` | `localhost` | — | PostgreSQL host |
 | `PG_PORT` | `5433` | `5432` | PostgreSQL port; `5433` in local dev (PgBouncer) |

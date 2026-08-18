@@ -46,8 +46,14 @@ func newErrorResponse(c *gin.Context, code, message string, details []Validation
 	}
 	if c != nil {
 		er.Status = domainErrorStatus(code)
-		span := trace.SpanFromContext(c.Request.Context())
-		if span.SpanContext().IsValid() {
+		// Prefer gincommon's own cached trace ID (set by TracingMiddleware) so
+		// this doesn't redo the same span lookup; fall back to reading the
+		// span directly for callers that reach this function outside the full
+		// middleware chain (e.g. unit tests that attach a span without
+		// running TracingMiddleware).
+		if traceID := gincommon.TraceIDFromContext(c); traceID != "" {
+			er.TraceID = traceID
+		} else if span := trace.SpanFromContext(c.Request.Context()); span.SpanContext().IsValid() {
 			er.TraceID = span.SpanContext().TraceID().String()
 		}
 		// gincommon's RequestIDMiddleware stores the canonical (validated /

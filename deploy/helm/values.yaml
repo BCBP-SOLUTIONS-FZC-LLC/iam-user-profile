@@ -16,6 +16,12 @@ serviceAccount:
 service:
   type: ClusterIP
   port: 8080
+  # /metrics is served on its own dedicated port/listener (METRICS_PORT),
+  # separate from the API port above — so a NetworkPolicy can grant the
+  # monitoring namespace scrape access without also granting it access to
+  # the tenant-facing/gateway API surface. Mirrors iam-org-membership's and
+  # iam-tender-acl's identical split.
+  metricsPort: 9090
 
 autoscaling:
   enabled: true
@@ -62,6 +68,7 @@ signatureErasure:
 env:
   APP_ENV: "production"
   APP_PORT: "8080"
+  METRICS_PORT: "9090"
   PG_SSLMODE: "require"
   PG_MAX_CONNS: "15"
   PG_MIN_CONNS: "0"

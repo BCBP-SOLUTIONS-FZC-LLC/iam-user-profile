@@ -31,8 +31,13 @@ func TestDSNFromEnv_PGVars(t *testing.T) {
 }
 
 func TestDSNFromEnv_Defaults(t *testing.T) {
-	// Clear all relevant env vars so defaults are used.
-	for _, k := range []string{"DATABASE_URL", "PG_HOST", "PG_PORT", "PG_USER", "PG_PASSWORD", "PG_DBNAME", "PG_SSLMODE"} {
+	// PG_USER/PG_DBNAME still required (pgcommon.ConfigFromEnv has no default
+	// for either — see TestDSNFromEnv_MissingUserAndDBName_ReturnsEmpty below);
+	// clear only host/port/sslmode so their defaults are exercised.
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("PG_USER", "appuser")
+	t.Setenv("PG_DBNAME", "mydb")
+	for _, k := range []string{"PG_HOST", "PG_PORT", "PG_SSLMODE"} {
 		t.Setenv(k, "")
 	}
 
@@ -41,6 +46,21 @@ func TestDSNFromEnv_Defaults(t *testing.T) {
 	assert.Contains(t, dsn, "localhost", "default host must be localhost")
 	assert.Contains(t, dsn, ":5432/", "default port must be 5432")
 	assert.Contains(t, dsn, "sslmode=require", "default sslmode must be require")
+}
+
+// TestDSNFromEnv_MissingUserAndDBName_ReturnsEmpty documents a deliberate
+// behavior change from this repo's former hand-rolled DSN builder (which
+// defaulted PG_DBNAME to "user_profile"): DSNFromEnv now delegates to
+// pgcommon.ConfigFromEnv, which requires both PG_USER and PG_DBNAME and
+// returns an empty DSN (with a ConfigWarning, surfaced by main.go) rather
+// than silently connecting to a guessed database name.
+func TestDSNFromEnv_MissingUserAndDBName_ReturnsEmpty(t *testing.T) {
+	for _, k := range []string{"DATABASE_URL", "PG_HOST", "PG_PORT", "PG_USER", "PG_PASSWORD", "PG_DBNAME", "PG_SSLMODE"} {
+		t.Setenv(k, "")
+	}
+
+	dsn := pgadapter.DSNFromEnv()
+	assert.Empty(t, dsn, "DSNFromEnv must return empty when PG_USER/PG_DBNAME are both unset")
 }
 
 func TestMigrationDSNFromEnv_ExplicitURL(t *testing.T) {
