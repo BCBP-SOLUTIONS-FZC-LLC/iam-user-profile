@@ -36,7 +36,7 @@ RUN CGO_ENABLED=0 GOOS=linux \
     -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION}" \
     -o bin/reconciler ./cmd/reconciler
 
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:aef9602f8710ec12bde19d593fed1f76c708531bb7aba205110f1029786ead7b
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:1b7b9f0f0e0a1d2155f531db587cc48ec26aaf97ab64364225f5bf18a054e66a
 
 ARG BUILD_VERSION=dev
 ENV BUILD_VERSION=${BUILD_VERSION}
