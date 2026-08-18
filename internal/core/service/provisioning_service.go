@@ -47,6 +47,7 @@ type ProvisioningService struct {
 	cache       port.Cache
 	objectStore port.ObjectStore
 	db          TxRunner
+	log         port.Logger // optional — see WithLogger
 }
 
 func NewProvisioningService(
@@ -61,6 +62,15 @@ func NewProvisioningService(
 		users: users, avail: avail, prefs: prefs,
 		cache: cache, objectStore: objectStore, db: db,
 	}
+}
+
+// WithLogger attaches log so cache-degraded-path warnings route through the
+// same Zap-backed sink as the rest of the service (see logCtx). Optional —
+// nil is a valid value (the default), in which case those warnings fall
+// back to slog.Default().
+func (s *ProvisioningService) WithLogger(log port.Logger) *ProvisioningService {
+	s.log = log
+	return s
 }
 
 func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInput) (*domain.User, error) {
@@ -141,7 +151,7 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.UserKey(input.TenantID, input.UserID)); err != nil {
-		logCtx(ctx).Warn("cache invalidation failed", "op", "provision", "error", err.Error())
+		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "provision", "error", err.Error())
 	}
 	return s.users.FindByID(ctx, input.TenantID, input.UserID)
 }
@@ -307,7 +317,7 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 		s.cache.LLMContextKey(input.TenantID, input.UserID),
 		s.cache.SignatureKey(input.TenantID, input.UserID),
 	); err != nil {
-		logCtx(ctx).Warn("cache invalidation failed", "op", "patch_identity", "error", err.Error())
+		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "patch_identity", "error", err.Error())
 	}
 	fresh, err := s.users.FindByID(ctx, input.TenantID, input.UserID)
 	if err != nil {
@@ -345,7 +355,7 @@ func (s *ProvisioningService) sweepInboundDelegatesTx(txCtx context.Context, ten
 	if !ok {
 		// No publisher in tx context — services layer is misconfigured.
 		// Log and continue; the sweep still committed but events are lost.
-		logCtx(txCtx).Warn("inbound delegate sweep: no tx-bound publisher — events dropped", "op", op, "count", len(affected))
+		logCtx(txCtx, s.log).Warn("inbound delegate sweep: no tx-bound publisher — events dropped", "op", op, "count", len(affected))
 		return affected, nil
 	}
 	for _, uid := range affected {
@@ -371,7 +381,7 @@ func (s *ProvisioningService) invalidateDelegatorCaches(ctx context.Context, ten
 		keys = append(keys, s.cache.UserKey(tenantID, uid), s.cache.LLMContextKey(tenantID, uid))
 	}
 	if err := s.cache.Delete(ctx, keys...); err != nil {
-		logCtx(ctx).Warn("inbound delegate sweep: cache invalidation failed", "op", op, "error", err.Error())
+		logCtx(ctx, s.log).Warn("inbound delegate sweep: cache invalidation failed", "op", op, "error", err.Error())
 	}
 }
 
@@ -439,7 +449,7 @@ func (s *ProvisioningService) SoftDelete(ctx context.Context, tenantID, userID u
 		s.cache.NotifPrefsKey(tenantID, userID),
 	}
 	if err := s.cache.Delete(ctx, keys...); err != nil {
-		logCtx(ctx).Warn("cache invalidation failed", "op", "soft_delete", "error", err.Error())
+		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "soft_delete", "error", err.Error())
 	}
 	return nil
 }

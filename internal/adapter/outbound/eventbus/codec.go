@@ -38,14 +38,32 @@ const (
 //
 // Schema version IDs are fetched from Glue at startup and cached in memory.
 // A cache miss triggers a fresh lookup; the result is stored for subsequent calls.
+// Logger is the structured logging interface StartRefresher's background
+// goroutine uses for non-fatal refresh failures. Matches gincommon's own
+// port.Logger shape (trimmed to the single method needed) so the same
+// Zap-backed logger built in main.go satisfies it directly.
+type Logger interface {
+	Warn(msg string, fields map[string]interface{})
+}
+
 type GlueCodec struct {
 	client       *glue.Client
 	registryName string
 	mu           sync.RWMutex
 	versionCache map[string]string // schemaName → schema version UUID string
+	log          Logger            // optional — see WithLogger
 }
 
 var _ events.Codec = (*GlueCodec)(nil)
+
+// WithLogger attaches log so StartRefresher's background refresh-failure
+// warnings route through the same Zap-backed sink as the rest of the
+// service. Optional — nil is a valid value (the default), in which case
+// those warnings fall back to slog.Default().
+func (g *GlueCodec) WithLogger(log Logger) *GlueCodec {
+	g.log = log
+	return g
+}
 
 // NewGlueCodec creates a GlueCodec and pre-fetches the latest schema version ID for
 // each name in schemaNames. Fails fast at startup if any lookup fails — the alternative
@@ -170,6 +188,9 @@ func (g *GlueCodec) StartRefresher(ctx context.Context, interval time.Duration) 
 						g.mu.Lock()
 						g.versionCache[name] = id
 						g.mu.Unlock()
+					} else if g.log != nil {
+						g.log.Warn("glue schema version refresh failed — using cached ID",
+							map[string]interface{}{"schema": name, "error": err.Error()})
 					} else {
 						slog.Warn("glue schema version refresh failed — using cached ID",
 							"schema", name, "error", err.Error())

@@ -64,7 +64,12 @@ func main() {
 	httpadapter.RegisterValidators()
 
 	// Register business Prometheus counters before the /metrics route is served.
-	metrics.Register()
+	// gincommon.MetricsRegisterer() is safe to call here even though
+	// ObservabilityMiddlewares hasn't run yet — it falls back to
+	// prometheus.DefaultRegisterer until gincommon's own Init runs, which is
+	// exactly the registry these collectors were already implicitly using;
+	// this just makes that explicit instead of assumed.
+	metrics.Register(gincommon.MetricsRegisterer())
 
 	// 2. Tracing — only initialise when an explicit OTLP endpoint is configured.
 	//    The library defaults to localhost:4317 when the env var is empty, which
@@ -97,6 +102,12 @@ func main() {
 
 	pgCfg.DSN = dsn
 	pgCfg.GUCProvider = pgcommon.GUCSetFromContext
+	// pgcommon v1.2.0 retyped Config.Logger against a public domain.Logger
+	// (previously typed against an internal, externally-unimplementable
+	// interface) — slow-query warnings now route through the same
+	// Zap-backed sink as everything else, at the SlowQueryThreshold already
+	// resolved by ConfigFromEnv above.
+	pgCfg.Logger = pgadapter.NewLoggerAdapter(log)
 	pool, err := pgcommon.NewPool(context.Background(), pgCfg)
 	if err != nil {
 		panic(fmt.Sprintf("connect to postgres: %v", err))
@@ -126,7 +137,7 @@ func main() {
 	ctx, cancelBackgroundWork := context.WithCancel(context.Background())
 	defer cancelBackgroundWork() // safety net — cancel() is also called explicitly in shutdown
 
-	if err := pgadapter.RunMigrations(ctx, migrationDSN); err != nil {
+	if err := pgadapter.RunMigrations(ctx, migrationDSN, log); err != nil {
 		panic(fmt.Sprintf("domain migrations: %v", err))
 	}
 	if err := outbox.ApplySchema(ctx, &pgmigrate.Runner{DSN: migrationDSN}); err != nil {
@@ -173,6 +184,7 @@ func main() {
 		if err != nil {
 			panic(fmt.Sprintf("init glue codec: %v", err))
 		}
+		gc.WithLogger(log)
 		// Refresh schema version IDs every 5 minutes so schema updates in the
 		// Glue registry take effect without a pod restart.
 		gc.StartRefresher(ctx, 5*time.Minute)
@@ -301,11 +313,14 @@ func main() {
 
 	allowedModels := startModelFetcher(ctx, log)
 
-	userSvc := service.NewUserService(userRepo, availRepo, prefsRepo, cache, txRunner)
-	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, outboxPublisher, txRunner)
-	prefsSvc := service.NewPreferencesService(prefsRepo, cache, txRunner, allowedModels)
-	llmCtxSvc := service.NewLLMContextService(userRepo, availRepo, prefsRepo, cache)
-	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, objectStore, txRunner)
+	// WithLogger routes every core-service degraded-path warning (cache
+	// failures, missing tx-bound publishers, etc.) through the same
+	// Zap-backed sink the HTTP and consumer layers use — see logCtx.
+	userSvc := service.NewUserService(userRepo, availRepo, prefsRepo, cache, txRunner).WithLogger(log)
+	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, outboxPublisher, txRunner).WithLogger(log)
+	prefsSvc := service.NewPreferencesService(prefsRepo, cache, txRunner, allowedModels).WithLogger(log)
+	llmCtxSvc := service.NewLLMContextService(userRepo, availRepo, prefsRepo, cache).WithLogger(log)
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, objectStore, txRunner).WithLogger(log)
 
 	// 8. Background workers — probe the queue before creating the consumer.
 	// A missing queue (LocalStack not yet initialised, wrong URL) would cause the

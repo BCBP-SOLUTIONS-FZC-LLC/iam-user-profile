@@ -14,6 +14,7 @@ type LLMContextService struct {
 	avail port.AvailabilityRepository
 	prefs port.PreferencesRepository
 	cache port.Cache
+	log   port.Logger // optional — see WithLogger
 }
 
 func NewLLMContextService(
@@ -25,6 +26,15 @@ func NewLLMContextService(
 	return &LLMContextService{users: users, avail: avail, prefs: prefs, cache: cache}
 }
 
+// WithLogger attaches log so cache-degraded-path warnings route through the
+// same Zap-backed sink as the rest of the service (see logCtx). Optional —
+// nil is a valid value (the default), in which case those warnings fall
+// back to slog.Default().
+func (s *LLMContextService) WithLogger(log port.Logger) *LLMContextService {
+	s.log = log
+	return s
+}
+
 func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID uuid.UUID) (*domain.LLMContext, error) {
 	cacheKey := s.cache.LLMContextKey(tenantID, userID)
 	if raw, err := s.cache.Get(ctx, cacheKey); err == nil && raw != nil {
@@ -32,9 +42,9 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 		if err := json.Unmarshal(raw, &lc); err == nil {
 			return &lc, nil
 		}
-		logCtx(ctx).Warn("cache decode failed, evicting key", "op", "get_llm_context", "key", cacheKey)
+		logCtx(ctx, s.log).Warn("cache decode failed, evicting key", "op", "get_llm_context", "key", cacheKey)
 		if err := s.cache.Delete(ctx, cacheKey); err != nil {
-			logCtx(ctx).Warn("cache eviction failed", "op", "get_llm_context", "error", err.Error())
+			logCtx(ctx, s.log).Warn("cache eviction failed", "op", "get_llm_context", "error", err.Error())
 		}
 	}
 
@@ -77,7 +87,7 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 
 	if raw, err := json.Marshal(lc); err == nil {
 		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(CacheBaseTTL)); err != nil {
-			logCtx(ctx).Warn("cache set failed", "op", "get_llm_context", "error", err.Error())
+			logCtx(ctx, s.log).Warn("cache set failed", "op", "get_llm_context", "error", err.Error())
 		}
 	}
 	return lc, nil

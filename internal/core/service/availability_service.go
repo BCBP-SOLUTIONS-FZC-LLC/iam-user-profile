@@ -25,6 +25,7 @@ type AvailabilityService struct {
 	cache port.Cache
 	pub   port.EventPublisher // used by SweepExpiredOOO for per-row atomic enqueue; may be nil in tests
 	db    TxRunner
+	log   port.Logger // optional — see WithLogger
 }
 
 func NewAvailabilityService(
@@ -35,6 +36,15 @@ func NewAvailabilityService(
 	db TxRunner,
 ) *AvailabilityService {
 	return &AvailabilityService{avail: avail, users: users, cache: cache, pub: pub, db: db}
+}
+
+// WithLogger attaches log so cache-degraded-path warnings route through the
+// same Zap-backed sink as the rest of the service (see logCtx). Optional —
+// nil is a valid value (the default), in which case those warnings fall
+// back to slog.Default().
+func (s *AvailabilityService) WithLogger(log port.Logger) *AvailabilityService {
+	s.log = log
+	return s
 }
 
 func (s *AvailabilityService) GetAvailability(ctx context.Context, tenantID, userID uuid.UUID) (*domain.Availability, error) {
@@ -55,7 +65,7 @@ func (s *AvailabilityService) GetAvailability(ctx context.Context, tenantID, use
 			// Entry cached without availability (BatchGetUsers path) — fall through
 			// so the DB read below can back-fill on the next up:user write.
 		} else {
-			logCtx(ctx).Warn("cache decode failed, evicting key", "op", "get_availability", "key", userKey)
+			logCtx(ctx, s.log).Warn("cache decode failed, evicting key", "op", "get_availability", "key", userKey)
 			_ = s.cache.Delete(ctx, userKey)
 		}
 	}
@@ -80,7 +90,7 @@ func (s *AvailabilityService) GetAvailability(ctx context.Context, tenantID, use
 	// read already succeeded.
 	if data, encErr := encodeCachedUserProfile(user, avail); encErr == nil {
 		if setErr := s.cache.Set(ctx, userKey, data, cacheUserTTL()); setErr != nil {
-			logCtx(ctx).Warn("cache set failed", "op", "get_availability", "error", setErr.Error())
+			logCtx(ctx, s.log).Warn("cache set failed", "op", "get_availability", "error", setErr.Error())
 		}
 	}
 	return avail, nil
@@ -136,7 +146,7 @@ func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, use
 		s.cache.UserKey(tenantID, userID),
 		s.cache.LLMContextKey(tenantID, userID),
 	); err != nil {
-		logCtx(ctx).Warn("cache invalidation failed", "op", "availability_set", "error", err.Error())
+		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "availability_set", "error", err.Error())
 	}
 	return s.avail.FindByUserID(ctx, tenantID, userID)
 }
@@ -160,7 +170,7 @@ func (s *AvailabilityService) SweepExpiredOOO(ctx context.Context) (int64, error
 		for _, a := range expired {
 			_ = s.cache.Delete(ctx, s.cache.UserKey(a.TenantID, a.UserID), s.cache.LLMContextKey(a.TenantID, a.UserID))
 		}
-		logCtx(ctx).Warn("OOO sweep ran without event publisher — events not emitted", "reset_count", len(expired))
+		logCtx(ctx, s.log).Warn("OOO sweep ran without event publisher — events not emitted", "reset_count", len(expired))
 		return int64(len(expired)), nil
 	}
 
@@ -183,7 +193,7 @@ func (s *AvailabilityService) SweepExpiredOOO(ctx context.Context) (int64, error
 			s.cache.UserKey(a.TenantID, a.UserID),
 			s.cache.LLMContextKey(a.TenantID, a.UserID),
 		); delErr != nil {
-			logCtx(ctx).Warn("cache invalidation failed", "op", "ooo_sweep",
+			logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "ooo_sweep",
 				"tenant_id", a.TenantID, "user_id", a.UserID, "error", delErr.Error())
 		}
 	}

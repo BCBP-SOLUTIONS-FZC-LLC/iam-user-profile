@@ -11,7 +11,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"os"
 
 	"strconv"
@@ -25,6 +24,7 @@ import (
 	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/logger"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -32,6 +32,15 @@ import (
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+
+	// Same Zap-backed logger the main server builds via platform-gincommon,
+	// so reconciler logs land in the same sink/format as everything else —
+	// this binary has no gin engine to wire ObservabilityMiddlewares into,
+	// but logger.NewLogger has no such dependency.
+	log, err := logger.NewLogger(envOr("APP_ENV", "dev"))
+	if err != nil {
+		die("failed to init logger: %v", err)
+	}
 
 	batchSize, _ := strconv.Atoi(envOr("SIGNATURE_ERASURE_RECONCILE_BATCH", "100"))
 	if batchSize <= 0 {
@@ -44,6 +53,7 @@ func main() {
 		MinConns:      0,
 		PGBouncerMode: os.Getenv("PG_BOUNCER_MODE") == "true",
 		GUCProvider:   pgcommon.GUCSetFromContext,
+		Logger:        pgadapter.NewLoggerAdapter(log),
 	})
 	if err != nil {
 		die("connect to postgres: %v", err)
@@ -91,7 +101,7 @@ func main() {
 
 	metrics.Register()
 
-	svc := service.NewSignatureErasureService(users, store)
+	svc := service.NewSignatureErasureService(users, store).WithLogger(log)
 	res, err := svc.Reconcile(ctx, batchSize)
 
 	// Emit metrics so the CronJob's success shows up on the dashboard even
@@ -112,11 +122,12 @@ func main() {
 		}
 	}
 
-	slog.Info("signature erasure reconcile complete",
-		"attempted", res.Attempted, "cleared", res.Cleared, "failed", res.Failed)
+	log.Info("signature erasure reconcile complete", map[string]interface{}{
+		"attempted": res.Attempted, "cleared": res.Cleared, "failed": res.Failed,
+	})
 	if err != nil {
 		// Non-fatal: individual row failures do not fail the CronJob.
-		slog.Warn("signature erasure reconcile encountered errors", "error", err.Error())
+		log.Warn("signature erasure reconcile encountered errors", map[string]interface{}{"error": err.Error()})
 	}
 }
 

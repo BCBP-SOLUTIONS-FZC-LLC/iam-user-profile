@@ -15,6 +15,7 @@ type PreferencesService struct {
 	cache         port.Cache
 	db            TxRunner
 	allowedModels func() []string
+	log           port.Logger // optional — see WithLogger
 }
 
 func NewPreferencesService(
@@ -26,6 +27,15 @@ func NewPreferencesService(
 	return &PreferencesService{prefs: prefs, cache: cache, db: db, allowedModels: allowedModels}
 }
 
+// WithLogger attaches log so cache-degraded-path warnings route through the
+// same Zap-backed sink as the rest of the service (see logCtx). Optional —
+// nil is a valid value (the default), in which case those warnings fall
+// back to slog.Default().
+func (s *PreferencesService) WithLogger(log port.Logger) *PreferencesService {
+	s.log = log
+	return s
+}
+
 func (s *PreferencesService) GetLLMPrefs(ctx context.Context, tenantID, userID uuid.UUID) (*domain.LLMPreferences, error) {
 	cacheKey := s.cache.LLMPrefsKey(tenantID, userID)
 	if raw, err := s.cache.Get(ctx, cacheKey); err == nil && raw != nil {
@@ -33,9 +43,9 @@ func (s *PreferencesService) GetLLMPrefs(ctx context.Context, tenantID, userID u
 		if err := json.Unmarshal(raw, &p); err == nil {
 			return &p, nil
 		}
-		logCtx(ctx).Warn("cache decode failed, evicting key", "op", "get_llm_prefs", "key", cacheKey)
+		logCtx(ctx, s.log).Warn("cache decode failed, evicting key", "op", "get_llm_prefs", "key", cacheKey)
 		if err := s.cache.Delete(ctx, cacheKey); err != nil {
-			logCtx(ctx).Warn("cache eviction failed", "op", "get_llm_prefs", "error", err.Error())
+			logCtx(ctx, s.log).Warn("cache eviction failed", "op", "get_llm_prefs", "error", err.Error())
 		}
 	}
 
@@ -46,7 +56,7 @@ func (s *PreferencesService) GetLLMPrefs(ctx context.Context, tenantID, userID u
 
 	if raw, err := json.Marshal(prefs); err == nil {
 		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(CacheBaseTTL)); err != nil {
-			logCtx(ctx).Warn("cache set failed", "op", "get_llm_prefs", "error", err.Error())
+			logCtx(ctx, s.log).Warn("cache set failed", "op", "get_llm_prefs", "error", err.Error())
 		}
 	}
 	return prefs, nil
@@ -109,7 +119,7 @@ func (s *PreferencesService) UpdateLLMPrefs(ctx context.Context, tenantID, userI
 		s.cache.LLMPrefsKey(tenantID, userID),
 		s.cache.LLMContextKey(tenantID, userID),
 	); err != nil {
-		logCtx(ctx).Warn("cache invalidation failed", "op", "update_llm_prefs", "error", err.Error())
+		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "update_llm_prefs", "error", err.Error())
 	}
 	return s.prefs.FindLLMPrefs(ctx, tenantID, userID)
 }
@@ -121,9 +131,9 @@ func (s *PreferencesService) GetNotifPrefs(ctx context.Context, tenantID, userID
 		if err := json.Unmarshal(raw, &prefs); err == nil {
 			return prefs, nil
 		}
-		logCtx(ctx).Warn("cache decode failed, evicting key", "op", "get_notif_prefs", "key", cacheKey)
+		logCtx(ctx, s.log).Warn("cache decode failed, evicting key", "op", "get_notif_prefs", "key", cacheKey)
 		if err := s.cache.Delete(ctx, cacheKey); err != nil {
-			logCtx(ctx).Warn("cache eviction failed", "op", "get_notif_prefs", "error", err.Error())
+			logCtx(ctx, s.log).Warn("cache eviction failed", "op", "get_notif_prefs", "error", err.Error())
 		}
 	}
 
@@ -134,7 +144,7 @@ func (s *PreferencesService) GetNotifPrefs(ctx context.Context, tenantID, userID
 
 	if raw, err := json.Marshal(prefs); err == nil {
 		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(CacheBaseTTL)); err != nil {
-			logCtx(ctx).Warn("cache set failed", "op", "get_notif_prefs", "error", err.Error())
+			logCtx(ctx, s.log).Warn("cache set failed", "op", "get_notif_prefs", "error", err.Error())
 		}
 	}
 	return prefs, nil
@@ -174,7 +184,7 @@ func (s *PreferencesService) ReplaceNotifPrefs(ctx context.Context, tenantID, us
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.NotifPrefsKey(tenantID, userID)); err != nil {
-		logCtx(ctx).Warn("cache invalidation failed", "op", "replace_notif_prefs", "error", err.Error())
+		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "replace_notif_prefs", "error", err.Error())
 	}
 	return s.prefs.FindNotifPrefs(ctx, tenantID, userID)
 }

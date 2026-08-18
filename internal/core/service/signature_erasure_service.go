@@ -19,10 +19,20 @@ import (
 type SignatureErasureService struct {
 	users port.UserRepository
 	store port.ObjectStore
+	log   port.Logger // optional — see WithLogger
 }
 
 func NewSignatureErasureService(users port.UserRepository, store port.ObjectStore) *SignatureErasureService {
 	return &SignatureErasureService{users: users, store: store}
+}
+
+// WithLogger attaches log so per-row erasure-failure warnings route through
+// the same Zap-backed sink as the rest of the service (see logCtx).
+// Optional — nil is a valid value (the default), in which case those
+// warnings fall back to slog.Default().
+func (s *SignatureErasureService) WithLogger(log port.Logger) *SignatureErasureService {
+	s.log = log
+	return s
 }
 
 // ErasureResult reports how many rows were processed, how many failed, and
@@ -59,7 +69,7 @@ func (s *SignatureErasureService) Reconcile(ctx context.Context, batchSize int) 
 		if reason, err := s.eraseOne(ctx, p); err != nil {
 			res.Failed++
 			res.FailuresByReason[reason]++
-			logCtx(ctx).Warn("signature erasure failed",
+			logCtx(ctx, s.log).Warn("signature erasure failed",
 				"tenant_id", p.TenantID, "user_id", p.UserID,
 				"object_key", p.SignatureKey, "error_reason", reason, "error", err.Error())
 			if firstErr == nil {

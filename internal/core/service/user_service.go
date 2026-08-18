@@ -42,6 +42,7 @@ type UserService struct {
 	prefs port.PreferencesRepository
 	cache port.Cache
 	db    TxRunner
+	log   port.Logger // optional — see WithLogger
 }
 
 func NewUserService(
@@ -54,15 +55,24 @@ func NewUserService(
 	return &UserService{users: users, avail: avail, prefs: prefs, cache: cache, db: db}
 }
 
+// WithLogger attaches log so cache-degraded-path warnings route through the
+// same Zap-backed sink as the rest of the service (see logCtx). Optional —
+// nil is a valid value (the default), in which case those warnings fall
+// back to slog.Default().
+func (s *UserService) WithLogger(log port.Logger) *UserService {
+	s.log = log
+	return s
+}
+
 func (s *UserService) GetUser(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, *domain.Availability, error) {
 	cacheKey := s.cache.UserKey(tenantID, userID)
 	if cached, err := s.cache.Get(ctx, cacheKey); err == nil && cached != nil {
 		if u, a, err := decodeCachedUserProfile(cached); err == nil {
 			return u, a, nil
 		}
-		logCtx(ctx).Warn("cache decode failed, evicting key", "op", "get_user", "key", cacheKey)
+		logCtx(ctx, s.log).Warn("cache decode failed, evicting key", "op", "get_user", "key", cacheKey)
 		if err := s.cache.Delete(ctx, cacheKey); err != nil {
-			logCtx(ctx).Warn("cache eviction failed", "op", "get_user", "error", err.Error())
+			logCtx(ctx, s.log).Warn("cache eviction failed", "op", "get_user", "error", err.Error())
 		}
 	}
 
@@ -85,7 +95,7 @@ func (s *UserService) GetUser(ctx context.Context, tenantID, userID uuid.UUID) (
 
 	if data, err := encodeCachedUserProfile(user, avail); err == nil {
 		if err := s.cache.Set(ctx, cacheKey, data, cacheUserTTL()); err != nil {
-			logCtx(ctx).Warn("cache set failed", "op", "get_user", "error", err.Error())
+			logCtx(ctx, s.log).Warn("cache set failed", "op", "get_user", "error", err.Error())
 		}
 	}
 	return user, avail, nil
@@ -134,9 +144,9 @@ func (s *UserService) BatchGetUsers(ctx context.Context, tenantID uuid.UUID, ids
 			results[ids[i]] = u
 		} else {
 			missIDs = append(missIDs, ids[i])
-			logCtx(ctx).Warn("cache decode failed, evicting key", "op", "batch_get_users", "key", keys[i])
+			logCtx(ctx, s.log).Warn("cache decode failed, evicting key", "op", "batch_get_users", "key", keys[i])
 			if evictErr := s.cache.Delete(ctx, keys[i]); evictErr != nil {
-				logCtx(ctx).Warn("cache eviction failed", "op", "batch_get_users", "error", evictErr.Error())
+				logCtx(ctx, s.log).Warn("cache eviction failed", "op", "batch_get_users", "error", evictErr.Error())
 			}
 		}
 	}
@@ -150,7 +160,7 @@ func (s *UserService) BatchGetUsers(ctx context.Context, tenantID uuid.UUID, ids
 			results[u.ID] = u
 			if data, err := encodeCachedUserProfile(u, nil); err == nil {
 				if err := s.cache.Set(ctx, s.cache.UserKey(tenantID, u.ID), data, cacheUserTTL()); err != nil {
-					logCtx(ctx).Warn("cache set failed", "op", "batch_get_users", "error", err.Error())
+					logCtx(ctx, s.log).Warn("cache set failed", "op", "batch_get_users", "error", err.Error())
 				}
 			}
 		}
@@ -287,7 +297,7 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID), s.cache.LLMContextKey(tenantID, userID)); err != nil {
-		logCtx(ctx).Warn("cache invalidation failed", "op", "update_user", "error", err.Error())
+		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "update_user", "error", err.Error())
 	}
 	updatedUser, err = s.users.FindByID(ctx, tenantID, userID)
 	return updatedUser, err
@@ -313,7 +323,7 @@ func (s *UserService) GetSignatureRef(ctx context.Context, tenantID, userID uuid
 			return ref, nil
 		}
 		// Corrupt cache entry — evict and fall through to DB.
-		logCtx(ctx).Warn("signature cache decode failed, evicting", "op", "get_signature_ref")
+		logCtx(ctx, s.log).Warn("signature cache decode failed, evicting", "op", "get_signature_ref")
 		_ = s.cache.Delete(ctx, sigKey)
 	}
 
@@ -337,7 +347,7 @@ func (s *UserService) GetSignatureRef(ctx context.Context, tenantID, userID uuid
 	if ref.ObjectKey != "" {
 		if data, mErr := json.Marshal(ref); mErr == nil {
 			if setErr := s.cache.Set(ctx, sigKey, data, cacheTTL(CacheBaseTTL)); setErr != nil {
-				logCtx(ctx).Warn("signature cache set failed", "op", "get_signature_ref", "error", setErr.Error())
+				logCtx(ctx, s.log).Warn("signature cache set failed", "op", "get_signature_ref", "error", setErr.Error())
 			}
 		}
 	}
@@ -367,7 +377,7 @@ func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, u
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID), s.cache.SignatureKey(tenantID, userID)); err != nil {
-		logCtx(ctx).Warn("cache invalidation failed", "op", "signature_update", "error", err.Error())
+		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "signature_update", "error", err.Error())
 	}
 	updated, err := s.users.FindByID(ctx, tenantID, userID)
 	return updated, isNew, err
@@ -407,7 +417,7 @@ func (s *UserService) ClearSignature(ctx context.Context, tenantID, userID uuid.
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.UserKey(tenantID, userID), s.cache.SignatureKey(tenantID, userID)); err != nil {
-		logCtx(ctx).Warn("cache invalidation failed", "op", "clear_signature", "error", err.Error())
+		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "clear_signature", "error", err.Error())
 	}
 	return nil
 }
@@ -429,7 +439,7 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 	if lockErr != nil {
 		// Cache is unavailable — proceed without the lock. Worst case is a rare duplicate
 		// UserProvisioned event, which is far less harmful than returning 404 to a valid user.
-		logCtx(ctx).Warn("provision lock unavailable — proceeding without lock",
+		logCtx(ctx, s.log).Warn("provision lock unavailable — proceeding without lock",
 			"user_id", rc.UserID.String(), "error", lockErr.Error())
 	} else if !acquired {
 		// Another goroutine holds the lock and is provisioning this user right now.
@@ -488,7 +498,7 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.UserKey(rc.TenantID, rc.UserID)); err != nil {
-		logCtx(ctx).Warn("cache invalidation failed", "op", "ensure_self_provisioned", "error", err.Error())
+		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "ensure_self_provisioned", "error", err.Error())
 	}
 	return s.users.FindByID(ctx, rc.TenantID, rc.UserID)
 }

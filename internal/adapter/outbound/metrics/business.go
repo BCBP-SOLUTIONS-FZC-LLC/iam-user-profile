@@ -65,7 +65,25 @@ var (
 // Call once at startup before the /metrics endpoint is served.
 // All counters carry a "version" label (BUILD_VERSION env var) so per-deploy
 // rates can be isolated during rolling updates.
-func Register() {
+//
+// reg is optional (variadic so every existing zero-arg call site keeps
+// compiling unchanged) and defaults to prometheus.DefaultRegisterer — the
+// registry these collectors were always implicitly registered against.
+// cmd/server/main.go passes gincommon.MetricsRegisterer() so these
+// collectors are explicitly confirmed to land in the same registry as
+// platform-gincommon's own HTTP metrics, rather than assuming
+// prometheus.DefaultRegisterer and hoping gincommon agrees (gincommon
+// v1.3.0 added MetricsRegisterer specifically so callers don't have to
+// guess). cmd/reconciler/main.go and tests have no gin engine — nothing
+// ever calls ObservabilityMiddlewares there, so gincommon.MetricsRegisterer
+// would just resolve to prometheus.DefaultRegisterer anyway; they pass
+// nothing and get today's behavior unchanged.
+func Register(reg ...prometheus.Registerer) {
+	registerer := prometheus.DefaultRegisterer
+	if len(reg) > 0 && reg[0] != nil {
+		registerer = reg[0]
+	}
+
 	version := os.Getenv("BUILD_VERSION")
 	if version == "" {
 		version = "dev"
@@ -126,7 +144,7 @@ func Register() {
 		Help: "Row-level-security violations scraped from rls_violation_log, by violation_type.",
 	}, []string{"violation_type"})
 
-	prometheus.MustRegister(
+	registerer.MustRegister(
 		UsersProvisioned,
 		UsersDeleted,
 		AvailabilityChanges,
