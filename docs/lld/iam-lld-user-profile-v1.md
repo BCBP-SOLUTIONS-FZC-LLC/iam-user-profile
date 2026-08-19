@@ -1,0 +1,2616 @@
+# User Profile Service — Low-Level Design
+
+## Tender Management SaaS Platform — IAM Subsystem
+
+| Field | Value |
+|---|---|
+| Document Type | Low-Level Design (LLD) |
+| Service | User Profile Service (`iam-user-profile`) |
+| Parent design | IAM High-Level Design v1.39 (Approved for LLD) |
+| Subsystem | Identity & Access Management |
+| Version | 0.31 (Draft — as-built reconciliation continued: caching, concurrency, GDPR/OOO flows, deployment, sign-off register) |
+| Date | June 2026 |
+| Status | Draft for review |
+| Audience | Platform engineering, security, SRE |
+| Owner database | RDS PostgreSQL `user_profile` |
+| Revision | 0.31 (2026-08-19): **Continued as-built reconciliation across §6, §8.7, §8.9, §9, §13, §16 — same class of drift as rev 0.30, in the sections not yet covered.** **§6 Caching (4 fixes):** `up:sig` TTL corrected from a documented `600 s` to the actual `300 s ± 30 s jitter` (same as every other key); `up:sig`'s cached value corrected to include `version_id`/`updated_at`, not just `{object_key, hash}`; added the entirely undocumented `up:llmprefs:{tenant}:{user}` cache key; corrected a stale §6.3 claim that the SQS consumer "subscribes to nothing at MVP" (superseded by rev 0.26/0.30) to describe how the `TenantOffboarded` path invalidates cache (via the reused per-user `SoftDelete` path, no separate logic). **§8.7 GDPR soft-delete (2 fixes):** corrected the scrub `UPDATE` sample, which had `signature_key`/`signature_image_hash` nulled immediately — they are actually preserved while `signature_erasure_pending=true` so the reconciler knows what to erase, only nulled later by `ClearSignatureErasurePending`; added the previously-undocumented `timezone='UTC'`/`locale='en-US'` reset; and removed a documented "inline best-effort" synchronous S3 delete-all-versions step from the DELETE request path — that step was removed from the actual code (it would race the reconciler and mask true version-count failures), so erasure is 100% reconciler-driven with zero S3 calls in the request path. **§8.9 OOO sweep (1 fix, multi-part):** corrected from a documented external Kubernetes `CronJob` calling back into the service per row via RPC, to the actual single in-process ticker goroutine (`runOOOSweep`) that does the whole SELECT-and-reset in one process with no RPC boundary; corrected the sequence diagram's cache-invalidation step to delete both `up:user` and `up:llmctx` keys, not `up:user` alone. **§9 Concurrency (1 fix):** removed a documented `If-Match` header alternative to `expected_version` — only the body-field form is implemented; no `If-Match` handling exists anywhere in the code. **§13 Deployment (2 fixes):** corrected the HPA description from "RPS-based, up to 10" to its actual primary CPU(70%)/memory(75%)-utilization metrics, with RPS as an optional third metric requiring an undocumented `prometheus-adapter` prerequisite that silently no-ops without it; corrected "outbox pruning CronJob" (a resource that does not exist) to the actual in-process 24h ticker inside `runMaintenanceSweep`, with its real arguments (`processedEventsTTL`, not a hardcoded `24h`; limit `1000`, not `10000`) and removed a false claim that a `ReprocessDeadLetters` CronJob exists (it is an unwired library call). **§16 Register (2 fixes):** B3 corrected `GET /api/v1/internal/models` (read as this service's own route) to the actual outbound `GET {RAG_SERVICE_URL}/api/internal/models` call this service makes to the RAG & Generation Service; B8 corrected the `processed_events` pruning index name (`processed_events_processed_at_idx`, not `idx_processed_events_prune`) and its "hourly CronJob" framing to match the §13 correction above. No schema/API/event content changed — this revision only corrects the LLD's description of the as-built system. |
+| Revision | 0.30 (2026-08-19): **Broad as-built reconciliation across §4, §5/§10, §7, §11, §12, §17 — same "documented DDL doesn't match the migrations" bug class as rev 0.28, recurring in three more tables, plus event-architecture self-contradictions and undocumented observability/config/error surfaces.** **§4 Data Model (10 fixes):** added missing `writing_tone`/`notification_channel` ENUMs (§4.1); `user_availability`, `user_llm_preferences`, and `user_notification_preferences` primary keys corrected to their actual composite forms (`(user_id, tenant_id)` / `(user_id, tenant_id)` / `(user_id, tenant_id, event_type)`) — the identical single-column-PK documentation bug just fixed for `users` in rev 0.28; `user_llm_preferences.writing_tone` corrected from an undocumented `text` sentinel to the actual (and actually type-enforced) `writing_tone` ENUM; `user_availability`'s OOO-window CHECK corrected to its real, stricter name and logic (`chk_ooo_window`, requires both dates when `status='ooo'`); `users`' username/email uniqueness corrected from table-level `UNIQUE` constraints to the actual partial unique indexes (which permit reusing a soft-deleted user's email/username — a real behavioral difference); several index name/column corrections (`idx_user_avail_delegate`, `user_emails_primary_idx`) plus one undocumented index added (`user_availability_ooo_sweep_idx`); and §4.5's single `trg_sync_primary_email AFTER INSERT OR UPDATE` trigger — which would not deploy, since `OLD` doesn't exist on `INSERT` — corrected to the actual as-built split (`user_emails_sync_primary_insert` / `..._update`), with all five `touch_row` trigger names corrected to their real form. **§5/§10 (1 fix):** documented that `POST /users:batch` carries its own in-process rate limiter, which the "read endpoints are not re-implemented here" framing previously missed. **§7 Event Architecture (4 fixes):** corrected a self-contradiction where §7.3.1's Glue-encoding code sample and prose said encoding happens before `outbox.Enqueue`, directly contradicting this same document's own rev-0.27 correction that it happens at SNS-publish time; corrected the false claim that `ip_address`/`user_agent` aren't populated (they are, for user-initiated events); corrected the inbound queue name (`tenant-lifecycle-user-profile-q`, not `tenant-user-profile-q`) in §7.1; corrected `GlueCodec.Encode`'s signature in the wiring sample. **§11/§12/§17 (6 fixes):** corrected the RLS-violation metric name/label (`iam_rls_violations_total{violation_type=...}`, not `rls_violations_total{type=...}`); added the previously-undocumented `iam_signature_erasure_pending_stale` gauge; corrected `GLUE_REGISTRY_NAME`'s documented default (empty, not `iam-user-events`) and removed its stale mutual-exclusivity-panic claim (already superseded by rev 0.27); fixed a stale line-number citation; corrected `invalid_size`'s HTTP status (413, not 422); and added three live, previously-undocumented error codes (`duplicate_request` 409, `unsupported_media_type` 415, `duplicate_event_type` 400). No schema/API/event content changed — this revision only corrects the LLD's description of the as-built system. |
+| Revision | 0.29 (2026-08-19): **§3 corrected — no `api/openapi.yaml` exists; the OpenAPI 3 spec is generated.** The §3 package-layout tree listed `api/openapi.yaml` as a hand-maintained REST contract, symmetric with `api/asyncapi.yaml`. No such file exists or ever has; the REST spec is generated by `swag` (swaggo) from Gin-handler annotations into `docs/swagger/{swagger.yaml,swagger.json,docs.go}` via `make swag`, checked into git, and kept fresh by CI's `make swag-check` (fails the build on any drift from the annotations). **Decision: no canonical `api/openapi.yaml` is introduced** — the generated, CI-staleness-checked `docs/swagger/swagger.yaml` already serves that role at least as reliably as a hand-maintained file would, without the duplication/drift risk one would add; `api/asyncapi.yaml` stays hand-authored only because AsyncAPI has no equivalent generator to derive it from. Corrected every other direct reference to `api/openapi.yaml` (§5 error-taxonomy intro, §7 AsyncAPI cross-reference, §14 contract-test row) to point at the generated location instead. No schema/API/event content changed — this revision only corrects the LLD's description of where the REST contract lives and how it is produced. |
+| Revision | 0.28 (2026-08-19): **§4.2 `users` primary key corrected to match the as-built schema.** This section (and the §4 ER-overview note) previously documented `id uuid PRIMARY KEY` plus a separate `CONSTRAINT uq_users_id_tenant UNIQUE (id, tenant_id)` as the FK target for the four child tables. `000001_schema.up.sql` has never actually declared either of those — it declares `CONSTRAINT users_pkey PRIMARY KEY (id, tenant_id)` directly, which serves as both the row identity and the FK target in one constraint. Corrected the DDL block, the ER-overview prose (§4), the mermaid `USERS` entity's PK markers, and the explanatory note (now documents `users_pkey` instead of the never-existent `uq_users_id_tenant`); also removed the standalone `idx_users_id_tenant` index from the DDL — it does not exist in the migrations either and would be redundant with the composite PK's own index. No schema, API, or event content changed — this revision only corrects the LLD's description of an existing constraint. |
+| Revision | 0.27 (2026-08-19): **§3.1/§3.3.x reconciled against current shared-library versions.** `platform-gincommon` v1.2.0 → v1.3.0 (adds `gincommon.MetricsRegisterer()`, wired into `metrics.Register` so business counters land in the same Prometheus registry as gincommon's own HTTP metrics rather than assuming `prometheus.DefaultRegisterer`; intervening v1.2.1 closed a transitive grpc-go CVE, no API change). `platform-events` v1.3.0 → v1.4.0 (adds `events.WithCodec`/`WithConsumerCodec`; Glue Schema Registry wire-format encoding now happens at SNS-publish time, not outbox-enqueue time — **the §3.3.2 `PG_BOUNCER_MODE=true` + `GLUE_REGISTRY_NAME` mutual-exclusivity panic described under v1.3.0 no longer exists and is corrected below**; intervening v1.3.1 closed an `OutboxRecord.Payload` JSONB-encoding bug under `PGBouncerMode`). `platform-pgcommon` v1.1.1 → v1.2.1 (v1.2.0 retyped `Config.Logger`/`migrate.Runner.Logger` against a new public `domain.Logger`, previously an internal, externally-unimplementable interface — this service now bridges its own logger via a new `LoggerAdapter`; intervening v1.1.2 closed `govulncheck` findings, no API change). Also corrected the §3.3.3 integration-touch-point diagram and SQS-consumer table row, which still read "wired, empty subscription at MVP" — stale since rev 0.26 activated the `TenantOffboarded` subscription. **HLD §15.4's own go.mod pins are unaffected by this revision** — this LLD's §3.1 is the source this gap was raised against; the HLD amendment (if any) is tracked separately. No schema/API/event content changed. |
+| Revision | 0.26 (2026-07-10): **Tenant offboarding now scrubs User-Profile-owned PII (tenant-offboarding-workflow cross-check, OFF1).** Offboarding deletes the Keycloak realm and scrubs Org & Membership's rows, but UP's per-user PII (name/phone/job_title/credentials/signature/availability) lives in its own DB and had no offboarding trigger — a GDPR/§13.3 hole. UP now takes its **first active inbound subscription**: it consumes `TenantOffboarded` on `iam.tenant.events` (queue `tenant-user-profile-q`, `processed_events` idempotency) and runs a **tenant-wide GDPR scrub** (§8.7a) — batched, per-row identical to the §8.7 per-user scrub (incl. durable K2 signature erasure), no per-user `UserDeleted` fan-out, no J1 sweep (whole tenant scrubbed), idempotent/resumable. Each service erases the PII it owns on the same terminal event. Paired with O&M §15.5 (UP-scrub note + `TenantOffboarded` producer/consumer clarification). Cascaded: §3.3.3, §7.1, §8.7a (flow + invariant), §14 test, §16 C14. No schema change (reuses the K2 marker). |
+| Revision | 0.25 (2026-07-10): **Documented that User Profile is not on the AuthZ Enrichment authz hot path (authenticated-request-authorization-workflow cross-check, W-B).** §6.3 now states explicitly that AuthZ Enrichment rebuilds from Org & Membership's I-8 alone (User Profile holds no injected-header data, exposes no authz-rebuild endpoint, and is never consulted synchronously for an authz decision or subject-liveness check); this service's only authz-path role is emitting `UserUpdated` for AuthZ's own cache invalidation. Documentation/consistency only — no schema/API/behavior change. |
+| Revision | 0.24 (2026-07-10): **Signature presign version-pinned to the recorded hash (approver-approval-workflow cross-check, W3).** Under bucket versioning (C10) a latest-version presign could return a `signature_image_hash` not matching the served bytes (cache lag / read straddling an update), breaking the approval artifact's signature-provenance proof. Endpoint 11 now records the object's S3 `versionId` (new nullable `users.signature_version_id`) and endpoint 14 pins the presigned GET to it, so served bytes always match the served hash. Additive nullable migration (lazy backfill). §4.2/§5.4(11)/(14)/§6.1, §16 C13. No HLD change. |
+| Revision | 0.23 (2026-07-09): **Notation — endpoint paths written in full `/api/v1/...`.** The §5.3 catalogue (and all inline references) previously abbreviated routes to `/api/...` with a §5.1 "read as `/api/v1/`" note; all paths are now spelled out `/api/v1/...` for unambiguous, copy-paste-exact rows, and the abbreviation clause is dropped. No route, behavior, or version change — versioning was always `/api/v1` (§5.1); this only removes the shorthand. |
+| Revision | 0.22 (2026-07-09): **Cross-user read minimization (L1) + endpoint-16 IdP-sync recency guard (L2).** **L1:** `phone` is now returned only to self or `tenant_admin`/`owner`; a same-tenant member reading another user gets a reduced projection (phone omitted) — an intra-tenant least-disclosure layer RLS doesn't provide (§5.2/§5.3/§10.4/§14, §16 C11). **L2:** endpoint 16 gains a recency guard — the PATCH carries the source webhook's `event_time` and applies only if `> users.last_idp_sync_at` (new nullable column), so out-of-order Keycloak webhooks can't regress `email`/`display_name`; stale events are 200 no-ops (`iam_stale_idp_sync_skipped_total`), same LWW discipline as O&M EVT-14 (§4.2/§8.8.16/§7.1/§11.2/§4.4/§14, §16 C12). Closes the third-pass review; additive migration, no HLD change. |
+| Revision | 0.21 (2026-07-09): **Delegator cache eviction (K1) + durable/version-complete GDPR signature erasure (K2).** **K1:** the J1 sweep now `UPDATE … RETURNING user_id` and post-commit `DEL up:user:{tenant}:{delegator}` for each swept delegator — without it the stale delegate pointer was re-served from cache for up to the 300 s TTL, defeating J1 (§8.7/§8.8.16/§8.8.17/§4.2/§14, §16 C9). **K2:** GDPR signature-image erasure is now durable + version-complete + cross-region — new `users.signature_erasure_pending` marker (+ `idx_users_sig_erasure`), a `signature-erasure` reconciler CronJob that deletes **all** object versions in **both** primary and replica buckets and clears the marker only on confirmed erasure, `iam_signature_erasure_pending`/`_failed_total` paging, a noncurrent-version lifecycle backstop, and a documented erasure SLA (§4.2/§8.7/§8.8.17/§10.4/§11.2/§13/§13.1/§14, §16 C10). Closes the second-pass review; additive migration, no HLD change. |
+| Revision | 0.20 (2026-07-09): **Stale-provisional alert (J3) + `iam_` metric-prefix decision (J4).** **J3:** a never-enriched §9.1a lazy stub (`provisional=true`, sentinel email) previously persisted silently; added scheduled gauge `iam_provisional_users_stale` (rows older than 15 min) + warn alert (§11.2), §9.1a note, §14 test (§16 C7). **J4:** resolved §11.2's `iam_`-prefix hedge — keep the shared `iam_` prefix, disambiguate by the Prometheus `job` label, with subsystem conventions (metric names unique across IAM services; multi-emitter queries aggregate `by (job)`); per-service-prefix alternative rejected. Documented identically in the Org & Membership LLD §11.2 (§16 A50/C8). No schema/metric-rename change. |
+| Revision | 0.19 (2026-07-09): **Endpoint #18 delegation-end clears the delegate pointer only, never asserts `available` (architecture-review J2).** §8.9 Path A had Org & Membership send `status: available` on any delegation end, conflating "delegation ended" with "delegator returned" — so an early end (delegate removed §8.8, or admin cancel) while the user was still within their OOO window wrongly flipped a still-away user to `available`/assignable. Split the intents at endpoint #18: on delegation **end** O&M sends `{delegate_id: null}` only (clear pointer, leave `status`/`ooo_until`); the delegator's return to `available` is owned solely by User Profile (the §8.9 Path B `ooo_until` sweep or the user's explicit endpoint #5). Paired with Org & Membership LLD rev 1.46 (§16 A49). Cascaded: §8.9 Path A, §8.8.18 end-call note, endpoint-#18 catalogue row, §4.2 delegate note reconciliation, §14 test, §16 C6. No HLD/schema/event change. |
+| Revision | 0.18 (2026-07-09): **Inbound delegate-pointer cleanup on delete/disable (architecture-review J1).** `user_availability.delegate_id` is a soft reference validated only at write time; nothing cleared it when the referenced delegate was later GDPR-deleted (§8.7) or disabled (endpoint 16), so a delegator's row could dangle at a scrubbed/deactivated identity ("delegating to Deleted user" in the dashboard header, HLD §10.5). Fixed by sweeping inbound pointers in the same `RunInTx` on both paths (`UPDATE user_availability SET delegate_id = NULL WHERE tenant_id = <target> AND delegate_id = :id` + `UserAvailabilityChanged` per affected delegator), backed by a new partial index `idx_user_avail_delegate`. The delegator's `status` is left unchanged (delegate-gone ≠ delegator-returned — the separate J2 concern). No HLD change (behavior + an LLD-owned index; the event already exists). Cascaded: §4.2 `user_availability` index + `delegate_id` note, §8.7 delete flow, §8.8.16 disable note, §14 test, §16 C5. |
+| Revision | 0.17 (2026-07-02): **A1–A5 closed against HLD v1.39.** The HLD has been amended to **v1.39**, whose §7.4 now incorporates all five previously-open schema items: per-tenant `UNIQUE (tenant_id, username)` with nullable `username` (A1), the `signature_url` → `signature_key` storage rename with the API field `signature_url` preserved and §5.5 reworded (A2), `tenant_id NOT NULL` on `user_llm_preferences` and `user_notification_preferences` (A3), the `source`/`provisional`/`record_version`/`display_name_overridden`/`job_title_overridden` columns plus the five ENUM types and composite `(user_id, tenant_id)` child FKs (A4), and the full `user_emails` DDL (A5). The parent-design citation is updated from v1.38 to **v1.39** throughout (header, §1, §1.1, footer). §16 A1–A5 and B2 move to RESOLVED; the version-gap item B9 is closed. No LLD schema/API/event content changed — the HLD baseline caught up to the as-built LLD. Residual nit: the A6 cap-number divergence (HLD changelog illustrative ≤50/≤64/≤100 vs LLD authoritative ≤32/≤64/≤64), which the HLD delegates to this LLD. |
+| Prior reconciliation | 0.16 (2026-07-02): **HLD parent-version reconciliation.** Corrected the stale parent-design citation from "IAM High-Level Design **v1.47**" to the authoritative **v1.38** throughout (header, §1 overview, §1.1, end-of-document footer). The uploaded/authoritative HLD is internally **v1.38** (changelog ends at v1.38); the LLD had been drafted against a claimed **v1.47** and asserted that its schema-amendment items were incorporated into non-existent HLD versions **v1.42–v1.46**. Verified each §16 Group-A item against the actual v1.38 §7.4 schema: **A6** (`credentials` jsonb), **A7** (`user_llm_preferences` inline `text[]`), **A8** (singleton-shadow lifecycle columns) and **A9** (`user_availability` `delegate_id`/`note`) *are* present in v1.38 (its changelog records exactly v1.36/v1.37/v1.38 for these) and remain marked resolved. **A1–A5 are NOT present in the authoritative v1.38 HLD** (v1.38 §7.4 still shows global `username citext UNIQUE`, `signature_url`, no `tenant_id` on the preference tables, none of the `source`/`record_version`/`provisional` columns or new ENUMs, and no `user_emails` DDL); their "RESOLVED (HLD v1.42–v1.46)" tags were reset to **OPEN — pending HLD amendment against v1.38** because they cite HLD versions that do not exist and describe changes absent from the authoritative baseline. These remain legitimate LLD implementation refinements and were **not** removed; they now correctly read as proposed amendments the HLD must still absorb. Also flagged the `GET`→`POST /users:batch` method divergence from HLD §5.5 as a new §16 item (C4). No schema, API, event, or behaviour content changed — this revision only realigns version references and the resolution status of the version-gap items. See §16 header and the new B9 version-gap register entry. |
+| Previous revision | 0.15: Documented schema governance via **`platform-schemagov` v0.3.0** (README/ARCHITECTURE/CHANGELOG; local copy). §7.3 CI gate corrected from the stale `asyncapi validate` to `schema-gov validate` run via the pinned Docker image `ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.3.0` (matches the repo's `schema-registry.yml`/`schema-prune.yml`/`schema-health-quarterly.yml`); listed the full CLI pipeline (`validate`/`diff`/`enforce-lifecycle`/`register`/`usage-check`/`metrics`/`extract`/`changelog`/`prune`). §7.3.1: Glue registration is via `schema-gov register` (only safe path); added the v0.3.0 `prune` orphaned-schema cleanup (dry-run default; `--execute` archives to `docs/schema-archive/` then deletes; `schema-prune.yml`). HLD unchanged — schema governance is a CI Docker tool, not a Go-module dependency, and is below HLD scope. |
+| Prior revision | 0.14: Reconciled §3.3.3 and §7.3 against `platform-events` **v1.3.0** README/ARCHITECTURE/CHANGELOG + source (local copy). Updated the envelope spec to the v1.3.0 **CloudEvents** wire format (`data`/`time`/`specversion`/`dataschema`, plus new `subject`/`actor`/`ip_address`/`user_agent`); the service already sets `subject`/`actor`/`dataschema` via `events.WithSubject`/`WithActor`/`WithSchemaID` (verified in `eventbus/publisher.go`). Clarified SNS MessageAttributes (`EventType` name PascalCase / dot-notation value, `TenantID`, `Source`, `EventID`, `Subject`). Added the v1.3.0 selective DLQ API (`ListDeadLetters`/`ReprocessDeadLettersWith`/`DiscardDeadLetters`/`DLQFilter`/`DeadLetterRecord` + `outbox_dead_letters_discarded_total` + migration 008 index) and config helpers (`RunnerConfigFromEnv`, `SQSConsumerOptions`). HLD §15.4 go.mod example platform-events version corrected to v1.3.0. |
+| Earlier revisions | 0.6–0.14 (summary). **Shared-library reconciliations (§3.3.x/§7.3 verified against local sources):** rev 0.12 `platform-pgcommon` **v1.1.1** (`WithValidatedGUCSet`/`GUCSet.Validate`/errors/`SlowQueryTracer` setters confirmed; `MinConns:0` kept only under `PGBouncerMode:true`, else default 2; deliberate `WithGUCSet` GUC-bridge choice); rev 0.13 `platform-gincommon` **v1.2.0** (middleware order, `Config`, `ErrorResponse`, `NormalizeHeaderValue`/`ParseRoles`, `Shutdown`/`TimeoutMiddleware`/`http_request_timeout_total` all verified accurate); rev 0.14 `platform-events` **v1.3.0** (CloudEvents envelope `data`/`time`/`specversion`/`dataschema` + `subject`/`actor`; DLQ-management API; SNS `EventType`/`Subject` attributes); HLD §15.4 go.mod pins corrected to match (pgcommon v1.1.1, gincommon v1.2.0, events v1.3.0). **As-built alignment (0.6–0.11):** aligned the LLD to the as-built service — `credentials` JSONB key→value map + caps (≤32/≤64/≤64), inline `templates`/`context_documents` (text[], ≤20×≤500 / ≤10×≤1000), singleton-table lifecycle columns, `delegate_id`/`note`, `processed_events` shape, §17 error vocabulary, §11.2 `iam_*` metrics, §12 env-var names + outbox defaults, `terminationGracePeriodSeconds` 75s, `platform-events` v1.3.0 pin, PGBouncer/Glue mutual-exclusivity, S3 key layout. Corresponding HLD amendments: v1.36 (credentials), v1.37 (LLM-prefs inline text), v1.38 (`delegate_id`/`note`). |
+
+---
+
+## Table of Contents
+
+1. Document Overview
+2. Service Responsibilities and Boundaries
+3. Architecture and Package Layout
+4. Data Model
+5. API Contract
+6. Caching Design
+7. Event Architecture (Inbound, Outbound, AsyncAPI, Glue Schema Registry)
+8. Key Request Flows
+9. Concurrency, Consistency, and Failure Handling
+10. Security
+11. Observability
+12. Configuration
+13. Deployment and Scaling
+14. Testing Strategy
+15. GDPR, Data Lifecycle, and Compliance
+16. Open Questions and Sign-off Register
+17. Appendix — Error Taxonomy
+
+---
+
+## 1. Document Overview
+
+This document is the low-level design for the **User Profile Service**, one of the seven microservices in the IAM stack defined by the IAM HLD v1.39 (§5.5). It refines the HLD's high-level statements into an implementable specification: the exact database schema, REST and internal API contracts, event payloads, caching behaviour, request flows, and operational characteristics needed to build and run the service.
+
+The User Profile Service owns the **application-side user record** — everything about a user that Keycloak does not own. Keycloak owns credentials, JWT issuance, federation, and MFA; the User Profile Service owns display identity, professional credentials, the approver signature reference, availability/OOO state, LLM personalisation preferences, and notification preferences. It is the source of truth for `signature_key` (the bare S3 object key; exposed as `signature_url` at the API boundary for the Approver workflow artifact pipeline) and serves the personalised `GET /users/:id/llm-context` endpoint that the RAG & Generation Service uses to build system prompts.
+
+Where this document and the HLD disagree, the HLD is authoritative and the discrepancy is flagged in §16. Field names, event names, library names, and SLO numbers in this LLD are taken directly from the HLD; see §4 (schema, HLD §7.4), §7 (events, HLD §9.4), and §11 (SLOs, HLD §3.4).
+
+### 1.1 Relationship to the HLD
+
+| HLD section | What it specifies | Where this LLD refines it |
+|---|---|---|
+| §5.5 | Service responsibilities, tech, hot endpoint | §2, §3 |
+| §7.4 | User Profile core schema | §4 |
+| §7.1–7.2 | DB topology, RLS / GUC injection | §4.3, §10.1 |
+| §8.2.2 / §8.2.4 | User provisioning (invitation, federated JIT) | §8.1, §8.2 |
+| §8.7 | LLM context retrieval | §8.4 |
+| §8.8 | Approver signature retrieval | §8.5 |
+| §9.4 | Event catalog (`iam.user.events`) | §7 |
+| §9.2 / §9.4 | Serialization (JSON→Protobuf), AsyncAPI contract, Glue Schema Registry | §7.2, §7.3, §7.3.1 |
+| §10.2 / §10.3 / §10.5 | LLM, Tender, Dashboard integrations | §5.4, §8 |
+| §15.3 | Clean Architecture repo layout | §3 |
+
+---
+
+## 2. Service Responsibilities and Boundaries
+
+### 2.1 In scope
+
+The service owns and is the sole writer for:
+
+- **Core identity profile** — display name, job title, professional credentials (a `jsonb` key→value map of category → value, e.g. `{"certifications": "P.Eng, PMP", "employee_id": "E-1042"}`), phone, timezone, locale, and the per-tenant username/email projection mirrored from Keycloak.
+- **Signature reference** — `signature_key` (a bare S3 object key; presigned URLs minted at read time) and `signature_image_hash`. This is the authoritative source for the approval-artifact pipeline (HLD §8.8), which refers to it as `signature_url`.
+- **Availability / OOO** — availability status, OOO window, an optional delegate user reference, and an auto-message. (Note: the *delegation grant* with time bounds and scope is owned by Org & Membership in `delegations`; User Profile holds only the lightweight availability flag and delegate pointer surfaced in the dashboard header — see §2.3.)
+- **LLM preferences** — preferred model, writing tone, a set of inline prompt templates, and always-included inline context snippets (free text, stored verbatim — not references into an external store).
+- **Notification preferences** — per-event-type channel selection and urgency threshold.
+
+### 2.2 Out of scope (owned elsewhere)
+
+| Concern | Owner | Why not here |
+|---|---|---|
+| Credentials, password policy, MFA, JWT issuance | Keycloak | Identity provider owns all authentication |
+| Tenant, department, membership, tenant roles | Org & Membership | Authorization domain model |
+| Delegation grants (scope, time bounds) | Org & Membership (`delegations`) | Drives workflow rerouting; User Profile keeps only the display-level delegate pointer |
+| Tender access grants / ACL overlay | Org & Membership | Authorization overlay |
+| Plan / feature flags / seat licensing | Org & Membership | Plan domain |
+| Audit records | Audit Log | Append-only compliance store |
+| Realm / Keycloak admin mutations | Realm Provisioner | Sole caller of Keycloak Admin API |
+
+The service **never calls the Keycloak Admin API** and **never writes to another service's database**. Cross-service data is obtained via API or via subscribed events.
+
+### 2.3 The availability vs. delegation split (design note)
+
+The HLD references both `user_availability.delegate_id` (User Profile, §7.4) and the `delegations` table (Org & Membership, §7.3). These are intentionally different:
+
+- **`delegations`** (Org & Membership) is the *authoritative* record that drives workflow rerouting. It carries `scope` (`all`/`department`/`tender`), `scope_id`, and hard time bounds, and it emits `DelegationStarted` / `DelegationEnded` on `iam.membership.events`, which the Workflow Service consumes to reroute pending activities.
+- **`user_availability`** (User Profile) is a *presentation-and-warning* record. It holds the simple `available`/`ooo`/`busy` flag, the OOO window, a free-text `note`, and a `delegate_id` pointer used to render "Bob is OOO — delegating to Carol" in the dashboard header (HLD §10.5) and the "Bob is OOO" warning on the override screen (HLD §8.6 step 1).
+
+To keep these consistent, when a user sets OOO with a delegate, the frontend issues a **single** call to Org & Membership (`POST /delegations`). Org & Membership is the coordinator and owns the full sequence (§8.6):
+
+1. **Pre-flight validation** — Org & Membership validates that the delegate user is active and belongs to the same tenant before touching any database. A failure here returns 422 directly to the user immediately, before any state is written.
+2. **User Profile first** — Org & Membership calls `PUT /api/v1/internal/users/:id/availability` and waits for a 200. User Profile upserts `user_availability` and emits `UserAvailabilityChanged`. User Profile also re-validates the delegate (defense-in-depth — catches the narrow race where the delegate was disabled between step 1 and step 2); if this check fails, 422 propagates back to Org & Membership and the delegation row is never written.
+3. **Delegation row committed last** — only after User Profile succeeds does Org & Membership execute `RunInTx{ INSERT delegations; outbox.Enqueue("DelegationStarted") }`. This ensures the delegation record and the availability presentation record are always consistent — there is no window where `DelegationStarted` is in the outbox but `user_availability` is still `available`.
+
+The frontend does not call User Profile directly. User Profile does not create delegation grants. Workflow Service consumes `UserAvailabilityChanged` for the OOO warning surface (HLD §10.5) and `DelegationStarted` for the authoritative pending-activity reroute (HLD §9.4). See §8.6 for the full sequence and §16 B1 for the resolution record.
+
+---
+
+## 3. Architecture and Package Layout
+
+The service follows the platform Clean Architecture / Ports-and-Adapters layout (HLD §15.3): dependencies point inward, `core/domain` imports nothing external, and `cmd/server/main.go` is the only composition root.
+
+```
+iam-user-profile/
+├── cmd/
+│   └── server/
+│       └── main.go                       # composition root (wiring, see HLD §15.3)
+├── internal/
+│   ├── core/
+│   │   ├── domain/                        # entities, value objects, domain errors
+│   │   │   ├── user.go                    # User, UserStatus, UserID, TenantID
+│   │   │   ├── availability.go            # Availability, AvailabilityStatus
+│   │   │   ├── llm_preferences.go         # LLMPreferences
+│   │   │   ├── notification_prefs.go      # NotificationPreference, UrgencyThreshold
+│   │   │   ├── llm_context.go             # LLMContext (composed read model)
+│   │   │   ├── events.go                  # DomainEvent payload types
+│   │   │   └── errors.go                  # ErrUserNotFound, ErrConflict, ...
+│   │   ├── port/                          # interfaces required by the core
+│   │   │   ├── user_repository.go
+│   │   │   ├── availability_repository.go
+│   │   │   ├── preferences_repository.go
+│   │   │   ├── cache.go
+│   │   │   ├── object_store.go            # S3 signature put/presign
+│   │   │   └── event_publisher.go
+│   │   └── service/                       # use cases
+│   │       ├── user_service.go
+│   │       ├── availability_service.go
+│   │       ├── preferences_service.go
+│   │       ├── llm_context_service.go
+│   │       └── provisioning_service.go    # applies inbound events → user rows
+│   └── adapter/
+│       ├── inbound/
+│       │   ├── http/                      # Gin handlers, DTOs, route registration
+│       │   │   ├── user_handler.go
+│       │   │   ├── availability_handler.go
+│       │   │   ├── preferences_handler.go
+│       │   │   ├── llm_context_handler.go
+│       │   │   ├── signature_handler.go
+│       │   │   └── dto.go
+│       │   └── consumer/                  # SQS consumer for Keycloak-derived events
+│       │       └── user_event_consumer.go
+│       └── outbound/
+│           ├── postgres/                  # repository impls + migrations/
+│           ├── valkey/                    # cache impl (go-redis/v9)
+│           ├── eventbus/                  # single-topic SNS publisher + outbox runner
+│           └── s3/                        # signature object store (aws-sdk-go-v2)
+├── api/
+│   └── asyncapi.yaml                      # AsyncAPI 3.0 spec (iam.user.events — hand-authored source of
+│                                           # truth for event schemas; no REST equivalent lives here, see note below)
+├── docs/swagger/                          # OpenAPI 3 spec for the REST surface — GENERATED, not hand-authored
+│   ├── swagger.yaml                       # by `make swag` (swaggo, from handler annotations in cmd/server
+│   ├── swagger.json                       # and internal/adapter/inbound/http); checked into git; CI's
+│   └── docs.go                            # `make swag-check` regenerates and fails the build if these drift
+├── deploy/helm/                           # Chart, values-{dev,staging,prod}.yaml, templates/
+├── test/{postgres,integration,e2e,smoke,fixtures}/  # postgres/ = RLS + DB integration tests (testcontainers)
+├── Dockerfile  docker-compose.yml  Makefile  go.mod  .golangci.yml
+```
+
+**Correction (rev 0.29): there is no `api/openapi.yaml`, hand-maintained or otherwise.** This section previously listed one alongside `api/asyncapi.yaml`, implying a symmetric pair of hand-authored contracts. As-built, the REST OpenAPI spec is **generated** by `swag` (swaggo) from Gin-handler doc-comment annotations (`@Summary`, `@Param`, `@Success`, etc., across `cmd/server/swagger_info.go` and `internal/adapter/inbound/http/*.go`) into `docs/swagger/{swagger.yaml,swagger.json,docs.go}` via `make swag`; the generated artifacts are checked into the repo, and CI's `make swag-check` (`.github/scripts/check-swagger-stale.sh`) regenerates them on every PR and fails the build on any diff, so the committed spec cannot drift from the handler annotations it was built from.
+
+**Decision: no canonical `api/openapi.yaml` is introduced.** The two specs are not actually parallel cases: `platform-events`/Glue give this service no annotation-driven way to derive an AsyncAPI document from Go source, so `api/asyncapi.yaml` has to be hand-authored and stands as its own source of truth (§7.3). The REST surface has no equivalent gap — `swag` already derives the spec mechanically from the same handler code that serves the routes, and the CI staleness check makes `docs/swagger/swagger.yaml` at least as trustworthy as a hand-maintained file, without the risk of the spec silently diverging from the implementation the way a hand-maintained `api/openapi.yaml` could. Introducing one would mean either (a) hand-authoring a second REST contract that duplicates and can drift from the swaggo output, or (b) reverse-generating annotations from a spec, which `swag` does not support. Every other reference in this document to "the OpenAPI 3 contract" (§5, §13, §14, §16) means the generated `docs/swagger/swagger.yaml`, not a hand-maintained `api/` file.
+
+### 3.1 Shared library dependencies (HLD §15.4)
+
+```
+require (
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon           v1.3.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events              v1.4.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon            v1.2.1
+    github.com/aws/aws-sdk-go-v2/service/glue                      v1.x.x  // Glue Schema Registry client
+    github.com/aws/aws-sdk-go-v2/service/schemas                   v1.x.x  // schema encode/decode helpers
+)
+```
+
+`iam-keycloakclient` is **not** a dependency — the User Profile Service never touches the Keycloak Admin API. Gin middleware, logging, and tracing come from `platform-gincommon`; the pgx pool, RLS GUC injection, migrations, and pg-error helpers from `platform-pgcommon`; the outbox runner, SNS publisher, and SQS consumer from `platform-events`. The AWS Glue SDK provides schema encode/decode for `iam.user.events` payloads against the Glue Schema Registry (§7.2).
+
+### 3.2 Dependency rules (enforced in CI)
+
+- `core/domain` imports nothing outside itself.
+- `core/port` imports only `core/domain`.
+- `core/service` imports only `core/domain` and `core/port`.
+- `adapter/*` implements `core/port` and uses `core/domain` types; nothing in `core/` imports `adapter/`.
+- Enforced by `go-arch-lint` in `ci.yml`.
+
+### 3.3 Shared library integration scope
+
+This section specifies exactly how the three platform libraries are integrated into the User Profile service — which exported packages are used, where they are wired, and which features are in or out of scope. All three are private Go modules under `github.com/BCBP-SOLUTIONS-FZC-LLC/` consumed via the versions pinned in §3.1; none is deployed on its own. APIs below reflect the libraries as they exist in source, not just the HLD §15.4 summary.
+
+Integration touch-point map:
+
+```mermaid
+flowchart LR
+    subgraph svc["iam-user-profile"]
+        MAIN["cmd/server/main.go<br/>composition root"]
+        HTTP["adapter/inbound/http<br/>Gin handlers"]
+        CONS["adapter/inbound/consumer<br/>SQS (TenantOffboarded)"]
+        PG["adapter/outbound/postgres<br/>repositories"]
+        EB["adapter/outbound/eventbus<br/>publisher + outbox"]
+    end
+
+    GIN["platform-gincommon"]
+    PGC["platform-pgcommon"]
+    EVT["platform-events"]
+
+    MAIN -->|NewLogger, DefaultMiddlewares,<br/>TimeoutMiddleware, HealthHandler,<br/>InitTracingFromEnv, Shutdown| GIN
+    HTTP -->|RequestContext, ErrorResponse,<br/>PropagateHeaders| GIN
+    MAIN -->|NewPool, migrate.Runner,<br/>pgmetrics.Init/NewOTelQueryTracer| PGC
+    PG -->|RunInTx, WithGUCSet,<br/>RunInSavepoint, pg-error helpers| PGC
+    HTTP -->|GUCSet bridge,<br/>GUCSetFromContext| PGC
+    MAIN -->|NewSNSPublisher,<br/>outbox.ApplySchema, outbox.NewRunner| EVT
+    EB -->|events.NewEnvelope,<br/>outbox.Enqueue| EVT
+    CONS -.->|NewSQSConsumer<br/>TenantOffboarded subscription| EVT
+```
+
+#### 3.3.1 `platform-gincommon` — HTTP/gRPC middleware, logging, tracing
+
+The User Profile service is a **Gin HTTP service only** — it exposes no gRPC server (that is AuthZ Enrichment's adapter). Therefore only the `gincommon` and `logger` packages are used; the `grpccommon` package is **out of scope**.
+
+Packages and symbols used:
+
+| Symbol | Where | Use in User Profile |
+|---|---|---|
+| `logger.NewLogger(env)` | `main.go` | Builds the Zap-backed `port.Logger` injected into the pool, middleware config, and outbox runner |
+| `gincommon.Config{Logger, ServiceName, BuildVersion, Tracing}` | `main.go` | One config value feeding all middleware stacks; `ServiceName = "iam-user-profile"` (required — `ObservabilityMiddlewares` panics on empty). Verified against the current v1.3.0 pin (unchanged since v1.2.0): the optional `Tracing *TracingOptions` field (`Endpoint`/`Insecure`/`SampleRatio`/`EnableBaggage`) overrides `OTEL_*` env — **not set here**; tracing is configured via `OTEL_*` env + `InitTracingFromEnv`. |
+| `gincommon.TimeoutMiddleware(30*time.Second)` | router | Per-request deadline on the `/api` group; inserted **before** `DefaultMiddlewares` |
+| `gincommon.DefaultMiddlewares(cfg)` | `/api` group | Full stack = Observability + Protected (see order below) |
+| `gincommon.HealthHandler()` | `/healthz` | Liveness; registered before auth |
+| `gincommon.RequestContext(c)` | every handler | Retrieves `*domain.RequestContext{TenantID, UserID, Roles, TraceID, ClientIP}` |
+| `gincommon.PropagateHeaders(c, req)` | outbound HTTP (none at MVP) | Forwards W3C `traceparent` + identity headers on any future outbound call |
+| `gincommon.ErrorResponse` | error mapper | Standard 4xx/5xx body shape (§17) |
+| `gincommon.InitTracingFromEnv()` / `gincommon.Shutdown(logger)` | `main.go` | OTLP tracer init + graceful flush of OTel spans and Zap buffer on SIGTERM; `Shutdown` added in v1.2.0 — call after the HTTP server stops accepting connections, before `pool.Close()` |
+| `gincommon.MetricsRegisterer()` | `main.go` | **v1.3.0.** Returns the `prometheus.Registerer` that `ObservabilityMiddlewares`' own HTTP metrics are registered against. Passed to `metrics.Register(gincommon.MetricsRegisterer())` (`internal/adapter/outbound/metrics/business.go`, optional variadic param defaulting to `prometheus.DefaultRegisterer`) so business counters are explicitly confirmed to land in gincommon's registry rather than assuming `prometheus.DefaultRegisterer` and hoping the two agree. `cmd/reconciler/main.go` and tests run no gin engine, so nothing there ever calls `ObservabilityMiddlewares`; they pass nothing and keep today's behavior unchanged. |
+
+**Exact middleware order** (from the library): `DefaultMiddlewares` = `ObservabilityMiddlewares` ++ `ProtectedMiddlewares`, i.e.
+
+```
+PanicRecovery → RequestID → Tracing → CorrelationHeaders → Metrics → Logging   (Observability)
+        → RequireAuth → ContextMiddleware                                       (Protected)
+```
+
+`RequireAuth` validates `x-user-id` / `x-tenant-id` via `domain.NormalizeHeaderValue` (non-empty, ≤ 256 bytes, no ASCII controls / `U+2028` / `U+2029`) and rejects with `401` (HLD §7.2 step 1). `ContextMiddleware` then builds the `RequestContext`, parsing `x-tenant-roles` with `domain.ParseRoles` (drops invalid tokens, dedupes, role-token regex `^[a-zA-Z0-9_-]+$`). The service performs **no JWT validation** — it trusts gateway headers under mesh mTLS (§10.2).
+
+`RequirePermission` / RBAC helpers are **deliberately not used**: per-route authorization in this service is simple role/ownership checks done in handlers against `rc.Roles` and `rc.UserID` (§5.2), so the optional `gincommon` RBAC layer adds no value here.
+
+**v1.2.0 additions relevant to this service:** `metrics.RecordHTTPTimeout` / `http_request_timeout_total{method, route}` counter — incremented by `TimeoutMiddleware` when the 30 s deadline expires before the handler responds, so timeout-induced `503`s are distinguishable from other 5xx responses in the RED dashboard (§11.2). `gincommon.TraceIDFromContext(c)` and `RequestIDFromContext(c)` are available as type-safe helpers if handlers need to forward correlation IDs, but no outbound HTTP calls exist at MVP. Both are also used in the error mapper (`internal/adapter/inbound/http/middleware.go`/`errors.go`), preferred ahead of a raw OTel span read for the trace ID surfaced in `ErrorResponse`.
+
+**v1.2.1** closed a transitively-pulled grpc-go xDS RBAC/HTTP/2 CVE (GHSA-hrxh-6v49-42gf, `grpc-go` v1.81.1 → v1.82.1) and other `govulncheck` findings; no API or behavior change. **v1.3.0** added `gincommon.MetricsRegisterer()` (row above) — the only functional addition this service consumes at the current pin. The middleware order, `Config` shape, `ErrorResponse`, `NormalizeHeaderValue`/`ParseRoles`, and the v1.2.0 `Shutdown`/`TimeoutMiddleware`/`http_request_timeout_total` behavior above are unchanged from v1.2.0 through the current v1.3.0 pin — re-verified against source, not just the CHANGELOG, as part of this revision.
+
+#### 3.3.2 `platform-pgcommon` — pool, RLS GUC injection, transactions, errors
+
+This is the most deeply integrated library; it is the entire data-access substrate and the enforcement point for Layer-2 tenant isolation (§10.1).
+
+| Symbol | Where | Use in User Profile |
+|---|---|---|
+| `pgcommon.NewPool(ctx, Config{...})` | `main.go` | The single `*pgcommon.Pool`, injected into all repositories and the outbox runner. Pings on creation → fails fast on bad DSN |
+| `pgcommon.Config.PGBouncerMode` (env-driven) | `main.go` | Set from `PG_BOUNCER_MODE`; **default `false`** (dev/test run against direct Postgres — fixtures require `false`), **`true` in production/staging**. When `true`: SimpleProtocol (no named prepared statements) + transaction-local GUC injection. **No longer mutually exclusive with `GLUE_REGISTRY_NAME`** as of `platform-events` v1.4.0 — see corrected note below. |
+| `pgcommon.Config.GUCProvider = pgcommon.GUCSetFromContext` | `main.go` | Wires the pool to pull the per-request `GUCSet` from context on every acquire |
+| `pgcommon.WithGUCSet(ctx, GUCSet{...})` | `/api` GUC-bridge middleware | Stores `{UserID, TenantID, TenantRoles}` (from the typed `RequestContext`) on the request ctx for pool-time RLS injection. The bridge uses **`WithGUCSet`, not `WithValidatedGUCSet`**, by design: identity is already validated upstream — `mustRC` aborts `401` on missing identity and `x-user-id`/`x-tenant-id` are parsed to `uuid.UUID` (401 on a malformed value) before this point, so there is no raw string left for `GUCSet.Validate()` to reject. `WithValidatedGUCSet(ctx, g) (context.Context, error)` (v1.1.1; runs `GUCSet.Validate()` and maps the error → 401) remains available and is the right choice for callers that take **raw-string** GUC values straight from a header/param. |
+| `domain.GUCSet.Validate()` | (available if needed outside middleware) | Rejects `UserID` set with empty `TenantID` (`ErrInconsistentGUCSet`); rejects `TenantRoles` entries containing a comma (`ErrInvalidTenantRole`) or an empty string (`ErrEmptyTenantRole` — v1.1.1). Called internally by `WithValidatedGUCSet`. |
+| `pgcommon.RunInTx(ctx, pool, opts, fn)` | repositories / services | Every write; injects `app.user_id` / `app.tenant_id` / `app.tenant_roles` as `SET LOCAL` (txn-local) and commits the business row + outbox row atomically |
+| `pgcommon.RunInTxWithRetry` / `…Opts` | contended writes | `40001`/`40P01` retry with optional backoff+jitter (`RetryOptions`); used only where contention is real |
+| `pgcommon.RunInSavepoint` | idempotent create | Lets the default-row seeding sub-step roll back independently inside the provisioning txn |
+| `pgcommon.IsUniqueViolation` / `IsForeignKeyViolation` / `IsCheckViolation` / `IsNotNullViolation` / `IsDeadlock` / `IsSerializationFailure` / `ConstraintName` | error mapping | Maps pg `SQLSTATE` to HTTP codes (§17) — never raw string matching (HLD §9.3). `IsDeadlock` (`40P01`) and `IsSerializationFailure` (`40001`) are used by `RunInTxWithRetry` internally and available for any custom retry logic. |
+| `pgcommon.Pool.Health(ctx)` | `/readyz` | Pool liveness + utilization snapshot (`Healthy`, `TotalConns`, `IdleConns`, `AcquiredConns`, `MaxConns`, `Utilization`); ctx given a 5 s timeout internally |
+| `pgcommon.Pool.Stat() *pgxpool.Stat` | ops/metrics | Point-in-time pool statistics snapshot; useful for custom Prometheus gauges or debug endpoints |
+| `pgcommon.Pool.DrainAndClose(ctx)` | `main.go` shutdown | Graceful shutdown: marks pool closed, waits for in-flight `WithConn`/`WithTx` callbacks to finish, then force-closes. Registered first in the LIFO defer chain so it runs last, after the outbox runner and consumer have stopped (§13). |
+| `pgcommon.ConfigFromEnv() (Config, []ConfigWarning)` | `main.go` | Builds `Config` from env vars (`DATABASE_URL`, `PG_*`). Returns structured `ConfigWarning{Key, Reason}` items for insecure `sslmode`, invalid values, and missing credentials. Log via `logger.Warn` at startup; do not silently discard — misconfigured env vars surface here, not at first query. |
+| `pgcommon.Config.Logger` / `migrate.Runner.Logger` (both typed against `pkg/domain.Logger`) | `main.go`, `cmd/reconciler/main.go` | **v1.2.0** retyped both fields against a new **public** `domain.Logger` interface — previously an internal, externally-unimplementable type, so no caller could actually satisfy it. New `internal/adapter/outbound/postgres/logger_adapter.go`'s `LoggerAdapter` bridges this service's own logger into it, wired into both `pgcommon.Config.Logger` and `migrate.Runner.Logger` in `main.go` and `cmd/reconciler/main.go` — Postgres slow-query warnings and migration output now land in the same structured-logging sink as everything else, instead of going nowhere. |
+| `migrate.Runner{DSN, Logger}.Up(ctx)` | `main.go` | Runs `postgres/migrations/` on startup; appends `lock_timeout=30s` for rolling-deploy safety |
+| `pgmetrics.Init(serviceName, buildVersion)` | `main.go` | Registers pg Prometheus collectors **before** `NewPool` |
+| `pgmetrics.NewOTelQueryTracer(tracer)` | `Config.Tracer` | Per-query OTel spans — pass the result as `Config.Tracer`; use the `trace.Tracer` from the active OTel provider |
+| `Config.SlowQueryThreshold = 200ms` | `main.go` | Slow-query WARN logs |
+| `NewSlowQueryTracer(threshold, logger)` | (standalone, if needed) | Standalone constructor for the slow-query tracer; not needed when using `NewPool` (which wires it automatically), but available for custom pgx connections |
+| `SlowQueryTracer.SetSlowQueryHook(func())` | `main.go` (optional) | Callback fired on every slow query — wire to a Prometheus counter increment to produce a `pgcommon_slow_query_total` time series; optional but recommended for alerting on query regressions |
+| `SlowQueryTracer.SetLogTenantID(bool)` / `SetAllowFullStatements(bool)` | `main.go` (opt-in) | `SetLogTenantID(true)` opts into logging `tenant_id` in slow-query entries; **keep `false` in production** (privacy). `SetAllowFullStatements(true)` opts into full SQL text in slow-query log entries; keep `false` to prevent query parameters from reaching logs (§10.4). Both default `false`. |
+
+**The GUC names are fixed by the library**: `app.user_id`, `app.tenant_id`, `app.tenant_roles`. Under `PGBouncerMode=true` they are set with `set_config(..., true)` (transaction-local) at the start of each `RunInTx`/`WithConn`, so they clear at commit and cannot leak across the pooled backend — this is the mechanism the §4.3 RLS policies depend on. **Pool sizing (§16 B7):** `Config.MinConns = 0` under PgBouncer transaction pooling — verified against the current `platform-pgcommon` v1.2.1 pin (unchanged since v1.1.1): the library keeps `MinConns: 0` **only when `PGBouncerMode: true`** (PgBouncer manages the backend pool, so the pool holds no idle server connections between requests; CHANGELOG v1.1.0). In **direct-Postgres mode** (dev/test, `PGBouncerMode: false`) a `MinConns` of `0` is replaced by the library default **`2`** (`pool.go`: `if cfg.MinConns == 0 && !cfg.PGBouncerMode { cfg.MinConns = 2 }`; `PG_MIN_CONNS` default 2). `Config.MaxConns = 10–20` per pod instance (exact value to be confirmed during load testing and set via `pool_size` accordingly). **GUC-bridge middleware:** the bridge calls `pgcommon.WithGUCSet(ctx, GUCSet{UserID, TenantID, TenantRoles})` to store the identity for pool-time injection. It **deliberately uses `WithGUCSet` rather than `WithValidatedGUCSet`**: by this point the identity has already been validated upstream — `mustRC` aborts `401` on missing identity, and `x-user-id`/`x-tenant-id` have been parsed to `uuid.UUID` (401 on a malformed value) — so there is no raw string left for `GUCSet.Validate()` to reject, and re-validating already-typed UUIDs buys no new safety. `WithValidatedGUCSet` (v1.1.1; runs `GUCSet.Validate()` → `ErrInconsistentGUCSet` / `ErrInvalidTenantRole` / `ErrEmptyTenantRole`, mapped to `401`) is the correct choice for callers that receive GUC values as **raw strings**; it is available but redundant for this caller. **Slow-query logger defaults (§10.4):** `SetLogTenantID` and `SetAllowFullStatements` both default to `false`; do not change these in production — GUC values and SQL text must not reach logs (privacy/data-residency). Wire `SetSlowQueryHook` to a Prometheus counter so slow queries are observable without enabling full SQL logging. **PgBouncer mode is env-driven and defaults off (§12):** `PGBouncerMode` is set from `PG_BOUNCER_MODE` and **defaults to `false`** — development and tests run against direct Postgres (the test fixtures explicitly set `PGBouncerMode: false`); production/staging set `PG_BOUNCER_MODE=true`. The LLD's "`= true`" elsewhere describes the production setting, not the code default. When it is `true`, migrations must bypass PgBouncer (`MIGRATION_DATABASE_URL` on the direct 5432 port, since advisory locks are session-scoped). **Correction (rev 0.27): `PG_BOUNCER_MODE=true` is no longer mutually exclusive with `GLUE_REGISTRY_NAME`.** Under `platform-events` v1.3.0, `GlueCodec` wrote its binary 18-byte header directly into `outbox_events.payload`, which is not valid JSONB and would be silently corrupted under simple-query protocol — `main.go` panicked at startup if both were set. **`platform-events` v1.4.0** (§3.3.3) moved Glue wire-format encoding from outbox-enqueue time to SNS-publish time via the new `events.WithCodec` publisher hook; `outbox_events.payload` now always holds plain, schema-validated JSON regardless of `GLUE_REGISTRY_NAME`, so the conflict no longer exists and the startup panic has been removed from `main.go`. `GLUE_REGISTRY_NAME` may now be set in every environment, including production, where Helm defaults `PG_BOUNCER_MODE=true`. **v1.1.2 and v1.2.1** (the intervening pins between v1.1.1 and the current v1.2.1) each close outstanding `govulncheck` findings (Go toolchain, `golang.org/x/text`); no other API or behavior change beyond the v1.2.0 `domain.Logger` retyping documented above.
+
+#### 3.3.3 `platform-events` — outbox, SNS publisher, SQS consumer
+
+User Profile is a **single-topic producer** (`iam.user.events`). So it uses the outbox + SNS publisher fully. It also has **one active SQS subscription — `TenantOffboarded` on `iam.tenant.events`** (queue `tenant-lifecycle-user-profile-q`, corrected in rev 0.30 — see §7.1), which drives the tenant-wide GDPR scrub (§7.1, §8.7a, §16 C14); the `inbound/consumer` adapter is wired to that live subscription (no longer forward-compat-only), with `processed_events` idempotency (§4.2).
+
+| Symbol | Where | Use in User Profile |
+|---|---|---|
+| `outbox.ApplySchema(ctx, runner)` | `main.go` | Creates `outbox_events` / `outbox_dead_letters` via embedded migrations `001–007` (v1.2.0 adds 005–007 for lease-column index, pruning index, and dead-letter housekeeping) — run after business migrations |
+| `events.NewEnvelope(type, source, payload, opts...)` | service layer (`eventbus/publisher.go`) | Builds the CloudEvents-aligned envelope (v1.3.0); `source = "iam-user-profile"`, `ID` is UUID v7 (dedup key). Options used: `WithTenantID`/`WithTraceID` (from `RequestContext`/active span) plus the v1.3.0 `WithSubject`, `WithActor`, `WithSchemaID` (Glue schema version UUID → `dataschema`). v1.3.0 renamed the envelope JSON keys to CloudEvents (`data`/`time`/`specversion`/`dataschema`) — see §7.3. `Publisher.Enqueue` no longer sets `SchemaID` on the envelope at enqueue time (**v1.4.0** change, row below) — the SNS publisher's configured `events.Codec` sets it at publish time instead. |
+| `outbox.Enqueue(ctx, tx, env)` | inside `RunInTx` | Writes the event row in the **same** `pgx.Tx` as the business change (no dual-write). As of **v1.4.0**, the payload written here is always plain, schema-validated JSON — Glue wire-format encoding no longer happens at this stage (row below). |
+| `events.NewSNSPublisher(SNSConfig{TopicARN, Region}, opts...)` | `main.go` | Single SNS publisher → `iam.user.events`; **no RoutingPublisher** (HLD §9.2 — only Org & Membership needs one). **v1.4.0** adds the `events.WithCodec(codec events.Codec)` publisher option (row below); `main.go` passes this service's `GlueCodec`/`NoopCodec`. |
+| `events.WithCodec(codec)` / `events.WithConsumerCodec(codec)` (`pkg/events/publisher.go`, `pkg/events/codec.go`) | `main.go` (publisher only — no consumer-side codec is configured) | **v1.4.0.** Moves wire-format encoding of an envelope's payload from outbox-enqueue time to immediately before SNS publish. `internal/adapter/outbound/eventbus/codec.go`'s `GlueCodec` and `NoopCodec` implement `events.Codec` directly (`Encode` takes `json.RawMessage`; both gained a `Decode` method for interface completeness) and are wired via `events.NewSNSPublisher(..., events.WithCodec(rawCodec))`. Resolves the architectural limitation where `GlueCodec`'s binary 18-byte header broke `outbox_events.payload` (JSONB) under `PGBouncerMode` — see the corrected §3.3.2 note on the removed startup panic. `events.WithConsumerCodec` exists for symmetry on the consumer side but is unused here, since this service's one active subscription (`TenantOffboarded`) carries no Glue-encoded payload. |
+| `outbox.NewRunner(Config{Pool, Publisher, PollInterval:500ms, BatchSize:50, MaxAttempts:5, DrainTimeout:30s, PublishConcurrency:5, PublishTimeout:10s, StartupJitter:5s, ClaimLeaseDuration:10m, Logger})` | `main.go` | Background publisher; `Pool` is the `*pgcommon.Pool`; `Stop()` drained before pool close (LIFO defers). `ClaimLeaseDuration` (v1.1.0) hides a claimed record from other runner instances until it is published or the lease expires, replacing the prior optimistic-locking approach. `StartupJitter` desynchronises horizontally-scaled replicas on startup; use 5–10 s in production. |
+| `outbox.Runner.ReprocessDeadLetters(ctx, limit)` (+ v1.3.0 DLQ API) | admin/scheduled job | v1.1.0: moves up to `limit` dead-letter records back to `outbox_events` for re-delivery. **v1.3.0 adds selective DLQ management:** `ListDeadLetters(ctx, DLQFilter, limit) ([]DeadLetterRecord, error)`, `ReprocessDeadLettersWith(ctx, DLQFilter, limit)` (filtered replay), and `DiscardDeadLetters(ctx, DLQFilter, limit)` (permanent delete; increments `outbox_dead_letters_discarded_total`). `DLQFilter{EventType, TenantID, FailedBefore}` — zero value matches all; migration 008 adds the `(event_type, tenant_id)` DLQ index. Safe to call from a `CronJob` or admin endpoint. |
+| `outbox.Runner.PrunePublished(ctx, olderThan time.Duration, limit int) (int64, error)` | scheduled `CronJob` | **v1.2.0.** Deletes successfully-published records from `outbox_events` that are older than `olderThan` (up to `limit` rows per call), preventing unbounded table growth. Applies a 30 s internal DB timeout. **Must be called periodically** — without pruning `outbox_events` grows without bound and will degrade poll-cycle performance. Wire a Kubernetes `CronJob` (e.g. daily, `olderThan: 24h, limit: 10000`) alongside the existing dead-letter reprocess job. The runner deletes published rows itself in normal flow; `PrunePublished` handles the accumulation of older published records that the in-cycle cleanup may have missed. |
+| `config.LoadOutbox()` / `config.LogWarningsTo(logger, warnings)` | `main.go` | **v1.2.0.** `config.LoadOutbox()` reads outbox env vars (see §12) and returns a typed config with a `Warnings []ConfigWarning` field for misconfigured or missing vars. `config.LogWarningsTo(logger, outboxEnv.Warnings)` emits them via the structured logger (falls back to `stderr` if logger is nil). Call both before constructing `outbox.NewRunner` so startup misconfiguration is surfaced immediately rather than at first poll cycle. **v1.3.0** adds `config.RunnerConfigFromEnv(env, pool, publisher, logger)` (builds `outbox.Config` from env directly) and `config.SQSConsumerOptions(env)` (assembles `[]ConsumerOption` from env), reducing wiring boilerplate in `main.go`. |
+| `events.NewSQSConsumer(SQSConfig{QueueURL, Region, MaxMessages}, handler, opts...)` | `adapter/inbound/consumer` | **One active subscription: `TenantOffboarded`** on `iam.tenant.events` (queue `tenant-lifecycle-user-profile-q`, §7.1), dispatched to `ProvisioningService.ScrubTenant` (§7.1, §8.7a) — no longer forward-compat-only as of rev 0.26; options available: `WithConcurrency`, `WithVisibilityTimeout`, `WithDeadLetterHandler`, `WithMaxReceiveCount`, `WithDrainTimeout`. v1.1.0: panicking handlers are recovered and logged; malformed envelopes are deleted and counted as `events_consumed_total{status=malformed}`. |
+| `events.TraceIDFromContext(ctx)` | SQS handler (future) | v1.1.0: retrieves the publishing service's OTel trace ID injected by `NewSQSConsumer`; use in consumer-side log lines and child spans if the SQS consumer is activated. |
+| `events.SystemTenantID` / `events.WithSystemTenant()` | not used at MVP | v1.1.0: sentinel for background/cross-tenant events. User Profile always has a tenant context; provided for completeness if a future maintenance task needs to publish without a per-tenant context. |
+| `events.metrics.Init` / OTel | implicit | Publish/consume Prometheus + tracing come from the library; v1.1.0 adds `outbox_leased_total` gauge and `outbox_dead_letters_total` counter (alert on `rate() > 0`). |
+
+**HMAC signing/verification (`events.Sign`/`Verify`/`VerifyEnvelope`) is out of scope** for User Profile. HMAC guards the raw Keycloak webhook boundary, which only the Event Consumer terminates (HLD §5.3); User Profile receives provisioning as authenticated in-mesh HTTP calls (§7.1), and any SNS→SQS delivery is trusted AWS-internal transport. The `Envelope` is published with its UUID v7 `ID` as the dedup key so every downstream consumer (Audit, AuthZ, Workflow) stays idempotent (HLD §9.3).
+
+**Retryable-error handling (v1.1.0):** The SNS adapter now wraps transient AWS errors (`ThrottlingException`, `ServiceUnavailable`, `InternalFailure`, `RequestTimeout`) in `domain.RetryableError`. The outbox `OutboxService` detects retryable errors and reschedules the record *without* advancing its attempt counter toward `MaxAttempts`, so transient SNS throttling never dead-letters an event. The threshold becomes `MaxAttempts + 1` only for non-retryable permanent failures.
+
+---
+
+## 4. Data Model
+
+Database: `user_profile` on the shared RDS PostgreSQL Multi-AZ instance (HLD §7.1). Fronted by PgBouncer in transaction-pooling mode. The pool is created with `pgcommon.NewPool(... PGBouncerMode: <PG_BOUNCER_MODE>, GUCProvider: pgcommon.GUCSetFromContext, MinConns: 0, MaxConns: 10–20 ...)` — `PGBouncerMode` is env-driven (`true` in production/staging where PgBouncer fronts the DB, `false` in dev/test; §3.3.2); `MinConns: 0` applies under PgBouncer transaction pooling (the library keeps it `0` only when `PGBouncerMode: true`; direct-Postgres mode defaults it to `2` — §3.3.2); `MaxConns` is set in the range 10–20 per pod instance with the exact value confirmed during load testing (§3.3.2, §16 B7).
+
+The schema below extends the HLD §7.4 baseline. Additions beyond the HLD are explicitly marked **(LLD addition)** with rationale; everything else is reproduced verbatim from the HLD. The `citext` and `pgcrypto` extensions are required.
+
+**Entity-relationship overview.** `users` is the hub (its `id` is the Keycloak `sub`); its own primary key is the **composite `PRIMARY KEY (id, tenant_id)`** (`users_pkey`, §4.2) — not `id` alone with a separate FK-target constraint. The four child tables hang off it via a **composite `(user_id, tenant_id)` foreign key** — not `user_id` alone — referencing `users(id, tenant_id)`, satisfied directly by that primary key's own index. Using the composite key means the DB itself prevents a child row from referencing a `users` row in a different tenant; a plain `REFERENCES users(id)` FK would leave that gap open. All four FKs carry `ON DELETE CASCADE`. `user_availability` and `user_llm_preferences` are 1:1 (one row per user); `user_notification_preferences` (one row per event type) and `user_emails` (one row per address) are 1:N. `user_availability.delegate_id` is a *soft* reference to another user — validated in the service layer, **not** a database FK (§4.2) — shown dashed. `processed_events` is a standalone operational table (not tenant-scoped, no FK). Mermaid has no array type, so `text[]`/`uuid[]` columns appear as `text_array`/`uuid_array`.
+
+```mermaid
+erDiagram
+    USERS ||--o| USER_AVAILABILITY : "has (1:1)"
+    USERS ||--o| USER_LLM_PREFERENCES : "has (1:1)"
+    USERS ||--o{ USER_NOTIFICATION_PREFERENCES : "has many"
+    USERS ||--o{ USER_EMAILS : "has many"
+    USERS ||..o{ USER_AVAILABILITY : "is delegate for (soft ref, not FK)"
+
+    USERS {
+        uuid id PK "= keycloak sub; composite PK with tenant_id"
+        uuid tenant_id PK "RLS scope; NOT NULL; composite PK with id"
+        citext username "UNIQUE (tenant_id, username); nullable"
+        citext email "nullable; NULL = no active primary email"
+        text display_name
+        boolean display_name_overridden "user overrode IdP value"
+        text job_title
+        boolean job_title_overridden "user overrode IdP value"
+        jsonb credentials "key->value map (map[string]string)"
+        text signature_key "bare S3 key"
+        text signature_image_hash
+        text phone
+        text timezone
+        text locale
+        user_status status "ENUM: active|disabled|deleted"
+        user_source source "ENUM: local|federated"
+        boolean provisional "lazy-stub flag"
+        bigint record_version "optimistic lock; CHECK > 0"
+        timestamptz created_at
+        timestamptz updated_at
+        timestamptz deleted_at
+    }
+
+    USER_AVAILABILITY {
+        uuid user_id PK "FK (user_id, tenant_id) -> users"
+        uuid tenant_id "FK anchor; NOT NULL"
+        user_availability_status status "ENUM: available|ooo|busy"
+        timestamptz ooo_from
+        timestamptz ooo_until
+        uuid delegate_id "soft ref -> users.id"
+        text note
+        bigint record_version "CHECK > 0"
+        timestamptz updated_at
+    }
+
+    USER_LLM_PREFERENCES {
+        uuid user_id PK "FK (user_id, tenant_id) -> users"
+        uuid tenant_id "FK anchor; NOT NULL"
+        text preferred_model "empty-string sentinel default"
+        text writing_tone "service-validated: formal|technical|concise|persuasive|neutral"
+        text_array templates "inline prompt templates; NOT NULL DEFAULT {}; max 20; no NULLs"
+        text_array context_documents "inline text snippets; NOT NULL DEFAULT {}; max 10; no NULLs"
+        bigint record_version "CHECK > 0"
+        timestamptz updated_at
+    }
+
+    USER_NOTIFICATION_PREFERENCES {
+        uuid user_id PK "FK (user_id, tenant_id) -> users"
+        text event_type PK "open vocabulary"
+        uuid tenant_id "FK anchor; NOT NULL"
+        text_array channels "NOT NULL DEFAULT {}; max 4; no NULLs"
+        urgency_threshold_level urgency_threshold "ENUM: any|normal|high|critical"
+        bigint record_version "CHECK > 0"
+        timestamptz created_at
+        timestamptz updated_at
+        timestamptz deleted_at
+    }
+
+    USER_EMAILS {
+        uuid id PK
+        uuid user_id "FK (user_id, tenant_id) -> users"
+        uuid tenant_id "FK anchor; NOT NULL"
+        citext email "UNIQUE active: (tenant_id, email) WHERE deleted_at IS NULL"
+        boolean is_primary "UNIQUE active: (user_id) WHERE is_primary AND deleted_at IS NULL"
+        timestamptz verified_at "NULL = unverified; replaces verified boolean"
+        email_source source "ENUM: local|sso|import|admin"
+        bigint record_version "CHECK > 0"
+        timestamptz created_at
+        timestamptz updated_at
+        timestamptz deleted_at
+    }
+
+    PROCESSED_EVENTS {
+        text event_id PK "composite PK; TEXT — also accepts external broker message IDs"
+        text consumer PK "composite PK with event_id"
+        timestamptz processed_at
+    }
+```
+
+### 4.1 Extensions and enums
+
+```sql
+CREATE EXTENSION IF NOT EXISTS citext;
+CREATE EXTENSION IF NOT EXISTS pgcrypto;   -- gen_random_uuid()
+
+-- user_status ENUM (replaces CHECK constraint — stricter, faster index scans)
+CREATE TYPE user_status              AS ENUM ('active', 'disabled', 'deleted');
+CREATE TYPE user_availability_status AS ENUM ('available', 'ooo', 'busy');
+CREATE TYPE urgency_threshold_level  AS ENUM ('any', 'normal', 'high', 'critical');
+CREATE TYPE email_source             AS ENUM ('local', 'sso', 'import', 'admin');
+CREATE TYPE user_source              AS ENUM ('local', 'federated');  -- replaces CHECK on users.source
+CREATE TYPE writing_tone             AS ENUM ('formal', 'technical', 'concise', 'persuasive', 'neutral'); -- (rev 0.30) replaces CHECK on user_llm_preferences.writing_tone
+CREATE TYPE notification_channel     AS ENUM ('email', 'sms', 'in_app', 'push'); -- (rev 0.30) validates user_notification_preferences.channels[] elements
+```
+
+**Correction (rev 0.30):** the two ENUM types above were missing from this list — they exist in `000001_schema.up.sql:18,20` alongside the other five.
+
+### 4.2 Tables
+
+#### `users`
+
+```sql
+CREATE TABLE users (
+  id                   uuid NOT NULL,              -- = keycloak_sub (NOT generated here)
+  tenant_id            uuid NOT NULL,
+  username             citext,                     -- per-tenant unique, NOT global (see partial unique index below)
+  email                citext,                              -- NULL when user has no active primary email (see sync_primary_email trigger, §4.5)
+  display_name              text,
+  display_name_overridden   boolean NOT NULL DEFAULT false, -- (LLD/B5) true = user explicitly set; IdP refresh skips (§8.2, §16 B5)
+  job_title                 text,
+  job_title_overridden      boolean NOT NULL DEFAULT false, -- (LLD/B5) true = user explicitly set; IdP refresh skips (§8.2, §16 B5)
+  credentials          jsonb NOT NULL DEFAULT '{}', -- (LLD rev 0.6) key->value map, e.g. {"certifications":"P.Eng, PMP","employee_id":"E-1042"}; merged on PATCH
+  signature_key        text,                       -- bare S3 object key (NOT a URL); see §10.3
+  signature_image_hash text,                       -- SHA-256 hex of the signature image bytes
+  signature_version_id text,                        -- (LLD/W3) S3 versionId of the confirmed object; endpoint 14 pins the presigned GET to it so served bytes always match signature_image_hash (§16 C13). Nullable (pre-W3 rows / no signature).
+  phone                text,
+  timezone             text NOT NULL DEFAULT 'UTC',  -- validated IANA tz name in service layer
+  locale               text NOT NULL DEFAULT 'en-US',-- validated BCP-47 tag in service layer
+  status               user_status NOT NULL DEFAULT 'active',               -- ENUM (replaces CHECK)
+  source               user_source NOT NULL DEFAULT 'local',                  -- (LLD addition) ENUM replaces CHECK
+  provisional          boolean NOT NULL DEFAULT false,  -- (LLD addition) true = lazily self-provisioned stub awaiting enrichment (§9.1a)
+  signature_erasure_pending boolean NOT NULL DEFAULT false, -- (LLD/K2) true = GDPR-scrub committed but the S3 signature object's versions are not yet confirmed erased in both regions; the `signature-erasure` reconciler (§13) converges it (§8.7)
+  last_idp_sync_at     timestamptz,               -- (LLD/L2) CloudEvents `time` of the most recent Keycloak-derived attribute change applied via endpoint 16; recency high-water mark so an out-of-order webhook can't regress email/name (§8.8.16). NULL until the first IdP sync.
+  record_version       bigint NOT NULL DEFAULT 1 CHECK (record_version > 0),   -- (LLD addition) optimistic-lock token; bumped by trigger (§4.5)
+  created_at           timestamptz NOT NULL DEFAULT now(),
+  updated_at           timestamptz NOT NULL DEFAULT now(),
+  deleted_at           timestamptz,
+  CONSTRAINT users_pkey               PRIMARY KEY (id, tenant_id)   -- composite PK; also the FK target for child tables (see note below)
+);
+
+-- Indexes
+CREATE INDEX idx_users_tenant_id     ON users (tenant_id);
+CREATE INDEX idx_users_email         ON users (email);
+CREATE INDEX idx_users_status        ON users (status);
+CREATE INDEX idx_users_tenant_status ON users (tenant_id, status) WHERE deleted_at IS NULL; -- tenant-wide filtered listings (active/disabled only)
+CREATE INDEX idx_users_sig_erasure   ON users (id) WHERE signature_erasure_pending; -- (K2) reconciler sweep of pending signature-object erasures; tiny partial index
+
+-- (rev 0.30) Uniqueness is enforced by PARTIAL UNIQUE INDEXES, not table-level
+-- UNIQUE constraints — this is a real behavioral choice, not just naming: the
+-- WHERE clause excludes soft-deleted rows, so a deleted user's email/username
+-- is free for another user to take. A plain UNIQUE(tenant_id, username) would
+-- forbid that reuse.
+CREATE UNIQUE INDEX users_tenant_email_active_idx    ON users (tenant_id, email)
+    WHERE status <> 'deleted';
+CREATE UNIQUE INDEX users_tenant_username_active_idx ON users (tenant_id, username)
+    WHERE username IS NOT NULL AND username <> '' AND status <> 'deleted';
+```
+
+Notes:
+
+- **`id` is the Keycloak `sub`.** It is supplied by the inbound provisioning event (Event Consumer → `POST /internal/users`), never generated by this service. This makes the User Profile row a 1:1 projection of the Keycloak identity and lets every other service join on `sub` without a translation table.
+- **`username` is unique *per tenant*, not globally** *(LLD fix)*. The HLD §7.4 wrote `username citext UNIQUE`, which is a single global index — it would forbid two tenants from each having a user "asha". Since this is a multi-tenant single-table model, uniqueness is scoped to `(tenant_id, username)`. `username` is nullable (federated JIT users may arrive without one). Flagged for HLD §7.4 amendment in §16.
+- **`signature_key`** *(renamed from `signature_url`)* stores the **bare S3 object key**, never a URL. Presigned URLs are minted at read time (§8.5, §10.3); persisting a URL would bake in an expiring/region-specific value. The HLD §5.5/§7.4 field name `signature_url` is preserved at the API boundary (§5.4 #14) for compatibility; only the storage column is renamed for accuracy. Flagged in §16.
+- **`credentials`** *(LLD rev 0.6)* is a **`jsonb` key→value map** (`map[string]string`), **not** a `text[]` of bare strings. Keys are credential categories (e.g. `certifications`, `employee_id`, `org`) and values are the corresponding labels (a value may itself be a comma-separated list). This is what enables **partial-merge PATCH semantics** (endpoint #3, §5.4): supplied keys are merged into the stored map and keys named in `delete_credentials[]` are removed, without rewriting the whole field. A flat `text[]` cannot express this — deletion would have to be by value rather than by label, and merge/patch would be impossible. Validated in the service layer at **≤ 32 keys, each key ≤ 64 chars, each value ≤ 64 chars** (values match `^[a-zA-Z0-9-/(). ]+$`). Stored as `jsonb`; the repository pre-serialises the map with `json.Marshal` before binding — this is required because PgBouncer transaction-pooling uses the simple-query protocol, which cannot bind a binary `jsonb` parameter, and is unrelated to the data-model choice. The earlier HLD/LLD `text[]` (`["P.Eng","PMP"]`) form is superseded; flagged for HLD §7.4 amendment in §16 A6.
+- **`record_version`** *(LLD addition)* is the optimistic-concurrency token used by §9.1 (a monotonic counter, not the `updated_at` timestamp — timestamps collide under sub-millisecond concurrent writes). It and `updated_at` are maintained automatically by the trigger in §4.5.
+- **`source`** *(LLD addition)* is a `user_source` ENUM (`'local' | 'federated'`) — same pattern as `user_status`, `email_source`, etc. (replaces a `text … CHECK` constraint; stricter, faster on index scans, enforced at type level). Records whether the row was created from a local-account provisioning event or a federated `IDENTITY_PROVIDER_FIRST_LOGIN` JIT event (HLD §8.2.4). Useful for support and for deciding which fields are authoritative (federated rows may have name/title overwritten by SAML attributes on each login — conditional on `_overridden` flags; see §8.2 and §16 B5). Adding a new source value requires `ALTER TYPE user_source ADD VALUE` (no full table rewrite in PostgreSQL ≥ 12).
+- **`display_name_overridden` / `job_title_overridden`** *(LLD addition, §16 B5)* per-field boolean flags, both `DEFAULT false`. When a user explicitly PATCHes `display_name` or `job_title` via endpoint #3, the service sets the corresponding flag to `true`. Subsequent SSO attribute refreshes (endpoint #16, Event Consumer) skip any field whose flag is `true` — the user's chosen value is preserved. On first JIT provisioning the flags are `false`, so the IdP-supplied values are always written initially. These flags are never exposed in the public API response body; they are internal write-control metadata only. A `tenant_admin`/`owner` can reset a flag to `false` by sending `display_name_overridden: false` in a PATCH — this re-enables IdP sync for that field on next login.
+- **`status` lifecycle**: `active` → `disabled` ↔ `active`, and `active`/`disabled` → `deleted` (terminal). **`disabled`** is set by the Event Consumer (endpoint 16) when Keycloak emits a user-disable event (admin deactivation that stops login without deleting the account — distinct from GDPR delete); it is reversible by a matching enable event. Disabled users are still **returned** by reads (with a `status:"disabled"` flag) so dashboards can show "(deactivated)" on historical assignees, but they hold no active session (Keycloak blocks login). **`status='deleted'` + `deleted_at`** implements the GDPR soft-delete: PII is scrubbed but the row (and its `id`) is retained for audit FK integrity (HLD §13.3, §8.9). Read behaviour for deleted rows is defined in §5.4; a `deleted` row is never transitioned back. See §15. `status` is a native PostgreSQL `user_status` ENUM (replacing the prior `CHECK` constraint) — stricter, faster on index scans, and enforced at the type level; adding a new value requires `ALTER TYPE … ADD VALUE` (no full table rewrite in PostgreSQL ≥ 12).
+- **`email` uniqueness** is scoped to `(tenant_id, email)` — the same pattern as `username`. A global `UNIQUE(email)` would wrongly forbid the same address from existing under two different tenants. **Correction (rev 0.30):** this is enforced by the partial unique index `users_tenant_email_active_idx` (`WHERE status <> 'deleted'`), not a plain table-level `UNIQUE` constraint — see the DDL above. The index doubles as a lookup index, so no separate `idx_users_email` is strictly necessary for equality lookups, but the standalone `idx_users_email` on `email` alone is retained for cross-tenant admin queries (support tooling).
+- **Indexes**: `idx_users_tenant_id` supports all RLS-filtered list queries; `idx_users_email` supports cross-tenant admin lookups; `idx_users_status` supports dashboard and reporting queries that filter by lifecycle state.
+- **`email` / `username`** are projections mirrored from Keycloak; this service treats them as read-mostly and updates them only from `UserUpdated`-class inbound events (email change) — see §7.1.
+- **Correction (rev 0.28): the actual primary key is the composite `PRIMARY KEY (id, tenant_id)` (`users_pkey`), not `id uuid PRIMARY KEY` plus a separate `uq_users_id_tenant UNIQUE (id, tenant_id)` constraint** as this section previously documented (and as the §4 ER-overview note previously cited). The as-built `000001_schema.up.sql` never declares a standalone `id`-only primary key or a `uq_users_id_tenant` constraint — it declares `CONSTRAINT users_pkey PRIMARY KEY (id, tenant_id)` directly. This is the correct model, not a workaround bolted onto a simpler one: `id` alone is the Keycloak `sub` and is expected to be globally unique in practice, but the schema does not rely on that assumption — every lookup is RLS-scoped by `tenant_id` regardless (§10.1), and the composite key makes that scoping structural rather than incidental. It still serves the same role a separate `uq_users_id_tenant` constraint would have: PostgreSQL requires an FK's referenced columns to be covered by a unique constraint, and the primary key's own index on `(id, tenant_id)` satisfies that directly, with no additional two-column unique constraint or index needed — the previously-documented standalone `idx_users_id_tenant` index (removed from the DDL above) was therefore also redundant with the PK's own index, not a separate requirement. Each child table's `FOREIGN KEY (user_id, tenant_id) REFERENCES users(id, tenant_id)` then makes it impossible at the DB level for a child row to reference a `users` row under a different `tenant_id`, closing the cross-tenant mismatch gap that a plain `REFERENCES users(id)` FK leaves open.
+
+#### `user_availability`
+
+```sql
+CREATE TABLE user_availability (
+  user_id          uuid NOT NULL,
+  tenant_id        uuid NOT NULL,
+  status           user_availability_status NOT NULL DEFAULT 'available', -- ENUM (replaces CHECK)
+  ooo_from         timestamptz,
+  ooo_until        timestamptz,
+  delegate_id      uuid,                                              -- display pointer only (§2.3); the UserAvailabilityChanged event payload field is delegate_user_id (see note)
+  note             text NOT NULL DEFAULT '',                          -- free-text OOO note shown in the dashboard (≤ 500 chars, service-validated); deliberately NOT named auto_message (it is not auto-sent)
+  record_version   bigint NOT NULL DEFAULT 1 CHECK (record_version > 0), -- (LLD addition) optimistic token (§4.5, §9.1)
+  updated_at       timestamptz NOT NULL DEFAULT now(),
+  -- No created_at / deleted_at: singleton shadow of the parent users row (see "Lifecycle columns" note below)
+  CONSTRAINT user_availability_pkey      PRIMARY KEY (user_id, tenant_id),
+  CONSTRAINT fk_user_availability_user   FOREIGN KEY (user_id, tenant_id)
+                                             REFERENCES users(id, tenant_id) ON DELETE CASCADE,
+  CONSTRAINT chk_ooo_window              CHECK (
+                                             status <> 'ooo'
+                                             OR (ooo_from IS NOT NULL AND ooo_until IS NOT NULL AND ooo_until >= ooo_from)
+                                           )
+);
+
+-- Indexes
+CREATE INDEX idx_user_avail_tenant ON user_availability (tenant_id);
+CREATE INDEX idx_user_avail_ooo    ON user_availability (tenant_id, status)
+                                     WHERE status <> 'available'; -- OOO expiry sweep (§8.9, in-process ticker — not a CronJob) + dashboard queries
+CREATE INDEX idx_user_avail_delegate ON user_availability (tenant_id, delegate_id)
+                                     WHERE delegate_id IS NOT NULL; -- (review J1) inbound-pointer cleanup on delegate delete/disable (§8.7, §8.8.16)
+CREATE INDEX user_availability_ooo_sweep_idx ON user_availability (ooo_until)
+                                     WHERE status = 'ooo' AND ooo_until IS NOT NULL; -- (rev 0.30) narrower partial index the §8.9 OOO-expiry sweep actually scans
+```
+
+**Correction (rev 0.30), same bug class as the rev-0.28 `users` fix:** the actual primary key is the composite `CONSTRAINT user_availability_pkey PRIMARY KEY (user_id, tenant_id)` (`000001_schema.up.sql:78`), not `PRIMARY KEY (user_id)` alone as previously documented — consistent with every other child table's composite `(user_id, tenant_id)` FK target. Also corrected: the CHECK constraint is named `chk_ooo_window`, not `ooo_window_valid`, and is materially stricter than documented — it requires **both** `ooo_from` and `ooo_until` to be set whenever `status = 'ooo'` (the previously-documented version would have permitted `status = 'ooo'` with no dates at all); and `idx_user_avail_delegate` is keyed on `(tenant_id, delegate_id)`, not `delegate_id` alone.
+
+`delegate_id` is **not** a foreign key with `REFERENCES users(id)` enforced at the DB level on purpose: although the delegate is normally in the same tenant, enforcing the FK would couple availability writes to user-row existence ordering during bulk imports. Referential validity is checked in the service layer (the delegate must be an `active` user in the same tenant) and surfaced as `422` if invalid.
+
+**Pointer lifecycle after the target is invalidated (review J1).** Write-time validation guarantees the pointer is valid *when set*, but the referenced delegate can be **deleted or disabled later**. Because it is a soft reference (no FK, so no `ON DELETE SET NULL`), the service is responsible for cleaning up **inbound** pointers: when a user is **GDPR-deleted** (§8.7) or **disabled** (endpoint 16), the same transaction runs `UPDATE user_availability SET delegate_id = NULL WHERE tenant_id = <target> AND delegate_id = :id RETURNING user_id` (covered by `idx_user_avail_delegate`), emits `UserAvailabilityChanged` per affected delegator, **and post-commit evicts `up:user:{tenant}:{delegator}` for each `RETURNING` delegator (review K1)** — the sweep is a local write to those delegators' availability, so their cache must be invalidated like any other local write (§6.3), else the stale delegate pointer is re-served from cache for up to the 300 s TTL. Without this, a delegator's row would dangle at a scrubbed/deactivated identity and the dashboard header (HLD §10.5) would render "delegating to Deleted user". The delegator's `status` is **not** changed by this sweep — they remain OOO; only the now-invalid delegate pointer is cleared (distinguishing "delegate gone" from "delegator returned" — the latter is owned by User Profile alone: the §8.9 Path B `ooo_until` sweep or the user's own endpoint #5, never a delegation-end or a delegate becoming invalid; review J2).
+
+**Naming (intentional).** The column and the public API request/response field are both `delegate_id`; only the `UserAvailabilityChanged` **event payload** uses the more descriptive `delegate_user_id` (§7.4) — this column-vs-event distinction is deliberate, not an inconsistency. The OOO display string column is `note` (free text rendered in the dashboard), deliberately **not** `auto_message`, which would wrongly imply the platform sends it automatically.
+
+**Lifecycle columns (`created_at` / `deleted_at`) — deliberately omitted on `user_availability` and `user_llm_preferences`.** These two tables are **singleton shadows** of the parent `users` row (exactly one row per user, no independent lifecycle), so neither column would carry information:
+
+- `created_at` would always equal `users.created_at` — both child rows are seeded in the **same** `RunInTx` as the parent during provisioning (§8.8.15). Storing it again is duplication, not signal; read it from the parent row.
+- `deleted_at` would imply a soft-delete semantics these tables do not have. GDPR delete **hard-deletes** them (`DELETE FROM user_availability WHERE user_id = $1`, and likewise `user_llm_preferences`; §8.7), so a soft-delete marker would mislead future readers. This is the deliberate contrast with `user_notification_preferences`, which **does** carry `deleted_at` because it supports per-row (per-event-type) soft-delete and reactivation — a semantics that genuinely needs the column.
+
+Both tables keep `updated_at` (maintained by the §4.5 `touch_row` trigger) and `record_version` for optimistic concurrency. See §16 A8.
+
+#### `user_llm_preferences`
+
+```sql
+CREATE TABLE user_llm_preferences (
+  user_id             uuid NOT NULL,
+  tenant_id           uuid NOT NULL,                       -- (LLD addition, for RLS — see §4.3)
+  preferred_model     text NOT NULL DEFAULT '',                 -- empty-string sentinel; the service always writes this column explicitly, so the default is never reached. A hard-coded model name here would be a maintenance hazard (model names change). Service-layer validated against the RAG & Generation allow-list.
+  writing_tone        writing_tone,                             -- (rev 0.30) nullable ENUM, NULL = preference not set — NOT a text sentinel, IS type-level-enforced (see note below)
+  templates           text[] NOT NULL DEFAULT '{}',             -- inline prompt-template strings (≤ 20 entries, each ≤ 500 chars); stored verbatim, not UUID references
+  context_documents   text[] NOT NULL DEFAULT '{}',             -- always-included inline context snippets (≤ 10 entries, each ≤ 1000 chars); stored verbatim, not UUID references
+  record_version      bigint NOT NULL DEFAULT 1 CHECK (record_version > 0), -- (LLD addition) optimistic token (§4.5, §9.1)
+  updated_at          timestamptz NOT NULL DEFAULT now(),
+  -- No created_at / deleted_at: singleton shadow of the parent users row (see "Lifecycle columns" note below)
+  CONSTRAINT user_llm_preferences_pkey      PRIMARY KEY (user_id, tenant_id),
+  CONSTRAINT fk_user_llm_preferences_user   FOREIGN KEY (user_id, tenant_id)
+                                                REFERENCES users(id, tenant_id) ON DELETE CASCADE,
+  CONSTRAINT chk_context_documents_max_10   CHECK (array_length(context_documents, 1) IS NULL OR array_length(context_documents, 1) <= 10),
+  CONSTRAINT chk_context_documents_no_nulls CHECK (array_position(context_documents, NULL::text) IS NULL),
+  CONSTRAINT chk_templates_max_20           CHECK (array_length(templates, 1) IS NULL OR array_length(templates, 1) <= 20),
+  CONSTRAINT chk_templates_no_nulls         CHECK (array_position(templates, NULL::text) IS NULL)
+);
+
+-- Indexes
+CREATE INDEX idx_user_llm_prefs_tenant ON user_llm_preferences (tenant_id);
+```
+
+**Correction (rev 0.30), same bug class as the rev-0.28 `users` fix:** the actual primary key is the composite `CONSTRAINT user_llm_preferences_pkey PRIMARY KEY (user_id, tenant_id)` (`000001_schema.up.sql:104`), not `PRIMARY KEY (user_id)` alone. Also, `writing_tone` is the nullable `writing_tone` ENUM (`000001_schema.up.sql:99`, values `formal|technical|concise|persuasive|neutral`, §4.1), not a `text NOT NULL DEFAULT ''` sentinel — it **is** enforced at the type level, contrary to what this section previously said; `NULL` (not `''`) means "preference not set".
+
+The HLD §7.4 row has no `tenant_id`. **(LLD addition)**: a `tenant_id` column is added so the table can carry the same RLS policy as every other tenant-scoped table (HLD §7.2 requires *every domain row* in `user_profile` to have an indexed, required `tenant_id`). Without it, RLS could not be applied and the table would be the weak link in Layer-2 isolation. `preferred_model` is validated against an allow-list **owned by the RAG & Generation Service**, fetched via an outbound `GET {RAG_SERVICE_URL}/api/internal/models` call *(rev 0.31: this is a call this service makes **to** the RAG & Generation Service, not a route this service exposes — no `models` route exists in this service's own router, and there is no `/v1` segment; corrected from a previously-documented `GET /api/v1/internal/models`, which read as this service's own API namespace)* on service startup and refreshed on a 5-minute TTL. This keeps the catalogue in one place (RAG & Generation Service, which is responsible for actually calling the Claude API) and lets it change without a User Profile migration or config redeployment. If the fetch fails, the last cached list is used (fail-open for the write validation only — RAG & Generation Service re-validates the stored model name at inference time). The allow-list is enforced at the service layer, not as a DB CHECK constraint, for the same reason. See §16 B3. `context_documents` and `templates` store **inline free text**, not references. Earlier drafts modelled them as `uuid[]` pointers into a separate document/template service; no such service exists or is planned in this platform, so the columns hold the actual content the user always wants applied — `context_documents` holds context snippets / excerpts (≤ 10 entries, each ≤ 1000 chars) and `templates` holds prompt-template strings (≤ 20 entries, each ≤ 500 chars). The RAG & Generation Service consumes this text **directly** when assembling the system prompt (generation-flow step 5); there is nothing to resolve, look up, or own across a service boundary, and no risk of dangling references. Cardinality and per-element length are enforced primarily at the API layer (`max=10`/`max=20`, `dive,min=1`); the DB adds defense-in-depth CHECKs: `chk_context_documents_max_10` / `chk_templates_max_20` (`array_length` returns `NULL` on an empty array, so the `IS NULL` branch explicitly allows `'{}'`), and `chk_context_documents_no_nulls` / `chk_templates_no_nulls`, which reject any array containing a `NULL` element — PostgreSQL's `NOT NULL` column modifier does not propagate into array elements, so this must be enforced explicitly.
+
+#### `user_notification_preferences`
+
+```sql
+CREATE TABLE user_notification_preferences (
+  user_id           uuid NOT NULL,
+  tenant_id         uuid NOT NULL,                          -- (LLD addition, for RLS)
+  event_type        text NOT NULL,                          -- e.g. 'tender_assigned', 'approval_needed'
+  channels          text[] NOT NULL DEFAULT '{}',           -- ["email","sms","in_app"]; '{}' = explicitly muted for this event type
+  urgency_threshold urgency_threshold_level NOT NULL DEFAULT 'any', -- ENUM (replaces CHECK)
+  record_version    bigint NOT NULL DEFAULT 1 CHECK (record_version > 0),
+  created_at        timestamptz NOT NULL DEFAULT now(),
+  updated_at        timestamptz NOT NULL DEFAULT now(),
+  deleted_at        timestamptz,
+  CONSTRAINT user_notification_preferences_pkey    PRIMARY KEY (user_id, tenant_id, event_type), -- soft-delete is final: service UPDATEs deleted_at, never re-inserts
+  CONSTRAINT fk_user_notification_preferences_user FOREIGN KEY (user_id, tenant_id)
+                                                       REFERENCES users(id, tenant_id) ON DELETE CASCADE,
+  CONSTRAINT chk_channels_max_4    CHECK (cardinality(channels) <= 4), -- (rev 0.30) actual expression is `cardinality(channels) <= 4`, not `array_length`-based; behaviorally equivalent
+  CONSTRAINT chk_channels_no_nulls CHECK (array_position(channels, NULL::text) IS NULL)
+);
+
+-- Indexes
+CREATE INDEX idx_user_notif_prefs_tenant ON user_notification_preferences (tenant_id);
+CREATE INDEX idx_user_notif_event        ON user_notification_preferences (event_type);
+CREATE INDEX idx_user_notif_active       ON user_notification_preferences (user_id, event_type)
+                                           WHERE deleted_at IS NULL; -- partial: skips soft-deleted rows
+```
+
+**Soft-delete semantics (Option A):** `(user_id, event_type)` is the natural PK and soft-delete is treated as final. The service layer always `UPDATE … SET deleted_at = now()` rather than `DELETE`, and never re-inserts a row for the same pair. To "restore" a preference the service clears `deleted_at` (sets it back to `NULL`) via an explicit reactivation path — it does not insert a new row. This keeps the PK simple and avoids the unique-constraint conflict that would arise from re-inserting after a soft-delete.
+
+`channels` entries are validated against `{email, sms, in_app, push}` in the service layer. An empty array `'{}'` is **explicitly permitted** and means the user has muted that event type across all channels — it is distinct from a missing row (no preference recorded) and must be interpreted as opted-out by the Notification Service. To re-enable notifications the client sends a non-empty channels array; to mute, it sends `[]`. Deleting the preference row entirely resets to the tenant default. `event_type` is an open vocabulary aligned with the Notification Service's catalogue (HLD §10.4) — it is not constrained by a CHECK so new notification types can be added without a User Profile migration.
+
+#### `user_emails` *(HLD §7.1 lists this table; schema defined here)*
+
+The HLD database topology (§7.1) lists `user_emails` among the `user_profile` tables but does not give its DDL. This LLD defines it as the secondary/historical email index used for federated-identity email matching and email-change history:
+
+```sql
+CREATE TABLE user_emails (
+  id           uuid NOT NULL DEFAULT gen_random_uuid(),
+  user_id      uuid NOT NULL,
+  tenant_id    uuid NOT NULL,
+  email        citext NOT NULL,
+  is_primary   boolean NOT NULL DEFAULT false,
+  verified_at  timestamptz,                        -- NULL = unverified; non-NULL = timestamp of verification (replaces verified boolean)
+  source       email_source NOT NULL DEFAULT 'local', -- how the email was added: local | sso | import | admin
+  record_version bigint NOT NULL DEFAULT 1 CHECK (record_version > 0),
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  updated_at     timestamptz NOT NULL DEFAULT now(),
+  deleted_at     timestamptz,
+  CONSTRAINT pk_user_emails              PRIMARY KEY (id),
+  CONSTRAINT fk_user_emails_user         FOREIGN KEY (user_id, tenant_id)
+                                             REFERENCES users(id, tenant_id) ON DELETE CASCADE,
+  CONSTRAINT chk_primary_must_be_verified CHECK (NOT is_primary OR verified_at IS NOT NULL) -- primary email must be verified
+);
+
+-- Indexes
+CREATE INDEX idx_user_emails_user_tenant       ON user_emails (user_id, tenant_id);             -- covers user_id-only lookups via left-prefix; FK check and join performance
+CREATE INDEX idx_user_emails_primary_lookup    ON user_emails (user_id, tenant_id, is_primary, deleted_at, verified_at DESC)
+                                                 WHERE is_primary = true AND deleted_at IS NULL; -- covers sync_primary_email Case 2 fallback SELECT; makes it constant-time
+CREATE UNIQUE INDEX uq_user_emails_active ON user_emails (tenant_id, email)
+                                            WHERE deleted_at IS NULL;                       -- allows email reuse after soft-delete; historical rows retained
+CREATE UNIQUE INDEX user_emails_primary_idx ON user_emails (user_id, tenant_id)
+                                            WHERE is_primary = true AND deleted_at IS NULL; -- enforces at most one active primary email per user
+```
+
+**Correction (rev 0.30):** this index is named `user_emails_primary_idx` and keyed on `(user_id, tenant_id)`, not `uq_user_primary_email` on `user_id` alone as previously documented (`internal/adapter/outbound/postgres/migrations/000002_indexes.up.sql:53-54`).
+
+Rationale: federated JIT (HLD §8.2.4 / §5.3) matches an incoming SSO identity to an existing user "from email match". A dedicated table lets a user carry more than one verified address (corporate alias migrations) and records which address each row matched on. The primary address is mirrored back onto `users.email`. This is flagged in §16 as confirm-with-product, since the HLD does not detail multi-email semantics.
+
+#### `processed_events` (consumer idempotency, HLD §9.3)
+
+```sql
+CREATE TABLE processed_events (
+  event_id     text NOT NULL,                     -- TEXT, not uuid: internal envelope IDs are UUIDs, but this table also dedupes replayed SQS/SNS deliveries whose broker message IDs are external strings the service does not control
+  consumer     text NOT NULL,
+  processed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (event_id, consumer)               -- composite: same event may be processed by different consumers; this PK is the table's sole job (idempotency), so there is no event_type column — it is never queried and would only add write overhead per consumed event
+);
+
+CREATE INDEX processed_events_processed_at_idx ON processed_events (processed_at); -- (rev 0.31: actual name; prevents full table scan on the 24h in-process maintenance sweep, §13 — not a CronJob, and not hourly)
+```
+
+Used by the inbound SQS consumer (§7.1). **Idempotency pattern**: the consumer always inserts with `ON CONFLICT DO NOTHING` and inspects the rows-affected count — `1` means the event is new and should be processed; `0` means it is a duplicate and should be silently skipped. This avoids exception handling on PK violations and is safe under concurrent consumers because the PK constraint serialises concurrent duplicate deliveries at the DB level.
+
+```sql
+-- Consumer idempotency check (executed inside RunInTx before handler logic)
+INSERT INTO processed_events (event_id, consumer)
+VALUES ($1, $2)
+ON CONFLICT DO NOTHING;
+-- rowsAffected == 0 → duplicate; return early without processing
+```
+
+**Pruning** of rows older than 8 days is performed by a Kubernetes `CronJob` (`deploy/helm/templates/`) run hourly. Deletes are **batched** to avoid long-held locks and write amplification at scale — the CronJob script loops until rows-affected reaches zero:
+
+```sql
+-- Repeat until rowsAffected = 0
+DELETE FROM processed_events
+WHERE event_id IN (
+  SELECT event_id FROM processed_events
+  WHERE processed_at < now() - interval '8 days'
+  LIMIT 10000
+);
+```
+
+PostgreSQL does not support `LIMIT` directly on `DELETE`, so the subquery form is required. Batching at 10 000 rows keeps each statement fast, avoids table-level lock contention, and prevents a single large delete from spiking replication lag. The library does not self-prune this table. The outbox tables (`outbox_events`, `outbox_dead_letters`) are **not** hand-written — they are created by `outbox.ApplySchema` at startup (HLD §7.3 note, §9.2); the `outbox.Runner` deletes successfully-published rows itself, and `outbox_dead_letters` is retained for manual inspection (alerted on, §11.2).
+
+### 4.3 Row-Level Security
+
+Per HLD §7.2 (Layer 2), every tenant-scoped table carries an RLS policy keyed on the `app.tenant_id` GUC, which `platform-pgcommon` injects transaction-locally (`SET LOCAL`) under PgBouncer transaction-pooling mode. The connection role lacks `BYPASSRLS`. The `true` (missing-ok) flag on `current_setting('app.tenant_id', true)` is critical: without it, any connection that hasn't had the GUC set (e.g. a raw `psql` session, a misconfigured pool, or a direct admin query outside `RunInTx`) would raise an error rather than silently returning `NULL`. With `missing_ok = true`, an unset GUC evaluates to `NULL`, which makes `tenant_id = NULL::uuid` always false — so the policy denies all rows rather than erroring or, worse, allowing everything. This is the correct fail-closed behaviour.
+
+```sql
+ALTER TABLE users                          ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_availability              ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_llm_preferences           ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_notification_preferences  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_emails                    ENABLE ROW LEVEL SECURITY;
+
+-- FORCE RLS: enforces policies even for the table owner, preventing accidental bypass
+-- if role assignments change or a superuser-adjacent role is granted in future.
+ALTER TABLE users                          FORCE ROW LEVEL SECURITY;
+ALTER TABLE user_availability              FORCE ROW LEVEL SECURITY;
+ALTER TABLE user_llm_preferences           FORCE ROW LEVEL SECURITY;
+ALTER TABLE user_notification_preferences  FORCE ROW LEVEL SECURITY;
+ALTER TABLE user_emails                    FORCE ROW LEVEL SECURITY;
+
+-- DEFAULT DENY: strip all PUBLIC privileges so no accidental access path can exist.
+-- The application role (user_profile_app) is granted only what it needs explicitly.
+REVOKE ALL ON users                         FROM PUBLIC;
+REVOKE ALL ON user_availability             FROM PUBLIC;
+REVOKE ALL ON user_llm_preferences          FROM PUBLIC;
+REVOKE ALL ON user_notification_preferences FROM PUBLIC;
+REVOKE ALL ON user_emails                   FROM PUBLIC;
+
+-- ── Audit logging on policy violations ──────────────────────────────────────
+-- PostgreSQL RLS has no native violation callback; the USING clause simply
+-- filters rows. We intercept suspicious cases (GUC not set, or GUC set to a
+-- non-matching tenant) in a SECURITY DEFINER helper that logs to rls_violation_log
+-- before returning false. Normal queries (correct GUC, matching tenant) pay only
+-- the cost of the uuid comparison — the log branch is never entered.
+
+CREATE TABLE IF NOT EXISTS rls_violation_log (
+  id               bigserial   PRIMARY KEY,
+  occurred_at      timestamptz NOT NULL DEFAULT now(),
+  session_role     text        NOT NULL DEFAULT session_user,
+  violation_type   text        NOT NULL,    -- 'missing_or_invalid_guc' | 'cross_tenant_access' | 'missing_primary_email'
+  app_tenant_id    uuid,                    -- value of app.tenant_id GUC (NULL if not set / malformed)
+  row_tenant_id    uuid        NOT NULL,    -- tenant_id of the row that was blocked
+  user_id          uuid,                    -- subject user where applicable (enables fast indexed dedup)
+  table_name       text        NOT NULL,
+  client_addr      inet        DEFAULT inet_client_addr(),       -- network origin of the session
+  application_name text        DEFAULT current_setting('application_name', true), -- identifies misbehaving service
+  query_text       text        -- populated explicitly in INSERT (not as column DEFAULT — avoids evaluating current_query() on every row)
+);
+
+CREATE INDEX idx_rls_violation_log_dedup
+  ON rls_violation_log (user_id, row_tenant_id, violation_type, occurred_at DESC)
+  WHERE user_id IS NOT NULL; -- partial: only indexes rows where user_id is set (dedup path)
+
+-- RLS is permanently DISABLED on this table to prevent recursion:
+-- rls_check_tenant() is SECURITY DEFINER and writes here; if this table
+-- ever gained an RLS policy the INSERT inside the function would re-invoke
+-- the policy, causing infinite recursion or silent failure.
+-- This is intentional and must never be changed.
+ALTER TABLE rls_violation_log DISABLE ROW LEVEL SECURITY;
+
+CREATE INDEX idx_rls_violation_log_time ON rls_violation_log (occurred_at); -- pruning CronJob range scan
+
+-- Rate-limit: only the migrator + owner may write; app role gets INSERT only.
+-- The app role never queries this table directly.
+REVOKE ALL ON rls_violation_log FROM PUBLIC;
+GRANT  INSERT ON rls_violation_log TO user_profile_app;
+GRANT  SELECT, INSERT, DELETE ON rls_violation_log TO user_profile_migrator;
+
+CREATE OR REPLACE FUNCTION rls_check_tenant(row_tenant_id uuid, tbl text)
+RETURNS boolean
+LANGUAGE plpgsql
+STRICT                    -- returns NULL (= row hidden, fail-closed) if either input is NULL;
+                          -- avoids executing the body when row_tenant_id IS NULL (impossible given
+                          -- NOT NULL column constraints, but safe belt-and-suspenders)
+SECURITY DEFINER          -- runs as owner; can write to rls_violation_log regardless of caller role
+SET search_path = public  -- prevents search_path hijacking; no writable schema precedes public
+AS $$
+DECLARE
+  app_tenant uuid;
+BEGIN
+  -- Fast path: single inline GUC cast, no intermediate variable, minimal branching.
+  -- On the hot path (correct GUC, matching tenant) this is the only work done.
+  -- If the GUC is malformed the cast raises an exception; the inner handler swallows
+  -- it and falls through to the slow/logging path below.
+  BEGIN
+    IF row_tenant_id = current_setting('app.tenant_id', true)::uuid THEN
+      RETURN true;   -- USING clause: true = row is visible to caller
+    END IF;
+  EXCEPTION WHEN others THEN
+    NULL;  -- malformed GUC → fall through; app_tenant stays NULL for violation log
+  END;
+
+  -- Slow path: GUC not set, malformed, or cross-tenant mismatch.
+  -- Re-parse the GUC so the violation log captures the bad value.
+  BEGIN
+    app_tenant := current_setting('app.tenant_id', true)::uuid;
+  EXCEPTION WHEN others THEN
+    app_tenant := NULL;  -- treat malformed GUC as missing → fail-closed
+  END;
+
+  -- Guard: sample at 1% to prevent log flooding under misconfigured-client attacks
+  -- or large scans with wrong GUC. Every violation category is still visible in
+  -- monitoring via violation_type; sampling only reduces volume.
+  IF random() < 0.01 THEN
+    INSERT INTO rls_violation_log (violation_type, app_tenant_id, row_tenant_id, table_name, query_text)
+    VALUES (
+      CASE WHEN app_tenant IS NULL THEN 'missing_or_invalid_guc' ELSE 'cross_tenant_access' END,
+      app_tenant,
+      row_tenant_id,
+      tbl,
+      current_query()   -- evaluated only here, inside the 1% sample branch — not on every row.
+                        -- current_query() is the standard PL/pgSQL function for this purpose;
+                        -- if ever deprecated, replace with a JOIN on pg_stat_activity.query
+                        -- (using pg_backend_pid()) in a post-hoc query against the log.
+    );
+  END IF;
+
+  RETURN false;   -- USING clause: false = row is hidden (fail-closed)
+END;
+$$;
+
+-- Retention: rls_violation_log is pruned by the same hourly CronJob that prunes
+-- processed_events (§4.2). Retain 30 days — long enough for post-incident forensics.
+-- Uses the same batched-delete pattern to avoid lock contention:
+--   DELETE FROM rls_violation_log WHERE id IN (
+--     SELECT id FROM rls_violation_log WHERE occurred_at < now() - interval '30 days' LIMIT 10000
+--   );
+
+-- Performance note: rls_check_tenant() is called once per row during a scan.
+-- For the hot POST /users:batch path (served from Valkey first) this is the cache-miss
+-- fallback and the overhead is acceptable.
+-- For heavy reporting scans or analytics on cold data, replace the function call
+-- with the bare inline expression on those tables:
+--   USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+-- This trades per-row audit logging for scan speed; violations are then caught at
+-- the service layer (structured logs on empty result sets) rather than at the DB level.
+
+-- Explicit FOR ALL with BOTH a USING (read/visibility) and a WITH CHECK
+-- (write/INSERT+UPDATE) clause. WITH CHECK is stated explicitly rather than
+-- relying on Postgres's "omitted WITH CHECK falls back to USING" behaviour, so
+-- that INSERTs (provisioning, §8.1/§8.2) and UPDATEs are constrained to the
+-- caller's tenant — a row can never be written with a foreign tenant_id.
+CREATE POLICY tenant_isolation ON users
+  FOR ALL
+  USING      (rls_check_tenant(tenant_id, 'users'))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+-- identical FOR ALL ... USING rls_check_tenant(...) ... WITH CHECK policy on each
+-- of the other four tenant-scoped tables.
+
+-- processed_events is NOT tenant-scoped (operational table) → no RLS,
+-- accessed only by the consumer using the service role.
+```
+
+**Invariant: `tenant_id` is never NULL on any tenant-scoped table.** All five tables declare `tenant_id uuid NOT NULL`. This is a load-bearing constraint for RLS correctness: the policy `rls_check_tenant(tenant_id, ...)` compares `row_tenant_id = app_tenant` — if `tenant_id` were nullable, a `NULL` row value would make the comparison evaluate to `NULL` (not `false`), which PostgreSQL treats as not satisfying the `USING` clause, silently hiding the row. While that would still be fail-closed, it would mask a data-integrity bug rather than rejecting it. The `NOT NULL` constraint ensures any write that omits `tenant_id` is rejected at the column level before RLS is even evaluated, and the composite FK `FOREIGN KEY (user_id, tenant_id) REFERENCES users(id, tenant_id)` on child tables means no child row can exist without a valid `(user_id, tenant_id)` pair in `users`. This invariant must be preserved in all future migrations — adding a nullable `tenant_id` to any table, or removing `NOT NULL`, is a breaking RLS change.
+
+Because the GUC is set with `SET LOCAL` inside `pgcommon.RunInTx` / `WithConn`, it is cleared at transaction end and cannot leak across the pooled backend connection between unrelated requests (HLD §7.2 step 3). Operator support tooling that must read across tenants uses the separate `admin_readonly` `BYPASSRLS` role and writes a `cross_tenant_access` audit event (HLD §7.2 Layer 3); the User Profile Service itself never uses that role.
+
+**Least-privilege role.** The service connects as a dedicated `user_profile_app` role that holds only `SELECT, INSERT, UPDATE, DELETE` on its own tables and **no DDL** (migrations run as a separate `user_profile_migrator` role at startup, §4.4), no `BYPASSRLS`, and no access to other services' schemas. This bounds the blast radius of a compromised connection to RLS-scoped data in this one database.
+
+**`admin_readonly` BYPASSRLS role safety.** Operator support tooling uses a separate `admin_readonly` role with `BYPASSRLS` for cross-tenant reads. This role is strictly read-only — it holds only `SELECT`, never `INSERT/UPDATE/DELETE`:
+
+```sql
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO admin_readonly;
+-- No INSERT, UPDATE, DELETE — enforced at role level, not just convention.
+```
+
+Every session opened by `admin_readonly` writes a `cross_tenant_access` audit event (HLD §7.2 Layer 3). The role is never used by the application service itself and its usage is monitored separately from `rls_violation_log`.
+
+**Provisioning writes and the RLS actor.** The internal provisioning endpoints (§5.3 #15–17) create or mutate a user under the *target* tenant. The Event Consumer therefore calls them with the target tenant's `x-tenant-id` and a reserved system principal `x-user-id` (the well-known UUID `00000000-0000-0000-0000-0000000000a1`, "iam-system"), so the GUC-bridge builds `GUCSet{UserID: system, TenantID: target}` — which passes `GUCSet.Validate()` (tenant present) and makes the INSERT's `WITH CHECK` succeed for the new row. The first `users` row for a brand-new tenant is written under that tenant's GUC; no row is ever inserted without a tenant context. The system principal is recognised only on `/api/v1/internal/*` routes (NetworkPolicy-restricted to in-mesh service callers, §10.2) and is rejected on public routes.
+
+### 4.4 Migrations
+
+Migrations live in `internal/adapter/outbound/postgres/migrations/` and run via `platform-pgcommon`'s `migrate.Runner` at startup (`Runner{DSN}.Up(ctx)` — HLD §15.3 main.go), which appends `lock_timeout=30s` to the DSN to avoid long lock waits during deploys. (The `users.signature_erasure_pending boolean NOT NULL DEFAULT false` column and `idx_users_sig_erasure` partial index, review K2, are a single additive migration — the constant default is catalog metadata in PostgreSQL ≥ 11, no table rewrite; the index builds `CONCURRENTLY`. The `users.last_idp_sync_at timestamptz` column, review L2, is likewise purely additive nullable — no backfill: `NULL` means "no IdP sync applied yet," so the first endpoint-16 event for each user applies unconditionally and sets the high-water mark.) `outbox.ApplySchema` runs separately, after the business migrations. Migrations are forward-only and additive where possible; column drops are split across two releases (deprecate-then-drop) to stay compatible with rolling deploys of 3–10 replicas.
+
+**RLS safety during migrations.** `user_profile_migrator` owns the tables and therefore would normally bypass RLS — but `FORCE ROW LEVEL SECURITY` (§4.3) overrides ownership bypass, so policies apply to the migrator role too. To prevent migrations from being blocked by their own RLS policies (e.g. a `SELECT` needed for a data migration with no `app.tenant_id` GUC set), the migrator role is granted `BYPASSRLS` explicitly and narrowly:
+
+```sql
+-- Granted only to the migrator role, never to the application role.
+ALTER ROLE user_profile_migrator BYPASSRLS;
+```
+
+The application role (`user_profile_app`) is **not** granted `BYPASSRLS` — it always operates under RLS. To verify this invariant survives each migration, the CI pipeline runs a post-migration check:
+
+```sql
+-- CI verification: fails if app role has BYPASSRLS or if RLS is disabled on any table.
+SELECT rolname, rolbypassrls
+FROM pg_roles
+WHERE rolname = 'user_profile_app' AND rolbypassrls = true;
+-- must return 0 rows
+
+SELECT tablename, rowsecurity, forcerls
+FROM pg_tables
+WHERE schemaname = 'public'
+  AND tablename IN ('users','user_availability','user_llm_preferences',
+                    'user_notification_preferences','user_emails')
+  AND (rowsecurity = false OR forcerls = false);
+-- must return 0 rows
+```
+
+If either query returns rows the migration pipeline fails and the deploy is blocked.
+
+**RLS integration tests (run in CI against a real PostgreSQL instance via `testcontainers`).** These three cases must pass after every migration:
+
+```sql
+-- Case 1: Missing GUC → fail-closed (0 rows, no error)
+RESET app.tenant_id;
+SELECT count(*) FROM users;
+-- expect: 0
+
+-- Case 2: Cross-tenant write → rejected
+SET LOCAL app.tenant_id = 'aaaaaaaa-0000-0000-0000-000000000001';
+INSERT INTO users (id, tenant_id, email, ...) VALUES (gen_random_uuid(), 'bbbbbbbb-0000-0000-0000-000000000002', ...);
+-- expect: ERROR (new row violates WITH CHECK policy)
+
+-- Case 3: Malformed GUC → fail-closed (0 rows, no error — EXCEPTION handler catches bad cast)
+SET LOCAL app.tenant_id = 'not-a-uuid';
+SELECT count(*) FROM users;
+-- expect: 0
+```
+
+These are the canonical fail-closed tests that validate the `rls_check_tenant` function, the `EXCEPTION` guard, and the `WITH CHECK` constraint together. They live in `test/postgres/rls_test.go` and run as part of the repository integration-test suite (separated from the adapter package tests so the RLS suite can be invoked independently via `go test ./test/postgres/...` without pulling in the full adapter package, and skipped by default in fast unit-test runs via build tag).
+
+### 4.5 Triggers — `updated_at` and optimistic-lock version
+
+`updated_at` and `record_version` are maintained by the database, not by application code, so every write path (including the rare direct/operator UPDATE) keeps them correct and the §9.1 optimistic-concurrency guard is reliable.
+
+The trigger carries a `WHEN (OLD.* IS DISTINCT FROM NEW.*)` guard so it fires **only when a row actually changes**. This matters for the provisioning upsert (§5.4 #15): a replayed at-least-once event whose `COALESCE` produces an identical row writes nothing, so `record_version` does not churn and a concurrent optimistic-lock holder is never spuriously invalidated.
+
+```sql
+CREATE OR REPLACE FUNCTION touch_row() RETURNS trigger AS $$
+BEGIN
+  NEW.updated_at := now();
+  NEW.record_version := OLD.record_version + 1;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- WHEN guard: skip no-op UPDATEs entirely (no updated_at move, no version bump).
+-- (rev 0.30: trigger names corrected to the as-built `<table>_touch_row` form)
+CREATE TRIGGER users_touch_row        BEFORE UPDATE ON users
+  FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION touch_row();
+CREATE TRIGGER user_availability_touch_row BEFORE UPDATE ON user_availability
+  FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION touch_row();
+CREATE TRIGGER user_llm_preferences_touch_row BEFORE UPDATE ON user_llm_preferences
+  FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION touch_row();
+CREATE TRIGGER user_notification_preferences_touch_row BEFORE UPDATE ON user_notification_preferences
+  FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION touch_row();
+CREATE TRIGGER user_emails_touch_row  BEFORE UPDATE ON user_emails
+  FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION touch_row();
+
+-- Invariant: users.email must always equal the email of the active primary row
+-- in user_emails (is_primary = true AND deleted_at IS NULL), or NULL if none exists.
+-- This trigger is the sole enforcement point for that invariant.
+--
+-- Fires AFTER so the user_emails row is already committed and visible.
+CREATE OR REPLACE FUNCTION sync_primary_email() RETURNS trigger AS $$
+DECLARE
+  next_email text;
+BEGIN
+  -- Case 1: row is (or becomes) the active primary → push email to users.
+  IF NEW.is_primary = true AND NEW.deleted_at IS NULL THEN
+    UPDATE users
+    SET    email = NEW.email
+    WHERE  id        = NEW.user_id
+      AND  tenant_id = NEW.tenant_id
+      AND  email IS DISTINCT FROM NEW.email;  -- skip no-op write; avoids WAL churn
+
+  -- Case 2: row was primary but is now demoted or soft-deleted → find next primary.
+  ELSIF OLD.is_primary = true AND (NEW.is_primary = false OR NEW.deleted_at IS NOT NULL) THEN
+
+    -- Single SELECT: returns NULL into next_email if no active primary exists.
+    -- idx_user_emails_primary_lookup covers this query (see index block below).
+    -- ORDER BY verified_at DESC NULLS LAST: deterministic; prefers most recently verified.
+    SELECT email INTO next_email
+    FROM   user_emails
+    WHERE  user_id    = NEW.user_id
+      AND  tenant_id  = NEW.tenant_id
+      AND  is_primary = true
+      AND  deleted_at IS NULL
+    ORDER BY verified_at DESC NULLS LAST
+    LIMIT 1;
+    -- next_email is NULL when no successor exists (LIMIT 1 on empty result sets NULL).
+
+    -- Guard: skip write if value would not change (avoids unnecessary WAL entry).
+    UPDATE users
+    SET    email = next_email
+    WHERE  id        = NEW.user_id
+      AND  tenant_id = NEW.tenant_id
+      AND  email IS DISTINCT FROM next_email;
+
+    -- NULL email semantics:
+    -- users.email = NULL means the system has no valid primary email for this user.
+    -- This is intentional and must be treated as an alert condition, NOT as "unknown"
+    -- or a value to silently skip. Do not COALESCE to the old value — that would hide
+    -- the inconsistency. Downstream code must handle NULL email explicitly.
+    --
+    -- Data-quality alert: deduplicated over a 5-minute window per user to prevent
+    -- flooding when multiple rapid updates occur on the same row.
+    -- NOTE: logged to rls_violation_log for now (semantic mismatch — data quality vs
+    -- RLS violation); extract to data_quality_alerts table in a future migration.
+    IF next_email IS NULL THEN
+      INSERT INTO rls_violation_log (violation_type, app_tenant_id, row_tenant_id, user_id, table_name, query_text)
+      SELECT 'missing_primary_email', NULL, NEW.tenant_id, NEW.user_id, 'user_emails',
+             format('user_id=%s lost its last primary email', NEW.user_id)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM rls_violation_log
+        WHERE  violation_type = 'missing_primary_email'
+          AND  user_id        = NEW.user_id           -- indexed equality; avoids LIKE scan
+          AND  row_tenant_id  = NEW.tenant_id
+          AND  occurred_at    > now() - interval '5 minutes'
+      );
+    END IF;
+  END IF;
+  RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- (rev 0.30) Split into an INSERT trigger and an UPDATE trigger — see
+-- correction note below for why a single AFTER INSERT OR UPDATE trigger
+-- with an OLD-referencing WHEN clause does not deploy.
+CREATE TRIGGER user_emails_sync_primary_insert
+  AFTER INSERT ON user_emails
+  FOR EACH ROW EXECUTE FUNCTION sync_primary_email();
+
+CREATE TRIGGER user_emails_sync_primary_update
+  AFTER UPDATE OF is_primary, email, deleted_at ON user_emails
+  FOR EACH ROW
+  WHEN (
+    NEW.is_primary IS DISTINCT FROM OLD.is_primary OR
+    NEW.email      IS DISTINCT FROM OLD.email      OR
+    NEW.deleted_at IS DISTINCT FROM OLD.deleted_at
+  )
+  EXECUTE FUNCTION sync_primary_email();
+```
+
+**Correction (rev 0.30): the single `trg_sync_primary_email AFTER INSERT OR UPDATE ...` trigger shown above in prior revisions would not deploy.** `OLD` does not exist for a pure `INSERT` event, so a `WHEN` clause referencing `OLD.*` on a trigger that fires on `AFTER INSERT OR UPDATE` fails at `CREATE TRIGGER` time in PostgreSQL. The as-built migration (`internal/adapter/outbound/postgres/migrations/000003_triggers.up.sql:129-142`) necessarily splits it into two triggers on the same `sync_primary_email()` function, shown above: `user_emails_sync_primary_insert` fires unconditionally on every `INSERT` (a newly-inserted primary row has no prior state to compare against — Case 1 always applies or is a no-op), and `user_emails_sync_primary_update` fires on `UPDATE OF is_primary, email, deleted_at` with the original `OLD`-referencing `WHEN` guard, which is valid there. The `touch_row` trigger names are also corrected above to their as-built `<table>_touch_row` form (e.g. `users_touch_row`, not `trg_touch_users`).
+
+(The `WHEN` clause compares `OLD.*`/`NEW.*` *before* the trigger runs, so it sees the row as the UPDATE statement proposes it — `updated_at` has not yet been touched, so an otherwise-identical row correctly evaluates as not-distinct and the trigger is skipped. Mutations always change at least one business column, so they always fire.) All five domain tables now carry `updated_at` and `record_version`, maintained automatically by `touch_row()`. Because the version bump happens in a `BEFORE UPDATE` trigger, the §9.1 guard (`WHERE id=$1 AND record_version=$2`) compares against the pre-update value and the new value is written atomically in the same statement.
+
+`sync_primary_email` fires on `INSERT`, and on `UPDATE OF is_primary, email, deleted_at` restricted by a `WHEN` guard to the three columns that affect primary-email semantics (`verified_at` changes, for example, do not fire it) — skipping invocations where the column value did not actually change, preventing redundant function calls on no-op updates. Two cases are handled: **Case 1** — the row is or becomes the active primary: `users.email` is updated to `NEW.email`, guarded by `IS DISTINCT FROM` to skip no-op writes and avoid WAL churn. **Case 2** — the row was primary but is now demoted or soft-deleted (UPDATE only, since it depends on `OLD`): the trigger selects the next candidate `ORDER BY verified_at DESC NULLS LAST` for deterministic behaviour (the most recently verified active address wins; `NULLS LAST` handles unverified addresses). The fallback `UPDATE` is also guarded by `IS DISTINCT FROM` to skip writes where the value wouldn't change. If no remaining primary exists (`next_email IS NULL`), `users.email` becomes `NULL` and a `missing_primary_email` record is written to `rls_violation_log` for monitoring. Concurrency safety is guaranteed by the `user_emails_primary_idx` partial unique index — two concurrent promotions cannot both succeed. The `tenant_id` guard on the `UPDATE users` prevents cross-tenant writes. The function returns `NULL` (correct for `AFTER` row triggers).
+
+---
+
+## 5. API Contract
+
+### 5.1 Conventions
+
+- **API version** in the path: all routes are under `/api/v1`. Breaking changes ship under a new prefix (`/api/v2`) with both served during a deprecation window; additive, backward-compatible changes stay on `v1`. The endpoint catalogue (§5.3) and specs write paths **in full** (`/api/v1/...`) so every row is unambiguous and copy-paste-exact.
+- All routes sit behind `gincommon.DefaultMiddlewares`, whose exact order is `PanicRecovery → RequestID → Tracing → CorrelationHeaders → Metrics → Logging → RequireAuth → ContextMiddleware` (verified against the library — see §3.3.1), followed by the GUC-bridge middleware shown in HLD §15.3 main.go. `/healthz` and `/readyz` are registered before auth.
+- The service **trusts the gateway-injected headers** `x-user-id`, `x-tenant-id`, `x-tenant-roles` (mTLS guarantees they came from Envoy — HLD §4.3, §8.3). There is no JWT parsing in this service; `RequireAuth` only validates header presence/shape.
+- Identity is never taken from the request body or path for authorization. `tenant_id` for every query is the GUC, not a parameter.
+- Content type `application/json`. Timestamps are RFC 3339 UTC. Errors use `gincommon.ErrorResponse` (§17).
+- **Input validation** is applied in the service layer before any write: `timezone` against the IANA tz database, `locale` against BCP-47, `preferred_model` against the model allow-list (§16), `channels` and `urgency_threshold` against their value sets, and `record_version`/`expected_version` for concurrency (§9.1). Free-text fields are length-capped — `display_name` ≤ 200, `job_title` ≤ 200, the OOO `note` ≤ 500; `credentials` is a `jsonb` key→value map merged on PATCH (≤ 32 keys; each key ≤ 64 chars, each value ≤ 64 chars; keys removed via `delete_credentials[]`); `context_documents` is an array of inline context snippets (≤ 10 entries, each ≤ 1000 chars) and `templates` an array of inline prompt strings (≤ 20 entries, each ≤ 500 chars). Validation failures return `422` with the specific code from §17.
+- **Single-resource and mutation responses include `record_version` and `updated_at`** so clients can round-trip the optimistic-concurrency token (§9.1). Example: `GET /api/v1/users/:id` and the `PATCH`/`PUT` responses return `{ ..., "record_version": 7, "updated_at": "…" }`. The `POST /users:batch` projection omits `record_version` (it is a read-only display projection, not an edit surface).
+- Two route classes:
+  - **Public/edge routes** (`/api/v1/users/...`) — reached by browsers/domain services through Envoy with full `x-*` headers.
+  - **Internal routes** (`/api/v1/internal/...`) — reached only by other backend services on the mesh (Event Consumer, RAG & Generation Service, Tender Service). Subject to mTLS + headers, restricted to in-mesh service callers by Kubernetes NetworkPolicy, and authorized as described in §5.2.
+
+### 5.2 Authorization rules per route
+
+**Public routes.** A user may always read and write **their own** profile (`x-user-id == :id`). Reading **another** user's profile in the same tenant is permitted for any authenticated tenant member (the dashboard, assignee pickers, and override screens need display data); cross-tenant reads are impossible because RLS scopes every query to `app.tenant_id`. Writing another user's profile/preferences requires `tenant_admin` or `tenant_owner` (parsed from `x-tenant-roles` via `domain.ParseRoles`). The signature object is writable only by the owning user (an approver manages their own signature).
+
+**Field-level read minimization (review L1).** A cross-user read (a same-tenant member reading *another* user via endpoint #1 or the batch #2) returns a **reduced projection** — `id`, `display_name`, `job_title`, `credentials`, `availability` (`status`/`ooo_from`/`ooo_until`/`delegate_id`), `email`, `status` — that serves the documented display use cases (dashboard header, assignee picker, override screen), but **`phone` is omitted**. `phone` is personal contact PII with no cross-user consumer in any documented flow, so it is returned **only** to the user themselves (`x-user-id == :id`) or to a `tenant_admin`/`tenant_owner`. RLS enforces the tenant boundary; this rule is the *intra-tenant* least-disclosure layer RLS does not provide (it is applied in the projection/serialization layer, keyed on the caller relationship, not the DB). The batch (#2) projection already omits `phone`; this makes the single-GET (#1) consistent with it. (`credentials` and `email` are retained cross-user as directory-appropriate — `credentials` drives "who can approve," and email is the tenant directory contact — but if product wants those minimized too, the same relationship-keyed projection extends to them; the point is the field set is a recorded decision, not an unexamined default.)
+
+**Internal routes (`/api/v1/internal/*`).** These are not user-facing and use a distinct authorization model:
+
+- They are reachable only from in-mesh service callers (NetworkPolicy allow-list of the Event Consumer, Org & Membership, RAG & Generation Service, and Tender service accounts); the public Envoy listener does not route `/internal/*`.
+- The read endpoints (`/llm-context`, `/signature`) still carry the end user's `x-user-id`/`x-tenant-id` (e.g. the RAG & Generation Service forwards the calling user's identity per HLD §8.7) and run under that tenant's GUC.
+- The write endpoints (`POST/PATCH/DELETE /internal/users`) are called by the Event Consumer with the **target tenant's** `x-tenant-id` and the reserved system principal `x-user-id` (`…00a1`, "iam-system"), establishing the RLS write actor described in §4.3. The system principal is accepted only on `/internal/*` and is rejected elsewhere.
+- Endpoint #18 (`PUT /api/v1/internal/users/:id/availability`) is called by **Org & Membership** (not the Event Consumer) under its own service-account identity, also with the target tenant's `x-tenant-id` (§2.3, §8.6, §8.8.18).
+
+### 5.3 Endpoint catalogue
+
+| # | Method & path | Purpose | AuthZ | Cached |
+|---|---|---|---|---|
+| 1 | `GET /api/v1/users/:id` | Profile incl. availability + delegate (dashboard header, HLD §10.5). **`phone` returned only to self or `tenant_admin`/`owner`; omitted for other same-tenant members** (review L1, §5.2 field-minimization) | self or same-tenant member (reduced projection) | yes |
+| 2 | `POST /api/v1/users:batch` | **Hot endpoint** — many profiles in one call | same-tenant member | yes (Valkey) |
+| 3 | `PATCH /api/v1/users/:id` | Update display_name, job_title, credentials, phone, timezone, locale. `credentials` is a key→value map **merged by key** (remove keys via `delete_credentials`, not by value) — see §5.4 (3). For `source='federated'` users, explicitly providing `display_name` or `job_title` in the body also sets the corresponding `_overridden` flag to `true`, preventing IdP overwrite on next SSO login (§8.2, §16 B5). | self, or tenant_admin/owner | invalidates |
+| 4 | `GET /api/v1/users/:id/availability` | Availability/OOO detail | self or same-tenant member | yes |
+| 5 | `PUT /api/v1/users/:id/availability` | Set availability/OOO + delegate pointer | self, or tenant_admin/owner | invalidates |
+| 6 | `GET /api/v1/users/:id/llm-preferences` | LLM prefs | self, or tenant_admin/owner | yes |
+| 7 | `PUT /api/v1/users/:id/llm-preferences` | Update LLM prefs | self | invalidates |
+| 8 | `GET /api/v1/users/:id/notification-preferences` | Notification prefs (all event types) | self, or tenant_admin/owner | yes |
+| 9 | `PUT /api/v1/users/:id/notification-preferences` | Replace notification prefs | self | invalidates |
+| 10 | `POST /api/v1/users/:id/signature` | Request a presigned S3 upload URL for the signature image | self | — |
+| 11 | `PUT /api/v1/users/:id/signature` | Confirm upload: store `signature_key` + `signature_image_hash` | self | invalidates |
+| 12 | `DELETE /api/v1/users/:id/signature` | Remove signature | self, or tenant_admin/owner | invalidates |
+| 13 | `GET /api/v1/internal/users/:id/llm-context` | **RAG & Generation Service** personalised context (HLD §8.7, §10.2) | service caller | yes |
+| 14 | `GET /api/v1/internal/users/:id/signature` | **Tender Service** signature URL for approval artifact (HLD §8.8) | service caller | yes |
+| 15 | `POST /api/v1/internal/users` | **Event Consumer** provision/JIT-create user from auth event | service caller | invalidates |
+| 16 | `PATCH /api/v1/internal/users/:id` | **Event Consumer** apply Keycloak-derived change (email change, etc.) | service caller | invalidates |
+| 17 | `DELETE /api/v1/internal/users/:id` | **Event Consumer / lifecycle** soft-delete + PII scrub (HLD §8.9, §15) | service caller | invalidates |
+| 18 | `PUT /api/v1/internal/users/:id/availability` | **Org & Membership**: on delegation **create**, sets `status:ooo` + `delegate_id` (§2.3, §8.6); on delegation **end**, clears the **delegate pointer only** (`delegate_id:null`, status/`ooo_until` untouched) — it never asserts `status:available` (the user's return is User-Profile-owned: §8.9 Path B `ooo_until` sweep or endpoint #5; review J2) | service caller | invalidates |
+
+Public listing of users for assignee pickers (`GET /tenants/:id/users`) is **owned by Org & Membership** (HLD §5.6), not here — User Profile only supplies the per-user display fields that the picker hydrates via `POST /users:batch`.
+
+### 5.4 Key endpoint specifications
+
+#### (2) `POST /api/v1/users:batch` — hot endpoint
+
+The single most-called endpoint (HLD §5.5). Used by the dashboard and by the Workflow assignee picker to hydrate display data for a list of user ids.
+
+**Why POST, not GET:** 200 UUIDs × 37 chars each ≈ 7,400-character query string, which exceeds the practical safe limit (~2,000 chars) for browsers, proxies, and CDNs. A query string of this size is frequently truncated, rejected, or logged in full (bloating access logs). Using POST with a JSON body avoids all of these issues. HTTP-level caching is not lost because batch reads are served from Valkey (§6), not from CDN or browser cache.
+
+Request:
+```jsonc
+// POST /api/v1/users:batch
+{ "ids": ["2b1f8e6a-...", "9ac3...", "77de..."] }  // max 200 IDs; returns 400 if exceeded
+```
+
+Response:
+```jsonc
+// 200 OK
+{
+  "users": [
+    {
+      "id": "2b1f8e6a-...",
+      "display_name": "Asha Menon",
+      "email": "asha@acme.example",
+      "job_title": "Principal Engineer",
+      "credentials": { "certifications": "P.Eng" },
+      "availability": { "status": "ooo", "ooo_until": "2026-06-07T00:00:00Z",
+                        "delegate_id": "9ac3..." },
+      "status": "active"
+    }
+    // ... in the same order as requested; unknown/foreign ids are omitted
+  ],
+  "missing": ["00000000-0000-0000-0000-000000000000"]
+}
+```
+
+Behaviour:
+
+- IDs not in the caller's tenant are silently dropped by RLS and reported under `missing` — never an error, never cross-tenant leakage. A foreign-tenant UUID and a non-existent UUID are indistinguishable in the response (both land in `missing`), so the endpoint cannot be used to probe other tenants.
+- **Soft-deleted users are returned**, not omitted: a `status='deleted'` row comes back with its scrubbed fields (`display_name: "Deleted user"`, `email: "deleted+<id>@invalid"`, `job_title`/`credentials`/`phone` null/empty) and `status: "deleted"`. The `email` placeholder is a non-null sentinel value (not `NULL`) so historical audit views can distinguish a scrubbed row from a live user with no primary email. Dashboards and audit views frequently reference users who were later deleted, so omitting them would break historical assignee/“approved by” displays. Callers render deleted users in a muted style. (Only a row that does not exist in the tenant appears under `missing`.)
+- Read path: Valkey `MGET` on `up:user:{tenant}:{id}` keys (§6); cache misses are fetched from Postgres with one `WHERE id = ANY($miss)` query, back-filled into Valkey, then merged. This bounds DB load to the miss set even under fan-out.
+- `signature_key` is **not** included in the batch payload (it is sensitive); callers needing the signature use endpoint 14.
+
+#### (3) `PATCH /api/v1/users/:id` — credentials merge semantics
+
+`credentials` is a `jsonb` **key→value map** (`map[string]string`), not a list of bare strings — keys are credential categories, values are the corresponding labels. The PATCH is a **partial merge**, not a replace:
+
+- keys present in the body's `credentials` object are upserted into the stored map (named keys overwritten, all other keys untouched);
+- keys listed in `delete_credentials: [...]` are removed by key;
+- like every other PATCH field, omitting both leaves the map unchanged.
+
+```jsonc
+// PATCH /api/v1/users/2b1f...
+{ "credentials": { "certifications": "AWS-SAA", "employee_id": "E-1042" },
+  "delete_credentials": ["legacy_badge"] }
+```
+
+This map model is precisely why deletion is by **key** (`delete_credentials`) and not by value: a flat `text[]` could not express targeted add/update/remove, nor a stable merge. Validation: ≤ 32 keys; each key ≤ 64 chars; each value ≤ 64 chars and matching `^[a-zA-Z0-9-/(). ]+$` (a value may be a comma-separated list of items, each validated). Invalid input returns `422`. The write emits `UserUpdated` with `credentials` in `changed_fields`.
+
+#### (13) `GET /api/v1/internal/users/:id/llm-context` — RAG & Generation Service
+
+Returns exactly the shape the RAG & Generation Service expects (HLD §8.7 step 2, §10.2):
+
+```jsonc
+// 200 OK
+{
+  "user_id": "2b1f8e6a-...",
+  "preferred_model": "claude-sonnet-4-6",
+  "writing_tone": "technical",
+  "templates": ["You are a senior tender engineer; write in a precise, standards-citing style."],
+  "context_documents": ["Company HSE policy: every lifting plan must reference BS 7121."],
+  "credentials": { "certifications": "P.Eng" },
+  "display_name": "Asha Menon",
+  "job_title": "Principal Engineer",
+  "locale": "en-US",          // user locale only; RAG & Generation Service resolves tenant locale independently via Org & Membership (§16 B4)
+  "timezone": "Asia/Kolkata"
+}
+```
+
+Composed from `users` + `user_llm_preferences` in a single tenant-scoped read, cached in Valkey under `up:llmctx:{tenant}:{user}` (§6). If the user has no `user_llm_preferences` row, empty values are returned (empty `preferred_model`/`writing_tone` sentinels and empty `templates`/`context_documents` arrays); the RAG & Generation Service applies its own model/tone fallback at inference time. The endpoint never 404s for an existing user. Tenant-level locale is intentionally *not* injected here; the RAG & Generation Service is tenant-scoped via `x-tenant-id` and resolves tenant locale itself, so this service returns only the user's own locale to avoid duplicating Org & Membership's source of truth.
+
+**`templates` and `context_documents`:** both are returned as arrays of **inline free text** — `templates` are prompt-template strings, `context_documents` are context snippets the user always wants included. They are not UUID references, so the RAG & Generation Service injects the strings directly into the system prompt (generation-flow step 5) with nothing to resolve or look up. User Profile stores and returns the text verbatim and does not interpret it; there is no cross-service ownership split and no dangling-reference risk.
+
+#### (14) `GET /api/v1/internal/users/:id/signature` — Tender Service
+
+```jsonc
+// 200 OK — signature_url here is a freshly-minted, short-lived presigned GET URL
+{ "user_id": "2b1f...",
+  "signature_url": "https://iam-signatures.s3.ap-south-1.amazonaws.com/<tenant_id>/<user_id>/signature?X-Amz-...",
+  "signature_image_hash": "sha256:9f86d0...", "updated_at": "2026-05-02T10:14:00Z" }
+// 404 if the user has never uploaded a signature
+```
+
+The persisted column is `signature_key` — a **bare object key** keyed by `tenant_id` (the UUID the service holds in the GUC), `s3://iam-signatures/{tenant_id}/{user_id}/signature` (fixed suffix, no file extension — content type lives in S3 object metadata, and the key is opaque to all consumers). The service does **not** key by tenant slug: the slug lives in Org & Membership and would require a cross-service lookup the service doesn't otherwise need. The Tender Service receives a short-lived **presigned GET URL** minted on read (never the raw bucket path) so artifact rendering (HLD §8.8 steps 5–6) fetches the image without the bucket being public. Presign TTL = 5 min. The `signature_image_hash` lets the Tender Service record tamper-detection metadata on the signed artifact (HLD §8.8 step 7). The response field is named `signature_url` to match HLD §8.8's vocabulary, even though the stored column is `signature_key`.
+
+**Hash↔bytes consistency — the presigned GET is version-pinned (review W3, §16 C13).** Because the bucket is versioned (K2) and the object key is fixed per user, a bare "latest-version" presign could — if a signature update's best-effort cache `DEL` lagged, or two reads straddled an update — return a `signature_image_hash` that doesn't match the bytes the URL resolves to, breaking the "the artifact used the intended signature" proof the approver-approval workflow relies on (`approver-approval-signature-workflow.md`, Stage 5–7). To eliminate that window, confirm (endpoint 11) records the uploaded object's **S3 `versionId`** alongside `signature_key`/`signature_image_hash` (all three written in one `RunInTx`, and cached together in `up:sig` as `{object_key, version_id, hash}`), and endpoint 14 mints the presigned GET **pinned to that exact `versionId`** (`GetObject?versionId=…`). The served hash and the served bytes therefore always correspond — the presign resolves to precisely the version whose SHA-256 is `signature_image_hash`, regardless of any later update or cache lag. On GDPR erasure (K2, all-versions delete) a subsequent I-12… (endpoint 14) read returns `signature_not_found` (the row's `signature_key` was NULLed). `version_id` is an additive nullable column (§4.2 `users`), backfilled lazily on the next signature confirm; a row with a NULL `version_id` (pre-migration signature) falls back to a latest-version presign until its next update, an accepted transitional bound.
+
+#### (10)/(11) Signature upload (two-phase)
+
+Direct-to-S3 upload to keep large image bytes off the API pods:
+
+1. `POST /api/v1/users/:id/signature` with `{ "content_type": "image/png", "byte_size": 48213 }`. Service validates content type ∈ {`image/png`, `image/jpeg`}, size ≤ 1 MB, then returns `200 { "upload_url": "<presigned PUT>", "object_key": "<tenant_id>/<user_id>/signature", "expires_in": 300 }`. **`image/svg+xml` is deliberately not allowed**: a signature image is rendered into approval-artifact PDFs and previewed in the UI, and SVG can carry `<script>` / external references — accepting it would be a stored-XSS / SSRF vector. Raster formats only; there is no functional need for SVG signatures. **The presigned PUT cryptographically binds the upload constraints** — it is generated with a fixed `Content-Type` and a `content-length-range` condition (0–1 MB) and a server-set `x-amz-server-side-encryption: aws:kms` header — so the validation at this step is *enforced by S3 at upload time*, not merely advisory. A client cannot use the URL to upload a different content type, an oversized object, or an unencrypted object.
+2. Client `PUT`s the bytes straight to S3 (the request must match the signed `Content-Type` and size range or S3 rejects it).
+3. `PUT /api/v1/users/:id/signature` with `{ "object_key": "<tenant_id>/<user_id>/signature", "sha256": "9f86d0..." }` → service confirms the object exists and is within the tenant's prefix (rejects an `object_key` whose prefix ≠ the caller's `tenant_id`, preventing cross-tenant key injection), independently recomputes the SHA-256 by streaming the object from S3 (the client-supplied value is treated as a claim to verify, not trusted — see §16 on the ETag-vs-rehash trade-off), writes `signature_key` + `signature_image_hash` **+ the object's S3 `versionId` (`signature_version_id`, review W3/§16 C13)** — all three in one `RunInTx` so they can't diverge — invalidates cache, emits `UserUpdated`. Returns `201` if no signature existed before, else `200`. Endpoint 14 later pins its presigned GET to this `signature_version_id`, so the served bytes always match the served hash.
+
+#### (15) `POST /api/v1/internal/users` — provisioning (Event Consumer)
+
+Idempotent create from an auth event (HLD §8.2.2 step 7, §8.2.4 step 7). Body carries the Keycloak `sub` as `id`, tenant, email, and any SAML-derived attributes:
+
+```jsonc
+{ "id": "2b1f...", "tenant_id": "acme-uuid", "email": "asha@acme.example",
+  "username": "asha", "display_name": "Asha Menon", "job_title": "Principal Engineer",
+  "source": "federated", "saml_attributes": { "department": "engineering" } }
+```
+
+**Upsert semantics — `ON CONFLICT (id) DO UPDATE`, not `DO NOTHING`.** A plain `DO NOTHING` would be wrong here because of the lazy-self-provisioning path (§9.1a): a user who hit their own `GET` first already has a *minimal* row (`id`, `tenant_id`, `email`), and a `DO NOTHING` provisioning call would then silently drop the richer payload (`username`, `display_name`, `job_title`, `source`, SAML-derived fields). Instead, the conflict clause fills columns that are still null/default and promotes a provisional row:
+
+```sql
+INSERT INTO users (id, tenant_id, username, email, display_name, job_title,
+                   display_name_overridden, job_title_overridden, source, status, provisional)
+VALUES ($1,$2,$3,$4,$5,$6,$7, false,false, $8,'active',false)
+ON CONFLICT (id) DO UPDATE SET
+  username     = COALESCE(users.username, EXCLUDED.username),
+  -- Per-field override flags (§8.2, §16 B5):
+  -- On re-provision (e.g. lazy-stub enrichment) write the IdP value only when the user
+  -- has not explicitly overridden the field. On a brand-new INSERT the flags are false
+  -- (DEFAULT), so IdP values are always written on first provisioning.
+  display_name = CASE
+    WHEN users.display_name_overridden THEN users.display_name
+    ELSE COALESCE(NULLIF(users.display_name,''), EXCLUDED.display_name)
+  END,
+  job_title    = CASE
+    WHEN users.job_title_overridden THEN users.job_title
+    ELSE COALESCE(NULLIF(users.job_title,''), EXCLUDED.job_title)
+  END,
+  -- source is promoted from a lazily-created row, never downgraded
+  source       = CASE WHEN users.source = 'local' THEN users.source ELSE EXCLUDED.source END,
+  provisional  = false                       -- enrichment clears the lazy-stub flag (§9.1a)
+WHERE users.deleted_at IS NULL               -- never resurrect a GDPR-deleted user
+  AND (users.provisional                     -- ...and only write when something actually changes,
+       OR users.username IS DISTINCT FROM COALESCE(users.username, EXCLUDED.username)
+       OR (NOT users.display_name_overridden
+           AND users.display_name IS DISTINCT FROM COALESCE(NULLIF(users.display_name,''), EXCLUDED.display_name))
+       OR (NOT users.job_title_overridden
+           AND users.job_title IS DISTINCT FROM COALESCE(NULLIF(users.job_title,''), EXCLUDED.job_title)));
+```
+
+`updated_at`/`record_version` are **not** set in this statement — the §4.5 `BEFORE UPDATE` trigger owns them, and it only fires a real bump when a business column actually changed. The `WHERE` on the conflict clause makes a replayed event a true no-op: the row is not rewritten, so `record_version` does not churn and a concurrent optimistic-lock holder (§9.1) is never spuriously invalidated. A genuinely new user is a clean insert (`provisional=false`); a lazily-provisioned stub is enriched in place and its `provisional` flag cleared. On first insert the service also seeds default `user_llm_preferences`, `user_availability`, and the **primary `user_emails` row** (`is_primary=true`, `verified_at=now()` — provisioning runs only *after* Keycloak `VERIFY_EMAIL` for local accounts (HLD §8.2.2) or an IdP-asserted email for federated (§8.2.4), so the primary address is always already verified at provisioning time) in the same transaction and enqueues `UserProvisioned`. `saml_attributes.department` is **not** acted on here — department/role mapping is Org & Membership's job (HLD §5.3); it is passed through for traceability only and otherwise ignored.
+
+**`user_emails` maintenance.** Every provisioning insert writes the primary `user_emails` row, and every email change via endpoint 16 inserts/updates the corresponding `user_emails` row (marking the new address primary, keeping the old as a non-primary history row) and mirrors the primary back onto `users.email`. This is what makes the federated email-match in §8.2 work and what enforces per-tenant active-email uniqueness (partial unique index `uq_user_emails_active (tenant_id, email) WHERE deleted_at IS NULL` — allows email reuse after soft-delete); without it `users.email` alone carries no uniqueness guarantee.
+
+#### (9) `PUT /api/v1/users/:id/notification-preferences` — set semantics
+
+The body is the **full set** of preference rows for the user; the write is a transactional reconcile (upsert present rows, delete omitted ones) rather than a blind delete-all-then-insert, so it is idempotent and doesn't momentarily leave the user with no preferences:
+
+```jsonc
+{ "preferences": [
+    { "event_type": "tender_assigned",  "channels": ["email","in_app"], "urgency_threshold": "normal" },
+    { "event_type": "approval_needed",  "channels": ["email","sms"],    "urgency_threshold": "high" }
+] }
+```
+
+Behaviour: rows in the body are upserted on `(user_id, event_type)`; rows for this user *not* in the body are deleted; `channels` are validated against `{email, sms, in_app, push}` and `urgency_threshold` against the `urgency_threshold_level` ENUM values (`422 invalid_channel` / `invalid_urgency_threshold` otherwise). A `PATCH` variant for single-event updates may be added later; at MVP the UI always submits the full set, which keeps the contract simple. Emits `UserUpdated` with `changed_fields: ["notification_preferences"]` (not relevant to AuthZ).
+
+### 5.5 Status codes
+
+| Code | When |
+|---|---|
+| `200` | Successful read/update (incl. idempotent no-op create) |
+| `201` | First-time resource creation (signature confirm if none existed) |
+| `204` | Successful delete with no body (e.g. `DELETE /users/:id/signature`, §8.8.12) |
+| `400` | Malformed request — bad UUID, too many batch ids, bad content type |
+| `401` | Missing/invalid identity headers (rejected by `RequireAuth` upstream) |
+| `403` | Caller authenticated but lacks role to write another user's record |
+| `404` | User (or signature) not found within the caller's tenant |
+| `409` | Concurrent update conflict (optimistic-version mismatch, §9.1) |
+| `422` | Semantically invalid — unknown model, invalid delegate, OOO window inverted |
+| `429` | Rate limited (signature upload presign abuse; also `POST /users:batch`, §10) |
+| `503` | DB/cache dependency unavailable (`/readyz` also reflects this) |
+
+The full machine-readable error taxonomy is in §17. The OpenAPI 3 contract is generated into `docs/swagger/swagger.yaml` (§3) and is the source of truth for request/response schemas; this section is the human-readable summary.
+
+---
+
+## 6. Caching Design
+
+Cache: AWS ElastiCache Valkey via `go-redis/v9` (HLD §3.3). The User Profile read pattern is overwhelmingly read-heavy (`t3.medium`, "Read-heavy" — HLD §14). The cache exists to keep the hot `POST /users:batch` and `GET /llm-context` paths off Postgres.
+
+### 6.1 Keys, values, TTLs
+
+| Key | Value | TTL | Invalidated by |
+|---|---|---|---|
+| `up:user:{tenant}:{user}` | JSON of the batch/profile projection (no signature) | 300 s ± 30 s jitter | local write to user/availability; inbound `UserUpdated` |
+| `up:llmctx:{tenant}:{user}` | JSON of the llm-context projection | 300 s ± 30 s jitter | local write to llm-prefs/profile |
+| `up:llmprefs:{tenant}:{user}` *(rev 0.31)* | JSON of the raw (pre-aggregation) LLM preferences row | 300 s ± 30 s jitter | local write to llm-prefs (`preferences_service.go`, `provisioning_service.go`) |
+| `up:sig:{tenant}:{user}` | `SignatureRef{object_key, hash, version_id, updated_at}` *(rev 0.31: also carries `version_id`/`updated_at`, not just `{object_key, hash}`)* | **Correction (rev 0.31): 300 s ± 30 s jitter, the same `CacheBaseTTL` as every other key** — not 600 s as previously documented (`internal/core/service/user_service.go`, `cacheTTL(CacheBaseTTL)`). | signature PUT/DELETE |
+| `up:notif:{tenant}:{user}` | JSON array of notification prefs | 300 s ± 30 s jitter | local write to notification prefs |
+
+All keys are tenant-prefixed so a cache entry can never be served to the wrong tenant even if a `user` UUID somehow collided across tenants. TTLs are deliberately short (≤ 10 min) so that even a missed invalidation self-heals quickly; correctness does not depend on invalidation being perfect, only timely.
+
+### 6.2 Batch read algorithm (endpoint 2)
+
+```
+ids := parse(body.ids)                    // ≤ 200, validated UUIDs (from POST JSON body)
+keys := [up:user:{tenant}:{id} for id in ids]
+hits, misses := valkey.MGET(keys)         // single round-trip
+if misses not empty:
+    rows := pg.Query("SELECT ... WHERE id = ANY($1)", misses)   // RLS scopes tenant
+    valkey.pipeline.SET(each row, TTL=300s±jitter)              // back-fill, see §6.3
+merge hits + rows, preserving request order
+report ids absent from both as "missing"
+```
+
+Jitter of ±30 s is added to the TTL on back-fill to avoid synchronised expiry of a large batch (cache stampede) when a dashboard for many users loads at once.
+
+### 6.3 Invalidation
+
+Two triggers:
+
+1. **Local writes (all public and internal mutations)** — every successful `PATCH`/`PUT`/`DELETE`, including the Event Consumer's `PATCH /internal/users/:id` for Keycloak-derived email changes, deletes the affected keys *after* the DB transaction commits (delete, not update, to avoid serving a stale write-through value if the process dies mid-update). The order is: commit tx → emit outbox event (already in tx) → `DEL` cache keys. Because email changes arrive on the synchronous HTTP path (endpoint 16), not via SQS, they are covered by this same local-write invalidation. **Correction (rev 0.31):** the SQS consumer is not idle — as of rev 0.26 it has one active subscription (`TenantOffboarded`, §7.1) — but that subscription still performs no *cache* invalidation of its own: `ProvisioningService.ScrubTenant` reuses the per-user `SoftDelete` path (§8.7a), which already deletes each affected user's cache keys as an ordinary local write, so no separate invalidation logic exists for the consumer path.
+2. **Downstream caches are independent** — AuthZ Enrichment maintains its *own* cache and is invalidated via its `iam.user.events` subscription (HLD §9.4: `UserUpdated` → AuthZ if email change); User Profile does not touch AuthZ's cache directly.
+
+**User Profile is not on the authorization hot path (cross-check with `authenticated-request-authorization-workflow.md`).** AuthZ Enrichment's cache-miss rebuild reads **Org & Membership's I-8** (the authoritative membership/entitlement projection) — *not* this service. User Profile holds no data that appears in the injected `x-*` identity headers (`x-tenant-id`/`x-user-id`/`x-departments`/`x-tenant-roles`/`x-plan`/`x-feature-flags` are all O&M/token-derived), exposes **no authz-rebuild endpoint** (its internal reads are `llm-context` #13 and `signature` #14 only), and is **never** consulted synchronously to make an authorization decision or to check subject liveness (that is I-8's 404). This service's *only* role in the authz path is **producing the `UserUpdated` event** that AuthZ Enrichment consumes to invalidate its own cache on an email change — an asynchronous, best-effort freshness signal, not a synchronous dependency. Any workflow that lists "Org & Membership / User Profile" as the AuthZ rebuild source is imprecise: it is Org & Membership (I-8) alone.
+
+Because invalidation is best-effort delete + short TTL, a crash between commit and `DEL` leaves a stale entry for at most one TTL. This is acceptable for display/preference data; it is **not** used for any authorization decision (those go through AuthZ Enrichment).
+
+### 6.4 Cache failure mode
+
+If Valkey is unavailable, all reads fall through to Postgres (degraded latency, not an outage) and `/readyz` reports cache as degraded but the pod stays in service as long as Postgres is healthy. Writes proceed normally (the post-commit `DEL` simply fails and is logged; the short TTL covers correctness). The cache client uses a 50 ms operation timeout so a slow Valkey never dominates the read SLO budget (20 ms single read / 30 ms batch — §11.1) — a timeout is treated as a miss and falls through to Postgres, hitting the DB-fallback target of < 50 ms.
+
+---
+
+## 7. Event Architecture
+
+### 7.1 Inbound — SQS consumer
+
+**Per HLD §9.1, User Profile does not appear as a consumer in the SNS/SQS topology table** — it has no active inbound SQS subscription at MVP. Provisioning instead arrives as **synchronous internal API calls from the Event Consumer** (HLD §5.3: "Translates events into API calls to User Profile and Org & Membership"). So:
+
+- **Primary provisioning path is HTTP**, not SQS: Event Consumer calls `POST /api/v1/internal/users` and `PATCH /api/v1/internal/users/:id` (endpoints 15/16) after it has received, HMAC-verified, deduped, and queued the raw Keycloak webhook. This keeps User Profile out of the Keycloak webhook trust boundary (only Event Consumer verifies HMAC). **Ordering (review L2):** the Event Consumer's source is unordered, so it forwards the source webhook's CloudEvents `time` as `event_time` on the endpoint-16 PATCH; User Profile applies a recency guard (`event_time > users.last_idp_sync_at`, §8.8.16) so out-of-order attribute webhooks cannot regress `email`/`display_name`. UP correctness therefore does **not** depend on EC delivering per-user changes in order (though EC may serialize per user as defence in depth).
+- **The User Profile SQS consumer has one active subscription: `TenantOffboarded` on `iam.tenant.events`** (§16 C14), which drives the tenant-wide GDPR PII scrub (§8.7a). **Correction (rev 0.30):** the queue is actually named **`tenant-lifecycle-user-profile-q`** (DLQ: **`tenant-lifecycle-user-profile-q-dlq`**, `maxReceiveCount=5`) — not `tenant-user-profile-q` as previously documented; confirmed in `.env-example`, `docker-compose.yml`, and `scripts/init-localstack.sh`. It does not follow the plain HLD §9.1 `<topic>-<consumer>-q` convention (the `lifecycle` segment is deliberate, mirroring `iam-group-mapping`'s equivalent queue name). Created and owned by this service, with an SNS filter policy on `EventType = TenantOffboarded` so no other `iam.tenant.events` type is delivered. Idempotency is via `processed_events` (§4.2), keyed on the envelope `id`. This is the reason the `inbound/consumer` adapter (previously forward-compat scaffolding) is now wired to a live subscription. A future `billing.events` locale/currency projection would add a second queue **`billing-user-profile-q`** the same way; nothing else is subscribed today.
+- **Why UP consumes this event (cross-service PII completeness).** Tenant offboarding (§8.10.7 / `tenant-offboarding-workflow.md`) must scrub the tenant's PII everywhere it lives. Realm Provisioner deletes the Keycloak realm and Org & Membership scrubs its own tenant-scoped rows, but **User Profile holds per-user PII in its own database** (`display_name`, `phone`, `job_title`, `credentials`, the signature S3 object, availability) that neither of those reaches. Each service scrubs the data **it** owns on the same terminal `TenantOffboarded` event; UP owning its own erasure is both the GDPR-correct boundary and consistent with the durable signature-erasure the per-user path already performs (K2).
+
+> Design rationale: routing provisioning through the Event Consumer's HTTP calls (rather than having User Profile subscribe to `iam.keycloak.events` directly) matches HLD §5.3 and §4.3's async path description, and avoids two services both parsing raw Keycloak events.
+
+### 7.2 Serialization format
+
+Event payloads are serialized as **JSON** (UTF-8). This is the format registered in the Glue Schema Registry, referenced in `api/asyncapi.yaml`, and used on the wire in SNS/SQS.
+
+**Rationale:** IAM events are low-frequency (provisioning, profile changes, soft-deletes) — payload size and parse speed differences between JSON and binary formats are immaterial at this scale. JSON is natively readable in CloudWatch Logs, SQS dead-letter queues, and incident post-mortems without a decoder tool, which matters for security-adjacent events. AWS Glue Schema Registry has first-class JSON Schema support that works cleanly with the existing AsyncAPI spec. The overhead of a binary toolchain (`protoc`, generated stubs, `.proto` distribution) is not justified for four internal Go consumers.
+
+**Future — gRPC:** When gRPC transport is added to this service, event serialization **must migrate from JSON to Protobuf** (§16 D1). gRPC is built on Protobuf; at that point `.proto` files become the natural source of truth for both service definitions and event message types, the toolchain cost is already paid, and maintaining two schema languages (JSON Schema + Protobuf) adds no value. The migration path is: define event payloads as Protobuf messages in `api/proto/`, update `api/asyncapi.yaml` to reference `application/vnd.google.protobuf` schema format, and update the Glue registry data format to Protobuf. The `GlueCodec` encode/decode interface in §7.3 stays identical — only the wire format changes.
+
+### 7.3 AsyncAPI contract
+
+The event contract for `iam.user.events` is specified in **`api/asyncapi.yaml`** (AsyncAPI 3.0). This file is the single source of truth for channel name, message envelope structure, per-event JSON payload schemas, and schema version metadata — the same source-of-truth role the generated `docs/swagger/swagger.yaml` plays for the REST surface (§3), though it is hand-authored rather than generated, since there is no annotation-driven equivalent of `swag` for AsyncAPI documents.
+
+**What `api/asyncapi.yaml` defines:**
+
+- **Channel** — `iam/user/events` bound to the SNS topic ARN; protocol binding `sns`.
+- **Messages** — one message definition per event type (`UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted`), each with a JSON Schema payload and a `schemaFormat` referencing the Glue Schema Registry entry (see §7.3.1).
+- **Envelope fields (CloudEvents-aligned, `platform-events` v1.3.0).** The JSON body carries `id` (UUID v7, consumer dedup key), `type` (the **dot-notation** event type, e.g. `user.provisioned`), `source` (`iam-user-profile`), `specversion` (was `schema_version`), `time` (RFC 3339; was `timestamp`), `data` (the JSON payload; was `payload`), `tenant_id`, `trace_id`, plus the v1.3.0 additions `subject` (resource URI/identifier), `actor` (who caused the event — audit), and `dataschema` (Glue Schema Registry version UUID echoed by the codec, §7.3.1; was `schema_id`). **Correction (rev 0.30):** `ip_address`/`user_agent` audit fields exist in the envelope and **are** populated by this service — `internal/adapter/outbound/eventbus/publisher.go` sets both via `events.WithIPAddress`/`events.WithUserAgent` for every user-initiated event; they are empty only for background/system-originated events (no request context exists then), which is expected, not a gap. **SNS MessageAttributes** (set by the publisher, used for SQS filter policies): `EventType` (attribute *name* is PascalCase; its *value* is the dot-notation `type`, e.g. `user.provisioned`), `TenantID`, `Source`, `EventID`, and `Subject` (v1.3.0). This service sets `subject`, `actor`, and `dataschema` at construction via `events.WithSubject`/`WithActor`/`WithSchemaID`.
+- **Operations** — `publish` (this service is the producer); downstream services (`Audit`, `AuthZ Enrichment`, `Workflow Service`) are `subscribe` operations listed as receivers.
+
+**Skeleton `api/asyncapi.yaml`:**
+
+```yaml
+asyncapi: 3.0.0
+info:
+  title: iam-user-profile events
+  version: 1.0.0
+  description: Outbound events published to iam.user.events (SNS → SQS fan-out)
+
+channels:
+  iam/user/events:
+    address: iam.user.events
+    bindings:
+      sns:
+        name: iam-user-profile-events
+    messages:
+      UserProvisioned:
+        $ref: '#/components/messages/UserProvisioned'
+      UserUpdated:
+        $ref: '#/components/messages/UserUpdated'
+      UserAvailabilityChanged:
+        $ref: '#/components/messages/UserAvailabilityChanged'
+      UserDeleted:
+        $ref: '#/components/messages/UserDeleted'
+
+operations:
+  publishUserEvents:
+    action: send
+    channel:
+      $ref: '#/channels/iam~1user~1events'
+    messages:
+      - $ref: '#/channels/iam~1user~1events/messages/UserProvisioned'
+      - $ref: '#/channels/iam~1user~1events/messages/UserUpdated'
+      - $ref: '#/channels/iam~1user~1events/messages/UserAvailabilityChanged'
+      - $ref: '#/channels/iam~1user~1events/messages/UserDeleted'
+
+components:
+  messages:
+    UserProvisioned:
+      name: UserProvisioned
+      title: User provisioned for the first time
+      schemaFormat: application/vnd.aai.asyncapi+json;version=3.0.0
+      payload:
+        $ref: '#/components/schemas/UserProvisionedPayload'
+    UserUpdated:
+      name: UserUpdated
+      title: User profile or email changed
+      schemaFormat: application/vnd.aai.asyncapi+json;version=3.0.0
+      payload:
+        $ref: '#/components/schemas/UserUpdatedPayload'
+    UserAvailabilityChanged:
+      name: UserAvailabilityChanged
+      title: Availability or OOO status changed
+      schemaFormat: application/vnd.aai.asyncapi+json;version=3.0.0
+      payload:
+        $ref: '#/components/schemas/UserAvailabilityChangedPayload'
+    UserDeleted:
+      name: UserDeleted
+      title: User soft-deleted and PII scrubbed
+      schemaFormat: application/vnd.aai.asyncapi+json;version=3.0.0
+      payload:
+        $ref: '#/components/schemas/UserDeletedPayload'
+
+  schemas:
+    # Shared envelope fields (embedded in every message)
+    EventEnvelope:
+      type: object
+      required: [id, source, tenant_id, trace_id, schema_version, event_type]
+      properties:
+        id:           { type: string, format: uuid, description: UUID v7 — consumer dedup key }
+        source:       { type: string, const: iam-user-profile }
+        tenant_id:    { type: string, format: uuid }
+        trace_id:     { type: string }
+        schema_version: { type: string, description: Incremented on additive payload changes }
+        event_type:   { type: string, description: PascalCase; used as SNS MessageAttribute for filter policies }
+
+    UserProvisionedPayload:
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          required: [user_id, email, source, created_at]
+          properties:
+            user_id:    { type: string, format: uuid }
+            email:      { type: string, format: email, nullable: true }
+            source:     { type: string, enum: [local, federated] }
+            created_at: { type: string, format: date-time }
+
+    UserUpdatedPayload:
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          required: [user_id, changed_fields]
+          properties:
+            user_id:        { type: string, format: uuid }
+            changed_fields: { type: array, items: { type: string }, minItems: 1 }
+            email:          { type: string, format: email, nullable: true, description: Present only when email is in changed_fields }
+
+    UserAvailabilityChangedPayload:
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          required: [user_id, status]
+          properties:
+            user_id:          { type: string, format: uuid }
+            status:           { type: string, enum: [available, ooo, busy] }
+            ooo_from:         { type: string, format: date-time, nullable: true }
+            ooo_until:        { type: string, format: date-time, nullable: true }
+            delegate_user_id: { type: string, format: uuid, nullable: true }
+
+    UserDeletedPayload:
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          required: [user_id, deleted_at]
+          properties:
+            user_id:    { type: string, format: uuid }
+            deleted_at: { type: string, format: date-time }
+```
+
+**CI gate (platform-schemagov v0.3.0).** Schema governance is delegated to the shared **`platform-schemagov`** tool — the `schema-gov` CLI, run via the pinned Docker image `ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.3.0` (no inline validation logic in the workflow). On every PR `schema-gov validate --asyncapi api/asyncapi.yaml` runs in the schema-registry workflow alongside the OpenAPI/Swagger check (§13); the spec must pass (JSON Schema Draft-07 structural validity + AsyncAPI 3.0 `x-lifecycle`) before merge. The same image provides the rest of the pipeline: `diff` (breaking-change detection), `enforce-lifecycle` (deprecated/retired gate), `register` (idempotent Glue registration — the only safe path), `usage-check`, `metrics`, `extract`, `changelog`, and (new in v0.3.0) `prune` (orphaned-schema cleanup — see §7.3.1).
+
+#### 7.3.1 AWS Glue Schema Registry
+
+**`api/asyncapi.yaml` is the design-time contract; AWS Glue Schema Registry (ap-south-1) is the runtime enforcement point.**
+
+Each event type's JSON Schema is registered as a separate schema version in a single Glue registry named `iam-user-events`. The registry name and ARN are injected via env vars (§12). The `schemaFormat` in `api/asyncapi.yaml` references the Glue registry entry. **Registration is performed by `schema-gov register` (platform-schemagov v0.3.0) in the schema-registry CI workflow — never hand-rolled `aws glue` calls** (the tool owns idempotent register/update with retry/backoff). **Orphaned-schema cleanup (v0.3.0):** the `schema-prune.yml` workflow runs `schema-gov prune` to detect schemas that exist in Glue but not in the repo; it is **dry-run by default**, and `--execute` first archives each version definition to `docs/schema-archive/{name}/v{n}.json` then deletes it from Glue, rate-limited by `--max` (default 10) with `--mode archive|delete`. A quarterly `schema-health-quarterly.yml` workflow re-runs `schema-gov validate` (lifecycle lint) against the same pinned image.
+
+**Registry layout:**
+
+| Glue registry | Glue schema name | Glue data format | Version |
+|---|---|---|---|
+| `iam-user-events` | `UserProvisioned` | JSON | 1 |
+| `iam-user-events` | `UserUpdated` | JSON | 1 |
+| `iam-user-events` | `UserAvailabilityChanged` | JSON | 1 |
+| `iam-user-events` | `UserDeleted` | JSON | 1 |
+
+**Serialization:** JSON (§7.2). **Correction (rev 0.30): Glue encoding happens at SNS-publish time, not before `outbox.Enqueue`** — this section previously said the opposite, contradicting this document's own §3.3.2/§3.3.3 correction (rev 0.27) for the same `platform-events` v1.4.0 change. `Publisher.Enqueue` (`internal/adapter/outbound/eventbus/publisher.go`) only marshals the plain JSON payload, validates it against its registered JSON Schema via `SchemaValidator`, and calls `outbox.Enqueue` — no Glue codec is involved at that point, and `outbox_events.payload` always holds plain JSON. Encoding against the registered schema version happens later, when the outbox runner hands the record to `events.NewSNSPublisher`'s configured `events.WithCodec(rawCodec)` hook, immediately before the SNS `PutMessage` call. Encoding embeds the schema version ID as a header prefix in the payload bytes, so consumers can retrieve the exact schema version used for each message without side-channel lookup.
+
+**Decode on consume (consumer side):** Each consumer (Audit, AuthZ Enrichment, Workflow Service) decodes the payload bytes using the Glue SDK, which strips the version prefix, fetches the schema definition (cached locally after first fetch), and validates the payload against it before the handler processes it. Invalid payloads are rejected and sent to the consumer's DLQ.
+
+**Schema evolution rules:**
+- Additive changes (new optional fields) → register a new schema version in Glue and increment `schema_version` in the envelope; update `api/asyncapi.yaml` in the same PR.
+- Breaking changes (remove/rename fields, change types) → create a new Glue schema name and a new AsyncAPI message definition; bump the major version.
+- `api/asyncapi.yaml` must be updated in the same commit as any Glue registry version bump — the CI gate (`asyncapi validate`) enforces consistency.
+
+**Wiring (rev 0.30, corrected to match `internal/adapter/outbound/eventbus/codec.go` and `publisher.go` — enqueue time has no codec; encoding happens at publish time):**
+
+```go
+// GlueCodec implements platform-events' events.Codec directly.
+// schemaName is the PascalCase event type (e.g. "UserAvailabilityChanged").
+// Returns the encoded bytes AND the resolved schema-version ID (placed into
+// the envelope's dataschema field by the SNS publisher after encoding).
+func (g *GlueCodec) Encode(ctx context.Context, schemaName string, payload json.RawMessage) ([]byte, string, error) {
+    return g.client.EncodeWithSchemaVersion(ctx, g.registryName, schemaName, payload)
+}
+
+// Enqueue time (eventbus/publisher.go) — plain JSON, no codec:
+return pgcommon.RunInTx(ctx, pool, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+    if err := repo.SaveAvailability(ctx, tx, a); err != nil { return err }
+    payload, _ := json.Marshal(availabilityChangedPayload)
+    if err := validator.Validate(ctx, "UserAvailabilityChanged", payload); err != nil { return err }
+    env := events.NewEnvelope(
+        "UserAvailabilityChanged", "iam-user-profile",
+        json.RawMessage(payload),
+        events.WithTenantID(rc.TenantID),
+        events.WithTraceID(rc.TraceID),
+    )
+    return outbox.Enqueue(ctx, tx, env)
+})
+
+// Publish time (cmd/server/main.go) — Glue encoding happens here, not above:
+publisher := events.NewSNSPublisher(snsConfig, events.WithCodec(glueCodec))
+```
+
+**Cost:** AWS Glue Schema Registry is **free** in all regions including ap-south-1 (no additional charge beyond the Data Catalog free tier of 1 million metadata objects/month). There is no per-encode/decode fee.
+
+### 7.3 Outbound — `iam.user.events` via outbox
+
+User Profile publishes to a **single** SNS topic, so it uses a plain `events.NewSNSPublisher` with no RoutingPublisher (HLD §9.2: "Services that publish to only one topic — User Profile → `iam.user.events` ... use a plain `events.NewSNSPublisher`").
+
+Every state change writes its event to `outbox_events` in the **same transaction** as the business write (HLD §9.2). The `outbox.Runner` polls at 500 ms and publishes to `iam.user.events`. Event type names are **PascalCase** (HLD §9.2) because they become the `EventType` SNS message attribute used in subscribers' SQS filter policies. Payloads are JSON-serialized and Glue-encoded before `outbox.Enqueue` (§7.2, §7.3.1).
+
+**SNS/SQS fan-out (HLD §9.1).** The `iam.user.events` SNS topic fans out to the following per-consumer SQS queues. Each queue is created and owned by its consuming service; each has a dead-letter queue (`maxReceiveCount=5`):
+
+| Consumer | SQS queue | DLQ |
+|---|---|---|
+| Audit Log | `user-audit-q` | `user-audit-q-dlq` |
+| AuthZ Enrichment | `user-authz-q` | `user-authz-q-dlq` |
+| Workflow Service | `user-wf-q` | `user-wf-q-dlq` |
+
+These queue names are the authoritative HLD §9.1 identifiers; they are referenced in the `EventType` SNS message attribute filter policies each consumer configures on its own queue subscription. User Profile does not create or manage these queues — it only publishes to the SNS topic.
+
+### 7.4 Published events (HLD §9.4)
+
+The canonical payload schemas live in `api/asyncapi.yaml` (§7.3) and are registered in Glue Schema Registry (§7.3.1). Serialization is JSON (§7.2). The table below is a summary reference.
+
+| Event Type | Emitted when | Payload (key fields) | Consumers (per HLD §9.4) |
+|---|---|---|---|
+| `UserProvisioned` | First-time row created via `POST /internal/users` | `user_id, tenant_id, email, source, created_at` | Audit |
+| `UserUpdated` | Profile/email/signature/preferences changed | `user_id, tenant_id, changed_fields[], email?(if changed)` | Audit; **AuthZ Enrichment** *only if email changed* |
+| `UserAvailabilityChanged` | Availability/OOO set via `PUT /availability` | `user_id, tenant_id, status, ooo_from, ooo_until, delegate_user_id` | **Workflow Service** (OOO may trigger reassignment), AuthZ |
+| `UserDeleted` | Soft-delete + PII scrub | `user_id, tenant_id, deleted_at` | Audit, AuthZ Enrichment, Workflow Service (safety-net §8.9) |
+
+Notes:
+
+- `UserUpdated` carries a `changed_fields` array so AuthZ can cheaply decide whether the change is relevant (it only cares about email). The HLD's "`UserUpdated → AuthZ (if email change)`" is implemented by the consumer's filter on `changed_fields`, not by emitting a different event type (which would break filter policies). This array is constrained to `minItems: 1` in the AsyncAPI schema.
+- `UserAvailabilityChanged` is the OOO signal Workflow Service reads (HLD §9.4) for the "Bob is OOO" reassignment hint, distinct from the authoritative `DelegationStarted` event that Org & Membership emits (§2.3).
+- `UserDeleted` is emitted by this service when the soft-delete completes; the actual reconciliation gating (active-workflow check) happens upstream in the §8.9 flow before `DELETE /internal/users/:id` is called.
+
+### 7.5 Idempotency and ordering
+
+Publishing is at-least-once (outbox + SNS); every consumer is idempotent via `processed_events` keyed on `Envelope.ID` (UUID v7, HLD §9.3). Events for one user are not strictly ordered across types, so payloads are self-contained snapshots (full current value of the changed fields) rather than deltas — a consumer applying them out of order converges to the correct latest state on the next event, and the short cache TTLs bound any transient divergence.
+
+Consumers that reject Glue-decode failures (invalid schema) must route those messages to their DLQ rather than retrying indefinitely — a schema mismatch that persists after retry is a deployment/registry misconfiguration, not a transient error.
+
+---
+
+## 8. Key Request Flows
+
+This section has three parts: **§8.1–§8.7 are narrative walkthroughs** of the highest-value user-facing scenarios — prose plus cross-service context. **§8.8 is the exhaustive per-endpoint sequence-diagram catalogue** covering all 18 §5.3 endpoints. **§8.9 covers the OOO expiry in-process sweep** (no API endpoint, not a CronJob — rev 0.31). Where a narrative flow has a corresponding diagram, it is cross-linked. Mapping:
+
+| Narrative flow | Diagram |
+|---|---|
+| §8.1 Local provisioning / §8.2 Federated JIT | §8.8.15 (`POST /internal/users`) |
+| §8.3 Dashboard header load | §8.8.1 (`GET /users/:id`) |
+| §8.4 LLM context | §8.8.13 (`GET /internal/users/:id/llm-context`) |
+| §8.5 Approver signature | §8.8.14 (`GET /internal/users/:id/signature`) |
+| §8.6 Set OOO with delegate | §8.8.18 (`PUT /internal/users/:id/availability` — Org & Membership coordinator) |
+| §8.7 GDPR soft-delete | §8.8.17 (`DELETE /internal/users/:id`) |
+| §8.9 OOO expiry auto-reset | in-process sweep (no API endpoint, not a CronJob) |
+
+### 8.1 Local-account user provisioning (HLD §8.2.2)
+
+```
+Keycloak (REGISTER/VERIFY_EMAIL/UPDATE_PASSWORD webhooks)
+  → Event Consumer (HMAC verify, dedupe, queue)
+  → POST /api/v1/internal/users {id=sub, tenant_id, email, username, source:"local"}
+  → User Profile: RunInTx{ insert users + default llm_prefs + default availability;
+                           outbox.Enqueue("UserProvisioned") }
+  → 200; cache cold (nothing to invalidate)
+  → outbox runner publishes UserProvisioned → Audit
+```
+
+Org & Membership separately applies the queued department/role mappings (HLD §8.2.2 step 7) — that is not this service's concern.
+
+### 8.2 Federated JIT provisioning (HLD §8.2.4)
+
+Identical to §8.1 but triggered by `IDENTITY_PROVIDER_FIRST_LOGIN`; `source="federated"` and `saml_attributes` are included. On **subsequent** federated logins, Event Consumer calls `PATCH /internal/users/:id` (endpoint #16) to refresh SAML-derived attributes. Email always follows the IdP. For `display_name` and `job_title` the service applies **per-field override logic** (§16 B5, §4.2):
+
+- If `display_name_overridden = false` → overwrite `display_name` from the SAML attribute ("IdP wins").
+- If `display_name_overridden = true` → skip `display_name`; preserve the user's explicit choice.
+- Same logic for `job_title` / `job_title_overridden`.
+
+The override flag is set to `true` when the user explicitly PATCHes that field via endpoint #3. A `tenant_admin`/`owner` can reset it to `false` to re-enable IdP sync. Local (`source='local'`) users are never touched by endpoint #16 for display fields — the guard on `source` is a separate outer check. Email matching uses `user_emails` (§4.2). See §16 B5 for the resolution record.
+
+### 8.3 Dashboard header load (HLD §10.5)
+
+```
+Browser → GET /api/v1/users/:id            (self)
+  → Valkey hit on up:user:{tenant}:{id} (~95%)
+  → returns display fields + availability{status, ooo_until, delegate_id}
+```
+
+The dashboard separately calls `POST /users:batch` to hydrate delegator/assignee names. p99 target 30 ms (HLD §3.4 read SLO).
+
+### 8.4 LLM personalised context (HLD §8.7)
+
+```
+RAG & Generation Service (carries x-user-id) → GET /api/v1/internal/users/:id/llm-context
+  → Valkey hit on up:llmctx:{tenant}:{id}
+  → {preferred_model, writing_tone, templates, context_documents,
+     credentials, display_name, job_title, locale, timezone}
+  → RAG & Generation Service injects the inline templates/context snippets and builds the system prompt (HLD §8.7 step 5)
+```
+
+### 8.5 Approver signature retrieval (HLD §8.8)
+
+```
+Approver clicks Approve → Tender Service → GET /api/v1/internal/users/:id/signature
+  → User Profile mints presigned S3 GET (TTL 5 min) from signature_key
+  → returns {signature_url:(presigned URL), signature_image_hash}
+  → Tender Service renders section PDF with embedded signature,
+    stores artifact + signature_hash in S3 (HLD §8.8 steps 6–7)
+```
+
+User Profile is the source of truth for the signature (HLD §5.5) but does not render or store the artifact — it only serves a freshly-minted presigned URL and the hash.
+
+### 8.6 Set OOO with delegate (Org & Membership as coordinator, §2.3)
+
+```
+User → POST /org/delegations {user_id, delegate_user_id, ooo_from, ooo_until, scope, ...}
+
+  Step 1 — Org & Membership pre-flight (before any DB write):
+    SELECT status, tenant_id FROM users WHERE id = delegate_user_id
+    → delegate inactive or cross-tenant → 422 returned directly to user (fast path)
+
+  Step 2 — Org & Membership → PUT /api/v1/internal/users/:id/availability
+                               {status:"ooo", ooo_from, ooo_until, delegate_id}
+    User Profile: re-validate delegate active + same tenant
+                  (defense-in-depth; catches race where delegate was disabled after step 1)
+                  → 422 propagated back to Org & Membership → 422 returned to user; no delegation row written
+    User Profile: RunInTx{ upsert user_availability; outbox.Enqueue("UserAvailabilityChanged") }
+    User Profile: DEL up:user cache key
+    → 200 OK
+
+  Step 3 — Org & Membership RunInTx (only if step 2 succeeded):
+    INSERT delegations; outbox.Enqueue("DelegationStarted")
+```
+
+Ordering matters: User Profile is called **before** Org & Membership commits its own delegation row. This guarantees there is never a `DelegationStarted` event in the outbox without a matching `user_availability` record — the state that drove the original design had this backwards. Workflow Service consumes `UserAvailabilityChanged` for the OOO warning surface (HLD §10.5) and `DelegationStarted` for the authoritative pending-activity reroute (HLD §9.4).
+
+### 8.7 GDPR soft-delete (HLD §8.9, §13.3)
+
+Reached only after the §8.9 active-workflow reconciliation has passed upstream.
+
+```
+DELETE /api/v1/internal/users/:id
+  → if users.status='deleted' already → 200, no-op, NO second UserDeleted event (replay-safe)
+  → RunInTx{
+       UPDATE users SET status='deleted', deleted_at=now(),
+         email='deleted+'||id||'@invalid', username=NULL, display_name='Deleted user',
+         display_name_overridden=false, job_title=NULL, job_title_overridden=false,
+         timezone='UTC', locale='en-US', credentials='{}', phone=NULL,
+         signature_erasure_pending = (signature_key IS NOT NULL);
+         -- Correction (rev 0.31): signature_key/signature_image_hash are NOT
+         -- nulled here — they are deliberately PRESERVED while
+         -- signature_erasure_pending=true so the reconciler (below) still
+         -- knows which S3 object to version-erase; ClearSignatureErasurePending
+         -- nulls both fields only on confirmed erasure. Previously documented
+         -- as nulled immediately, which would have left the reconciler with no
+         -- key to act on. timezone/locale reset was previously undocumented.
+       DELETE user_availability, user_llm_preferences, user_notification_preferences, user_emails for id;
+       -- ON DELETE CASCADE does NOT fire here — users row is soft-deleted (UPDATE), not hard-deleted;
+       -- child rows must be explicitly deleted in the same transaction
+       -- (review J1) clear INBOUND delegate pointers: any OTHER user in this tenant whose
+       -- user_availability.delegate_id points at the now-deleted user would otherwise dangle at a
+       -- scrubbed identity ("delegating to Deleted user" in the dashboard header, HLD §10.5) — a UX
+       -- bug and a PII-hygiene wrinkle (a live pointer aimed at a scrubbed row). NULL the pointer;
+       -- status is left UNCHANGED (the delegator is still OOO — clearing the pointer is not the same
+       -- as the delegator returning; that conflation is the separate J2/§8.9 concern):
+       UPDATE user_availability SET delegate_id = NULL
+         WHERE tenant_id = <target tenant> AND delegate_id = :id
+         RETURNING user_id;   -- idx_user_avail_delegate; the RETURNING set = the affected delegators (review K1)
+       outbox.Enqueue("UserAvailabilityChanged") once per affected delegator
+         (status unchanged, delegate_user_id = null) — refreshes the dashboard header + Workflow OOO surface;
+       -- (review K2) mark the signature image for DURABLE erasure — the plain best-effort delete below is
+       -- not sufficient: it can fail silently, and under bucket versioning + CRR a single DeleteObject only
+       -- writes a delete marker (bytes survive) and doesn't reach the replica. Set a marker the reconciler converges:
+       UPDATE users SET signature_erasure_pending = true WHERE id = :id;   -- idx_users_sig_erasure
+       outbox.Enqueue("UserDeleted");
+     }
+  → (review K1) DEL up:user:{tenant}:{delegator} for EACH delegator returned by the sweep above,
+    in addition to DEL all up:* keys for the deleted user — otherwise the delegators' cached projection
+    keeps serving the stale delegate_id ("delegating to Deleted user") for up to the 300 s TTL, re-serving
+    the exact symptom the sweep just fixed in the DB.
+  → DEL all up:* cache keys for the deleted user
+  → (review K2) signature erasure — DURABLE + version-complete + cross-region, 100% reconciler-driven:
+      -- Correction (rev 0.31): there is NO inline/synchronous best-effort S3 delete
+      -- in this request path. An earlier design attempted one; it was removed
+      -- (internal/core/service/provisioning_service.go: "Retaining the previous
+      -- best-effort DeleteObject here would race with the reconciler and mask
+      -- true version-count failures — so it has been removed"). SoftDelete's
+      -- UPDATE above already set signature_erasure_pending=true; that marker is
+      -- the entire handoff — the request path makes zero S3 calls.
+      • the `signature-erasure` reconciler CronJob (§13) enumerates all pending rows and, per row,
+        deletes ALL versions of s3://<bucket>/{tenant}/{id}/signature (ListObjectVersions → DeleteObjects
+        with versionIds, incl. delete markers) — NOT a bare DeleteObject (versioning would otherwise retain
+        the bytes) — in BOTH the primary and the CRR replica bucket (version deletes are not replicated by S3);
+      • on full success (both regions, no versions remain) → clear users.signature_erasure_pending
+        (and null signature_key/signature_image_hash, per the corrected UPDATE above);
+      • on any failure → leave the marker set; the reconciler retries to convergence on its next run and
+        pages via iam_signature_erasure_failed_total (§11.2). A backstop S3 lifecycle rule expiring
+        noncurrent versions of the signature prefix (both buckets) bounds worst-case residual (§13.1).
+```
+
+The `users.id` (= Keycloak `sub`) is retained for audit FK integrity (HLD §8.9 step 9, §13.3); only PII is scrubbed. Audit Log entries are never deleted (security records override GDPR — HLD §13.3).
+
+The scrub UPDATE does **not** carry an `expected_version`/`If-Match` guard (§9.1) — deletion is an unconditional terminal transition that must win over any in-flight edit, so it deliberately bypasses optimistic concurrency. The `status='deleted'` short-circuit at the top of the handler makes concurrent or replayed deletes safe: the first wins and emits `UserDeleted`; the rest see `deleted` and no-op. The §4.5 trigger still bumps `record_version` on the (single) real scrub write, which is correct.
+
+### 8.7a Tenant offboarding — tenant-wide GDPR scrub (HLD §8.10.7, §13.3; §16 C14)
+
+The §8.7 flow scrubs **one** user (the per-user GDPR delete driven by the Event Consumer). **Tenant offboarding** is the multi-user counterpart: when a paid tenant reaches the terminal `offboarded` state, *every* User Profile row for that tenant must be scrubbed — otherwise the tenant's per-user PII (`display_name`, `phone`, `job_title`, `credentials`, the signature S3 object, availability) would survive in this service's database after the Keycloak realm and Org & Membership's rows are gone (`tenant-offboarding-workflow.md`, O&M §15.5). Neither Realm Provisioner nor Org & Membership can reach this data — it lives in the User Profile database — so **User Profile scrubs it itself**, driven by the same terminal event.
+
+**Trigger.** User Profile consumes **`TenantOffboarded`** (produced by the Realm Provisioner after the realm export+delete is verified) on `tenant-lifecycle-user-profile-q` (§7.1). This is a **consume-side reaction**, idempotent via `processed_events` (envelope `id`); redelivery is a safe no-op (the scrub re-selects only not-yet-scrubbed rows).
+
+```
+consume TenantOffboarded {tenant_id}
+  → processed_events dedup on envelope id (skip if already applied)
+  → batched over all users in the tenant (LIMIT 1000 loop, RLS-scoped to tenant_id), for each not-already-'deleted' row:
+       apply the identical §8.7 per-row scrub in one RunInTx — **(rev 0.31: corrected to match §8.7's corrected UPDATE — signature_key/signature_image_hash are preserved, not nulled, while erasure is pending; timezone/locale reset was missing)** —
+         UPDATE users SET status='deleted', deleted_at=now(), email='deleted+'||id||'@invalid',
+           username=NULL, display_name='Deleted user', display_name_overridden=false,
+           job_title=NULL, job_title_overridden=false, timezone='UTC', locale='en-US',
+           credentials='{}', phone=NULL, signature_erasure_pending=(signature_key IS NOT NULL);
+           -- id retained for audit FK integrity; signature_key/signature_image_hash preserved
+           -- while erasure is pending, nulled only by ClearSignatureErasurePending on confirmed erasure
+         DELETE user_availability, user_llm_preferences, user_notification_preferences, user_emails for id;
+       → DEL all up:* cache keys for the scrubbed user
+  → the `signature-erasure` reconciler (§13, K2) converges each row's signature_erasure_pending
+    (all versions, both regions) exactly as in the per-user path
+```
+
+**Differences from §8.7, deliberate:**
+- **No per-user `UserDeleted` fan-out.** The per-user path emits `UserDeleted` (for Audit/AuthZ). The tenant-offboard path does **not** emit one event per scrubbed user — the tenant-level `TenantOffboarded` is already the authoritative audit signal, and a per-user fan-out across an entire tenant would be high-volume and redundant. (Downstream authz/routing is moot: the realm is deleted, so no user of this tenant can authenticate.) Signature erasure still runs per row (the K2 marker + reconciler), so GDPR erasure is not weakened.
+- **No inbound-delegate-pointer sweep (J1) is needed across tenants.** Delegation pointers are tenant-scoped (`user_availability.delegate_id` references a same-tenant user), and the whole tenant is being scrubbed, so there is no surviving delegator in another tenant to dangle. (The per-user path needs the J1 sweep precisely because the tenant lives on; here it does not.)
+- **Idempotent and resumable.** A crash mid-batch leaves the remaining rows un-scrubbed; the offboarding sweep/`processed_events` semantics mean the event is retried (or redelivered) and the loop resumes on the still-live rows — matching the saga's resumability guarantee (`tenant-offboarding-workflow.md`).
+
+New invariant **UP-scrub tenant rule (§15):** on `TenantOffboarded`, User Profile scrubs every `users` row for the tenant to the same PII-erased terminal state as a per-user GDPR delete (including durable signature erasure), retaining `id` for audit FK integrity; it is the sole service that erases User-Profile-owned PII, and it does so idempotently on the terminal event rather than via a synchronous call from O&M or a per-user fan-out from the Event Consumer.
+
+### 8.8 API sequence diagrams (per §5.3 endpoint)
+
+A sequence diagram per §5.3 endpoint. To avoid repetition, every request first passes the shared **Request Preamble** (§8.8.0); the per-endpoint diagrams start *after* it, at the User Profile handler, assuming the `x-*` identity headers and the RLS `app.tenant_id` GUC are already established. The preamble shows AuthZ Enrichment injecting only the identity headers this service consumes (`x-tenant-id` / `x-user-id` / `x-tenant-roles`); the gateway also injects `x-plan` / `x-feature-flags` per HLD §8.3, which User Profile does not read. Every `PG` interaction is implicitly tenant-scoped by RLS (§4.3).
+
+**Public vs internal callers in the preamble.** Endpoints 1–12 are end-user requests and the preamble applies as drawn (end-user JWT → `jwt_authn` → enrichment). The internal endpoints **8.8.13–8.8.18** are service-to-service calls on the mesh (RAG & Generation Service, Tender, Event Consumer, Org & Membership): they do not carry an end-user JWT and so skip the `jwt_authn`/enrichment steps — identity is conveyed by mTLS plus the `x-*` headers the calling service sets (for write calls 15–17 the reserved `iam-system` principal, §4.3; for call 18 the Org & Membership service account), and reachability is gated by NetworkPolicy (§5.1). The per-endpoint diagrams for 13–18 therefore begin directly at the User Profile handler with those headers already present, not via the public `jwt_authn` path.
+
+#### 8.8.0 Request preamble (shared by every endpoint)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Caller
+    participant E as Envoy Gateway
+    participant AZ as AuthZ Enrichment
+    participant UP as User Profile
+    C->>E: HTTP request (Bearer JWT)
+    E->>E: jwt_authn validate signature, iss, exp
+    E->>AZ: ext_authz (gRPC)
+    AZ-->>E: Allow plus x-tenant-id, x-user-id, x-tenant-roles
+    E->>UP: forward request plus x-* headers (mTLS)
+    Note over UP: RequireAuth, ContextMiddleware, GUC-bridge<br/>set app.tenant_id (txn-local)
+    alt headers missing or invalid
+        UP-->>C: 401 unauthorized
+    end
+```
+
+#### 8.8.1 `GET /api/v1/users/:id` — full profile + availability
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as User Profile
+    participant V as Valkey
+    participant PG as Postgres
+    UP->>UP: authz self or same-tenant member
+    UP->>V: GET up:user key
+    alt cache hit
+        V-->>UP: profile plus availability
+    else miss
+        UP->>PG: SELECT WHERE id eq $1
+        alt row exists
+            PG-->>UP: row plus availability
+            UP->>V: SET up:user (300s)
+        else no row and caller is self
+            Note over UP,PG: 9.1a lazy self-provision
+            UP->>PG: INSERT provisional ON CONFLICT DO NOTHING plus seed plus outbox
+            PG-->>UP: provisional row
+        else no row and not self
+            UP-->>UP: 404 user_not_found
+        end
+    end
+    UP-->>UP: 200 profile, availability, record_version
+```
+
+#### 8.8.2 `POST /api/v1/users:batch` — hot endpoint
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as User Profile
+    participant V as Valkey
+    participant PG as Postgres
+    UP->>UP: parse body.ids, validate UUIDs (max 200, else 400)
+    UP->>V: MGET up:user keys for each id
+    V-->>UP: hits plus list of misses
+    opt misses not empty
+        UP->>PG: SELECT WHERE id = ANY(misses)
+        PG-->>UP: rows found (foreign-tenant ids return nothing)
+        UP->>V: pipeline SET each row (300s)
+    end
+    UP-->>UP: 200 users in request order, missing list
+    Note over UP: deleted users returned scrubbed, absent or foreign ids go to missing
+```
+
+#### 8.8.3 `PATCH /api/v1/users/:id` — update display fields
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as User Profile
+    participant PG as Postgres
+    participant OB as Outbox to SNS
+    UP->>UP: authz self, or tenant_admin or owner
+    UP->>UP: validate (tz, locale, length caps), then read expected_version
+    Note over UP: if source=federated and display_name or job_title in body,<br/>set corresponding _overridden=true in UPDATE (sec 8.2, sec 16 B5)
+    UP->>PG: RunInTx UPDATE users WHERE id eq $1 AND record_version eq $2
+    alt 0 rows (version mismatch)
+        UP-->>UP: 409 version_conflict
+    else updated
+        Note over PG: 4.5 trigger bumps record_version and updated_at
+        UP->>OB: outbox.Enqueue UserUpdated plus changed_fields (same tx)
+        PG-->>UP: commit
+        UP->>UP: DEL up:user and up:llmctx keys
+        UP-->>UP: 200 profile, record_version
+    end
+    Note over OB: background runner publishes to iam.user.events
+```
+
+#### 8.8.4 `GET /api/v1/users/:id/availability`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as User Profile
+    participant V as Valkey
+    participant PG as Postgres
+    UP->>UP: authz self or same-tenant member
+    UP->>V: GET up:user key
+    alt hit
+        V-->>UP: availability subset
+    else miss
+        UP->>PG: SELECT availability WHERE user_id eq $1
+        PG-->>UP: row (or 404)
+        UP->>V: SET cache
+    end
+    UP-->>UP: 200 status, ooo_from, ooo_until, delegate_id, note
+```
+
+#### 8.8.5 `PUT /api/v1/users/:id/availability` — set OOO + delegate
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as User Profile
+    participant PG as Postgres
+    participant OB as Outbox to SNS
+    UP->>UP: authz self, or tenant_admin or owner
+    UP->>UP: validate OOO window (ooo_until not before ooo_from)
+    opt delegate_id present
+        UP->>PG: SELECT 1 FROM users WHERE id eq delegate AND status active
+        PG-->>UP: found? (else 422 invalid_delegate)
+    end
+    UP->>PG: RunInTx UPSERT user_availability plus outbox UserAvailabilityChanged
+    PG-->>UP: commit
+    UP->>UP: DEL up:user key
+    UP-->>UP: 200 availability
+    Note over UP,OB: user/admin direct availability set; for OOO-with-delegate Org and Membership calls endpoint 18 (sec 2.3, sec 8.6)
+```
+
+#### 8.8.6 `GET /api/v1/users/:id/llm-preferences`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as User Profile
+    participant V as Valkey
+    participant PG as Postgres
+    UP->>UP: authz self, or tenant_admin or owner (private)
+    UP->>V: GET up:llmctx key
+    alt hit
+        V-->>UP: llm prefs
+    else miss
+        UP->>PG: SELECT user_llm_preferences WHERE user_id eq $1
+        PG-->>UP: row (schema defaults if none)
+        UP->>V: SET cache
+    end
+    UP-->>UP: 200 preferred_model, writing_tone, templates, context_documents
+```
+
+#### 8.8.7 `PUT /api/v1/users/:id/llm-preferences`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as User Profile
+    participant PG as Postgres
+    participant OB as Outbox to SNS
+    UP->>UP: authz self only
+    UP->>UP: validate preferred_model against allow-list from RAG & Generation Service (TTL-cached; else 422 unknown_model), then expected_version
+    UP->>PG: RunInTx UPDATE user_llm_preferences WHERE user_id AND record_version plus outbox UserUpdated
+    alt version mismatch
+        UP-->>UP: 409 version_conflict
+    else ok
+        PG-->>UP: commit
+        UP->>UP: DEL up:llmctx key
+        UP-->>UP: 200 llm_preferences, record_version
+    end
+```
+
+#### 8.8.8 `GET /api/v1/users/:id/notification-preferences`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as User Profile
+    participant V as Valkey
+    participant PG as Postgres
+    UP->>UP: authz self, or tenant_admin or owner (private)
+    UP->>V: GET up:notif key
+    alt hit
+        V-->>UP: notification prefs
+    else miss
+        UP->>PG: SELECT user_notification_preferences WHERE user_id eq $1 (all event_types)
+        PG-->>UP: rows
+        UP->>V: SET cache
+    end
+    UP-->>UP: 200 preferences list of event_type, channels, urgency_threshold
+```
+
+#### 8.8.9 `PUT /api/v1/users/:id/notification-preferences` — replace full set
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as User Profile
+    participant PG as Postgres
+    participant OB as Outbox to SNS
+    UP->>UP: authz self only
+    UP->>UP: validate channels and urgency_threshold (else 422)
+    UP->>PG: RunInTx UPSERT rows in body, DELETE rows not in body, outbox UserUpdated
+    PG-->>UP: commit
+    UP->>UP: DEL up:notif key
+    UP-->>UP: 200 preferences
+```
+
+#### 8.8.10 `POST /api/v1/users/:id/signature` — request presigned upload URL
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as User Profile
+    participant S3 as S3
+    UP->>UP: authz self only
+    UP->>UP: validate content_type in png or jpeg (SVG rejected), size up to 1MB
+    UP->>S3: presign PUT with Content-Type, content-length-range 0 to 1MB, SSE-KMS
+    S3-->>UP: presigned URL
+    UP-->>UP: 200 upload_url, object_key tenant_id/user.ext, expires_in 300
+    Note over UP,S3: no DB write, S3 enforces the bound conditions at upload time
+```
+
+#### 8.8.11 `PUT /api/v1/users/:id/signature` — confirm upload
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as User Profile
+    participant S3 as S3
+    participant PG as Postgres
+    participant OB as Outbox to SNS
+    UP->>UP: authz self, reject object_key outside tenant_id prefix
+    UP->>S3: HeadObject plus stream bytes
+    S3-->>UP: object bytes
+    UP->>UP: recompute SHA-256 server-side
+    alt hash mismatch (server hash != client-supplied hash)
+        UP-->>UP: 422 hash_mismatch (no DB write, no S3 delete — object orphaned)
+        Note over UP,S3: S3 object left in place; orphaned objects cleaned by lifecycle rule.<br/>Client must re-presign, re-upload, and re-confirm with a correct hash.
+    else hash matches
+        UP->>PG: RunInTx UPDATE users SET signature_key, signature_image_hash plus outbox UserUpdated
+        PG-->>UP: commit
+        UP->>UP: DEL up:user and up:sig keys
+        UP-->>UP: 201 (or 200 if replacing)
+    end
+```
+
+#### 8.8.12 `DELETE /api/v1/users/:id/signature`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as User Profile
+    participant PG as Postgres
+    participant S3 as S3
+    participant OB as Outbox to SNS
+    UP->>UP: authz self, or tenant_admin or owner
+    UP->>PG: RunInTx UPDATE users SET signature_key NULL, hash NULL plus outbox UserUpdated
+    PG-->>UP: commit
+    UP->>S3: DeleteObject (best-effort, post-commit)
+    UP->>UP: DEL up:user and up:sig keys
+    UP-->>UP: 204
+```
+
+#### 8.8.13 `GET /api/v1/internal/users/:id/llm-context` — RAG & Generation Service
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant LLM as RAG & Generation Service
+    participant UP as User Profile
+    participant V as Valkey
+    participant PG as Postgres
+    LLM->>UP: GET llm-context (carries calling user x-user-id and x-tenant-id)
+    UP->>V: GET up:llmctx key
+    alt hit
+        V-->>UP: context
+    else miss
+        UP->>PG: SELECT users JOIN user_llm_preferences WHERE id eq $1
+        PG-->>UP: row (defaults if no prefs row, never 404 for existing user)
+        UP->>V: SET cache
+    end
+    UP-->>LLM: 200 {preferred_model, writing_tone, templates,<br/>context_documents, credentials, display_name, job_title, locale, timezone}
+```
+
+#### 8.8.14 `GET /api/v1/internal/users/:id/signature` — Tender Service
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant T as Tender Service
+    participant UP as User Profile
+    participant PG as Postgres
+    participant S3 as S3
+    T->>UP: GET signature (approval artifact, 8.8)
+    UP->>PG: SELECT signature_key, signature_image_hash WHERE id eq $1
+    alt no signature
+        UP-->>T: 404
+    else has signature
+        PG-->>UP: signature_key plus hash
+        UP->>S3: presign GET (TTL 5 min)
+        S3-->>UP: presigned URL
+        UP-->>T: 200 signature_url presigned, signature_image_hash
+    end
+```
+
+#### 8.8.15 `POST /api/v1/internal/users` — provisioning (Event Consumer)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant EC as Event Consumer
+    participant UP as User Profile
+    participant PG as Postgres
+    participant OB as Outbox to SNS
+    Note over EC,UP: x-tenant-id is target tenant, x-user-id is iam-system principal
+    EC->>UP: POST internal/users id, tenant_id, email, username, display_name, source
+    UP->>PG: RunInTx INSERT ON CONFLICT id DO UPDATE (enrich and clear provisional)<br/>WHERE deleted_at IS NULL and row actually changes
+    UP->>PG: seed user_llm_preferences, user_availability, primary user_emails (is_primary=true, verified_at=now())
+    UP->>OB: outbox.Enqueue UserProvisioned (same tx)
+    PG-->>UP: commit (replay is true no-op, no version churn)
+    UP-->>EC: 200 (existing or newly enriched row)
+```
+
+#### 8.8.16 `PATCH /api/v1/internal/users/:id` — Keycloak-derived change (e.g. email)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant EC as Event Consumer
+    participant UP as User Profile
+    participant PG as Postgres
+    participant OB as Outbox to SNS
+    EC->>UP: PATCH internal/users/:id {email, display_name, job_title, event_time, ...} (iam-system principal)
+    UP->>PG: RunInTx: recency guard (review L2) — if event_time <= users.last_idp_sync_at → SKIP (stale/reordered webhook), 200 no-op;<br/>  else UPDATE users SET<br/>  email = EXCLUDED.email (always follows IdP),<br/>  display_name = CASE WHEN display_name_overridden THEN display_name ELSE $saml END,<br/>  job_title    = CASE WHEN job_title_overridden    THEN job_title    ELSE $saml END,<br/>  last_idp_sync_at = event_time;<br/>  UPSERT user_emails (new primary, old kept as history)
+    UP->>OB: outbox.Enqueue UserUpdated, changed_fields (only when applied)
+    PG-->>UP: commit
+    UP->>UP: DEL up:user key
+    UP-->>EC: 200
+    Note over OB: AuthZ Enrichment consumes UserUpdated only when email changed
+    Note over UP,PG: display_name / job_title skipped when _overridden=true (sec 8.2, sec 16 B5)
+    Note over UP,PG: stale event_time (<= last_idp_sync_at) skipped — no email/name regression (review L2)
+```
+
+**Recency guard — out-of-order IdP webhooks can't regress attributes (review L2).** Endpoint 16 applies `email`/`display_name`/`job_title` from Keycloak, and its SQS-sourced upstream (the Event Consumer) is **unordered** — concurrent processing or a retry can deliver two distinct change webhooks for the same user out of order, so a stale change arriving last would otherwise regress `users.email` (and the `user_emails` primary) to an outdated value. `processed_events`-style dedup covers exact **replays**, not **reordering**. So the PATCH carries the source webhook's CloudEvents `time` as `event_time`, and endpoint 16 applies the change **only if `event_time > users.last_idp_sync_at`** (or `last_idp_sync_at IS NULL`), advancing `last_idp_sync_at = event_time` in the same `UPDATE`; a stale/reordered event is a **200 no-op** (skipped, no `UserUpdated` emitted, `iam_stale_idp_sync_skipped_total` incremented, §11.2). This makes the attribute projection **order-independent** (newest IdP change wins), the same last-writer-wins-by-producer-time discipline as the Org & Membership EVT-14 guard. It is a **consume-side** guard needing only the `time` the webhook envelope already carries; the Event Consumer may *additionally* serialize per-user for defence in depth, but correctness no longer depends on EC ordering. (This applies only to the IdP-driven attribute sync; user-initiated `PATCH /users/:id` (endpoint 3) continues to use `record_version` optimistic locking, §9.1.)
+
+**Disable → clear inbound delegate pointers (review J1/K1).** When this internal PATCH transitions a user to `status='disabled'`, the handler runs the **same inbound-pointer sweep** as the GDPR delete (§8.7): in the same `RunInTx`, `UPDATE user_availability SET delegate_id = NULL WHERE tenant_id = <target> AND delegate_id = :id RETURNING user_id`, then `outbox.Enqueue("UserAvailabilityChanged")` per affected delegator (status unchanged), **and post-commit `DEL up:user:{tenant}:{delegator}` for each delegator in the `RETURNING` set** (review K1) — otherwise their cached projection re-serves the stale delegate pointer for up to the 300 s TTL, defeating the sweep. A `disabled` user holds no session and cannot act on rerouted work, so leaving them as another user's displayed delegate is misleading — and it is consistent with Org & Membership, whose `delegations` require an **active** delegate (DEL-1), so O&M ends the authoritative grant when the delegate is disabled. The delegator's own `status` is left untouched (they remain OOO). Re-enabling the delegate does **not** silently resurrect the pointer (it doesn't resurrect O&M's ended grant either); the delegator re-selects a delegate if still needed. An `enable` transition (`disabled → active`) runs no sweep.
+
+#### 8.8.17 `DELETE /api/v1/internal/users/:id` — soft-delete + PII scrub (GDPR)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant EC as Event Consumer or lifecycle
+    participant UP as User Profile
+    participant PG as Postgres
+    participant S3 as S3
+    participant OB as Outbox to SNS
+    Note over EC,UP: reached only after HLD sec 8.9 active-workflow reconciliation
+    EC->>UP: DELETE internal/users/:id (iam-system principal)
+    alt already status deleted
+        UP-->>EC: 200 no-op (no second UserDeleted)
+    else
+        UP->>PG: RunInTx scrub PII, DELETE availability + llm_prefs + notif_prefs + user_emails,<br/>clear inbound delegate pointers (UPDATE user_availability SET delegate_id=NULL … RETURNING user_id, review J1/K1),<br/>SET users.signature_erasure_pending=true (review K2), outbox UserDeleted + UserAvailabilityChanged×N
+        PG-->>UP: commit (id retained for audit FK)
+        UP->>UP: DEL all up:* keys for :id AND up:user:{tenant}:{delegator} for each RETURNING delegator (K1)
+        UP->>S3: delete ALL versions of signature key in PRIMARY + CRR replica (not a bare DeleteObject, K2)
+        alt all versions gone in both regions
+            UP->>PG: clear users.signature_erasure_pending
+        else any failure
+            Note over UP,S3: marker stays set → `signature-erasure` reconciler (§13) retries to convergence,<br/>pages via iam_signature_erasure_failed_total (§11.2); lifecycle rule backstops noncurrent versions
+        end
+        UP-->>EC: 200
+    end
+```
+
+#### 8.8.18 `PUT /api/v1/internal/users/:id/availability` — Org & Membership coordinator (§2.3, §8.6)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U  as User
+    participant OM as Org & Membership
+    participant UP as User Profile
+    participant PG as Postgres
+    participant OB as Outbox to SNS
+    U->>OM: POST /org/delegations {delegate_user_id, ooo_from, ooo_until, scope, ...}
+    OM->>OM: pre-flight: validate delegate active + same tenant<br/>(SELECT users WHERE id=delegate; no DB write yet)
+    alt delegate invalid or cross-tenant
+        OM-->>U: 422 immediately (no state written)
+    else delegate valid
+        Note over OM,UP: iam-system principal, target tenant x-tenant-id
+        OM->>UP: PUT internal/users/:id/availability {status:"ooo", ooo_from, ooo_until, delegate_id}
+        UP->>UP: re-validate delegate active + same tenant<br/>(defense-in-depth — catches race since OM pre-flight)
+        alt re-validation fails (race)
+            UP-->>OM: 422
+            OM-->>U: 422 (no delegation row written)
+        else
+            UP->>PG: RunInTx UPSERT user_availability plus outbox UserAvailabilityChanged
+            PG-->>UP: commit
+            UP->>UP: DEL up:user key
+            UP-->>OM: 200 availability
+            OM->>PG: RunInTx INSERT delegations plus outbox DelegationStarted
+            PG-->>OM: commit
+            OM-->>U: 201 delegation
+        end
+    end
+    Note over UP,OB: Workflow Service consumes UserAvailabilityChanged for OOO warning surface (HLD sec 10.5)<br/>DelegationStarted drives authoritative pending-activity reroute (HLD sec 9.4)
+```
+
+**Ending a delegation via #18 (review J2).** The diagram above is the **create** path. When Org & Membership later **ends** the delegation (expiry, admin cancel, or delegate-removed §8.8), it calls #18 with **`{delegate_id: null}`** — a partial update that clears only the delegate pointer and emits `UserAvailabilityChanged`, leaving `status` and `ooo_until` as they are. #18 deliberately does **not** accept "end the OOO" as an O&M action: whether the user is back is User Profile's to decide (the §8.9 Path B `ooo_until` sweep, or the user's own endpoint #5). This keeps a single owner for the availability *status* (User Profile) and prevents an early delegation end from wrongly flipping a still-away user to `available` (§8.9 Path A).
+
+### 8.9 OOO expiry auto-reset (in-process sweep)
+
+**Correction (rev 0.31): this is not a Kubernetes CronJob.** `runOOOSweep` (`cmd/server/main.go`) is a background goroutine started alongside the server's other long-running workers, driven by an in-process `time.Ticker` at `OOO_SWEEP_INTERVAL_SECONDS` (default 60 s, §12, exponential backoff up to 10 min on repeated errors). There is no separate CronJob resource, no external process, and no RPC call between components — the diagram below previously showed a `CronJob (k8s)` participant calling back into the service per row (`CJ->>UP: internal resetAvailability(...)`); in reality one process (`AvailabilityService.SweepExpiredOOO`) does the SELECT and the atomic per-row updates directly, in-process. The repo's only actual CronJob resource is the unrelated K2 signature-erasure reconciler (`deploy/helm/templates/signature-erasure-cronjob.yaml`, §13).
+
+When a user sets OOO with an `ooo_until` timestamp, two mechanisms work together to ensure the status is cleared automatically:
+
+**Path A — Delegation-driven OOO (Org & Membership coordinator)**
+
+When the delegation was created by Org & Membership (§8.6, §8.8.18), Org & Membership owns the *delegate-pointer* side of the end — but **not** the user's availability status (review J2). On **any** delegation end (natural expiry, admin cancel, or delegate-removed §8.8), O&M calls endpoint #18 with **`{delegate_id: null}` only** — clearing the now-defunct delegate pointer while leaving `status` and `ooo_until` untouched — and it does **not** send `status: available`. The reason: *a delegation ending is not the same event as the delegator returning.* An **early** termination — the delegate is removed from the tenant (O&M §8.8), or an admin cancels the grant — while the user is still inside their OOO window must leave the user `ooo` (they are still away, just without a delegate), not silently mark them available and assignable. The user's transition back to `available` is owned entirely by User Profile: either **Path B** below (the `ooo_until` sweep resets the whole row when the window elapses) or the user's own explicit `PUT /availability {status:available}` (endpoint #5). In the normal §8.6 case where the delegation's `ends_at` equals the OOO `ooo_until`, Path B resets the row at exactly that instant regardless of O&M, so no `available` assertion from O&M is needed there either — the two paths converge. Endpoint #18 clearing only the pointer still emits `UserAvailabilityChanged`, so the dashboard header and Workflow OOO surface refresh to drop the delegate while keeping the OOO warning.
+
+**Path B — User-self-set OOO (with `ooo_until`)**
+
+When a user or admin sets OOO directly via `PUT /api/v1/users/:id/availability` (endpoint #5, §8.8.5), no external coordinator clears it. The in-process sweep (above) runs every minute by default and resets expired rows itself.
+
+**Sweep logic:**
+
+`SweepExpiredOOO` first identifies candidates with a bare `SELECT` (no UPDATE), then performs the atomic per-row reset itself, in the same process:
+
+```sql
+-- Step 1: CronJob — identify expired rows (read-only, no state change)
+SELECT user_id, tenant_id
+FROM   user_availability
+WHERE  status    = 'ooo'
+  AND  ooo_until < NOW();
+
+-- Step 2: handler — for each candidate, atomic RunInTx
+UPDATE user_availability
+SET    status           = 'available',
+       ooo_from         = NULL,
+       ooo_until        = NULL,
+       delegate_id = NULL,
+       note         = NULL
+WHERE  user_id  = $1
+  AND  status   = 'ooo'       -- idempotent: no-op if Path A already cleared it
+  AND  ooo_until < NOW();     -- idempotent: no-op if ooo_until was pushed forward
+-- outbox.Enqueue UserAvailabilityChanged committed in the same transaction
+```
+
+The UPDATE and `outbox.Enqueue` commit in the same `RunInTx` (transactional outbox — no dual-write risk). The `WHERE` re-check inside the handler makes the sweep idempotent: if Org & Membership already cleared the row via endpoint #18 (Path A) between the SELECT and the handler call, the UPDATE matches zero rows and no event is enqueued.
+
+The sweep uses `idx_user_avail_ooo` (§4.2 — partial index on rows where `status <> 'available'`), so it touches only OOO/busy rows and is near-instant even at scale.
+
+**Timing and lag:** The sweep ticker fires every `OOO_SWEEP_INTERVAL_SECONDS` (default 60 s, §12). A user whose `ooo_until` just passed may see up to 60 s of stale `ooo` status. This is acceptable for a presentation-layer flag; the authoritative delegation record at Org & Membership already has hard time bounds.
+
+**Sequence diagram:**
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SW as User Profile (in-process ticker, runOOOSweep)
+    participant PG as Postgres
+    participant VK as Valkey
+    participant OB as Outbox to SNS
+
+    SW->>PG: SELECT user_id, tenant_id FROM user_availability<br/>WHERE status='ooo' AND ooo_until < NOW()
+    PG-->>SW: candidate rows (may be empty)
+    loop for each expired row, in-process (no RPC boundary)
+        SW->>PG: RunInTx UPDATE user_availability SET status='available', ooo_*=NULL<br/>WHERE user_id=$1 AND status='ooo' AND ooo_until < NOW()<br/>+ outbox.Enqueue UserAvailabilityChanged {status:'available', ooo_from:null, ooo_until:null}
+        Note over SW,PG: UPDATE and outbox row commit atomically (transactional outbox).<br/>WHERE re-checks ooo_until so a concurrent reset (Path A) makes this a no-op.
+        PG-->>SW: commit
+    end
+    Note over SW,VK: Correction (rev 0.31): cache invalidation runs post-commit for ALL reset rows,<br/>and deletes BOTH up:user:{tenant}:{id} AND up:llmctx:{tenant}:{id} — not up:user alone.
+    SW->>VK: DEL up:user:{tenant}:{id}, up:llmctx:{tenant}:{id} (per reset row)
+    Note over OB: Outbox runner picks up UserAvailabilityChanged → SNS iam.user.events<br/>Workflow Service clears any OOO warning surface (HLD sec 10.5)
+```
+
+**No duplicate event with Path A:** If Org & Membership calls endpoint #18 to clear OOO before the sweep fires, `ooo_until` is already `NULL` and `status` is already `'available'` — the sweep's `WHERE` clause matches nothing, so no second event is emitted.
+
+---
+
+## 9. Concurrency, Consistency, and Failure Handling
+
+### 9.1 Optimistic concurrency
+
+Profile and preference updates use the monotonic **`record_version`** column (§4.2, bumped by the §4.5 trigger) as the version token — not `updated_at`, because timestamp equality is unreliable under sub-millisecond concurrent writes. `PATCH`/`PUT` requests carry the version the client last read as an `expected_version` body field (the OpenAPI schema lists it on every mutable resource). **Correction (rev 0.31): there is no `If-Match` header path** — a repo-wide check for `If-Match` outside tests returns nothing; `expected_version` (`internal/adapter/inbound/http/dto.go`) is the only implemented mechanism, previously documented as one of two alternatives. The write executes `UPDATE ... SET ... WHERE id=$1 AND record_version=$2`; zero rows affected means a concurrent writer won, and the handler returns `409 version_conflict` (§17); the client re-reads (`GET`) to obtain the current `record_version` and retries. *(As-built the 409 body does **not** embed `current_version` — the extra re-read on the rare conflict path is an accepted trade-off, not scheduled for change.)* The token is **optional**: omitting it is a last-writer-wins update, which is acceptable for a user editing their own profile; the guard matters for admin bulk edits racing a user's own change, and for the rare two-tab case. Reads (`GET /users/:id`, batch, preferences) return the current `record_version` so clients can round-trip it.
+
+### 9.1a Provisioning lag (read-before-create)
+
+A user can hold a valid Keycloak JWT before the asynchronous provisioning call (§8.1/§8.2) has created their `users` row — so the first dashboard load's `GET /api/v1/users/:id` (self) could otherwise 404. The service closes this gap with **lazy self-provisioning**: when a caller requests *their own* id (`x-user-id == :id`), `EnsureSelfProvisioned` first re-reads (`FindByID`); if still absent it acquires a short **Valkey `SetNX` lock** (`provision:lock:{user_id}`, 30 s TTL) to serialise concurrent first-load attempts, then inside `RunInTx` creates a minimal row from the trusted identity headers (`id`, `tenant_id`) with **`provisional = true`** (a boolean column on `users`, default `false`) and a **sentinel email** `provisional+{user_id}@invalid` — no real address exists yet (the JWT carries only `id`/`tenant_id`), and the sentinel avoids a collision on the per-tenant unique-email index during the race window. It seeds default availability + LLM-preference rows, enqueues `UserProvisioned`, and returns the row. A concurrent **loser** (lock not acquired) skips the write and **re-reads** the row the winner committed. If the cache is unavailable the lock step **fails open** (logs a warning, proceeds without the lock); the worst case is a rare duplicate `UserProvisioned` event — an accepted trade-off versus 404-ing a valid user. The write goes through the shared `Upsert` (**`ON CONFLICT (id, tenant_id) DO UPDATE`** — the same repository path endpoint 15 uses), guarded so it never downgrades a row the Event Consumer enriched a moment earlier.
+
+The minimal row does **not** block the authoritative provisioning data: endpoint 15 reuses that same `ON CONFLICT (id, tenant_id) DO UPDATE` (§5.4) to enrich the lazily-created stub in place — filling `username`/`display_name`/`job_title` from the invitation or SAML payload, replacing the sentinel with the real primary `user_emails` row (mirrored to `users.email`), and clearing `provisional`. Because both paths share the conflict clause, whichever runs second is a safe merge, never a duplicate and never a data-loss no-op. A request for *someone else's* not-yet-provisioned id returns `404` (and `missing` in batch) as normal; lazy creation applies only to self.
+
+**Stuck-stub monitoring (review J3).** A provisional stub is expected to be enriched by endpoint 15 within seconds. If the authoritative provisioning call never arrives, the stub would otherwise persist silently with a sentinel email; the `iam_provisional_users_stale` gauge + warn alert (§11.2, rows older than 15 min) surfaces this as a broken-provisioning signal rather than an invisible degraded user.
+
+*(Implementation note: this `SetNX`-lock + shared-upsert mechanism is a deliberate refinement of the original "`DO NOTHING` + re-read" sketch — it reuses the one `Upsert` path rather than adding an insert-only variant, and the lock prevents the loser from observing a half-committed winner. The cache dependency is fail-open, so it never hard-blocks a valid user.)*
+
+### 9.2 Transaction discipline
+
+All writes that emit an event use `pgcommon.RunInTx` so the business row and the outbox row commit atomically (HLD §9.2 — no dual-write risk). Write-contended paths (rare here) may use `pgcommon.RunInTxWithRetry` for `40001`/`40P01` retries (HLD §9.2). Duplicate-key handling on idempotent creates uses `pgcommon.IsUniqueViolation(err)` — never raw string matching (HLD §9.3).
+
+### 9.3 Dependency failure matrix
+
+| Dependency | Failure | Behaviour |
+|---|---|---|
+| Postgres | down | `503` on writes and cache-miss reads; `/readyz` fails → pod removed from rotation |
+| Valkey | down | reads fall through to PG (degraded); writes succeed; `/readyz` degraded-but-ready |
+| S3 | down | signature read/write `503`; profile reads unaffected |
+| SNS (publish) | down | outbox rows accumulate `unpublished`; runner retries; DLQ alert on exhaustion (HLD §9.2) — no data lost |
+| Glue Schema Registry | down | Glue SDK caches schema versions locally after first fetch; short-term outage is transparent. On cold start (no cached version), encode fails → outbox publish blocked → outbox rows accumulate; alert via `outbox_dead_letters_total`. Schema version cache TTL should be ≥ 5 min to ride out transient Glue unavailability |
+| Event Consumer (caller) | down | provisioning delayed; existing users unaffected; events replay on recovery |
+
+---
+
+## 10. Security
+
+### 10.1 Tenant isolation (defense in depth, HLD §7.2)
+
+The service relies on all three HLD isolation layers but is directly responsible for **Layer 2**:
+
+- Every tenant-scoped table has an indexed, required `tenant_id` and an RLS policy keyed on the `app.tenant_id` GUC (§4.3). The `tenant_id` LLD additions to `user_llm_preferences` and `user_notification_preferences` exist specifically so no table escapes Layer 2.
+- The GUC is injected transaction-locally by `platform-pgcommon` from the `gincommon.RequestContext` → `pgcommon.GUCSet` bridge (HLD §7.2, §15.3). The service's DB role lacks `BYPASSRLS`.
+- The service **never** accepts `tenant_id` from a request body/path for scoping a query; it always derives it from the GUC. Body `tenant_id` on internal-provisioning calls is validated to equal the header tenant.
+
+### 10.2 Trust boundary
+
+The service trusts `x-*` headers because mTLS in the mesh guarantees they originate from Envoy after `jwt_authn` + `ext_authz` (HLD §4.3, §8.3). It performs no token validation. `RequireAuth` (from `gincommon.ProtectedMiddlewares`) rejects requests with missing, empty, > 256-byte, or control-character-bearing identity headers with `401` (HLD §7.2 step 1). Internal routes are additionally restricted to in-mesh service callers by Kubernetes NetworkPolicy.
+
+### 10.3 Signature object security
+
+Signature images live in a private S3 bucket, server-side encrypted (SSE-KMS), keyed by tenant **UUID** (held in the GUC, no slug lookup needed): `s3://iam-signatures/{tenant_id}/{user_id}/signature` (fixed suffix, no extension — content type is in object metadata; the key is opaque to consumers). The bucket has Public Access Block on and no public policy; all access is via short-lived presigned URLs (PUT for upload TTL 300 s, GET for artifact rendering TTL 300 s). **Only raster types (`image/png`, `image/jpeg`) are accepted — `image/svg+xml` is rejected** because the signature is rendered into artifacts and the UI, and SVG can carry active content (stored-XSS / SSRF). The presigned **PUT** binds `Content-Type`, a `content-length-range` of 0–1 MB, and `x-amz-server-side-encryption: aws:kms`, so the content-type/size validation done when minting the URL is enforced by S3 at upload time rather than being advisory (§5.4). On confirm, the service rejects any `object_key` not under the caller's `{tenant_id}/` prefix, closing cross-tenant key injection. `signature_image_hash` (SHA-256, recomputed server-side from the stored object) lets the Tender Service prove the rendered artifact used the intended signature (HLD §8.8 tamper detection). Bucket and KMS key are region-pinned to the active region (`ap-south-1`, HLD §13.3).
+
+### 10.4 PII handling
+
+Display name, email, phone, job title, and the signature image are PII. They are scrubbed on GDPR delete (§8.7), excluded from logs (structured logging redacts these fields), and retained only as long as the user is active. Audit records about a user are not PII-deletable (security override, HLD §13.3).
+
+**Intra-tenant read minimization (review L1).** RLS blocks cross-*tenant* reads, but within a tenant the read projection is minimized by caller relationship: **`phone`** (personal contact PII with no cross-user consumer) is returned **only** to the subject user themselves or a `tenant_admin`/`tenant_owner` — a same-tenant member reading another user gets the reduced projection (§5.2). This keeps personal contact data from being enumerable tenant-wide by any member while preserving the directory/display fields the documented surfaces need.
+
+**Signature-image erasure is durable and version-complete (review K2).** The signature image is PII held in S3, not the DB, so its erasure is not covered by the DB scrub transaction alone. GDPR delete sets `users.signature_erasure_pending` and the `signature-erasure` reconciler (§13) deletes **all versions** of the object (not a bare `DeleteObject`, which versioning turns into a recoverable delete marker) in **both** the primary and the cross-region-replica bucket, clearing the marker only on confirmed full erasure. A stuck marker pages via `iam_signature_erasure_pending` / `iam_signature_erasure_failed_total` (§11.2), so an erasure request cannot silently complete at the DB layer while the image survives in S3. **Erasure SLA:** the reconciler runs every ~5 min, so a signature image is fully erased (both regions, all versions) within minutes of the GDPR delete — far inside the statutory window, and observably complete (the gauge returns to 0). The non-GDPR user-initiated signature delete (§8.8.12) is best-effort + the noncurrent-version lifecycle backstop (§13.1); the durable-reconciler guarantee is reserved for the GDPR-erasure path where completeness is a compliance obligation.
+
+### 10.5 Rate limiting
+
+Signature-presign endpoints are rate-limited (per-user) to prevent presigned-URL minting abuse: 10/min/user, `429` beyond. The limiter is a **Valkey-backed token bucket** keyed `up:rl:sig:{tenant}:{user}` — not an in-process counter, because with 3–10 replicas behind round-robin a per-pod counter would let a caller get `10 × replicas` mints; the shared bucket enforces the limit globally. Read endpoints are otherwise governed by the tenant's plan API budget at the Envoy gateway (HLD §6.6, §10.6) — not re-implemented here. **Correction (rev 0.30) — one exception:** `POST /api/v1/users:batch` (a read despite the POST verb) carries its own **in-process** limiter (`internal/adapter/inbound/http/user_handler.go`, `batchRateLimit = 20` req/s per user per replica, burst 5), returning `429 rate_limited` with `X-RateLimit-Limit/Remaining/Reset` headers. Unlike the signature-presign limiter this one is per-pod, not Valkey-backed — a caller hitting all replicas round-robin gets up to `20 × replicas` req/s, a deliberate looser bound since `:batch` is far cheaper per call than presign minting.
+
+---
+
+## 11. Observability
+
+### 11.1 SLOs (HLD §3.4, §14)
+
+The HLD §3.4 SLO table gives explicit per-endpoint p99 targets only for the **Org & Membership** service (read 30 ms, write 100 ms); it has no dedicated User Profile row. Since User Profile is the closest peer (also Go · Gin · pgx/v5, same HPA profile, "Read-heavy" per §14), this LLD records the following **explicit User Profile SLOs** (confirmed, see §16 B6). The 99.9% monthly availability target is per-service and applies directly (HLD §3.4).
+
+**By endpoint type (p99)**
+
+| Endpoint | p99 Target | Notes |
+|---|---|---|
+| `POST /users:batch` (hot path) | 30 ms | Multi-key Valkey MGET + DB fill for misses; governs dashboard fan-out |
+| `GET /users/:id` (single read) | 20 ms | Single Valkey lookup; DB fallback stays within target at expected miss rate |
+| Write endpoints (`PATCH`/`PUT`) | 100 ms | RunInTx + outbox enqueue + cache DEL |
+| Availability | 99.9% monthly | HLD §3.4 (per-service) |
+| Cache hit ratio (steady state) | ≥ 90% (target ~95%) | Derived; HLD §8.3 cites ~95% for the analogous AuthZ cache. Alert below 90% |
+
+**By cache vs DB scenario**
+
+| Scenario | Expected p99 |
+|---|---|
+| Cache hit (Valkey `GET`/`MGET`) | < 20 ms |
+| Cache miss → DB fallback | < 50 ms |
+
+The Valkey client timeout is set to 50 ms so a slow or unavailable cache never dominates the single-read SLO budget — a timeout is treated as a miss and falls through to Postgres. See §6.4 for cache failure-mode behaviour.
+
+### 11.2 Metrics (Prometheus via `platform-gincommon` + `pgmetrics`)
+
+- RED metrics per route (rate, errors, duration) from `gincommon` middleware.
+- `http_request_timeout_total{method, route}` counter from `gincommon` v1.2.0 `TimeoutMiddleware` — distinguishes timeout-induced `503`s from other 5xx responses in the RED dashboard.
+- `pgmetrics` query histograms; slow-query log at `SlowQueryThreshold` 200 ms (HLD §7.1).
+- `outbox_leased_total{service}` gauge and `outbox_dead_letters_total{service}` counter from `platform-events` v1.1.0 — alert on `outbox_dead_letters_total` `rate() > 0`.
+- `events_oversized_event_type_label_total{service}` counter from `platform-events` v1.2.0 — incremented by `SanitizeEventType` whenever an `event_type` value exceeds 128 bytes and is replaced with the sentinel `"__oversized__"`. Alert on `rate() > 0`: this counter firing means an event type string in this service is malformed and will appear as `"__oversized__"` in all downstream consumer filter policies and dashboards.
+- **Custom business counters (as built):** `iam_users_provisioned_total`, `iam_users_deleted_total`, `iam_availability_changes_total`, `iam_signatures_uploaded_total`, `iam_signatures_deleted_total`, and `iam_stale_idp_sync_skipped_total` (review L2 — endpoint-16 attribute syncs skipped as stale/reordered by the `event_time <= last_idp_sync_at` recency guard, §8.8.16; a low background rate is normal under webhook retries, a **sustained** rate warns of a mis-ordering or clock issue at the Event Consumer) — defined in `internal/adapter/outbound/metrics/business.go`. These supersede the earlier illustrative `up_*` names. **Prefix decision (review J4) — RESOLVED.** Other IAM services *do* also emit `iam_*` metrics (confirmed: Org & Membership emits `iam_membership_joins_total`, `iam_seat_limit_reached_total`, `iam_tenant_ownerless`, `iam_invite_throttled_total`, …). The subsystem-wide **`iam_` prefix is kept** (it enables subsystem-wide dashboards), and the emitting service is disambiguated by the Prometheus **`job` label** — every ServiceMonitor sets `job=iam-<service>` (here `iam-user-profile`), so a series is never actually ambiguous at query time even when names are similar. Two conventions make this safe and are the resolution of the earlier hedge (the per-service-prefix alternative `iam_user_profile_*` was considered and **rejected** because it fragments cross-service dashboards and the `job` label already disambiguates): **(1)** custom business-metric **names are unique across the IAM subsystem** — no two IAM services register the same `iam_*` name (the metric name encodes the *concept*, the `job` label encodes the *service*); a shared subsystem naming registry / CI check enforces this. **(2)** Any dashboard or alert querying a metric that more than one service could emit must aggregate `by (job)`. Applied identically in the Org & Membership LLD (§11.2) so the subsystem convention is consistent. **Not implemented as custom metrics** (and not currently required): cache hit/miss ratio, batch-size histogram, and a presign counter — cache behaviour is observable via the RED/latency metrics and the §6.4 fail-open path, and outbox depth via the `outbox_leased_total` / `outbox_dead_letters_total` series above.
+- ServiceMonitor scrapes `/metrics`; dashboards + alerts in Grafana, paging via Grafana OnCall (HLD §12).
+- **RLS violation alerts** — a scheduled job (separate from the pruning CronJob) queries `rls_violation_log` every 5 minutes and emits Prometheus metrics consumed by two alert rules. *(The `log_rls_violation()` writer + `rls_check_tenant()` policy wrapper are implemented in migration `000015_rls_violation_logging` — VOLATILE SECURITY DEFINER, 1% sampled INSERT on the GUC-absent fail-closed path — so these counters reflect real data.)*
+
+| Metric | Query | Severity | Meaning |
+|---|---|---|---|
+| `iam_rls_violations_total{violation_type="missing_or_invalid_guc"}` | `SELECT count(*) FROM rls_violation_log WHERE violation_type='missing_or_invalid_guc' AND occurred_at > now()-interval'5m'` | **Warning** | GUC not set or malformed — infrastructure/pool misconfiguration |
+| `iam_rls_violations_total{violation_type="cross_tenant_access"}` | `SELECT count(*) FROM rls_violation_log WHERE violation_type='cross_tenant_access' AND occurred_at > now()-interval'5m'` | **Critical** | Row blocked for wrong tenant — possible attack or service bug |
+
+`missing_or_invalid_guc` at rate > 0 pages on-call as a warning (likely a misconfigured connection pool or a raw admin session without the GUC set). `cross_tenant_access` at any non-zero count pages immediately as critical — it means a correctly-authenticated session attempted to access another tenant's data, which is either a service-layer bug or an active attack. Remember that `rls_violation_log` captures a 1% sample (§4.3), so a single alert event represents ~100 actual violation attempts.
+
+**Stale-provisional alert (review J3).** The lazy self-provisioning path (§9.1a) creates a `provisional=true` stub with a sentinel email (`provisional+{id}@invalid`) when a valid JWT holder loads before the authoritative provisioning call (endpoint 15) arrives; endpoint 15 then enriches it in place and clears `provisional`. If that authoritative call **never** arrives — the Event Consumer permanently dropped it, the Keycloak webhook was lost, or the invite/JIT path broke — the stub persists indefinitely with **no real primary email** (so notifications and any primary-email-dependent feature degrade silently) and is otherwise invisible. The same 5-minute scheduled job that emits the RLS-violation metrics also emits a gauge `iam_provisional_users_stale{}` = `SELECT count(*) FROM users WHERE provisional = true AND created_at < now() - interval '15 minutes'` (15 min is far beyond the seconds-scale normal enrich latency). **Alert: `iam_provisional_users_stale > 0` sustained → warn** — a nonzero value means the provisioning path is broken for at least one user, not a transient race. This turns an otherwise-silent "user stuck on a sentinel email" failure into a paged signal that points at a broken Event-Consumer/webhook path. (A short-lived nonzero value during a genuine provisioning lag self-clears once endpoint 15 enriches the stub; the 15-minute floor keeps normal operation quiet.)
+
+**Signature-erasure convergence (review K2).** The same scheduled job emits `iam_signature_erasure_pending` (gauge = `SELECT count(*) FROM users WHERE signature_erasure_pending`) and the `signature-erasure` reconciler (§13) increments `iam_signature_erasure_failed_total{}` when an attempt to delete all versions of a signature object (in either region) fails. **Correction (rev 0.30) — a third gauge was undocumented:** `iam_signature_erasure_pending_stale` (`internal/adapter/outbound/metrics/business.go`) counts pending-erasure rows that have exceeded the reconciler's expected convergence window, and is independently alerted on (`max(iam_signature_erasure_pending_stale) > 0`, `deploy/helm/templates/prometheusrule.yaml`) — it pages on a marker that's stuck specifically, distinct from the raw pending-count gauge which is expected to be transiently nonzero between reconciler runs. **Alert: `iam_signature_erasure_pending > 0` sustained beyond one reconciler cycle, `iam_signature_erasure_pending_stale > 0`, or `iam_signature_erasure_failed_total` rate > 0 → page** — a GDPR-scrubbed user's signature image (PII) is not yet confirmed erased from S3 (current/noncurrent versions, primary or replica). This is a **compliance** signal, not just an ops one: a stuck pending marker means an erasure request is not fully satisfied, so it pages rather than warns. The gauge returning to 0 is the machine-checkable proof that every requested signature erasure has actually removed the bytes in both regions.
+
+### 11.3 Tracing & logging
+
+OTel tracing initialised by `gincommon.InitTracingFromEnv()`. The service makes **one** outbound HTTP call at MVP: `GET {RAG_SERVICE_URL}/api/internal/models` *(rev 0.31: corrected path — no `/v1` segment, and note this is an outbound call this service makes, not a route it serves)* to the RAG & Generation Service on startup and every 5-minute TTL refresh (§4.2, §16 B3). `gincommon.PropagateHeaders` forwards the W3C `traceparent` on this call; the same mechanism is available for any future outbound calls. Logs are Zap-structured (`logger.NewLogger(env)`), carry `trace_id`, `tenant_id`, `user_id`, and never log PII values or signature object keys/URLs.
+
+### 11.4 Health
+
+`/healthz` (liveness, always 200 if process up) and `/readyz` (checks `pool.Health` per HLD §15.3; reports Valkey as degraded-but-ready). `terminationGracePeriodSeconds: 75` (30 s HTTP drain + 30 s outbox `DrainTimeout` + 15 s buffer) so both the HTTP server and the outbox runner fully drain before the SIGTERM force-kill — a smaller value would risk Kubernetes killing the pod mid-publish given the 30 s outbox drain, causing duplicate or lost events (HLD §9.2).
+
+---
+
+## 12. Configuration
+
+Loaded by `config.Load()` from env (12-factor); secrets (DSN) from AWS Secrets Manager.
+
+| Var | Default | Notes |
+|---|---|---|
+| `DATABASE_URL` | — | `user_profile` DSN (Secrets Manager) |
+| `PG_MAX_CONNS` | 10–20 | Per-pod; confirm exact value during load testing (§16 B7). `MinConns` = 0 (§3.3.2) |
+| `VALKEY_URL` | — | ElastiCache endpoint |
+| `CACHE_TTL_SECONDS` | 300 | profile/llm/notif keys |
+| `S3_BUCKET` | `iam-signatures` | private, SSE-KMS (local-dev default in `.env-example` is `user-profile-signatures`) |
+| `S3_PRESIGN_EXPIRY_SECONDS` | 300 | PUT and GET |
+| `SNS_TOPIC_ARN` | — | `iam.user.events` |
+| `GLUE_REGISTRY_NAME` | `` (empty) | Glue Schema Registry name for `iam.user.events` payload encode/decode (§7.2.1). **Correction (rev 0.30):** default is empty everywhere (`.env-example`, `deploy/helm/values.yaml`) — not `iam-user-events` as previously documented; empty → `NoopCodec` (plain JSON), the local-dev default. **No longer mutually exclusive with `PG_BOUNCER_MODE=true`** as of `platform-events` v1.4.0 — the startup-panic claim previously here is stale; see the corrected §3.3.2 note (rev 0.27). `GLUE_REGISTRY_NAME` may be set in any environment, including production where Helm defaults `PG_BOUNCER_MODE=true`. |
+| `GLUE_REGISTRY_ARN` | — | Full ARN; used for IAM policy scoping |
+| `AWS_REGION` | `ap-south-1` | Mumbai (HLD §13.3); also the Glue Schema Registry region. Supplied explicitly by Helm/.env-example/compose; the code's `envOr` fallback (`us-east-1`) is a dead safety-net, never reached in a real deployment |
+| `MAX_BATCH_IDS` *(fixed)* | 200 | `POST /users:batch` body `ids[]` cap — a **compile-time constant (200), intentionally NOT env-configurable**: the limit is a published API contract clients rely on, so it must not be silently changeable per-deploy. |
+| `OOO_SWEEP_INTERVAL_SECONDS` | `60` | How often the in-process OOO expiry sweep ticker fires (§8.9 — not a CronJob, rev 0.31); ≤ 60 s lag before expired OOO status clears |
+| `OUTBOX_POLL_INTERVAL` | `500ms` | Outbox runner poll cadence |
+| `OUTBOX_BATCH_SIZE` | `50` | Records per poll cycle |
+| `OUTBOX_MAX_ATTEMPTS` | `5` | Failures before dead-letter |
+| `OUTBOX_PUBLISH_CONCURRENCY` | `4` | Parallel SNS publish goroutines per cycle (deployed value across Helm/.env-example/compose; library zero-value fallback is `1`) |
+| `OUTBOX_PUBLISH_TIMEOUT` | `10s` | Per-record SNS publish timeout |
+| `OUTBOX_CLAIM_LEASE_DURATION` | `10m` | v1.1.0: how long a claimed record is hidden from other runner instances; must exceed `BatchSize × PublishTimeout + 1m` |
+| `OUTBOX_STARTUP_JITTER` | `2s` | v1.1.0: random delay `[0, value)` before first poll; desynchronises replicas at startup (deployed value; library zero-value fallback is `0s`). Consider 5–10 s at higher replica counts |
+| `OUTBOX_DRAIN_TIMEOUT` | `30s` | v1.2.0: how long `runner.Stop()` waits for in-flight publish goroutines to complete before force-returning. Must be less than `terminationGracePeriodSeconds` (75 s, §13) minus the HTTP-drain window, so the runner finishes before the SIGTERM force-kill. Read via `config.LoadOutbox()` (§3.3.3). |
+| `BUILD_VERSION` / `APP_NAME` | — | `APP_NAME` carries the service name (`iam-user-profile`); feeds `gincommon.Config.ServiceName` (`cmd/server/main.go:85`) and `pgmetrics.Init`. (Earlier drafts referred to this as `SERVICE_NAME`.) |
+
+---
+
+## 13. Deployment and Scaling
+
+- **Runtime**: distroless multi-stage Docker image; AWS EKS, namespace `iam`, multi-AZ Mumbai (HLD §13, §14).
+- **Sizing**: `t3.medium`, 3–10 replicas via HPA (HLD §5.5, §14: "Read-heavy"). **Correction (rev 0.31):** the primary HPA metrics are `Resource`-type **CPU (70%) and memory (75%) utilization** (`deploy/helm/values.yaml:28-31`, `templates/hpa.yaml`), not RPS. An optional third `Pods`-type metric (`http_requests_per_second`, target `500`/replica, `values.yaml:32`) is also wired for RPS-based scaling — "more accurate than CPU for this I/O-bound service" per the chart's own comment — but it **requires a `prometheus-adapter` prerequisite this LLD does not otherwise mention** (`deploy/monitoring/prometheus-adapter-rule.yaml`) and silently falls back to CPU/memory-only scaling if that adapter isn't installed.
+- **Helm** chart in `deploy/helm/` with `values-{dev,staging,prod}.yaml`, Deployment + Service + ConfigMap + ServiceMonitor + PDB templates (HLD §15.3). PDB keeps ≥ 2 replicas available during disruptions.
+- **CI/CD** (HLD §15): `ci.yml` (lint incl. `go-arch-lint`, test, build, security scan, **`asyncapi validate api/asyncapi.yaml`**) on PR; `cd-dev` on main; `cd-staging` on `rc-*`; `cd-prod` on `v*` with manual approval. The AsyncAPI validation step runs alongside the OpenAPI contract check and must pass before merge.
+- **Glue Schema Registry IAM:** The service pod's IAM role requires `glue:GetRegistry`, `glue:GetSchema`, `glue:GetSchemaVersion`, and `glue:QuerySchemaVersionMetadata` on the `GLUE_REGISTRY_ARN` resource. Schema registration (`glue:CreateSchema`, `glue:RegisterSchemaVersion`) is a deploy-time operation performed by the CD pipeline, not the running service. The pod role is never granted write access to the registry.
+- **Migrations** run at pod startup (`migrate.Runner.Up`); additive-only to stay rolling-deploy safe (§4.4).
+- **Graceful shutdown**: pool `DrainAndClose(ctx)` (v1.2.0 — waits for all in-flight callbacks then force-closes) registered first (runs last, LIFO); outbox `runner.Stop()` and consumer stop run before the pool closes so in-flight publish goroutines and handler transactions complete within `OUTBOX_DRAIN_TIMEOUT` (30 s, §12) before the pool is torn down (HLD §15.3 main.go ordering).
+- **Outbox pruning**: **Correction (rev 0.31) — this is not a Kubernetes `CronJob`.** `PrunePublished` is called from an in-process 24-hour `time.Ticker` inside the long-running server binary's `runMaintenanceSweep` goroutine (`cmd/server/main.go`, started alongside the OOO sweep and the exporter goroutines), not a separate CronJob resource — `deploy/helm/templates/` contains only the signature-erasure CronJob (below), no outbox-pruning one. The actual call is `runner.PrunePublished(ctx, processedEventsTTL, 1000)` — the "older than" argument reuses `processedEventsTTL` (`PROCESSED_EVENTS_TTL_DAYS`, default 7 days, §12), not a hardcoded `24*time.Hour`, and the per-call row limit is `1000`, not `10000` (v1.2.0, §3.3.3). **There is no `ReprocessDeadLetters` CronJob or any other wiring of `ReprocessDeadLetters` anywhere in this codebase** — the previously-documented "separate from the existing `ReprocessDeadLetters` CronJob" claim describes something that doesn't exist; `ReprocessDeadLetters`/`ReprocessDeadLettersWith` remain available library calls (§3.3.3) for a future admin/scheduled job, not a wired one today.
+- **Signature-erasure reconciler CronJob (review K2)**: a Kubernetes `CronJob` (every ~5 min) sweeps `SELECT id, tenant_id FROM users WHERE signature_erasure_pending` (idx_users_sig_erasure) and, per row, deletes **all versions** of `{tenant}/{id}/signature` (ListObjectVersions → DeleteObjects with versionIds + delete markers) in **both** the primary and the CRR replica bucket; on confirmed full erasure it clears `signature_erasure_pending`, on failure it leaves the marker and increments `iam_signature_erasure_failed_total` (§11.2). Idempotent (a key with no remaining versions is a no-op that clears the marker), so it is safe to re-run and converges after a transient S3/replica outage — the durable analogue of a best-effort inline delete, so a GDPR erasure is never silently left incomplete.
+
+### 13.1 DR and backup posture (HLD §3.4: RTO < 1 h, RPO < 5 min)
+
+- **`user_profile` database**: lives on the shared Multi-AZ RDS instance (HLD §7.1), so DR is largely platform-level — automated daily snapshots plus continuous WAL archiving give point-in-time recovery; the < 5 min RPO is met by RDS's transaction-log shipping and Multi-AZ synchronous standby, and single-AZ failure is covered by automatic failover (HLD §3.4 RTO < 1 h). The service itself holds no state outside this database and S3.
+- **Valkey** is a pure cache — it is **not** part of RPO. A cold or rebuilt cache only costs latency (all reads fall through to Postgres, §6.4); no DR action beyond ElastiCache's own Multi-AZ replica is required.
+- **Signature S3 bucket**: versioning enabled and cross-region replication configured ahead of the planned Mumbai→UAE migration (HLD §13.3); the KMS key has a replica in the target region. Signature objects are reproducible only by re-upload, so they are treated as durable primary data, not cache. **GDPR-erasure interaction (review K2):** because versioning is on, a GDPR delete must remove **all object versions** of the signature key (a plain `DeleteObject` only writes a delete marker and retains the bytes), and because S3 does **not** replicate version-specific deletes, the erasure must be applied in **both** the primary and the replica bucket — both handled by the signature-erasure reconciler (§13). A backstop **S3 lifecycle rule** expiring **noncurrent versions** of the signature prefix (configured on both buckets) bounds worst-case residual PII retention to that window even if the reconciler is lagging. Retention/DR (keep the bytes for durability) and erasure (destroy the bytes on request) are reconciled by: versions persist for DR, but a *requested* erasure explicitly purges every version in both regions rather than relying on the delete marker.
+- **Outbox durability**: unpublished `outbox_events` are part of the database backup, so events in flight at a failover are not lost — the runner resumes publishing them after recovery (at-least-once, §7.5).
+- **Region migration**: because `signature_key` stores a bare key (not a region-bound URL) and presigned URLs are minted at read time, a region cutover requires no rewrite of stored references — only the bucket/endpoint config changes.
+
+---
+
+## 14. Testing Strategy
+
+| Layer | Approach |
+|---|---|
+| Unit (`core/service`, `core/domain`) | Pure-Go tests with mocked ports; cover validation (delegate same-tenant, OOO window, IANA tz, BCP-47 locale, model allow-list, channel set), batch ordering, default-seeding on provision, optimistic `record_version` conflict → `409` |
+| Repository (`adapter/outbound/postgres`) + RLS suite (`test/postgres/`) | `testcontainers`-based against real Postgres; **RLS tests (`test/postgres/rls_test.go`) assert cross-tenant reads return zero rows** with a foreign `app.tenant_id` GUC, and that an INSERT/UPDATE with a foreign `tenant_id` is rejected by the `WITH CHECK` policy — the single most important isolation test. Also: per-tenant `username` uniqueness allows the same username in two tenants; `record_version`/`updated_at` trigger bumps on every UPDATE |
+| Lazy provisioning | Self `GET` with no row creates a `provisional` row; a later `POST /internal/users` **enriches it in place** (name/title/username filled, `provisional` cleared) rather than no-op — the §9.1a/#1 data-loss regression test; concurrent lazy-create + Event Consumer create produce exactly one row; `ON CONFLICT … DO UPDATE` never resurrects a `deleted` row; foreign-id GET still `404` |
+| Stale-provisional alert (§9.1a / §11.2, review J3) | A `provisional=true` row with `created_at` > 15 min ago and no enrichment → the scheduled job's `iam_provisional_users_stale` gauge reads ≥ 1 (warn alert fires); after endpoint 15 enriches it (`provisional` cleared), the gauge returns to 0. A freshly-created stub (< 15 min) does **not** count. |
+| Override flags (§8.2, §16 B5) | Federated user PATCHes `display_name` → `display_name_overridden` set to `true`; subsequent `PATCH /internal/users/:id` with a new SAML `display_name` leaves `display_name` unchanged. Flag reset to `false` → next SSO refresh overwrites. Local user: flag set to `true` on PATCH but endpoint #16 never touches local users' display fields (outer `source` guard). First JIT provision: flags start `false`, SAML values written. |
+| Provisioning side-effects | First insert seeds `user_llm_preferences`, `user_availability`, **and the primary `user_emails` row**; an email change (endpoint 16) updates `user_emails` and mirrors `users.email`; duplicate active email within a tenant is rejected by `uq_user_emails_active` (partial unique index on `user_emails (tenant_id, email) WHERE deleted_at IS NULL`) |
+| Status lifecycle | Keycloak disable → `status='disabled'`, user still returned by reads with the flag; enable reverses it; `deleted` is terminal |
+| Deleted users | Soft-deleted user appears in `POST /users:batch` with scrubbed fields and `status:"deleted"`; truly-absent id appears in `missing` (§5.4); repeated `DELETE /internal/users/:id` is a no-op with no second `UserDeleted` |
+| Inbound delegate-pointer cleanup (§8.7 / §8.8.16, review J1) | Alice is OOO with `delegate_id = Bob`; **delete Bob** (`DELETE /internal/users/:Bob`) → in the same tx Alice's `user_availability.delegate_id` becomes `NULL` and one `UserAvailabilityChanged` is emitted for Alice, while Alice's `status` stays `ooo` (not force-reset to available) and `ooo_until` is unchanged. Same assertion for **disable Bob** via endpoint 16 (`status='disabled'`). An `enable` transition triggers no sweep. Assert the sweep is RLS-scoped (a delegator in another tenant is untouched — impossible anyway since delegate is same-tenant) and uses `idx_user_avail_delegate`. Bob having no inbound delegators → zero extra events. |
+| Delegator cache eviction on sweep (§8.7/§8.8.16, review K1) | With Alice's projection cached in `up:user:{tenant}:{Alice}` (delegate_id=Bob), deleting/disabling Bob → assert `up:user:{tenant}:{Alice}` is `DEL`ed post-commit for **each** delegator in the sweep's `RETURNING` set, so an immediate `GET`/batch of Alice reflects `delegate_id: null` (not the cached Bob) rather than waiting out the 300 s TTL. Regression guard: without the eviction the read returns the stale delegate. |
+| IdP-sync recency guard (§8.8.16, review L2) | Apply endpoint-16 PATCH with `event_time = T2` (email `new@`), then a **reordered** PATCH with `event_time = T1 < T2` (email `old@`) → assert `users.email` stays `new@` (stale event skipped, no `UserUpdated`, `iam_stale_idp_sync_skipped_total`++, `last_idp_sync_at` unchanged at T2). A later `event_time = T3 > T2` applies and advances the high-water mark. First event against `NULL last_idp_sync_at` applies unconditionally. Exact replay (same `event_time`, `<=`) is also skipped. |
+| Cross-user read minimization (§5.2/§5.4, review L1) | `GET /users/:B` by member A (not self, not admin) → response **omits `phone`** but includes display_name/job_title/credentials/availability/email; the same `GET` by B (self) or by a `tenant_admin`/`owner` → `phone` present. Batch (#2) of B by A → no `phone` (already the contract). Assert the redaction is in the projection layer (the row still has `phone` in the DB; it's dropped at serialization by caller relationship). |
+| Durable signature erasure (§8.7/§8.8.17/§13, review K2) | GDPR-delete a user with a signature → assert `users.signature_erasure_pending` is set in the scrub tx; a fake object store with **multiple versions** of the key → the reconciler deletes **all versions** (+ delete markers) in **both** primary and replica buckets and only then clears the marker; `iam_signature_erasure_pending` returns to 0. **Failure path:** make the replica-bucket delete fail → marker stays set, `iam_signature_erasure_failed_total`++; next reconciler run (replica healthy) converges and clears it. Assert a plain single-`DeleteObject` (leaving noncurrent versions) would **not** clear the marker — the reconciler verifies zero remaining versions before clearing. |
+| Tenant-offboarding scrub (§7.1/§8.7a, cross-check OFF1/§16 C14) | Seed a tenant with several `active` users (some with a signature, some OOO with a same-tenant `delegate_id`); consume a `TenantOffboarded {tenant_id}` event → assert **every** `users` row for that tenant is scrubbed to the terminal state (PII erased, `status='deleted'`, `id` retained, `signature_erasure_pending=true` for rows that had a signature), `user_availability`/`user_llm_preferences`/`user_notification_preferences`/`user_emails` deleted, and `up:*` cache keys evicted. Assert **no per-user `UserDeleted`** is emitted (only the tenant-level event is authoritative) and **no J1 delegate-pointer sweep events** (the whole tenant is scrubbed). **Idempotency:** redelivering the same event is a no-op (`processed_events` dedup; the batch re-selects only non-`deleted` rows). **Resumability:** simulate a crash after the first batch → the next delivery scrubs the remaining rows. Assert the `signature-erasure` reconciler (K2) then clears every `signature_erasure_pending` marker. A user in a **different** tenant is untouched (RLS-scoped). |
+| OOO expiry auto-reset (§8.9) | User sets `status='ooo'` with `ooo_until` 2 min in the future; the in-process sweep fires after `ooo_until` passes → `status` becomes `'available'`, `ooo_from/ooo_until/delegate_id` are NULL, `UserAvailabilityChanged` event emitted, cache key evicted. Path A (Org & Membership clears via endpoint #18 before sweep fires) → sweep's WHERE clause matches nothing, no duplicate event. |
+| Delegation-end clears pointer, not status (§8.9 Path A / #18, review J2) | Endpoint #18 with `{delegate_id: null}` on a row that is `ooo` with `ooo_until` still in the **future** → `delegate_id` becomes NULL, **`status` stays `ooo`** and `ooo_until` is unchanged, `UserAvailabilityChanged` emitted (status:ooo, delegate_user_id:null). Assert the user is **not** flipped to `available` (regression guard for the early-termination case). A subsequent Path B sweep after `ooo_until` passes then resets the row to `available` as normal. Endpoint #18 with `{status:'available'}` (explicit return) still clears the whole row. |
+| Signature security | Presigned PUT rejects wrong content-type / oversized / unencrypted uploads; **`image/svg+xml` is rejected at presign**; confirm rejects an `object_key` outside the caller's `{tenant_id}/` prefix; server-side rehash matches uploaded bytes |
+| Rate limiting | Valkey token bucket enforces 10/min/user **across replicas** (two pods share the budget), `429` beyond |
+| Cache | Integration against a real Valkey container; assert miss-fallback, back-fill, jittered TTL, 50 ms timeout-as-miss |
+| Event | Assert outbox row + business row commit atomically; assert PascalCase event types; assert `UserUpdated.changed_fields` includes `email` only on email change; assert Glue-encoded payload bytes decode back to the original struct without error (round-trip test per event type). Unit tests use `pkg/events/mock.MockPublisher` (`.Published()` for assertions) and `MockConsumer` (`.Inject(env)` to drive the consumer loop) rather than LocalStack; Glue codec is stubbed in unit tests and exercised against LocalStack or a real registry in integration tests |
+| Idempotency | Replay `POST /internal/users` and re-deliver events; assert no duplicate rows/events (`IsUniqueViolation` path) |
+| Outbox pruning | Integration test: insert N published rows older than `olderThan`; call `PrunePublished(ctx, olderThan, N)`; assert rows deleted and return count equals N. Assert that unpublished rows and rows newer than `olderThan` are left untouched. |
+| Contract | Validate handlers against the generated `docs/swagger/swagger.yaml` (`make swag-check` in CI, §3); consumer-driven contract test with RAG & Generation Service for `llm-context` shape; `asyncapi validate api/asyncapi.yaml` in CI; assert that each published event type's payload validates against the corresponding JSON Schema in `api/asyncapi.yaml` and can be round-tripped through the Glue codec (encode → decode → equal) |
+| Integration / e2e | Full provision → read → update → soft-delete cycle against deployed dev |
+| Smoke | Post-deploy `/readyz`, one batch read, one llm-context read |
+| Security | RLS bypass attempts; verify DB role lacks `BYPASSRLS`; verify no PII in logs; presign rate-limit |
+
+A CI verification gate runs the RLS isolation suite and the OpenAPI contract check on every PR; both must pass before merge.
+
+---
+
+## 15. GDPR, Data Lifecycle, and Compliance
+
+- **Soft-delete** (§8.7) scrubs PII, retains `id` for audit FK integrity (HLD §8.9 step 9, §13.3). Triggered only after §8.9 reconciliation upstream.
+- **Trial-tenant cleanup**: when a trial expires, Realm Provisioner scrubs the Keycloak user (HLD §5.2); the corresponding `iam.tenant.events`/membership cascade leads to a `DELETE /internal/users/:id` for the trial owner's profile. User Profile treats this identically to a GDPR delete.
+- **Data export**: tenant_owner export (HLD §13.3) is run by an operator script that reads `user_profile` tables filtered by `tenant_id` — the service exposes no bulk-export endpoint; the operator path uses the `admin_readonly` role and is audit-logged.
+- **Retention**: active profile data lives as long as the user is active; audit records about the user are retained 7 years by Audit Log and are never deletable here.
+
+---
+
+## 16. Open Questions and Sign-off Register
+
+This section is the complete residual-risk register for sign-off. Group **A** items are schema/behaviour changes this LLD makes relative to the HLD that need an HLD amendment. Group **B** items are product/cross-team decisions to confirm. Group **C** is resolved, recorded for traceability. None of the remaining open items blocks implementation.
+
+**✅ HLD version-gap notice — CLOSED (LLD rev 0.17, 2026-07-02).** Earlier drafts of this register cited a parent HLD of **v1.47** and claimed the Group-A amendments landed in **v1.42–v1.46** — versions that never existed. Rev 0.16 reconciled this to the authoritative **v1.38** baseline; the HLD has since been **amended to v1.39**, which incorporates A1–A5 into §7.4 (and the §5.5 signature wording). Every Group-A item is now resolved against a real HLD version, and every parent-HLD reference in this LLD cites **v1.39**:
+
+- **A6, A7, A8, A9** were already resolved by v1.36 (`credentials` jsonb), v1.37 (inline LLM-prefs `text[]`), and v1.38 (`delegate_id`/`note`); A8 needed no HLD change. These stay **RESOLVED**.
+- **A1, A2, A3, A4, A5 are now incorporated into HLD v1.39 §7.4** (amendment applied 2026-07-02): per-tenant `UNIQUE (tenant_id, username)` with nullable `username` (A1); `signature_key` storage rename with the API field `signature_url` preserved (A2); `tenant_id NOT NULL` on both preference tables (A3); the new `users` columns + five ENUM types + composite `(user_id, tenant_id)` child FKs (A4); and the full `user_emails` DDL (A5). Their register entries below are marked **RESOLVED (HLD v1.39)**. The LLD content is unchanged — the HLD baseline caught up to the as-built LLD. See **B9** (now closed).
+
+### A. HLD §7.4 / schema amendments (require HLD sign-off)
+
+A1. ~~**Per-tenant `username` uniqueness.**~~ **RESOLVED (HLD v1.39 §7.4).** This LLD replaces the HLD's former global `username citext UNIQUE` with `UNIQUE (tenant_id, username)` (§4.2), because a global index would forbid two tenants each having a user "asha". HLD **v1.39 §7.4** now defines the per-tenant constraint and makes `username` nullable (federated JIT users may lack one), matching this LLD.
+
+A2. ~~**`signature_url` → `signature_key` storage rename.**~~ **RESOLVED (HLD v1.39 §7.4, §5.5).** This LLD renames the stored column to `signature_key` (a bare S3 object key) while keeping the API field `signature_url` (§4.2, §5.4 #14, §10.3). HLD **v1.39 §7.4** now names the column `signature_key`, and §5.5 records that the API boundary preserves `signature_url` with presigned URLs minted at read time.
+
+A3. ~~**`tenant_id` added to preference tables.**~~ **RESOLVED (HLD v1.39 §7.4).** This LLD adds `tenant_id NOT NULL` to `user_llm_preferences` and `user_notification_preferences` so every domain row carries the RLS Layer-2 key required by HLD §7.2 (§4.2, §4.3, §10.1). HLD **v1.39 §7.4** now includes `tenant_id` on both preference tables, so the §7.2 "every `user_profile` row has `tenant_id`" guarantee holds for the whole schema.
+
+A4. ~~**New `users` columns and ENUM types.**~~ **RESOLVED (HLD v1.39 §7.4).** This LLD adds the `source`, `record_version`, `provisional`, `display_name_overridden`, and `job_title_overridden` columns and the `user_status` / `user_availability_status` / `urgency_threshold_level` / `email_source` / `user_source` ENUM types (§4.1, §4.2); child tables carry `record_version`/`updated_at`, with `created_at`/`deleted_at` only where a table has its own lifecycle (`user_emails`, `user_notification_preferences`) — the singleton shadow tables carry only `updated_at` (see A8). HLD **v1.39 §7.4** now defines the ENUM block, the added `users` columns, `record_version` across the table family, and the composite `(user_id, tenant_id)` child FKs. Exhaustive index/trigger/validation detail remains delegated to this LLD §4.
+
+A5. ~~**`user_emails` table newly authored.**~~ **RESOLVED (HLD v1.39 §7.4).** The HLD had listed `user_emails` in the §7.1 topology for `user_profile` without DDL. This LLD authored the full schema (`is_primary`, `verified_at`, `source` ENUM, partial unique indexes, RLS policy, `sync_primary_email` trigger — §4.2, §4.5). HLD **v1.39 §7.4** now defines the `user_emails` table (multi-address / federated email-match / email-change history); the trigger and index detail remains LLD-owned. See B2.
+
+A6. ~~**`credentials` data type: `text[]` → `jsonb` key→value map.**~~ **RESOLVED (HLD v1.36).** `users.credentials` changed from `text[]` (`["P.Eng","PMP"]`) to `jsonb NOT NULL DEFAULT '{}'` — a `map[string]string` of credential category → value — to support partial-merge PATCH and key-based deletion (`delete_credentials[]`), which a flat array cannot express (§2.1, §4.2, §5.4 (3)). Incorporated in HLD §7.4 / §5.5 (v1.36 — a version present in the authoritative v1.38 HLD's changelog, so this item stays resolved). Service-layer caps (≤ 32 keys, key ≤ 64 chars, value ≤ 64 chars) and the merge/delete contract are authoritative in this LLD §4.2 / §5.4 (3), which HLD §7.4 explicitly delegates to this LLD. **Note (cap-number divergence):** the HLD v1.38 changelog's v1.36 entry cites illustrative caps of "≤ 50 keys, key ≤ 64, value ≤ 100"; this LLD's as-built caps are ≤ 32 / ≤ 64 / ≤ 64. Because the HLD delegates the authoritative caps to this LLD, the LLD values govern; the HLD changelog's illustrative numbers should be reconciled to match (or dropped) at the next HLD touch. Tracked in B9.
+
+A7. ~~**`user_llm_preferences`: `context_documents uuid[]` / `default_template_id uuid` → inline `text[]`.**~~ **RESOLVED (HLD v1.37).** The HLD §7.4 baseline modelled `context_documents` as `uuid[]` and a single `default_template_id uuid`, assuming a separate document/template store that resolves the UUIDs. No such service exists or is planned, so the as-built schema stores **inline free text**: `context_documents text[]` (context snippets, ≤ 10 × ≤ 1000 chars) and `templates text[]` (prompt-template strings, ≤ 20 × ≤ 500 chars), consumed directly by the RAG & Generation Service. The erroneous `max 64` cap is corrected to the authoritative API limit of 10; `preferred_model`/`writing_tone` DB defaults are empty-string sentinels (service always writes them). Incorporated in HLD §7.4 / §5.5 / §10.2 (v1.37). Field semantics and caps are authoritative in this LLD §4.2 / §5.4 (13).
+
+A8. ~~**`created_at` / `deleted_at` on `user_availability` and `user_llm_preferences`.**~~ **RESOLVED (LLD rev 0.8) — no HLD change required.** Earlier LLD drafts added `created_at`/`deleted_at` to every child table "for consistency." These two tables are **singleton shadows** of the parent `users` row and carry only `updated_at`: `created_at` would always equal `users.created_at` (rows seeded in the same provisioning txn), and the rows are **hard-deleted** on GDPR delete (§8.7), so a `deleted_at` soft-delete marker would mislead. `user_notification_preferences` legitimately keeps `deleted_at` (per-row soft-delete). The HLD §7.4 baseline already carries only `updated_at` on these tables, so this is an LLD self-correction, not an HLD amendment (§4.2 "Lifecycle columns" note).
+
+A9. ~~**`user_availability` column names; `processed_events` shape.**~~ **RESOLVED (HLD v1.38 / LLD rev 0.9).** The as-built `user_availability` schema names the OOO columns `delegate_id` and `note`, not the HLD/earlier-LLD `delegate_user_id` / `auto_message`. The public API request/response uses these same names; only the `UserAvailabilityChanged` **event payload** keeps `delegate_user_id` (intentional column-vs-event distinction — §4.2 "Naming" note). `note` (≤ 500 chars) is a free-text display string, not an auto-sent message. HLD §7.4 updated to match (v1.38). Separately, `processed_events.event_id` is `text` (not `uuid`) so it can also dedupe replayed external broker (SNS/SQS) message IDs, and it has **no `event_type` column** — the `(event_id, consumer)` PK alone serves the table's sole idempotency purpose, and an informational column would only add write overhead. `processed_events` is LLD-only (no HLD change).
+
+### B. Decisions to confirm (product / cross-team)
+
+B1. ~~**Availability vs. delegation double-write (§2.3, §8.6).**~~ **RESOLVED.** Org & Membership is the coordinator. The frontend calls `POST /delegations` once. Org & Membership (1) pre-validates the delegate (fast 422 to user before any DB write), (2) calls `PUT /api/v1/internal/users/:id/availability` (endpoint #18) and waits for a 200, then (3) commits its own delegation row and enqueues `DelegationStarted`. This ordering ensures there is never a `DelegationStarted` event without a matching `user_availability` record. User Profile re-validates the delegate as defense-in-depth (race guard). See §2.3, §8.6, and §8.8.18 for the full design.
+
+B2. ~~**`user_emails` semantics (§4.2).**~~ **RESOLVED (HLD v1.39 §7.4; see A5).** The multi-email model, `verified_at`, `is_primary` semantics, and verified-on-provision behaviour are defined authoritatively in this LLD §4.2 / §4.5 and are now reflected in HLD **v1.39 §7.4**. Closed with A5.
+
+B3. ~~**`preferred_model` allow-list ownership (§4.2).**~~ **RESOLVED.** Canonical list is owned by the RAG & Generation Service. User Profile fetches it via an outbound `GET {RAG_SERVICE_URL}/api/internal/models` call on startup and refreshes on a 5-minute TTL; validation at `PUT /users/:id/llm-preferences` uses this cached list. Fail-open on fetch failure (RAG & Generation Service re-validates at inference time). See §4.2 prose and §8.8.7 Mermaid.
+
+B4. ~~**Locale duplication (§5.4).**~~ **RESOLVED.** `llm-context` returns `users.locale` (the user's own locale) only. The RAG & Generation Service resolves `tenants.default_locale` independently via Org & Membership when building the system prompt. User Profile never reads or injects tenant locale — Org & Membership remains the sole source of truth for it.
+
+B5. ~~**Federated display-field ownership (§8.2).**~~ **RESOLVED.** Per-field `display_name_overridden` and `job_title_overridden` boolean columns added to `users` (both `DEFAULT false`). When a user explicitly PATCHes `display_name` or `job_title` via endpoint #3, the service sets the corresponding flag to `true`; subsequent SSO attribute refreshes (endpoint #16) skip flagged fields. Flags are never returned in the public API body. A `tenant_admin`/`owner` can reset a flag to `false` to re-enable IdP sync. On first JIT provisioning, flags are `false`, so IdP values are always written initially. See §4.2 DDL, §4.2 notes, §8.2, §5.3 endpoint #3, §8.8.3 Mermaid (PATCH — sets flag), and §8.8.16 Mermaid (internal PATCH — respects flag).
+
+B6. ~~**Service SLO assignment (§11.1).**~~ **RESOLVED.** Explicit User Profile SLOs confirmed and recorded in §11.1: batch read (hot path) 30 ms p99; single read 20 ms p99; writes 100 ms p99; cache hit < 20 ms; DB fallback < 50 ms; availability 99.9% monthly. HLD/SLO catalogue to be updated with this service's explicit row.
+
+B7. ~~**PgBouncer pool tuning (§3.3.2).**~~ **RESOLVED.** `MinConns = 0` (required under PgBouncer transaction pooling); `MaxConns = 10–20` per pod instance. Exact value to be confirmed and locked during load testing; `pool_size` set accordingly. See §3.3.2 and §4 pool config.
+
+B8. ~~**`processed_events` range partitioning (§4.2).**~~ **RESOLVED.** Current unpartitioned implementation retained for MVP. `processed_events_processed_at_idx` *(rev 0.31: corrected name)* is sufficient for the 24-hour in-process maintenance-sweep `DELETE` *(rev 0.31: not hourly, and not a CronJob — an in-process ticker, §13)* at current scale. Convert to `PARTITION BY RANGE (processed_at)` (monthly or weekly) when throughput reaches millions of events per day or the sweep's `DELETE` duration exceeds 5 s — at that point `DROP TABLE processed_events_YYYY_MM` replaces the row-level `DELETE` with a zero-lock instantaneous operation. Trigger: revisit at or after load testing (§16 B7).
+
+B9. ~~**HLD parent-version gap — v1.47/v1.42–v1.46 claims vs authoritative v1.38.**~~ **RESOLVED (HLD v1.39, LLD rev 0.17).** The LLD had been drafted citing parent HLD **v1.47** and asserting its Group-A amendments landed in non-existent **v1.42–v1.46**. Reconciled to the real **v1.38** baseline in rev 0.16, then closed in rev 0.17: the HLD has been **amended to v1.39**, which incorporates A1–A5 into §7.4 (and the §5.5 signature wording), and this LLD's parent-design citation now reads **v1.39** throughout (header, §1, §1.1, footer). Final status of each Group-A item:
+
+- **Resolved by v1.36–v1.38:** A6 (`credentials` jsonb, v1.36), A7 (inline LLM-prefs `text[]`, v1.37), A9 (`delegate_id`/`note`, v1.38). A8 needs no HLD change.
+- **Resolved by v1.39 §7.4 (amendment applied 2026-07-02):** A1 (per-tenant `username` uniqueness), A2 (`signature_url`→`signature_key`), A3 (`tenant_id` on preference tables), A4 (new `users` columns + ENUMs + composite child FKs), A5/B2 (`user_emails` DDL). The LLD design for each was unchanged and correct; the HLD baseline has now caught up.
+- **Cap divergence:** A6's HLD-changelog illustrative caps (≤50/≤64/≤100) differ from the LLD's authoritative caps (≤32/≤64/≤64); HLD delegates caps to the LLD, so the LLD governs but the HLD numbers should be reconciled.
+
+**Resolution (2026-07-02):** option (a) was taken — the HLD was amended to **v1.39**, incorporating A1–A5 into §7.4 (see the HLD v1.39 changelog entry). The LLD schema and the authoritative HLD baseline now agree; no residual version gap remains. The only open nit is the A6 cap-number divergence (HLD changelog's illustrative ≤50/≤64/≤100 vs the LLD's authoritative ≤32/≤64/≤64), which the HLD delegates to this LLD — reconcile the HLD changelog numbers at the next HLD touch.
+
+### D. Deferred decisions (not blocking implementation; revisit when trigger condition is met)
+
+D1. **Migrate event serialization from JSON to Protobuf when gRPC is added.**
+
+Current state: event payloads are JSON (§7.2). This is appropriate for an HTTP-only service at IAM event volumes.
+
+Trigger: introduction of gRPC transport to this service.
+
+Rationale: gRPC is built on Protobuf; the toolchain (`protoc`, `protoc-gen-go`, generated stubs) is already paid at that point. Maintaining JSON Schema in `api/asyncapi.yaml` and Protobuf `.proto` files as parallel schema sources adds no value once gRPC is present. Protobuf also eliminates the need for a separate JSON Schema validation step — the type system enforces the contract at compile time.
+
+Migration steps (at the time gRPC is added):
+1. Define all four event message types as Protobuf messages in `api/proto/user_profile_events.proto` alongside the gRPC service definition.
+2. Update `api/asyncapi.yaml` `schemaFormat` from `application/vnd.aai.asyncapi+json;version=3.0.0` to `application/vnd.google.protobuf;version=proto3`.
+3. Update the Glue registry data format from JSON to Protobuf (`RegisterSchemaVersion` with `DataFormat: PROTOBUF`).
+4. Replace `GlueCodec.Encode/Decode` JSON bytes with Protobuf-marshalled bytes — the `outbox.Enqueue` call and the consumer decode path are otherwise unchanged.
+5. Ship the `.proto` file to each consumer repo; replace manual JSON struct parsing with generated types.
+6. Do not migrate until gRPC is actually introduced — premature migration pays the toolchain cost without the benefit.
+
+---
+
+### C. Resolved (recorded for traceability)
+
+C1. **Signature hash verification.** The service re-hashes the stored object server-side on confirm (§5.4 step 3); the S3-ETag shortcut is an optional optimization for single-part PUTs, not the contract.
+
+C2. **Lazy-provision vs authoritative data (§9.1a, §5.4 #15).** Resolved via `ON CONFLICT … DO UPDATE` enrichment + `provisional` flag; the no-op-replay version churn is closed by the §4.5 trigger `WHEN` guard.
+
+C3. **`user_emails` population (§5.4 #15).** Provisioning and email-change now maintain it, so federated email-match and per-tenant email uniqueness hold.
+
+C14. **Tenant offboarding did not scrub User-Profile-owned PII (tenant-offboarding-workflow cross-check OFF1) — RESOLVED (LLD rev 0.26).** The `cancelled → suspended → offboarded` wind-down deletes the Keycloak realm (Realm Provisioner) and scrubs Org & Membership's tenant-scoped rows, but **User Profile holds per-user PII in its own database** (`display_name`, `phone`, `job_title`, `credentials`, the signature S3 object, availability) that neither reaches — O&M's `ON DELETE CASCADE` is confined to O&M's DB, and UP had **no** tenant-offboarding trigger (its only scrub path was the per-user `DELETE /internal/users/:id`, and its SQS consumer was forward-compat/empty). So an offboarded tenant's user PII survived indefinitely — a GDPR/§13.3 hole. Fixed by giving User Profile its **first active inbound subscription**: it consumes **`TenantOffboarded`** on `iam.tenant.events` (queue `tenant-lifecycle-user-profile-q`, filter policy on `EventType=TenantOffboarded`, `processed_events` idempotency) and performs a **tenant-wide GDPR scrub** (§8.7a) — batched over all tenant users, applying the identical per-row §8.7 scrub (PII erased, `status='deleted'`, `id` retained for audit FK, `signature_erasure_pending` set so the K2 reconciler erases each signature object in both regions), **no** per-user `UserDeleted` fan-out (the tenant-level event is the audit signal) and **no** J1 inbound-pointer sweep (the whole tenant is scrubbed, so no surviving cross-tenant delegator dangles). Idempotent/resumable, matching the offboarding saga. Each service now erases the PII it owns on the same terminal event. Cascaded: §3.3.3 (consumer no longer forward-compat-only), §7.1 (active subscription), §8.7a (new flow + invariant), §14 test. Paired with Org & Membership §15.5 (UP-scrub note + `TenantOffboarded` producer/consumer clarification, OFF2). No schema change (reuses the K2 marker + existing scrub columns). Surfaced by checking `tenant-offboarding-workflow.md` against both LLDs.
+
+C13. **Signature `signature_image_hash` could momentarily mismatch the served bytes under cache + S3 versioning (approver-approval-workflow cross-check W3) — RESOLVED (LLD rev 0.24).** With the bucket versioned (C10/K2) and the key fixed per user, a "latest-version" presigned GET could return a hash that didn't match the bytes the URL resolved to (best-effort cache-DEL lag, or a read straddling an update), breaking the approver-approval workflow's "the artifact used the intended signature" proof (Stage 5–7). Fixed by recording the confirmed object's S3 `versionId` (new nullable `users.signature_version_id`, written with `signature_key`/`signature_image_hash` in one tx at endpoint 11) and having endpoint 14 mint the presigned GET **pinned to that `versionId`** — so served bytes always match the served hash. Additive nullable migration (lazy backfill on next confirm; NULL falls back to latest-version until then). Cascaded: §4.2 `users` column, §5.4 (11)/(14) specs, §6.1 `up:sig` value shape. No HLD change. Surfaced by checking `approver-approval-signature-workflow.md` against this LLD.
+
+C12. **IdP attribute-sync (endpoint 16) had no recency guard against out-of-order webhooks (architecture-review L2) — RESOLVED (LLD rev 0.22).** Keycloak-derived `email`/`display_name`/`job_title` changes arrive as synchronous PATCHes from the Event Consumer, whose SQS source is unordered — so two out-of-order change webhooks for the same user could apply last-writer-by-arrival and regress `email` to a stale value (dedup covers replays, not reordering). Added a **consume-side recency guard**: the PATCH carries the source webhook's CloudEvents `time` as `event_time`; endpoint 16 applies only if `event_time > users.last_idp_sync_at` (new nullable column) and advances the high-water mark; a stale/reordered event is a 200 no-op (`iam_stale_idp_sync_skipped_total`++, no `UserUpdated`). Makes the attribute projection order-independent (newest IdP change wins), the same last-writer-wins discipline as O&M EVT-14; UP correctness no longer depends on EC ordering (EC may still serialize per-user as defence in depth, §7.1). User-initiated PATCH (endpoint 3) keeps `record_version` locking. Additive nullable migration. Cascaded: §4.2 column, §8.8.16 flow + note, §7.1 EC note, §11.2 metric, §4.4 migration, §14 test. No HLD change.
+
+C11. **Read projection over-disclosed `phone` to any tenant member (architecture-review L1) — RESOLVED (LLD rev 0.22).** §5.2 permits any same-tenant member to read another member's profile (dashboard/picker/override need display data), and endpoint #1 returned the full profile including `phone` — personal contact PII with no cross-user consumer in any documented flow. Added **field-level read minimization**: a cross-user read (member reading another user via #1/#2) returns a reduced projection (name, job_title, credentials, availability, email, status) with **`phone` omitted**; `phone` is returned only to self or `tenant_admin`/`owner`. Applied in the projection/serialization layer keyed on caller relationship (RLS handles the tenant boundary, not intra-tenant field minimization). The batch (#2) already omitted `phone`; this makes the single-GET consistent. Recorded as an explicit field-visibility decision (credentials/email retained cross-user as directory-appropriate; extensible if product wants them minimized too). Cascaded: §5.2 rule, §5.3 endpoint-1 row, §10.4 PII note, §14 test. No schema/HLD change.
+
+C10. **GDPR signature-image erasure was best-effort and version-incomplete (architecture-review K2) — RESOLVED (LLD rev 0.21).** The GDPR scrub deleted DB PII transactionally but the S3 signature image (PII) via a single **best-effort** `DeleteObject` — which, under the bucket's versioning + cross-region replication (§13.1), (a) could fail silently with no retry/reconcile, (b) only wrote a delete marker while retaining the object *versions* (bytes recoverable), and (c) didn't reach the replica region (version deletes aren't replicated). So a "completed" erasure could leave the image retrievable. Fixed with a durable, version-complete, cross-region erasure: new `users.signature_erasure_pending` marker (+ `idx_users_sig_erasure`) set in the scrub tx; a `signature-erasure` reconciler CronJob (§13, ~5 min) deletes **all versions** (+ delete markers) of the key in **both** primary and replica buckets and clears the marker only on confirmed full erasure; `iam_signature_erasure_pending` gauge + `iam_signature_erasure_failed_total` **page** (compliance signal, §11.2); an S3 noncurrent-version lifecycle rule on both buckets backstops residual (§13.1). Erasure SLA documented (minutes; observably complete when the gauge hits 0, §10.4). Additive migration (§4.4). Cascaded: §4.2 column+index, §8.7 flow, §8.8.17 diagram, §10.4, §11.2, §13 CronJob, §13.1, §14 test. No HLD change.
+
+C9. **J1 delegate-pointer sweep didn't evict the delegators' cache (architecture-review K1) — RESOLVED (LLD rev 0.21).** The J1 sweep (rev 0.18) nulls `delegate_id` on other users' (delegators') `user_availability` rows and emits `UserAvailabilityChanged`, but the delete/disable paths evicted only the *deleted/disabled user's* `up:*` keys — not the delegators' `up:user:{tenant}:{delegator}` keys (which cache the projection incl. `delegate_id`, 300 s TTL). So the stale "delegating to Deleted user" was re-served from cache for up to the TTL, defeating J1 for that window. Fixed by having the sweep `UPDATE … RETURNING user_id` and post-commit `DEL up:user:{tenant}:{delegator}` for each returned delegator — ordinary local-write invalidation (§6.3), just on the swept rows. Cascaded: §8.7 flow, §8.8.16 disable note, §8.8.17 diagram, §4.2 delegate note, §14 test. Completes J1; no schema/HLD change.
+
+C8. **`iam_` metric prefix shared across IAM services (architecture-review J4) — RESOLVED (LLD rev 0.20).** §11.2's earlier conditional hedge ("if other IAM services also emit `iam_*`, adopt `iam_user_profile_*`") is now decided: the condition is confirmed (Org & Membership emits `iam_*` too), and the resolution keeps the shared `iam_` prefix + disambiguates by the Prometheus `job` label, with two subsystem conventions — custom metric names are unique across IAM services, and multi-emitter queries aggregate `by (job)`. The per-service-prefix alternative was rejected (fragments cross-service dashboards; `job` already disambiguates). Documented identically in the Org & Membership LLD §11.2 (§16 A50). No metric renames.
+
+C7. **Never-enriched provisional stub had no signal (architecture-review J3) — RESOLVED (LLD rev 0.20).** The §9.1a lazy stub (`provisional=true`, sentinel email) is normally enriched by endpoint 15 within seconds; if that authoritative call never arrives (dropped Event-Consumer event / lost webhook / broken invite path), the stub persisted indefinitely with no real primary email and no alert — an invisible degraded user masking a broken provisioning path. Added a scheduled gauge `iam_provisional_users_stale` (count of `provisional=true` rows older than 15 min) + a **warn** alert on `> 0` (§11.2), plus a §9.1a note and a §14 test. Turns a silent failure into a paged signal. No schema change (the `provisional`/`created_at` columns already exist).
+
+C6. **Endpoint #18 conflated "delegation ended" with "delegator returned" (architecture-review J2) — RESOLVED (LLD rev 0.19).** §8.9 Path A had Org & Membership call endpoint #18 with `status: available` on any delegation end, which force-cleared the delegator's OOO. An **early** end (delegate removed §8.8, or admin cancel) while the user is still inside their OOO window wrongly flipped a still-away user to `available`/assignable and wiped their `ooo_until`. Fixed by splitting the two intents at endpoint #18: on delegation **end**, O&M sends **`{delegate_id: null}` only** (clear the pointer, leave `status`/`ooo_until`), never `status: available`. The delegator's return to `available` is owned **solely by User Profile** — the §8.9 Path B `ooo_until` sweep or the user's explicit endpoint #5 — so a delegation-end never overrides the authoritative OOO window. On natural co-expiry (`ends_at` ≈ `ooo_until`) Path B resets the row within its ≤60 s cadence, so the user still ends up available. Paired with the Org & Membership LLD change (rev 1.46, §16 A49). Cascaded: §8.9 Path A, §8.8.18 end-call note, endpoint-#18 catalogue row, §4.2 delegate note reconciled, §14 test. No HLD change (the `UserAvailabilityChanged` event and endpoint already exist).
+
+C5. **Inbound delegate-pointer cleanup on delete/disable (architecture-review J1) — RESOLVED (LLD rev 0.18).** `user_availability.delegate_id` is a soft reference validated only at write time; nothing invalidated it when the referenced delegate was later GDPR-deleted (§8.7) or disabled (endpoint 16), so a delegator's row could dangle at a scrubbed/deactivated identity ("delegating to Deleted user" in the dashboard header). Fixed by sweeping inbound pointers in the same transaction on both paths — `UPDATE user_availability SET delegate_id = NULL WHERE tenant_id = <target> AND delegate_id = :id` + `UserAvailabilityChanged` per affected delegator — with a new supporting partial index `idx_user_avail_delegate`. The delegator's `status` is deliberately left unchanged (delegate-gone ≠ delegator-returned — that conflation is the separate J2 concern). No HLD change (behavior + an LLD-owned index; the event already exists). Cascaded: §4.2 `user_availability` index + `delegate_id` note, §8.7 delete flow, §8.8.16 disable note, §14 test. See the review doc `iam-user-profile-architecture-review.md` J1.
+
+C4. **Hot endpoint method — `POST /users:batch` vs HLD `GET /users:batch`.** HLD §5.5 names the User Profile hot endpoint `GET /users:batch`. This LLD implements it as **`POST /api/v1/users:batch`** with a JSON body (§5.3 #2, §5.4 (2)) for a documented reason: 200 UUIDs would produce a ~7,400-char query string that exceeds the safe URL length for browsers/proxies/CDNs. This is a deliberate, well-justified LLD refinement of the HLD, not an error — HTTP caching is not lost because the path is served from Valkey. Recorded here for traceability; a one-line HLD §5.5 note ("hot endpoint is `POST /users:batch` — POST used to carry the id list in the body") would remove the surface-level mismatch, but no design change is needed.
+
+---
+
+## 17. Appendix — Error Taxonomy
+
+Platform middleware (`platform-gincommon`) emits the fixed `gincommon.ErrorResponse` body on the 4xx/5xx responses it generates (auth failures, panics, timeouts):
+
+```jsonc
+// gincommon.ErrorResponse (library-defined shape)
+{ "error": "user_not_found", "status": 404, "trace_id": "00-...", "request_id": "req-..." }
+```
+
+The service maps its **domain errors** onto this same shape: the stable machine `code` from the table below is placed in the `error` field, and `status` carries the HTTP code. For constraint violations the service uses `pgcommon.ConstraintName(err)` (HLD §9.3) to choose the right `code`. Keeping one body shape means clients parse a single structure whether the error came from middleware or the handler.
+
+The implementation uses a **more granular code vocabulary** than earlier drafts of this table — the HTTP status is the stable contract; the `error` string is intentionally specific so clients can distinguish failure modes. Codes below reflect the as-built service (`internal/core/domain/errors.go` + handler responses).
+
+| `code` | HTTP | Meaning |
+|---|---|---|
+| `invalid_id` / `invalid_request` / `empty_batch` / `empty_patch` / `invalid_idempotency_key` / `required` | 400 | malformed body / invalid UUID / empty array / empty PATCH / bad idempotency key (replaces the generic `bad_request` — specific per failure mode) |
+| `too_many_ids` | 400 | `> MAX_BATCH_IDS` (200) ids requested (was `batch_too_large`) |
+| `duplicate_event_type` *(rev 0.30)* | 400 | `PUT` notification-preferences body lists the same event type more than once |
+| `missing_context` / `invalid_identity` | 401 | no `RequestContext` at all vs. malformed identity headers (replaces `unauthorized`) |
+| `insufficient_permissions` | 403 | role insufficient / not owner (replaces `forbidden`) |
+| `user_not_found` | 404 | no such user in tenant (RLS-scoped) |
+| `signature_not_found` | 404 | user has no signature |
+| `version_conflict` | 409 | optimistic `record_version` mismatch (§9.1) |
+| `duplicate_request` *(rev 0.30)* | 409 | internal provisioning request's `Idempotency-Key` matches a request already being processed |
+| `hash_mismatch` | 422 | server-recomputed SHA-256 ≠ client-supplied value (§8.8.11); no DB write, S3 object orphaned — client must re-presign and re-upload |
+| `invalid_delegate` | 422 | delegate not active / not same tenant |
+| `invalid_ooo_window` | 422 | `ooo_until < ooo_from` |
+| `unknown_model` | 422 | `preferred_model` not in allow-list |
+| `invalid_channel` | 422 | notification channel not in `{email,sms,in_app,push}` |
+| `invalid_urgency_threshold` | 422 | urgency threshold not in ENUM values (§4.1) |
+| `rate_limited` | 429 | signature-presign abuse; also `POST /users:batch` (§10) |
+| `unsupported_media_type` *(rev 0.30)* | 415 | `RequireJSONContentType` middleware — request to the `/api/v1` group did not send `Content-Type: application/json` |
+| `dependency_unavailable` | 503 | Postgres/S3 down |
+
+Additional as-built codes not in the original table: `invalid_content_type` (422, signature upload), `invalid_timezone` / `invalid_locale` / `invalid_version` (422, field validation), `user_already_exists` (409, provisioning conflict), `validation_failed` (422 envelope wrapping per-field errors), `internal_error` (500 fallback). `signature_not_found` (404) and `invalid_ooo_window` (422) match the table and the domain sentinels. **Correction (rev 0.30): `invalid_size` maps to `413` (`http.StatusRequestEntityTooLarge`), not `422`** as this line previously grouped it — oversized signature uploads are a payload-size rejection, not a semantic-validation failure; see `domainErrorStatus` in `internal/adapter/inbound/http/middleware.go`. `duplicate_request`, `unsupported_media_type`, and `duplicate_event_type` (rev 0.30, table above) were also missing from this taxonomy despite being live, produced codes.
+
+---
+
+*End of document. This LLD refines IAM HLD v1.39 §5.5 and is the input to implementation of the `iam-user-profile` service. The §7.4 schema items (A1–A5) are incorporated into HLD v1.39; any remaining discrepancies are tracked in §16.*
+
