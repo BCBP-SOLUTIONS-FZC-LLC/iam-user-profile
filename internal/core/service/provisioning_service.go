@@ -41,13 +41,14 @@ type PatchIdentityInput struct {
 }
 
 type ProvisioningService struct {
-	users       port.UserRepository
-	avail       port.AvailabilityRepository
-	prefs       port.PreferencesRepository
-	cache       port.Cache
-	objectStore port.ObjectStore
-	db          TxRunner
-	log         port.Logger // optional — see WithLogger
+	users        port.UserRepository
+	avail        port.AvailabilityRepository
+	prefs        port.PreferencesRepository
+	cache        port.Cache
+	objectStore  port.ObjectStore
+	db           TxRunner
+	log          port.Logger           // optional — see WithLogger
+	tenantLister port.TenantUserLister // optional — see WithTenantScrubbing
 }
 
 func NewProvisioningService(
@@ -70,6 +71,17 @@ func NewProvisioningService(
 // back to slog.Default().
 func (s *ProvisioningService) WithLogger(log port.Logger) *ProvisioningService {
 	s.log = log
+	return s
+}
+
+// WithTenantScrubbing attaches the enumerator ScrubTenant (GAP-02) needs to
+// walk every user in a tenant. Optional — nil is the default, in which case
+// ScrubTenant returns an error rather than silently no-op'ing (unlike
+// WithLogger, there's no safe degraded behavior for "enumerate all users to
+// delete": skipping it silently would look like a successful tenant purge
+// that never happened).
+func (s *ProvisioningService) WithTenantScrubbing(lister port.TenantUserLister) *ProvisioningService {
+	s.tenantLister = lister
 	return s
 }
 
@@ -452,4 +464,54 @@ func (s *ProvisioningService) SoftDelete(ctx context.Context, tenantID, userID u
 		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "soft_delete", "error", err.Error())
 	}
 	return nil
+}
+
+// ScrubTenantResult reports how many of a tenant's users ScrubTenant
+// attempted and successfully scrubbed. Attempted > Scrubbed means at least
+// one user's SoftDelete failed — the caller (the TenantOffboarded consumer)
+// treats any shortfall as the whole delivery not having fully succeeded.
+type ScrubTenantResult struct {
+	Attempted int
+	Scrubbed  int
+}
+
+// ScrubTenant soft-deletes every active user in tenantID (GAP-02: the
+// TenantOffboarded event handler). It deliberately replays the existing
+// per-user SoftDelete path — with its delegate sweep, UserDeleted event,
+// signature-erasure flagging, and cache invalidation — rather than a bulk
+// SQL scrub, so a tenant-wide purge gets exactly the same tested guarantees
+// as an individual delete instead of a second, divergent implementation.
+//
+// ctx must already carry a GUCSet bound to tenantID (see
+// internal/adapter/inbound/consumer) — there is no per-request identity for
+// an event delivery, so the caller is responsible for injecting one before
+// calling this.
+//
+// One user's failure does not stop the sweep — every user in the tenant is
+// attempted so a single bad row doesn't block the rest of the purge — but a
+// non-nil return means the delivery did not fully succeed: the consumer
+// must not mark the event processed, so a redelivery retries the shortfall
+// (SoftDelete's own idempotency makes re-running the full set safe).
+func (s *ProvisioningService) ScrubTenant(ctx context.Context, tenantID uuid.UUID) (ScrubTenantResult, error) {
+	if s.tenantLister == nil {
+		return ScrubTenantResult{}, errors.New("provisioning: tenant scrubbing not configured — call WithTenantScrubbing")
+	}
+	ids, err := s.tenantLister.ListActiveUserIDs(ctx, tenantID)
+	if err != nil {
+		return ScrubTenantResult{}, fmt.Errorf("list active users for tenant %s: %w", tenantID, err)
+	}
+
+	res := ScrubTenantResult{Attempted: len(ids)}
+	var firstErr error
+	for _, userID := range ids {
+		if err := s.SoftDelete(ctx, tenantID, userID); err != nil {
+			logCtx(ctx, s.log).Warn("tenant scrub: SoftDelete failed for user", "tenant_id", tenantID, "user_id", userID, "error", err.Error())
+			if firstErr == nil {
+				firstErr = fmt.Errorf("soft-delete user %s: %w", userID, err)
+			}
+			continue
+		}
+		res.Scrubbed++
+	}
+	return res, firstErr
 }

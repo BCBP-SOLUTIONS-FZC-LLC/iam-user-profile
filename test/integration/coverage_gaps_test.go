@@ -557,7 +557,7 @@ func TestAvailabilityRepository_ResetExpiredOOO_ScanError(t *testing.T) {
 	_, err = rawPool.Exec(ctx, `UPDATE user_availability SET user_id = 'not-a-valid-uuid' WHERE tenant_id = $1`, tenantID)
 	require.NoError(t, err)
 
-	repo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, rawPool)
+	repo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, sysPoolFrom(t, ctx, rawPool))
 	_, err = repo.ResetExpiredOOO(ctx)
 	require.Error(t, err, "Scan into uuid.UUID must fail for a non-UUID text value")
 }

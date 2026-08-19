@@ -14,7 +14,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // UserRepository is the postgres-backed implementation of port.UserRepository.
@@ -24,10 +23,14 @@ import (
 //   - sysPool  — an optional BYPASSRLS pool used only by the compliance /
 //     reconciler paths (LLD §4.4). When unset the same reads execute on the
 //     app pool and RLS filters them out; production wiring must supply a
-//     sysPool via WithSysPool so cross-tenant enumeration works.
+//     sysPool via WithSysPool so cross-tenant enumeration works. A
+//     *pgcommon.Pool (not a raw *pgxpool.Pool) so it gets the same
+//     slow-query tracing, Logger wiring, and Health() that the app pool
+//     gets — it deliberately carries no GUCProvider, since a BYPASSRLS role
+//     must see across every tenant regardless of any request-scoped GUC.
 type UserRepository struct {
 	pool    *pgcommon.Pool
-	sysPool *pgxpool.Pool
+	sysPool *pgcommon.Pool
 }
 
 func NewUserRepository(pool *pgcommon.Pool) *UserRepository {
@@ -36,7 +39,7 @@ func NewUserRepository(pool *pgcommon.Pool) *UserRepository {
 
 // WithSysPool attaches a BYPASSRLS pool used by the erasure reconciler and the
 // compliance-metric exporters. Passing nil clears it.
-func (r *UserRepository) WithSysPool(sysPool *pgxpool.Pool) *UserRepository {
+func (r *UserRepository) WithSysPool(sysPool *pgcommon.Pool) *UserRepository {
 	r.sysPool = sysPool
 	return r
 }
@@ -51,7 +54,7 @@ func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUI
 		row := tx.QueryRow(ctx, `
 			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
 			       job_title, job_title_overridden, timezone, locale, phone,
-			       signature_key, signature_image_hash, status, source, provisional, credentials,
+			       signature_key, signature_image_hash, signature_version_id, status, source, provisional, credentials,
 			       signature_erasure_pending, last_idp_sync_at,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
@@ -89,7 +92,7 @@ func (r *UserRepository) FindManyByIDs(ctx context.Context, tenantID uuid.UUID, 
 		rows, err := tx.Query(ctx, `
 			SELECT id, tenant_id, email, username, display_name, display_name_overridden,
 			       job_title, job_title_overridden, timezone, locale, phone,
-			       signature_key, signature_image_hash, status, source, provisional, credentials,
+			       signature_key, signature_image_hash, signature_version_id, status, source, provisional, credentials,
 			       signature_erasure_pending, last_idp_sync_at,
 			       record_version, created_at, updated_at, deleted_at
 			FROM users
@@ -230,7 +233,8 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 			signature_image_hash      = NULLIF($12, ''),
 			status                    = $13,
 			last_idp_sync_at          = COALESCE($14::timestamptz, last_idp_sync_at),
-			signature_erasure_pending = $15`
+			signature_erasure_pending = $15,
+			signature_version_id      = NULLIF($16, '')`
 
 		var usernameArg *string
 		if user.Username != "" {
@@ -243,14 +247,15 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 			user.Timezone, user.Locale, user.Phone,
 			credJSON, user.SignatureKey, user.SignatureImageHash,
 			user.Status, user.LastIdpSyncAt, user.SignatureErasurePending,
+			user.SignatureVersionID,
 		}
 
 		var q string
 		if expectedVersion != nil {
-			q = baseSQL + ` WHERE id = $16 AND tenant_id = $17 AND record_version = $18`
+			q = baseSQL + ` WHERE id = $17 AND tenant_id = $18 AND record_version = $19`
 			args = append(args, user.ID, user.TenantID, *expectedVersion)
 		} else {
-			q = baseSQL + ` WHERE id = $16 AND tenant_id = $17`
+			q = baseSQL + ` WHERE id = $17 AND tenant_id = $18`
 			args = append(args, user.ID, user.TenantID)
 		}
 
@@ -363,6 +368,29 @@ func (r *UserRepository) TouchLastIdpSync(ctx context.Context, tenantID, userID 
 	})
 }
 
+// ListActiveUserIDs returns the IDs of every non-deleted user in tenantID.
+// Used by ProvisioningService.ScrubTenant (GAP-02) to enumerate the users a
+// TenantOffboarded event must cascade-delete. Runs on the app pool (RLS):
+// the consumer injects a synthetic GUC bound to the target tenant before
+// calling this, since there is no per-request identity for an event
+// delivery — see internal/adapter/inbound/consumer.
+func (r *UserRepository) ListActiveUserIDs(ctx context.Context, tenantID uuid.UUID) ([]uuid.UUID, error) {
+	var ids []uuid.UUID
+	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		var innerErr error
+		ids, innerErr = queryAndDrain(
+			func() (scanRows, error) {
+				return tx.Query(ctx, `
+					SELECT id FROM users
+					WHERE tenant_id = $1 AND deleted_at IS NULL`, tenantID)
+			},
+			scanUUIDRows,
+		)
+		return innerErr
+	})
+	return ids, err
+}
+
 // ListSignatureErasurePending returns rows waiting for S3 version-aware
 // deletion. Called by the erasure reconciler CronJob; runs on sysPool
 // (BYPASSRLS) so cross-tenant enumeration succeeds. When sysPool is unset the
@@ -374,16 +402,22 @@ func (r *UserRepository) ListSignatureErasurePending(ctx context.Context, limit 
 		limit = 100
 	}
 	if r.sysPool != nil {
-		rows, err := r.sysPool.Query(ctx, `
-			SELECT tenant_id, id, COALESCE(signature_key, '')
-			FROM users
-			WHERE signature_erasure_pending = true
-			LIMIT $1`, limit)
-		if err != nil {
-			return nil, wrapConnErr(err)
-		}
-		out, scanErr := scanPendingErasureRows(rows)
-		return out, wrapConnErr(scanErr)
+		var out []port.PendingErasure
+		err := withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+			var innerErr error
+			out, innerErr = queryAndDrain(
+				func() (scanRows, error) {
+					return tx.Query(ctx, `
+						SELECT tenant_id, id, COALESCE(signature_key, '')
+						FROM users
+						WHERE signature_erasure_pending = true
+						LIMIT $1`, limit)
+				},
+				scanPendingErasureRows,
+			)
+			return innerErr
+		})
+		return out, err
 	}
 	var out []port.PendingErasure
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
@@ -405,29 +439,34 @@ func (r *UserRepository) ListSignatureErasurePending(ctx context.Context, limit 
 
 func (r *UserRepository) ClearSignatureErasurePending(ctx context.Context, tenantID, userID uuid.UUID) error {
 	// LLD §8.7 K2: on confirmed S3 erasure, clear signature_key +
-	// signature_image_hash AND the pending flag together. ClearSignature and
-	// SoftDelete deliberately leave signature_key populated so the reconciler
-	// knows which object to version-erase — this call closes the loop.
+	// signature_image_hash + signature_version_id AND the pending flag
+	// together. ClearSignature and SoftDelete deliberately leave these
+	// populated so the reconciler knows which object (and version) to
+	// version-erase — this call closes the loop.
 	//
 	// The reconciler runs cross-tenant; the app-pool UPDATE would be filtered
 	// out by RLS (no tenant GUC set). Prefer sysPool when available.
 	if r.sysPool != nil {
-		_, err := r.sysPool.Exec(ctx, `
-			UPDATE users SET
-				signature_erasure_pending = false,
-				signature_key             = NULL,
-				signature_image_hash      = NULL
-			WHERE id = $1 AND tenant_id = $2`,
-			userID, tenantID,
-		)
-		return wrapConnErr(err)
+		return withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `
+				UPDATE users SET
+					signature_erasure_pending = false,
+					signature_key             = NULL,
+					signature_image_hash      = NULL,
+					signature_version_id      = NULL
+				WHERE id = $1 AND tenant_id = $2`,
+				userID, tenantID,
+			)
+			return err
+		})
 	}
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
 			UPDATE users SET
 				signature_erasure_pending = false,
 				signature_key             = NULL,
-				signature_image_hash      = NULL
+				signature_image_hash      = NULL,
+				signature_version_id      = NULL
 			WHERE id = $1 AND tenant_id = $2`,
 			userID, tenantID,
 		)
@@ -444,13 +483,15 @@ func (r *UserRepository) CountSignatureErasurePendingStale(ctx context.Context, 
 	cutoff := time.Now().UTC().Add(-olderThan)
 	if r.sysPool != nil {
 		var n int64
-		err := r.sysPool.QueryRow(ctx, `
-			SELECT COUNT(*)::bigint
-			FROM users
-			WHERE signature_erasure_pending = true AND updated_at < $1`,
-			cutoff,
-		).Scan(&n)
-		return n, wrapConnErr(err)
+		err := withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `
+				SELECT COUNT(*)::bigint
+				FROM users
+				WHERE signature_erasure_pending = true AND updated_at < $1`,
+				cutoff,
+			).Scan(&n)
+		})
+		return n, err
 	}
 	var n int64
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
@@ -468,9 +509,11 @@ func (r *UserRepository) CountSignatureErasurePending(ctx context.Context) (int6
 	// Cross-tenant scalar count — prefer sysPool so RLS does not zero it.
 	if r.sysPool != nil {
 		var n int64
-		err := r.sysPool.QueryRow(ctx, `
-			SELECT COUNT(*)::bigint FROM users WHERE signature_erasure_pending = true`).Scan(&n)
-		return n, wrapConnErr(err)
+		err := withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `
+				SELECT COUNT(*)::bigint FROM users WHERE signature_erasure_pending = true`).Scan(&n)
+		})
+		return n, err
 	}
 	var n int64
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
@@ -482,6 +525,7 @@ func (r *UserRepository) CountSignatureErasurePending(ctx context.Context) (int6
 
 // compile-time interface assertion
 var _ port.UserRepository = (*UserRepository)(nil)
+var _ port.TenantUserLister = (*UserRepository)(nil)
 
 func scanUser(row interface {
 	Scan(...any) error
@@ -489,14 +533,14 @@ func scanUser(row interface {
 	// Nullable columns use *string so pgx can map SQL NULL → nil without error.
 	// job_title is nullable per migration 000031 (LLD §8.7 GDPR scrub sets NULL);
 	// non-scrubbed rows still hold '' by DEFAULT so live paths are unchanged.
-	var email, username, phone, signatureKey, signatureImageHash, jobTitle *string
+	var email, username, phone, signatureKey, signatureImageHash, signatureVersionID, jobTitle *string
 	var credJSON []byte
 	err := row.Scan(
 		&u.ID, &u.TenantID, &email, &username,
 		&u.DisplayName, &u.DisplayNameOverridden,
 		&jobTitle, &u.JobTitleOverridden,
 		&u.Timezone, &u.Locale, &phone,
-		&signatureKey, &signatureImageHash,
+		&signatureKey, &signatureImageHash, &signatureVersionID,
 		&u.Status, &u.Source, &u.Provisional, &credJSON,
 		&u.SignatureErasurePending, &u.LastIdpSyncAt,
 		&u.RecordVersion, &u.CreatedAt, &u.UpdatedAt, &u.DeletedAt,
@@ -519,6 +563,9 @@ func scanUser(row interface {
 	}
 	if signatureImageHash != nil {
 		u.SignatureImageHash = *signatureImageHash
+	}
+	if signatureVersionID != nil {
+		u.SignatureVersionID = *signatureVersionID
 	}
 	if len(credJSON) > 0 {
 		creds := map[string]string{}

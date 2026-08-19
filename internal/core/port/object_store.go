@@ -32,12 +32,23 @@ type ObjectStore interface {
 	// oversized uploads at the edge (LLD §10.3). A byteSize of 0 disables the
 	// range binding (dev/test only).
 	PresignPut(ctx context.Context, tenantID, userID uuid.UUID, contentType string, byteSize int64) (*PresignResult, error)
-	PresignGet(ctx context.Context, objectKey string) (string, error)
+	// PresignGet returns a short-lived GET URL for objectKey. When versionID
+	// is non-empty (GAP-01), the URL is pinned to that exact S3 object
+	// version instead of whatever the bucket currently considers "current" —
+	// preventing a later re-upload, or an out-of-order CRR replication
+	// event, from silently changing what a previously-issued reference
+	// resolves to. Pass "" for the pre-GAP-01, unpinned behavior.
+	PresignGet(ctx context.Context, objectKey, versionID string) (string, error)
 	Delete(ctx context.Context, objectKey string) error
 	// DeleteAllVersions removes every version and delete marker for the object
 	// key. Used by the signature-erasure reconciler (LLD §8.7 K2) to satisfy
 	// GDPR Art. 17 on a versioned bucket. Returns nil if the object never
 	// existed.
 	DeleteAllVersions(ctx context.Context, objectKey string) error
-	ComputeHash(ctx context.Context, objectKey string) (string, error)
+	// ComputeHash downloads objectKey and returns its SHA-256 hex digest
+	// alongside the S3 object versionId the read-back observed (GAP-01) —
+	// empty when the bucket is unversioned. Called at ConfirmSignature time,
+	// this is the only point the service can learn the version S3 actually
+	// assigned to the just-uploaded object.
+	ComputeHash(ctx context.Context, objectKey string) (hash string, versionID string, err error)
 }

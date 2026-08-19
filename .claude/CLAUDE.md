@@ -119,10 +119,10 @@ iam-user-profile/
 │       │   │   ├── validation.go          # respondValidationErrors, checkRateLimit, checkPresignRateLimit
 │       │   │   ├── asyncapi_test.go       # AsyncAPI handler tests
 │       │   │   └── ratelimit_test.go      # presign rate-limit tests (white-box, package http)
-│       │   └── consumer/              # SQS consumer (wired, empty subscription at MVP)
+│       │   └── consumer/              # SQS consumer — TenantOffboarded -> ScrubTenant (GAP-02); other event types no-op
 │       │       └── user_event_consumer.go
 │       └── outbound/
-│           ├── eventbus/              # event publishing: validate → insertEnvelope (PgBouncer-safe JSONB); wire-format (Glue) encoding happens later, at SNS-publish time
+│           ├── eventbus/              # event publishing: validate → outbox.Enqueue; wire-format (Glue) encoding happens later, at SNS-publish time
 │           │   ├── codec.go           # GlueCodec (18-byte header), NoopCodec — both implement platform-events' events.Codec directly, used via events.WithCodec at SNS-publish time
 │           │   ├── validator.go       # SchemaValidator — validates payload against JSON Schema before it is enqueued; no wire-format codec involved
 │           │   └── publisher.go       # Publisher (implements port.EventPublisher)
@@ -189,7 +189,7 @@ require (
 
 - `platform-gincommon` — HTTP middleware, logging (Zap), tracing (OTel OTLP)
 - `platform-pgcommon` — PostgreSQL pool (`pgx/v5`), RLS GUC injection, migrations, error helpers
-- `platform-events` — transactional outbox, SNS publisher, SQS consumer (forward-compat, empty subscription at MVP)
+- `platform-events` — transactional outbox, SNS publisher, SQS consumer (TenantOffboarded dispatched to ScrubTenant; other event types no-op)
 
 **Not a dependency:** `iam-keycloakclient` (User Profile never calls Keycloak Admin API).
 
@@ -218,7 +218,7 @@ require (
 - **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam-user-events`: channel, all four message types, Glue wire-format trait, per-event payload schemas.
 - **`internal/adapter/outbound/eventbus/codec.go`** — `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup keyed by `domain.GlueSchemaName(eventType)` — PascalCase registry names per LLD §7.3.1) and `NoopCodec` (dev/test) both implement platform-events' `events.Codec` directly (no local `Codec` interface). Injected via `events.WithCodec` into the SNS publisher in `cmd/server/main.go` — used only at SNS-publish time, never at outbox-enqueue time.
 - **`internal/adapter/outbound/eventbus/validator.go`** — `SchemaValidator` validates the JSON payload against the registered JSON Schema before it is enqueued. Returns an error for any unregistered event type (fail-closed). All 4 domain event types must be registered in `NewSchemaValidator`. It does not wrap or delegate to a wire-format codec — wire-format encoding happens later, at SNS-publish time.
-- **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → `Validator.Validate` → `insertEnvelope` (PgBouncer-safe JSONB insert; bypasses `platform-events/outbox.Enqueue` which passes `[]byte` — invalid JSONB in simple-protocol mode). Always stores plain JSON — no wire-format encoding at this stage.
+- **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → `Validator.Validate` → `outbox.Enqueue` (platform-events v1.3.1+; PgBouncer-safe JSONB since `OutboxRecord.Payload` became `json.RawMessage`). Always stores plain JSON — no wire-format encoding at this stage.
 - **`internal/adapter/outbound/postgres/outbox_publisher.go`** — legacy `EventPublisher` impl; superseded by `eventbus/publisher.go` (kept for reference).
 - **`internal/adapter/outbound/valkey/cache.go`** — cache implementation (go-redis/v9).
 - **`pkg/requestctx/context.go`** — typed `RequestContext{UserID, TenantID uuid.UUID; Roles []string; ClientIP, UserAgent string}`, `HasRole()`, `IsAdmin()`.

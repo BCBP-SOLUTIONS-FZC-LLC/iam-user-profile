@@ -26,7 +26,6 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/logger"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func main() {
@@ -47,14 +46,22 @@ func main() {
 		batchSize = 100
 	}
 
-	pool, err := pgcommon.NewPool(ctx, pgcommon.Config{
-		DSN:           pgadapter.DSNFromEnv(),
-		MaxConns:      4,
-		MinConns:      0,
-		PGBouncerMode: os.Getenv("PG_BOUNCER_MODE") == "true",
-		GUCProvider:   pgcommon.GUCSetFromContext,
-		Logger:        pgadapter.NewLoggerAdapter(log),
-	})
+	// pgcommon.ConfigFromEnv reads DATABASE_URL/PG_* directly — same source
+	// cmd/server/main.go uses — so pool sizing and DSN assembly have exactly
+	// one implementation instead of a second one hand-rolled here (this used
+	// to hardcode MaxConns: 4 independently of PG_MAX_CONNS).
+	pgCfg, pgWarnings := pgcommon.ConfigFromEnv()
+	for _, w := range pgWarnings {
+		log.Warn("postgres config warning", map[string]interface{}{"key": w.Key, "reason": w.Reason})
+	}
+	// DSNFromEnv (not a bare ApplyStatementTimeout(pgCfg.DSN)) so the
+	// DATABASE_URL bypass applies here too: PG_STATEMENT_TIMEOUT must be
+	// ignored when DATABASE_URL is set verbatim, per ApplyStatementTimeout's
+	// own contract.
+	pgCfg.DSN = pgadapter.DSNFromEnv()
+	pgCfg.GUCProvider = pgcommon.GUCSetFromContext
+	pgCfg.Logger = pgadapter.NewLoggerAdapter(log)
+	pool, err := pgcommon.NewPool(ctx, pgCfg)
 	if err != nil {
 		die("connect to postgres: %v", err)
 	}
@@ -64,7 +71,14 @@ func main() {
 	// requires BYPASSRLS. SYSTEM_DATABASE_URL must point to that privileged
 	// role in production. Falls back to DSNFromEnv() in dev; the list query
 	// will then be RLS-filtered and return 0 rows (safe no-op).
-	sysPool, err := pgxpool.New(ctx, pgadapter.SystemDSNFromEnv())
+	//
+	// *pgcommon.Pool (not a raw pgxpool.Pool), deliberately with no
+	// GUCProvider — same rationale as cmd/server/main.go's sysPool — wired
+	// with the same Logger as the main pool above.
+	sysPool, err := pgcommon.NewPool(ctx, pgcommon.Config{
+		DSN:    pgadapter.SystemDSNFromEnv(),
+		Logger: pgadapter.NewLoggerAdapter(log),
+	})
 	if err != nil {
 		die("connect sysPool: %v", err)
 	}

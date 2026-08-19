@@ -41,3 +41,14 @@ type UserRepository interface {
 	// means the reconciler is not draining and needs operator attention.
 	CountSignatureErasurePendingStale(ctx context.Context, olderThan time.Duration) (int64, error)
 }
+
+// TenantUserLister enumerates active (non-deleted) user IDs for a tenant.
+// Deliberately a separate, narrow interface rather than a UserRepository
+// method: adding it there would require every test fake asserting
+// UserRepository (a dozen across this codebase) to implement it too, for a
+// capability only ProvisioningService.ScrubTenant (GAP-02) needs. The
+// concrete postgres.UserRepository implements this structurally, with no
+// extra wiring beyond the method itself.
+type TenantUserLister interface {
+	ListActiveUserIDs(ctx context.Context, tenantID uuid.UUID) ([]uuid.UUID, error)
+}

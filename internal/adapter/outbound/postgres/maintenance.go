@@ -6,7 +6,6 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // MaintenanceSweeper deletes old rows from unbounded housekeeping tables and
@@ -16,12 +15,13 @@ import (
 //
 //	are non-tenant tables so RLS is irrelevant here).
 //
-// sysPool  — optional BYPASSRLS pool for gauge exports that read tenant tables
+// sysPool  — optional BYPASSRLS *pgcommon.Pool (no GUCProvider, so it sees
 //
-//	(e.g. iam_provisional_users_stale). Falls back to pool when unset.
+//	across every tenant) for gauge exports that read tenant tables (e.g.
+//	iam_provisional_users_stale). Falls back to pool when unset.
 type MaintenanceSweeper struct {
 	pool    *pgcommon.Pool
-	sysPool *pgxpool.Pool
+	sysPool *pgcommon.Pool
 }
 
 func NewMaintenanceSweeper(pool *pgcommon.Pool) *MaintenanceSweeper {
@@ -30,7 +30,7 @@ func NewMaintenanceSweeper(pool *pgcommon.Pool) *MaintenanceSweeper {
 
 // WithSysPool attaches a BYPASSRLS pool used for cross-tenant compliance
 // gauges. Nil clears it.
-func (s *MaintenanceSweeper) WithSysPool(sysPool *pgxpool.Pool) *MaintenanceSweeper {
+func (s *MaintenanceSweeper) WithSysPool(sysPool *pgcommon.Pool) *MaintenanceSweeper {
 	s.sysPool = sysPool
 	return s
 }
@@ -68,15 +68,17 @@ func (s *MaintenanceSweeper) CountProvisionalStale(ctx context.Context, olderTha
 	// rows. Prefer sysPool; app pool would zero out under RLS.
 	if s.sysPool != nil {
 		var count int64
-		err := s.sysPool.QueryRow(ctx, `
-			SELECT COUNT(*)::bigint
-			FROM users
-			WHERE provisional = true
-			  AND deleted_at IS NULL
-			  AND created_at < $1`,
-			time.Now().UTC().Add(-olderThan),
-		).Scan(&count)
-		return count, wrapConnErr(err)
+		err := withPool(ctx, s.sysPool, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `
+				SELECT COUNT(*)::bigint
+				FROM users
+				WHERE provisional = true
+				  AND deleted_at IS NULL
+				  AND created_at < $1`,
+				time.Now().UTC().Add(-olderThan),
+			).Scan(&count)
+		})
+		return count, err
 	}
 	var count int64
 	err := withPool(ctx, s.pool, func(tx pgx.Tx) error {

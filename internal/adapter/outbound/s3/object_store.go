@@ -167,11 +167,18 @@ func (s *ObjectStore) deleteAllVersionsInBucket(ctx context.Context, client *s3.
 	}
 }
 
-func (s *ObjectStore) PresignGet(ctx context.Context, objectKey string) (string, error) {
-	req, err := s.presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
+func (s *ObjectStore) PresignGet(ctx context.Context, objectKey, versionID string) (string, error) {
+	input := &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(objectKey),
-	}, s3.WithPresignExpires(s.presignExpiry))
+	}
+	// GAP-01: pin to the exact version confirmed at upload time, when known.
+	// Empty versionID (pre-GAP-01 rows, or an unversioned bucket) falls back
+	// to the object's current version — the original behavior.
+	if versionID != "" {
+		input.VersionId = aws.String(versionID)
+	}
+	req, err := s.presignClient.PresignGetObject(ctx, input, s3.WithPresignExpires(s.presignExpiry))
 	if err != nil {
 		return "", wrapS3Err(fmt.Errorf("presign get: %w", err))
 	}
@@ -187,8 +194,12 @@ func (s *ObjectStore) Delete(ctx context.Context, objectKey string) error {
 }
 
 // ComputeHash downloads the object (up to domain.MaxSignatureSizeBytes) and
-// returns its SHA-256 hex digest.
-func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string, error) {
+// returns its SHA-256 hex digest, plus the S3 object versionId observed on
+// the read-back (GAP-01) — empty when the bucket is unversioned. This is the
+// only point ConfirmSignature can learn the version S3 assigned to the
+// object the client just PUT via presigned URL, since that upload happens
+// client-side, never through this service.
+func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string, string, error) {
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(objectKey),
@@ -196,9 +207,9 @@ func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string
 	if err != nil {
 		var nsk *s3types.NoSuchKey
 		if errors.As(err, &nsk) {
-			return "", domain.NewError(domain.ErrUserNotFound, "signature object not found in S3")
+			return "", "", domain.NewError(domain.ErrUserNotFound, "signature object not found in S3")
 		}
-		return "", wrapS3Err(fmt.Errorf("get object for hash: %w", err))
+		return "", "", wrapS3Err(fmt.Errorf("get object for hash: %w", err))
 	}
 	defer out.Body.Close() //nolint:errcheck
 
@@ -206,12 +217,12 @@ func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string
 	limited := io.LimitReader(out.Body, domain.MaxSignatureSizeBytes+1)
 	n, err := io.Copy(h, limited)
 	if err != nil {
-		return "", fmt.Errorf("hash object: %w", err)
+		return "", "", fmt.Errorf("hash object: %w", err)
 	}
 	if n > domain.MaxSignatureSizeBytes {
-		return "", domain.NewError(domain.ErrInvalidSize, fmt.Sprintf("signature image exceeds the %d byte limit", domain.MaxSignatureSizeBytes))
+		return "", "", domain.NewError(domain.ErrInvalidSize, fmt.Sprintf("signature image exceeds the %d byte limit", domain.MaxSignatureSizeBytes))
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hex.EncodeToString(h.Sum(nil)), aws.ToString(out.VersionId), nil
 }
 
 // wrapS3Err classifies S3 errors into dependency_unavailable (5xx and network

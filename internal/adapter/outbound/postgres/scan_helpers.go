@@ -97,12 +97,13 @@ func scanViolationCountRows(rows scanRows) (map[string]int64, error) {
 type candidatePair struct{ UserID, TenantID uuid.UUID }
 
 // resetOneRowTx is the minimal pgx.Tx subset used by the per-row reset
-// helper below. Locally defined so tests can back it with a ~30-line fake
-// without pulling in pgxmock.
+// helper below. Locally defined so tests can back it with a ~15-line fake
+// without pulling in pgxmock. Commit/Rollback are no longer part of this
+// interface — pgcommon.Pool.WithTx (via runInTxFunc below) owns that
+// lifecycle now, since *pgcommon.Pool has no BeginTx that can hand back a
+// tx for the caller to commit/rollback manually across two separate calls.
 type resetOneRowTx interface {
 	QueryRow(ctx context.Context, sql string, args ...any) resetOneRow
-	Commit(ctx context.Context) error
-	Rollback(ctx context.Context) error
 }
 
 // resetOneRow is the tiny subset of pgx.Row we call — just Scan.
@@ -110,10 +111,12 @@ type resetOneRow interface {
 	Scan(dest ...any) error
 }
 
-// txBeginnerFunc opens a new per-row transaction. Function-typed (not a
-// full interface) so production wiring is a simple closure and tests inject
-// their own function without needing an adapter type.
-type txBeginnerFunc func(ctx context.Context) (resetOneRowTx, error)
+// runInTxFunc runs fn inside a transaction and commits on a nil return,
+// rolls back on non-nil — matching pgcommon.Pool.WithTx's contract exactly
+// (production wiring is r.sysPool.WithTx). Function-typed, not a full
+// interface, so production wiring is a simple closure and tests inject
+// their own fake without an adapter type.
+type runInTxFunc func(ctx context.Context, fn func(ctx context.Context, tx resetOneRowTx) error) error
 
 // enqueueOnTxFn matches the caller-provided enqueue callback shape used
 // inside the per-row transaction. It receives the raw pgx.Tx from production
@@ -134,37 +137,39 @@ type availabilityPayload struct {
 // (false, nil) if the row is no longer expired (pgx.ErrNoRows on the
 // UPDATE ... RETURNING); (false, err) on any other failure path.
 //
-// Every branch of this function is unit-testable via the fake txBeginner /
-// resetOneRowTx / resetOneRow implementations in scan_helpers_test.go.
+// Every branch of this function is unit-testable via the fake runInTxFunc /
+// resetOneRowTx / resetOneRow implementations in reset_one_row_test.go.
 func resetOneExpiredRow(
 	ctx context.Context,
-	beginTx txBeginnerFunc,
+	runInTx runInTxFunc,
 	updateSQL string,
 	cand candidatePair,
 	enqueueFn enqueueOnTxFn,
 ) (bool, error) {
-	tx, err := beginTx(ctx)
-	if err != nil {
-		return false, err
-	}
-	// Rollback is a no-op after a successful Commit; safe to defer unconditionally.
-	defer tx.Rollback(ctx) //nolint:errcheck
-	a := &availabilityPayload{}
-	if err := tx.QueryRow(ctx, updateSQL, cand.UserID, cand.TenantID).
-		Scan(&a.UserID, &a.TenantID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			// Row is no longer expired (concurrent update); nothing to do.
-			return false, nil
+	var updated bool
+	err := runInTx(ctx, func(ctx context.Context, tx resetOneRowTx) error {
+		a := &availabilityPayload{}
+		if err := tx.QueryRow(ctx, updateSQL, cand.UserID, cand.TenantID).
+			Scan(&a.UserID, &a.TenantID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				// Row is no longer expired (concurrent update); nothing to
+				// do — commit the (empty) transaction rather than error.
+				return nil
+			}
+			return err
 		}
-		return false, err
+		if err := enqueueFn(ctx, tx, a); err != nil {
+			return err
+		}
+		updated = true
+		return nil
+	})
+	if err != nil {
+		// Guard against a post-fn commit failure: fn may have already set
+		// updated = true before WithTx's own Commit call failed.
+		updated = false
 	}
-	if err := enqueueFn(ctx, tx, a); err != nil {
-		return false, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return false, err
-	}
-	return true, nil
+	return updated, err
 }
 
 // scanCandidatePairs drains the ResetExpiredOOOAtomic candidate SELECT.

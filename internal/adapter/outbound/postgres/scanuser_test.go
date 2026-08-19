@@ -56,24 +56,26 @@ func (m *mockScannerRow) Scan(dest ...any) error {
 		case 12:
 			*d.(**string) = nil // signature_image_hash
 		case 13:
-			*d.(*domain.UserStatus) = domain.UserStatusActive // status
+			*d.(**string) = nil // signature_version_id (GAP-01)
 		case 14:
-			*d.(*domain.UserSource) = domain.UserSourceLocal // source
+			*d.(*domain.UserStatus) = domain.UserStatusActive // status
 		case 15:
-			*d.(*bool) = false // provisional
+			*d.(*domain.UserSource) = domain.UserSourceLocal // source
 		case 16:
-			*d.(*[]byte) = m.credJSON // credentials (JSONB → []byte)
+			*d.(*bool) = false // provisional
 		case 17:
-			*d.(*bool) = false // signature_erasure_pending (LLD v10)
+			*d.(*[]byte) = m.credJSON // credentials (JSONB → []byte)
 		case 18:
-			*d.(**time.Time) = nil // last_idp_sync_at (LLD v10)
+			*d.(*bool) = false // signature_erasure_pending (LLD v10)
 		case 19:
-			*d.(*int64) = 1 // record_version
+			*d.(**time.Time) = nil // last_idp_sync_at (LLD v10)
 		case 20:
-			*d.(*time.Time) = now // created_at
+			*d.(*int64) = 1 // record_version
 		case 21:
-			*d.(*time.Time) = now // updated_at
+			*d.(*time.Time) = now // created_at
 		case 22:
+			*d.(*time.Time) = now // updated_at
+		case 23:
 			*d.(**time.Time) = nil // deleted_at
 		}
 	}

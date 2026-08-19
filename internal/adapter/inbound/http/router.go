@@ -56,8 +56,16 @@ type RouterConfig struct {
 	InternalHandler     *InternalHandler
 
 	Postgres Pinger
-	Cache    Pinger
-	Outbox   Pinger
+	// SysPostgres is optional — the BYPASSRLS *pgcommon.Pool used by
+	// cross-tenant compliance/reconciler paths (LLD §4.4), deliberately with
+	// no GUCProvider so it sees across every tenant. Same Pinger wiring as
+	// Postgres above (via Ping/Health) — it's a separate physical connection
+	// pool from the app pool, so a credential rotation or network partition
+	// specific to that role would otherwise go unnoticed here. Left nil,
+	// this check is skipped.
+	SysPostgres Pinger
+	Cache       Pinger
+	Outbox      Pinger
 }
 
 // Router owns the Gin engine for this service.
@@ -106,13 +114,14 @@ func NewRouter(cfg RouterConfig) *Router {
 // headers) ───────────────────────────────────────────────────────────────
 
 type healthHandlers struct {
-	postgres Pinger
-	cache    Pinger
-	outbox   Pinger
+	postgres    Pinger
+	sysPostgres Pinger // optional — see RouterConfig.SysPostgres
+	cache       Pinger
+	outbox      Pinger
 }
 
 func registerInfraRoutes(r *gin.Engine, cfg RouterConfig) {
-	h := &healthHandlers{postgres: cfg.Postgres, cache: cfg.Cache, outbox: cfg.Outbox}
+	h := &healthHandlers{postgres: cfg.Postgres, sysPostgres: cfg.SysPostgres, cache: cfg.Cache, outbox: cfg.Outbox}
 	r.GET("/healthz", gincommon.HealthHandler())
 	r.GET("/readyz", h.readyz)
 	// /metrics is served on its own dedicated port (METRICS_PORT, see
@@ -133,6 +142,19 @@ func (h *healthHandlers) readyz(c *gin.Context) {
 		healthy = false
 	} else {
 		checks["database"] = "ok"
+	}
+	// sysPostgres (BYPASSRLS pool) is a separate physical connection pool
+	// from the app pool above — a credential rotation or network partition
+	// specific to that role would otherwise go unnoticed by /readyz until
+	// the next cross-tenant sweep/reconciler run failed. Optional: skipped
+	// when unset (e.g. single-role local dev).
+	if h.sysPostgres != nil {
+		if err := h.sysPostgres.Health(ctx); err != nil {
+			checks["sys_database"] = "down"
+			healthy = false
+		} else {
+			checks["sys_database"] = "ok"
+		}
 	}
 	// Cache is advisory everywhere else, but /readyz still fails so the
 	// pod is removed from rotation while Valkey is down — otherwise

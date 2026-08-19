@@ -40,7 +40,6 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/logger"
 	pgmigrate "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/migrate"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func main() {
@@ -94,7 +93,11 @@ func main() {
 	for _, w := range pgWarnings {
 		log.Warn("postgres config warning", map[string]interface{}{"key": w.Key, "reason": w.Reason})
 	}
-	dsn := pgadapter.ApplyStatementTimeout(pgCfg.DSN)
+	// DSNFromEnv (not a bare ApplyStatementTimeout(pgCfg.DSN)) so the
+	// DATABASE_URL bypass applies here too: PG_STATEMENT_TIMEOUT must be
+	// ignored when DATABASE_URL is set verbatim, per ApplyStatementTimeout's
+	// own contract.
+	dsn := pgadapter.DSNFromEnv()
 	// Migrations must bypass PgBouncer (transaction pooling) because golang-migrate
 	// uses pg_advisory_lock which is session-scoped and breaks in transaction pooling.
 	// MIGRATION_DATABASE_URL points directly at Postgres; falls back to dsn when unset.
@@ -121,7 +124,15 @@ func main() {
 	// reconciler role); in dev it falls back to DSNFromEnv() so a single-role
 	// setup keeps working.
 	sysDSN := pgadapter.SystemDSNFromEnv()
-	sysPool, err := pgxpool.New(context.Background(), sysDSN)
+	// *pgcommon.Pool (not a raw pgxpool.Pool), deliberately with no
+	// GUCProvider — a BYPASSRLS role must see across every tenant — but
+	// still wired with the same Logger as the app pool above, so slow
+	// cross-tenant queries are traced through the same structured logger
+	// instead of nowhere, and this pool gets a real Health() for /readyz.
+	sysPool, err := pgcommon.NewPool(context.Background(), pgcommon.Config{
+		DSN:    sysDSN,
+		Logger: pgadapter.NewLoggerAdapter(log),
+	})
 	if err != nil {
 		panic(fmt.Sprintf("connect sysPool: %v", err))
 	}
@@ -320,7 +331,13 @@ func main() {
 	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, outboxPublisher, txRunner).WithLogger(log)
 	prefsSvc := service.NewPreferencesService(prefsRepo, cache, txRunner, allowedModels).WithLogger(log)
 	llmCtxSvc := service.NewLLMContextService(userRepo, availRepo, prefsRepo, cache).WithLogger(log)
-	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, objectStore, txRunner).WithLogger(log)
+	// WithTenantScrubbing wires GAP-02's TenantOffboarded → ScrubTenant path:
+	// userRepo also implements port.TenantUserLister (ListActiveUserIDs),
+	// letting ScrubTenant enumerate a tenant's users without a second
+	// repository.
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, objectStore, txRunner).
+		WithLogger(log).
+		WithTenantScrubbing(userRepo)
 
 	// 8. Background workers — probe the queue before creating the consumer.
 	// A missing queue (LocalStack not yet initialised, wrong URL) would cause the
@@ -353,7 +370,7 @@ func main() {
 		}
 	}
 	processedEventsRepo := pgadapter.NewProcessedEventsRepository(pool)
-	sqsConsumer, err := consumer.New(sqsClient, sqsQueueURL, log, processedEventsRepo)
+	sqsConsumer, err := consumer.New(sqsClient, sqsQueueURL, log, processedEventsRepo, provSvc)
 	if err != nil {
 		panic(fmt.Sprintf("create SQS consumer: %v", err))
 	}
@@ -418,6 +435,13 @@ func main() {
 				return errors.New("database down")
 			}
 			return nil
+		}),
+		// sysPool is a separate physical connection (BYPASSRLS role) from the
+		// app pool above — ping it directly so /readyz notices if that
+		// specific role's credentials or connectivity break, rather than
+		// waiting for the next cross-tenant sweep/reconciler run to fail.
+		SysPostgres: pingerFunc(func(ctx context.Context) error {
+			return sysPool.Ping(ctx)
 		}),
 		Cache: cache,
 		Outbox: pingerFunc(func(context.Context) error {

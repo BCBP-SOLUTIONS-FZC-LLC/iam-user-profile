@@ -2,8 +2,9 @@ package postgres
 
 // Coverage-closing tests for resetOneExpiredRow — the per-row transaction
 // body extracted from ResetExpiredOOOAtomic. Every failure path is
-// exercised via a hand-rolled fake tx that returns whatever error we dial
-// in for BeginResetTx / Scan / Commit.
+// exercised via a hand-rolled fake runInTxFunc that simulates
+// pgcommon.Pool.WithTx's begin/commit-or-rollback contract, returning
+// whatever error we dial in for the begin step, Scan, or the post-fn commit.
 
 import (
 	"context"
@@ -16,13 +17,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// ── fake tx that returns injectable errors on each stage ───────────────────
+// ── fake tx that returns injectable errors on Scan ──────────────────────────
 
 type fakeResetTx struct {
-	scanErr     error
-	commitErr   error
-	rollbacked  bool
-	commitCount int
+	scanErr error
 	// scanValues: when non-nil, Scan writes these into the dest args (2 uuids).
 	scanValues []uuid.UUID
 }
@@ -43,29 +41,30 @@ func (r *fakeResetRow) Scan(dest ...any) error {
 func (t *fakeResetTx) QueryRow(context.Context, string, ...any) resetOneRow {
 	return &fakeResetRow{tx: t}
 }
-func (t *fakeResetTx) Commit(context.Context) error {
-	t.commitCount++
-	return t.commitErr
-}
-func (t *fakeResetTx) Rollback(context.Context) error { t.rollbacked = true; return nil }
 
-// beginnerFn builds a txBeginnerFunc from a preconfigured tx or an error.
-func beginnerFn(beginErr error, tx resetOneRowTx) txBeginnerFunc {
-	return func(context.Context) (resetOneRowTx, error) {
+// fakeRunInTx builds a runInTxFunc simulating pgcommon.Pool.WithTx: beginErr
+// short-circuits before fn ever runs (the BeginTx-error equivalent); when fn
+// returns nil, commitErr simulates a post-fn commit failure (WithTx's own
+// Commit call failing even though fn itself succeeded).
+func fakeRunInTx(beginErr, commitErr error, tx *fakeResetTx) runInTxFunc {
+	return func(ctx context.Context, fn func(context.Context, resetOneRowTx) error) error {
 		if beginErr != nil {
-			return nil, beginErr
+			return beginErr
 		}
-		return tx, nil
+		if err := fn(ctx, tx); err != nil {
+			return err
+		}
+		return commitErr
 	}
 }
 
-// ── T-90: BeginTx error propagates ─────────────────────────────────────────
+// ── T-90: begin-equivalent error propagates ─────────────────────────────────
 
-func TestResetOneExpiredRow_BeginTxError_Propagates(t *testing.T) {
+func TestResetOneExpiredRow_BeginError_Propagates(t *testing.T) {
 	beginErr := errors.New("pool exhausted")
 	updated, err := resetOneExpiredRow(
 		context.Background(),
-		beginnerFn(beginErr, nil),
+		fakeRunInTx(beginErr, nil, nil),
 		"UPDATE …",
 		candidatePair{UserID: uuid.New(), TenantID: uuid.New()},
 		func(context.Context, resetOneRowTx, *availabilityPayload) error { return nil },
@@ -80,7 +79,7 @@ func TestResetOneExpiredRow_ScanErrNoRows_ReturnsFalseNil(t *testing.T) {
 	tx := &fakeResetTx{scanErr: pgx.ErrNoRows}
 	updated, err := resetOneExpiredRow(
 		context.Background(),
-		beginnerFn(nil, tx),
+		fakeRunInTx(nil, nil, tx),
 		"UPDATE …",
 		candidatePair{},
 		func(context.Context, resetOneRowTx, *availabilityPayload) error {
@@ -90,8 +89,6 @@ func TestResetOneExpiredRow_ScanErrNoRows_ReturnsFalseNil(t *testing.T) {
 	)
 	require.NoError(t, err, "concurrent-update path must be silent")
 	assert.False(t, updated)
-	assert.True(t, tx.rollbacked, "deferred Rollback still fires")
-	assert.Equal(t, 0, tx.commitCount, "no commit on ErrNoRows path")
 }
 
 // ── T-92: Scan generic error propagates ────────────────────────────────────
@@ -101,7 +98,7 @@ func TestResetOneExpiredRow_ScanGenericError_Propagates(t *testing.T) {
 	tx := &fakeResetTx{scanErr: scanErr}
 	updated, err := resetOneExpiredRow(
 		context.Background(),
-		beginnerFn(nil, tx),
+		fakeRunInTx(nil, nil, tx),
 		"UPDATE …",
 		candidatePair{},
 		func(context.Context, resetOneRowTx, *availabilityPayload) error {
@@ -113,44 +110,39 @@ func TestResetOneExpiredRow_ScanGenericError_Propagates(t *testing.T) {
 	assert.False(t, updated)
 }
 
-// ── T-93: enqueueFn error propagates and prevents Commit ───────────────────
+// ── T-93: enqueueFn error propagates and prevents commit ───────────────────
 
 func TestResetOneExpiredRow_EnqueueError_NoCommit(t *testing.T) {
 	tx := &fakeResetTx{scanValues: []uuid.UUID{uuid.New(), uuid.New()}}
 	enqErr := errors.New("outbox insert failed")
 	updated, err := resetOneExpiredRow(
 		context.Background(),
-		beginnerFn(nil, tx),
+		fakeRunInTx(nil, nil, tx),
 		"UPDATE …",
 		candidatePair{},
 		func(context.Context, resetOneRowTx, *availabilityPayload) error { return enqErr },
 	)
 	require.ErrorIs(t, err, enqErr)
 	assert.False(t, updated)
-	assert.Equal(t, 0, tx.commitCount)
 }
 
-// ── T-94: Commit error propagates ──────────────────────────────────────────
+// ── T-94: commit error propagates ──────────────────────────────────────────
 
 func TestResetOneExpiredRow_CommitError_Propagates(t *testing.T) {
 	commitErr := errors.New("commit failed")
-	tx := &fakeResetTx{
-		scanValues: []uuid.UUID{uuid.New(), uuid.New()},
-		commitErr:  commitErr,
-	}
+	tx := &fakeResetTx{scanValues: []uuid.UUID{uuid.New(), uuid.New()}}
 	updated, err := resetOneExpiredRow(
 		context.Background(),
-		beginnerFn(nil, tx),
+		fakeRunInTx(nil, commitErr, tx),
 		"UPDATE …",
 		candidatePair{},
 		func(context.Context, resetOneRowTx, *availabilityPayload) error { return nil },
 	)
 	require.ErrorIs(t, err, commitErr)
 	assert.False(t, updated, "commit failure means the reset is not confirmed")
-	assert.Equal(t, 1, tx.commitCount, "Commit was attempted exactly once")
 }
 
-// ── T-95: Happy path — Scan succeeds, enqueue succeeds, Commit succeeds ────
+// ── T-95: Happy path — Scan succeeds, enqueue succeeds, commit succeeds ────
 
 func TestResetOneExpiredRow_HappyPath_ReturnsTrueNil(t *testing.T) {
 	uid, tid := uuid.New(), uuid.New()
@@ -158,7 +150,7 @@ func TestResetOneExpiredRow_HappyPath_ReturnsTrueNil(t *testing.T) {
 	var captured *availabilityPayload
 	updated, err := resetOneExpiredRow(
 		context.Background(),
-		beginnerFn(nil, tx),
+		fakeRunInTx(nil, nil, tx),
 		"UPDATE …",
 		candidatePair{UserID: uid, TenantID: tid},
 		func(_ context.Context, _ resetOneRowTx, a *availabilityPayload) error {
@@ -171,5 +163,4 @@ func TestResetOneExpiredRow_HappyPath_ReturnsTrueNil(t *testing.T) {
 	require.NotNil(t, captured)
 	assert.Equal(t, uid, captured.UserID)
 	assert.Equal(t, tid, captured.TenantID)
-	assert.Equal(t, 1, tx.commitCount)
 }

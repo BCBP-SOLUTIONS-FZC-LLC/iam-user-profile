@@ -25,7 +25,7 @@ func TestGetUserForSignatureUpdate_Success(t *testing.T) {
 	svc := newSvc(repo)
 
 	u, isNew, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID,
-		tenantID.String()+"/"+userID.String(), "sha256abc", nil)
+		tenantID.String()+"/"+userID.String(), "sha256abc", "v1", nil)
 	require.NoError(t, err)
 	assert.True(t, isNew, "no prior signature key → first upload")
 	assert.Equal(t, tenantID.String()+"/"+userID.String(), u.SignatureKey)
@@ -37,7 +37,7 @@ func TestGetUserForSignatureUpdate_UserNotFound(t *testing.T) {
 	tenantID := uuid.New()
 	svc := newSvc(newFakeUserRepo())
 
-	_, _, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, uuid.New(), "key", "hash", nil)
+	_, _, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, uuid.New(), "key", "hash", "v1", nil)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
 }
@@ -49,7 +49,7 @@ func TestGetUserForSignatureUpdate_UpdateFails(t *testing.T) {
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{})
 
-	_, _, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID, "key", "hash", nil)
+	_, _, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID, "key", "hash", "v1", nil)
 	require.Error(t, err)
 }
 
@@ -116,7 +116,7 @@ func TestGetUserForSignatureUpdate_PublishesEvent(t *testing.T) {
 	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub})
 
 	_, _, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID,
-		"tenant/user/sig.png", "sha256abc", nil)
+		"tenant/user/sig.png", "sha256abc", "v1", nil)
 	require.NoError(t, err)
 
 	events := pub.Events()
@@ -138,7 +138,7 @@ func TestGetUserForSignatureUpdate_CacheDeleteError_Succeeds(t *testing.T) {
 		&fixtures.FakeTxRunner{},
 	)
 
-	u, _, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID, "key", "hash", nil)
+	u, _, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID, "key", "hash", "v1", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "key", u.SignatureKey)
 }
@@ -209,7 +209,7 @@ func TestGetUserForSignatureUpdate_StaleVersion_VersionConflict(t *testing.T) {
 
 	stale := int64(3) // DB version is 5; client sends 3 — stale
 	_, _, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID,
-		"tenant/user.png", "sha256abc", &stale)
+		"tenant/user.png", "sha256abc", "v1", &stale)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrVersionConflict),
 		"stale expected_version must return ErrVersionConflict → HTTP 409")

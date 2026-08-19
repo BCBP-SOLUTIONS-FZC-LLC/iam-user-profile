@@ -15,12 +15,26 @@ import (
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// sysPoolFrom wraps rawPool's own DSN in a *pgcommon.Pool (no GUCProvider,
+// so it sees across every tenant, matching production sysPool wiring) for
+// tests in this package that need to pass a sysPool into the *WithSysPool
+// constructors. rawPool itself stays a *pgxpool.Pool — used directly for
+// out-of-band setup/verification SQL throughout this package.
+func sysPoolFrom(t *testing.T, ctx context.Context, rawPool *pgxpool.Pool) *pgcommon.Pool {
+	t.Helper()
+	sysPool, err := pgcommon.NewPool(ctx, pgcommon.Config{DSN: rawPool.Config().ConnString()})
+	require.NoError(t, err)
+	t.Cleanup(sysPool.Close)
+	return sysPool
+}
 
 // UserRepository.WithSysPool + the sysPool branch of ListSignatureErasurePending.
 func TestUserRepository_ListSignatureErasurePending_WithSysPool_Enumerates(t *testing.T) {
@@ -38,7 +52,7 @@ func TestUserRepository_ListSignatureErasurePending_WithSysPool_Enumerates(t *te
 		WHERE id IN ($1, $2)`, userA, userB)
 	require.NoError(t, err)
 
-	repo := pgadapter.NewUserRepository(pool).WithSysPool(rawPool)
+	repo := pgadapter.NewUserRepository(pool).WithSysPool(sysPoolFrom(t, ctx, rawPool))
 	rows, err := repo.ListSignatureErasurePending(ctx, 10)
 	require.NoError(t, err)
 	assert.Len(t, rows, 2, "sysPool must enumerate across tenants (BYPASSRLS)")
@@ -55,7 +69,7 @@ func TestUserRepository_CountSignatureErasurePending_WithSysPool(t *testing.T) {
 	_, err := rawPool.Exec(ctx, `UPDATE users SET signature_erasure_pending = true WHERE id = $1`, userID)
 	require.NoError(t, err)
 
-	repo := pgadapter.NewUserRepository(pool).WithSysPool(rawPool)
+	repo := pgadapter.NewUserRepository(pool).WithSysPool(sysPoolFrom(t, ctx, rawPool))
 	n, err := repo.CountSignatureErasurePending(ctx)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, n)
@@ -89,7 +103,7 @@ func TestUserRepository_CountSignatureErasurePendingStale_WithSysPool(t *testing
 	                          updated_at = now() - interval '30 minutes'
 	          WHERE id = $1`, userID)
 
-	repo := pgadapter.NewUserRepository(pool).WithSysPool(rawPool)
+	repo := pgadapter.NewUserRepository(pool).WithSysPool(sysPoolFrom(t, ctx, rawPool))
 	n, err := repo.CountSignatureErasurePendingStale(ctx, 15*time.Minute)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, n, "sysPool must count stale-pending across tenants")
@@ -127,7 +141,7 @@ func TestUserRepository_ClearSignatureErasurePending_WithSysPool(t *testing.T) {
 	_, err := rawPool.Exec(ctx, `UPDATE users SET signature_erasure_pending = true WHERE id = $1`, userID)
 	require.NoError(t, err)
 
-	repo := pgadapter.NewUserRepository(pool).WithSysPool(rawPool)
+	repo := pgadapter.NewUserRepository(pool).WithSysPool(sysPoolFrom(t, ctx, rawPool))
 	require.NoError(t, repo.ClearSignatureErasurePending(ctx, tenantID, userID))
 
 	var pending bool
@@ -137,9 +151,10 @@ func TestUserRepository_ClearSignatureErasurePending_WithSysPool(t *testing.T) {
 	assert.False(t, pending, "flag must be cleared after ClearSignatureErasurePending(sysPool)")
 }
 
-// AvailabilityRepository.ResetExpiredOOOAtomic — BeginTx error branch. Uses
-// a closed sysPool to force the per-row BeginTx call to fail immediately.
-// Covers availability_repository.go:200-202.
+// AvailabilityRepository.ResetExpiredOOOAtomic — sysPool-closed error branch.
+// Uses a closed *pgcommon.Pool so the candidate SELECT (and, had it gotten
+// that far, the per-row WithTx call) fails immediately. Covers
+// availability_repository.go's newRunInTxFn / candidate-query error paths.
 func TestAvailabilityRepository_ResetExpiredOOOAtomic_BeginTxError(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
@@ -154,25 +169,11 @@ func TestAvailabilityRepository_ResetExpiredOOOAtomic_BeginTxError(t *testing.T)
 	`, userID, tenantID)
 	require.NoError(t, err)
 
-	// Build a second sysPool cloned from rawPool's config, then close it so
-	// BeginTx fails without needing to race the primary pool.
-	brokenCfg := rawPool.Config().Copy()
-	brokenSys, err := pgxpool.NewWithConfig(ctx, brokenCfg)
+	// Build a second sysPool against the same live container, then close it —
+	// *pgcommon.Pool.NewPool pings at construction, so it must be built while
+	// still reachable; closing it afterward is what forces the error.
+	brokenSys, err := pgcommon.NewPool(ctx, pgcommon.Config{DSN: rawPool.Config().ConnString()})
 	require.NoError(t, err)
-
-	// Use rawPool as sysPool for the candidate SELECT (so we get results),
-	// then swap in the broken pool. Actually simpler: use rawPool for both,
-	// but close the connection acquired by BeginTx via a different mechanism.
-	// Easiest: point sysPool at brokenSys, which returns rows via rawPool, and
-	// then close brokenSys immediately after — SELECT succeeds via a cached
-	// warm-up connection, BeginTx fails on the closed pool.
-	//
-	// Even simpler: use a helper that returns rows first, then closes.
-	// We just want to trigger a BeginTx-error line. Close brokenSys now; the
-	// initial SELECT will also fail, hitting the earlier error branch. That
-	// still passes through the ResetExpiredOOOAtomic error return, which
-	// implicitly proves the beginTx closure is well-formed even if we
-	// coincide with the SELECT-error branch.
 	brokenSys.Close()
 
 	repo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, brokenSys)
@@ -194,7 +195,7 @@ func TestMaintenanceSweeper_CountProvisionalStale_WithSysPool(t *testing.T) {
 		WHERE id = $1`, userID)
 	require.NoError(t, err)
 
-	sweeper := pgadapter.NewMaintenanceSweeper(pool).WithSysPool(rawPool)
+	sweeper := pgadapter.NewMaintenanceSweeper(pool).WithSysPool(sysPoolFrom(t, ctx, rawPool))
 	n, err := sweeper.CountProvisionalStale(ctx, 15*time.Minute)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, n, "sysPool must count stale provisional users cross-tenant")

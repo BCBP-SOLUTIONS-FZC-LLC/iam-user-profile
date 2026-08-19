@@ -67,6 +67,7 @@ const (
 	FieldUsername                = "username"
 	FieldSignatureKey            = "signature_key"
 	FieldSignatureImageHash      = "signature_image_hash"
+	FieldSignatureVersionID      = "signature_version_id"
 	FieldPreferredModel          = "preferred_model"
 	FieldWritingTone             = "writing_tone"
 	FieldTemplates               = "templates"

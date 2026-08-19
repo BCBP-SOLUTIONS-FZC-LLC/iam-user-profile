@@ -118,4 +118,30 @@ subscribe_queue "user-authz-q" "user-authz-q-dlq" \
 subscribe_queue "user-wf-q" "user-wf-q-dlq" \
   '{"EventType":["user.availability.changed","user.deleted"]}'
 
+# ── Inbound queue: TenantOffboarded (GAP-02) ──────────────────────────────────
+# This service's OWN inbound consumer (SQS_QUEUE_URL, internal/adapter/inbound/
+# consumer) — not a fan-out queue above. Populated in production by
+# iam-realm-provisioner's TenantOffboarded event, delivered via SNS→SQS the
+# same way iam-group-mapping's tenant-lifecycle-groupmap-q is (see that
+# service's api/asyncapi.yaml for the canonical envelope contract this
+# service consumes but does not own). No SNS topic/subscription exists for it
+# here since there is no local producer to publish it — send a message
+# directly to exercise the consumer:
+#   awslocal sqs send-message --queue-url <url> --message-body \
+#     '{"id":"...","type":"TenantOffboarded","source":"iam-realm-provisioner","specversion":"1","tenant_id":"...","time":"...","data":null}'
+echo "Creating inbound tenant-lifecycle queue..."
+TENANT_LIFECYCLE_QUEUE=tenant-lifecycle-user-profile-q
+TENANT_LIFECYCLE_DLQ="${TENANT_LIFECYCLE_QUEUE}-dlq"
+TL_DLQ_URL=$(awslocal sqs create-queue --queue-name "$TENANT_LIFECYCLE_DLQ" --query QueueUrl --output text)
+TL_DLQ_ARN=$(awslocal sqs get-queue-attributes \
+  --queue-url "$TL_DLQ_URL" \
+  --attribute-names QueueArn \
+  --query 'Attributes.QueueArn' --output text)
+TL_REDRIVE=$(printf '{"deadLetterTargetArn":"%s","maxReceiveCount":"5"}' "$TL_DLQ_ARN")
+TL_REDRIVE_ESC=$(printf '%s' "$TL_REDRIVE" | sed 's/"/\\"/g')
+TL_QUEUE_ATTRS=$(printf '{"RedrivePolicy":"%s"}' "$TL_REDRIVE_ESC")
+awslocal sqs create-queue --queue-name "$TENANT_LIFECYCLE_QUEUE" --attributes "$TL_QUEUE_ATTRS" >/dev/null
+echo "  Queue: $(awslocal sqs get-queue-url --queue-name "$TENANT_LIFECYCLE_QUEUE" --output text)"
+echo "  DLQ:   $TL_DLQ_URL"
+
 echo "LocalStack initialisation complete."

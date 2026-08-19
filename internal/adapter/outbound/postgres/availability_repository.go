@@ -9,22 +9,23 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type AvailabilityRepository struct {
-	pool    *pgcommon.Pool
-	sysPool *pgxpool.Pool // privileged pool for cross-tenant sweep (bypasses RLS); optional
+	pool *pgcommon.Pool
+	// sysPool is the privileged *pgcommon.Pool (BYPASSRLS role, no
+	// GUCProvider) used for the cross-tenant OOO sweep; optional.
+	sysPool *pgcommon.Pool
 }
 
 func NewAvailabilityRepository(pool *pgcommon.Pool) *AvailabilityRepository {
 	return &AvailabilityRepository{pool: pool}
 }
 
-// NewAvailabilityRepositoryWithSysPool attaches a privileged pgxpool connection used
+// NewAvailabilityRepositoryWithSysPool attaches a privileged pgcommon.Pool used
 // exclusively by ResetExpiredOOO so the sweep can UPDATE across all tenants without
 // being filtered by the per-tenant RLS policy.
-func NewAvailabilityRepositoryWithSysPool(pool *pgcommon.Pool, sysPool *pgxpool.Pool) *AvailabilityRepository {
+func NewAvailabilityRepositoryWithSysPool(pool *pgcommon.Pool, sysPool *pgcommon.Pool) *AvailabilityRepository {
 	return &AvailabilityRepository{pool: pool, sysPool: sysPool}
 }
 
@@ -123,11 +124,16 @@ func (r *AvailabilityRepository) ResetExpiredOOO(ctx context.Context) ([]*domain
 	// Use the privileged system pool when available so the sweep can touch all
 	// tenants' rows without being filtered by the per-tenant RLS policy.
 	if r.sysPool != nil {
-		rows, err := r.sysPool.Query(ctx, q)
-		if err != nil {
-			return nil, err
-		}
-		return scanRows(rows)
+		var result []*domain.Availability
+		err := withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, q)
+			if err != nil {
+				return err
+			}
+			result, err = scanRows(rows)
+			return err
+		})
+		return result, err
 	}
 
 	var result []*domain.Availability
@@ -173,10 +179,15 @@ func (r *AvailabilityRepository) ResetExpiredOOOAtomic(
 		SELECT user_id, tenant_id
 		FROM user_availability
 		WHERE status = 'ooo' AND ooo_until IS NOT NULL AND ooo_until < now()`
-	candidates, err := queryAndDrain(
-		func() (scanRows, error) { return r.sysPool.Query(ctx, selectCandidates) },
-		scanCandidatePairs,
-	)
+	var candidates []candidatePair
+	err := withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+		var innerErr error
+		candidates, innerErr = queryAndDrain(
+			func() (scanRows, error) { return tx.Query(ctx, selectCandidates) },
+			scanCandidatePairs,
+		)
+		return innerErr
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -192,12 +203,12 @@ func (r *AvailabilityRepository) ResetExpiredOOOAtomic(
 		  AND status = 'ooo' AND ooo_until IS NOT NULL AND ooo_until < now()
 		RETURNING user_id, tenant_id`
 
-	beginTx := r.newBeginTxFn()
+	runInTx := r.newRunInTxFn()
 	// Adapt the caller-supplied enqueueFn (which speaks pgx.Tx) so
 	// resetOneExpiredRow can invoke it via its own resetOneRowTx handle.
-	// The production beginTx above always returns a *pgxTxWrapper — the
+	// The production runInTx above always hands back a *pgxTxWrapper — the
 	// unconditional type assertion is a static invariant, not a runtime
-	// check. Tests that supply a fake beginTx invoke resetOneExpiredRow
+	// check. Tests that supply a fake runInTx invoke resetOneExpiredRow
 	// directly and never reach this adapter.
 	adaptedEnqueue := func(ctx context.Context, tx resetOneRowTx, a *availabilityPayload) error {
 		return enqueueFn(ctx, tx.(*pgxTxWrapper).inner, &domain.Availability{
@@ -210,7 +221,7 @@ func (r *AvailabilityRepository) ResetExpiredOOOAtomic(
 		firstErr error
 	)
 	for _, c := range candidates {
-		updated, txErr := resetOneExpiredRow(ctx, beginTx, updateOne, c, adaptedEnqueue)
+		updated, txErr := resetOneExpiredRow(ctx, runInTx, updateOne, c, adaptedEnqueue)
 		if txErr != nil && firstErr == nil {
 			firstErr = txErr
 		}
@@ -221,31 +232,29 @@ func (r *AvailabilityRepository) ResetExpiredOOOAtomic(
 	return count, firstErr
 }
 
-// newBeginTxFn returns the per-row transaction opener used by
+// newRunInTxFn returns the per-row transaction runner used by
 // ResetExpiredOOOAtomic. Extracted as a method so tests can exercise the
-// BeginTx-error branch without racing an in-flight pool close. The default
-// closure calls r.sysPool.BeginTx and wraps the result.
-func (r *AvailabilityRepository) newBeginTxFn() func(context.Context) (resetOneRowTx, error) {
-	return func(ctx context.Context) (resetOneRowTx, error) {
-		tx, err := r.sysPool.BeginTx(ctx, pgx.TxOptions{})
-		if err != nil {
-			return nil, err
-		}
-		return &pgxTxWrapper{inner: tx}, nil
+// failure branches without racing an in-flight pool close. The default
+// closure calls r.sysPool.WithTx, which owns the full begin/commit-or-
+// rollback lifecycle — *pgcommon.Pool has no BeginTx that could hand back a
+// tx for the caller to commit/rollback manually across two separate calls.
+func (r *AvailabilityRepository) newRunInTxFn() runInTxFunc {
+	return func(ctx context.Context, fn func(context.Context, resetOneRowTx) error) error {
+		return r.sysPool.WithTx(ctx, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+			return fn(ctx, &pgxTxWrapper{inner: tx})
+		})
 	}
 }
 
-// pgxTxWrapper adapts pgx.Tx to the resetOneRowTx interface. Only three
-// methods are exposed (QueryRow, Commit, Rollback) — the rest of pgx.Tx is
-// accessible via .inner for callers that need to reach through (e.g., the
-// enqueueFn callback which speaks the full pgx.Tx interface).
+// pgxTxWrapper adapts pgx.Tx to the resetOneRowTx interface (just
+// QueryRow) — the rest of pgx.Tx is accessible via .inner for callers that
+// need to reach through (e.g., the enqueueFn callback which speaks the full
+// pgx.Tx interface).
 type pgxTxWrapper struct{ inner pgx.Tx }
 
 func (w *pgxTxWrapper) QueryRow(ctx context.Context, sql string, args ...any) resetOneRow {
 	return w.inner.QueryRow(ctx, sql, args...)
 }
-func (w *pgxTxWrapper) Commit(ctx context.Context) error   { return w.inner.Commit(ctx) }
-func (w *pgxTxWrapper) Rollback(ctx context.Context) error { return w.inner.Rollback(ctx) }
 
 // ClearInboundDelegates clears every delegate_id pointer that targets
 // targetUserID within tenantID and returns the list of affected user_ids so

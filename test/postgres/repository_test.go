@@ -25,11 +25,26 @@ import (
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// sysPoolFrom wraps rawPool's own DSN in a *pgcommon.Pool (no GUCProvider,
+// so it sees across every tenant, matching production sysPool wiring) for
+// tests that need to pass a sysPool into the *WithSysPool constructors.
+// rawPool itself stays a *pgxpool.Pool — these tests use it directly for
+// out-of-band setup/verification SQL throughout this file.
+func sysPoolFrom(t *testing.T, ctx context.Context, rawPool *pgxpool.Pool) *pgcommon.Pool {
+	t.Helper()
+	sysPool, err := pgcommon.NewPool(ctx, pgcommon.Config{DSN: rawPool.Config().ConnString()})
+	require.NoError(t, err)
+	t.Cleanup(sysPool.Close)
+	return sysPool
+}
 
 // ── LLD-v10 T-61: TouchLastIdpSync stamps the event_time ─────────────────────
 
@@ -109,6 +124,100 @@ func TestUserRepository_SignatureErasureLifecycle(t *testing.T) {
 	count, err = repo.CountSignatureErasurePending(ctxWithGUC)
 	require.NoError(t, err)
 	assert.EqualValues(t, 0, count)
+}
+
+// ── GAP-01: signature_version_id persists through Update, survives FindByID,
+// and is cleared alongside signature_key/signature_image_hash on confirmed
+// erasure ────────────────────────────────────────────────────────────────
+
+func TestUserRepository_SignatureVersionID_RoundTrip(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	repo := pgadapter.NewUserRepository(pool)
+
+	tenantID, userID := uuid.New(), uuid.New()
+	now := time.Now().UTC()
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO users (id, tenant_id, email, status, record_version, created_at, updated_at)
+		VALUES ($1, $2, $3, 'active', 1, $4, $4)`,
+		userID, tenantID, fmt.Sprintf("sigver-%s@example.com", userID), now,
+	)
+	require.NoError(t, err)
+
+	rc := &requestctx.RequestContext{UserID: userID, TenantID: tenantID}
+	ctxWithGUC := withGUC(ctx, rc)
+
+	// Confirming a signature upload (GetUserForSignatureUpdate's write path)
+	// sets signature_key/signature_image_hash/signature_version_id together.
+	user, err := repo.FindByID(ctxWithGUC, tenantID, userID)
+	require.NoError(t, err)
+	user.SignatureKey = fmt.Sprintf("%s/%s/signature", tenantID, userID)
+	user.SignatureImageHash = "aabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccdd"
+	user.SignatureVersionID = "s3-version-1"
+	require.NoError(t, repo.Update(ctxWithGUC, user, nil))
+
+	got, err := repo.FindByID(ctxWithGUC, tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "s3-version-1", got.SignatureVersionID,
+		"signature_version_id must round-trip through Update/FindByID")
+
+	// A second confirm (re-upload/replace) overwrites the stored version.
+	got.SignatureVersionID = "s3-version-2"
+	require.NoError(t, repo.Update(ctxWithGUC, got, nil))
+	replaced, err := repo.FindByID(ctxWithGUC, tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "s3-version-2", replaced.SignatureVersionID)
+
+	// ClearSignatureErasurePending (confirmed S3 erasure) clears
+	// signature_version_id alongside signature_key/signature_image_hash.
+	require.NoError(t, repo.ClearSignatureErasurePending(ctxWithGUC, tenantID, userID))
+	cleared, err := repo.FindByID(ctxWithGUC, tenantID, userID)
+	require.NoError(t, err)
+	assert.Empty(t, cleared.SignatureVersionID)
+	assert.Empty(t, cleared.SignatureKey)
+	assert.Empty(t, cleared.SignatureImageHash)
+}
+
+// ── GAP-02: ListActiveUserIDs enumerates a tenant's non-deleted users ────────
+
+func TestUserRepository_ListActiveUserIDs(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	repo := pgadapter.NewUserRepository(pool)
+
+	tenantID := uuid.New()
+	otherTenantID := uuid.New()
+	active1, active2 := uuid.New(), uuid.New()
+	deleted := uuid.New()
+	otherTenantUser := uuid.New()
+	now := time.Now().UTC()
+
+	for _, u := range []struct {
+		id, tenant uuid.UUID
+		deletedAt  *time.Time
+	}{
+		{active1, tenantID, nil},
+		{active2, tenantID, nil},
+		{deleted, tenantID, &now},
+		{otherTenantUser, otherTenantID, nil},
+	} {
+		_, err := rawPool.Exec(ctx, `
+			INSERT INTO users (id, tenant_id, email, status, deleted_at, record_version, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, 1, $6, $6)`,
+			u.id, u.tenant, fmt.Sprintf("u-%s@example.com", u.id),
+			map[bool]string{true: "deleted", false: "active"}[u.deletedAt != nil],
+			u.deletedAt, now,
+		)
+		require.NoError(t, err)
+	}
+
+	rc := &requestctx.RequestContext{UserID: active1, TenantID: tenantID}
+	ctxWithGUC := withGUC(ctx, rc)
+
+	ids, err := repo.ListActiveUserIDs(ctxWithGUC, tenantID)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []uuid.UUID{active1, active2}, ids,
+		"must return only non-deleted users scoped to tenantID")
 }
 
 // ── LLD-v10 T-65..66: ClearInboundDelegates sweep ────────────────────────────
@@ -272,7 +381,7 @@ func TestAvailabilityRepository_ResetExpiredOOOAtomic_NoSysPool_ReturnsError(t *
 func TestAvailabilityRepository_ResetExpiredOOOAtomic_EnqueueError_KeepsRowOOO(t *testing.T) {
 	pool, rawPool := setupTestDB(t)
 	ctx := context.Background()
-	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, rawPool)
+	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, sysPoolFrom(t, context.Background(), rawPool))
 
 	tenantID, userID := uuid.New(), uuid.New()
 	now := time.Now().UTC()
@@ -318,7 +427,7 @@ func TestAvailabilityRepository_ResetExpiredOOOAtomic_EnqueueError_KeepsRowOOO(t
 func TestAvailabilityRepository_ResetExpiredOOOAtomic_ConcurrentUpdate_SilentSkip(t *testing.T) {
 	pool, rawPool := setupTestDB(t)
 	ctx := context.Background()
-	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, rawPool)
+	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, sysPoolFrom(t, context.Background(), rawPool))
 
 	tenantID := uuid.New()
 	userA, userB := uuid.New(), uuid.New()
@@ -376,7 +485,7 @@ func TestAvailabilityRepository_ResetExpiredOOOAtomic_ConcurrentUpdate_SilentSki
 func TestPostgres_CancelledCtx_QueryErrors(t *testing.T) {
 	pool, rawPool := setupTestDB(t)
 	userRepo := pgadapter.NewUserRepository(pool)
-	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, rawPool)
+	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, sysPoolFrom(t, context.Background(), rawPool))
 	sw := pgadapter.NewMaintenanceSweeper(pool)
 
 	// Cancelled parent → every query aborts before hitting the wire.
@@ -425,7 +534,7 @@ func TestAvailabilityRepository_ResetExpiredOOOAtomic(t *testing.T) {
 	ctx := context.Background()
 	// ResetExpiredOOOAtomic needs the sysPool constructor variant so it can
 	// run cross-tenant reads. Use the superuser pgxpool as the sysPool.
-	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, rawPool)
+	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, sysPoolFrom(t, context.Background(), rawPool))
 
 	tenantID := uuid.New()
 	expiredUser := uuid.New()

@@ -18,6 +18,7 @@ import (
 type SignatureRef struct {
 	ObjectKey string    `json:"object_key"`
 	Hash      string    `json:"hash"`
+	VersionID string    `json:"version_id"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
@@ -338,7 +339,12 @@ func (s *UserService) GetSignatureRef(ctx context.Context, tenantID, userID uuid
 	if user.SignatureErasurePending {
 		return SignatureRef{}, nil
 	}
-	ref := SignatureRef{ObjectKey: user.SignatureKey, Hash: user.SignatureImageHash, UpdatedAt: user.UpdatedAt}
+	ref := SignatureRef{
+		ObjectKey: user.SignatureKey,
+		Hash:      user.SignatureImageHash,
+		VersionID: user.SignatureVersionID,
+		UpdatedAt: user.UpdatedAt,
+	}
 
 	// Only cache populated refs — a missing signature does not need a cache
 	// entry (the users record is small enough to re-check cheaply, and
@@ -354,7 +360,7 @@ func (s *UserService) GetSignatureRef(ctx context.Context, tenantID, userID uuid
 	return ref, nil
 }
 
-func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, userID uuid.UUID, objectKey, hash string, expectedVersion *int64) (*domain.User, bool, error) {
+func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, userID uuid.UUID, objectKey, hash, versionID string, expectedVersion *int64) (*domain.User, bool, error) {
 	user, err := s.users.FindByID(ctx, tenantID, userID)
 	if err != nil {
 		return nil, false, err
@@ -362,13 +368,14 @@ func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, u
 	isNew := user.SignatureKey == ""
 	user.SignatureKey = objectKey
 	user.SignatureImageHash = hash
+	user.SignatureVersionID = versionID
 
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
 		if err := s.users.Update(txCtx, user, expectedVersion); err != nil {
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, []string{domain.FieldSignatureKey, domain.FieldSignatureImageHash}))
+			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, []string{domain.FieldSignatureKey, domain.FieldSignatureImageHash, domain.FieldSignatureVersionID}))
 		}
 		return nil
 	})

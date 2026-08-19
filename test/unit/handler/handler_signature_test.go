@@ -466,6 +466,34 @@ func TestConfirmSignature_Success_200(t *testing.T) {
 		"expected 200 or 201, got %d", w.Code)
 }
 
+// TestConfirmSignature_PersistsS3VersionID covers GAP-01: the S3 object
+// versionId observed by ComputeHash's read-back must be persisted onto the
+// user record, not just the hash/key.
+func TestConfirmSignature_PersistsS3VersionID(t *testing.T) {
+	t.Parallel()
+	tenantID, userID, userRepo, store, _, h := newSignatureHandlerTestHarness(t)
+	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	store.computeHash = testSHA256
+	store.computeVersion = "s3-version-42"
+
+	body, _ := json.Marshal(map[string]any{
+		"object_key": tenantID.String() + "/signatures/sig.png",
+		"sha256":     testSHA256,
+	})
+	w := serveHTTP(
+		http.MethodPost,
+		fmt.Sprintf("/users/%s/signature/confirm", userID),
+		"/users/:id/signature/confirm",
+		[]gin.HandlerFunc{withRC(userID, tenantID, "tenant_user")},
+		h.ConfirmSignature,
+		body, "application/json",
+	)
+	require.True(t, w.Code == http.StatusOK || w.Code == http.StatusCreated,
+		"expected 200 or 201, got %d", w.Code)
+	assert.Equal(t, "s3-version-42", userRepo.users[userID].SignatureVersionID)
+}
+
 func TestConfirmSignature_InvalidUUID_400(t *testing.T) {
 	t.Parallel()
 	_, _, _, _, _, h := newSignatureHandlerTestHarness(t)
@@ -1327,6 +1355,32 @@ func TestGetSignatureURL_IamSystem_Success_200(t *testing.T) {
 	assert.NotEmpty(t, resp["signature_url"])
 	assert.Equal(t, userID.String(), resp["user_id"])
 	assert.NotContains(t, resp, "expires_in_seconds")
+}
+
+// TestGetSignatureURL_PinsToStoredVersionID covers GAP-01: the presigned GET
+// must be pinned to the S3 object version stored on the user record, not
+// left to resolve against whatever S3 currently considers "current".
+func TestGetSignatureURL_PinsToStoredVersionID(t *testing.T) {
+	t.Parallel()
+	tenantID, userID, userRepo, store, _, h := newSignatureHandlerTestHarness(t)
+	u := fixtures.NewUser(tenantID, userID)
+	u.SignatureKey = tenantID.String() + "/signatures/sig.png"
+	u.SignatureImageHash = testSHA256
+	u.SignatureVersionID = "s3-version-99"
+	userRepo.users[userID] = u
+	store.presignGetURL = "https://s3.example.com/download?signed=1"
+
+	w := serveHTTP(
+		http.MethodGet,
+		fmt.Sprintf("/internal/users/%s/signature-url", userID),
+		"/internal/users/:id/signature-url",
+		[]gin.HandlerFunc{withRC(uuid.New(), tenantID, "iam-system")},
+		h.GetSignatureURL,
+		nil, "",
+	)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "s3-version-99", store.lastPresignGetV,
+		"PresignGet must be called with the stored signature_version_id")
 }
 
 func TestGetSignatureURL_NonSystem_Forbidden_403(t *testing.T) {

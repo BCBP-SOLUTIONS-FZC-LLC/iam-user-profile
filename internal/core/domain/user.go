@@ -46,9 +46,14 @@ type User struct {
 	Phone                 string
 	SignatureKey          string
 	SignatureImageHash    string
-	Status                UserStatus
-	Source                UserSource
-	Provisional           bool
+	// SignatureVersionID is the S3 object versionId captured at confirm time
+	// (GAP-01). Empty for rows uploaded before this field existed, or when
+	// the bucket is unversioned — PresignGet treats an empty value as
+	// "unpinned" and serves whatever S3 considers current.
+	SignatureVersionID string
+	Status             UserStatus
+	Source             UserSource
+	Provisional        bool
 	// SignatureErasurePending marks a user whose signature object still needs
 	// version-aware deletion in S3 (primary + CRR replica) after a GDPR
 	// soft-delete. Cleared by the signature-erasure reconciler CronJob.

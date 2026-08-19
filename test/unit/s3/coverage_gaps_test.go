@@ -54,7 +54,7 @@ func TestDeleteAllVersions_DeleteObjectsError_Propagates(t *testing.T) {
 func TestPresignGet_HappyPath_ReturnsSignedURL(t *testing.T) {
 	t.Parallel()
 	store := newMockS3Store(&s3MockTransport{}, "test-bucket")
-	url, err := store.PresignGet(context.Background(), "t/u/signature")
+	url, err := store.PresignGet(context.Background(), "t/u/signature", "")
 	require.NoError(t, err)
 	assert.Contains(t, url, "X-Amz-Signature=", "presigned URL must carry SigV4 signature")
 	assert.Contains(t, url, "t/u/signature", "URL must reference the requested object key")
@@ -114,7 +114,7 @@ func TestComputeHash_NoSuchKey_ReturnsErrUserNotFound(t *testing.T) {
 		body:       "<Error><Code>NoSuchKey</Code><Message>Not Found</Message></Error>",
 	}
 	store := newMockS3Store(tr, "test-bucket")
-	_, err := store.ComputeHash(context.Background(), "missing/key")
+	_, _, err := store.ComputeHash(context.Background(), "missing/key")
 	require.Error(t, err)
 	// wrapS3Err maps NoSuchKey to ErrUserNotFound per object_store.go docstring.
 }

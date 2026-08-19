@@ -132,7 +132,7 @@ func TestPresignGet_CredentialError_ReturnsError(t *testing.T) {
 	client := s3pkg.NewFromConfig(cfg)
 	store := New(client, "test-bucket", 15*time.Minute)
 
-	_, err := store.PresignGet(context.Background(), "tenant/user/sig")
+	_, err := store.PresignGet(context.Background(), "tenant/user/sig", "")
 	require.Error(t, err)
 	assert.Error(t, err)
 }

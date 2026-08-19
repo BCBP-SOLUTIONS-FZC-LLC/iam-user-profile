@@ -664,28 +664,31 @@ func (r *oneErrSignatureRepo) CountSignatureErasurePendingStale(_ context.Contex
 
 // mockObjectStore satisfies port.ObjectStore for signature handler tests.
 type mockObjectStore struct {
-	presignResult *port.PresignResult
-	presignErr    error
-	presignGetURL string
-	presignGetErr error
-	deleteErr     error
-	computeHash   string
-	computeErr    error
+	presignResult   *port.PresignResult
+	presignErr      error
+	presignGetURL   string
+	presignGetErr   error
+	deleteErr       error
+	computeHash     string
+	computeVersion  string
+	computeErr      error
+	lastPresignGetV string // records the versionID PresignGet was called with, for pinning assertions
 }
 
 func (m *mockObjectStore) PresignPut(_ context.Context, _, _ uuid.UUID, _ string, _ int64) (*port.PresignResult, error) {
 	return m.presignResult, m.presignErr
 }
 
-func (m *mockObjectStore) PresignGet(_ context.Context, _ string) (string, error) {
+func (m *mockObjectStore) PresignGet(_ context.Context, _, versionID string) (string, error) {
+	m.lastPresignGetV = versionID
 	return m.presignGetURL, m.presignGetErr
 }
 
 func (m *mockObjectStore) Delete(_ context.Context, _ string) error            { return m.deleteErr }
 func (m *mockObjectStore) DeleteAllVersions(_ context.Context, _ string) error { return m.deleteErr }
 
-func (m *mockObjectStore) ComputeHash(_ context.Context, _ string) (string, error) {
-	return m.computeHash, m.computeErr
+func (m *mockObjectStore) ComputeHash(_ context.Context, _ string) (string, string, error) {
+	return m.computeHash, m.computeVersion, m.computeErr
 }
 
 // ── firstMissCache ────────────────────────────────────────────────────────────

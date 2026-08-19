@@ -21,7 +21,9 @@ services:
       MIGRATION_DATABASE_URL: postgres://user_profile_app:devpassword@postgres:5432/user_profile?sslmode=disable
       VALKEY_URL: redis:6379
       SNS_TOPIC_ARN: arn:aws:sns:ap-south-1:000000000000:iam-user-events
-      SQS_QUEUE_URL: ""
+      # tenant-lifecycle-user-profile-q, created by init-localstack.sh —
+      # carries TenantOffboarded (GAP-02) -> ProvisioningService.ScrubTenant.
+      SQS_QUEUE_URL: http://localstack:4566/000000000000/tenant-lifecycle-user-profile-q
       AWS_REGION: ap-south-1
       AWS_ACCESS_KEY_ID: localstack
       AWS_SECRET_ACCESS_KEY: localstack

@@ -152,10 +152,13 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 		return
 	}
 
-	// Server-side hash verification with a bounded timeout.
+	// Server-side hash verification with a bounded timeout. The read-back
+	// also observes the S3 object versionId (GAP-01) — the only point this
+	// service can learn which version S3 assigned to the client's PUT, since
+	// that upload happens client-side against the presigned URL.
 	hashCtx, hashCancel := context.WithTimeout(ctx, s3OpTimeout)
 	defer hashCancel()
-	serverHash, err := h.store.ComputeHash(hashCtx, req.ObjectKey)
+	serverHash, versionID, err := h.store.ComputeHash(hashCtx, req.ObjectKey)
 	if err != nil {
 		handleError(c, err, h.log)
 		return
@@ -165,7 +168,7 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 		return
 	}
 
-	user, isNew, err := h.users.GetUserForSignatureUpdate(ctx, rc.TenantID, userID, req.ObjectKey, serverHash, req.ExpectedVersion)
+	user, isNew, err := h.users.GetUserForSignatureUpdate(ctx, rc.TenantID, userID, req.ObjectKey, serverHash, versionID, req.ExpectedVersion)
 	if err != nil {
 		handleError(c, err, h.log)
 		return
@@ -283,7 +286,10 @@ func (h *SignatureHandler) GetSignatureURL(c *gin.Context) {
 		return
 	}
 
-	url, err := h.store.PresignGet(ctx, ref.ObjectKey)
+	// GAP-01: pin the presigned URL to the exact version confirmed at upload
+	// time (empty ref.VersionID for pre-GAP-01 rows falls back to whatever
+	// S3 currently considers the object's latest version).
+	url, err := h.store.PresignGet(ctx, ref.ObjectKey, ref.VersionID)
 	if err != nil {
 		handleError(c, err, h.log)
 		return

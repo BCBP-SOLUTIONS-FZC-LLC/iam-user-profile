@@ -29,6 +29,10 @@ type s3MockTransport struct {
 	statusCode  int
 	body        string
 	contentType string
+	// versionID, when set, is returned as the x-amz-version-id response
+	// header — simulating a GetObject read-back against a versioned bucket
+	// (GAP-01: this is how ComputeHash observes the S3 object version).
+	versionID string
 }
 
 func (t *s3MockTransport) RoundTrip(_ *http.Request) (*http.Response, error) {
@@ -39,6 +43,9 @@ func (t *s3MockTransport) RoundTrip(_ *http.Request) (*http.Response, error) {
 	h := make(http.Header)
 	if t.contentType != "" {
 		h.Set("Content-Type", t.contentType)
+	}
+	if t.versionID != "" {
+		h.Set("x-amz-version-id", t.versionID)
 	}
 	return &http.Response{
 		StatusCode: code,
@@ -95,9 +102,35 @@ func TestPresignGet_ReturnsPresignedURL(t *testing.T) {
 	transport := &s3MockTransport{}
 	store := newMockS3Store(transport, "test-bucket")
 
-	url, err := store.PresignGet(context.Background(), "tenant-id/user-id/signature")
+	url, err := store.PresignGet(context.Background(), "tenant-id/user-id/signature", "")
 	require.NoError(t, err)
 	assert.NotEmpty(t, url)
+}
+
+// TestPresignGet_EmptyVersionID_OmitsVersionIdParam covers the pre-GAP-01,
+// unpinned behavior: an empty versionID must not add a versionId query
+// param, so the URL resolves to whatever S3 currently considers "current".
+func TestPresignGet_EmptyVersionID_OmitsVersionIdParam(t *testing.T) {
+	transport := &s3MockTransport{}
+	store := newMockS3Store(transport, "test-bucket")
+
+	url, err := store.PresignGet(context.Background(), "tenant/user/signature", "")
+	require.NoError(t, err)
+	assert.NotContains(t, url, "versionId=", "empty versionID must not pin the URL to any version")
+}
+
+// TestPresignGet_WithVersionID_PinsURLToVersion covers GAP-01: a non-empty
+// versionID must appear in the presigned URL's query string, pinning the
+// GET to that exact S3 object version regardless of what the bucket later
+// considers "current".
+func TestPresignGet_WithVersionID_PinsURLToVersion(t *testing.T) {
+	transport := &s3MockTransport{}
+	store := newMockS3Store(transport, "test-bucket")
+
+	url, err := store.PresignGet(context.Background(), "tenant/user/signature", "abc123versionid")
+	require.NoError(t, err)
+	assert.Contains(t, url, "versionId=abc123versionid",
+		"presigned URL must be pinned to the exact object version")
 }
 
 // ── Delete: makes HTTP DELETE call ────────────────────────────────────────────
@@ -138,10 +171,37 @@ func TestComputeHash_SmallObject_ReturnsHex(t *testing.T) {
 	transport := &s3MockTransport{statusCode: http.StatusOK, body: body}
 	store := newMockS3Store(transport, "test-bucket")
 
-	hash, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	hash, _, err := store.ComputeHash(context.Background(), "tenant/user/signature")
 	require.NoError(t, err)
 	assert.Len(t, hash, 64, "SHA-256 hex must be 64 chars")
 	assert.NotEmpty(t, hash)
+}
+
+// TestComputeHash_ReturnsVersionIDFromResponseHeader covers GAP-01: the S3
+// object versionId observed on the GetObject read-back (x-amz-version-id
+// response header on a versioned bucket) must be returned alongside the
+// hash — this is the only point ConfirmSignature can learn which version
+// S3 assigned to the client's presigned-URL upload.
+func TestComputeHash_ReturnsVersionIDFromResponseHeader(t *testing.T) {
+	transport := &s3MockTransport{statusCode: http.StatusOK, body: "hello world", versionID: "v-123"}
+	store := newMockS3Store(transport, "test-bucket")
+
+	_, versionID, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	require.NoError(t, err)
+	assert.Equal(t, "v-123", versionID)
+}
+
+// TestComputeHash_NoVersionHeader_ReturnsEmptyVersionID covers the
+// unversioned-bucket case: GetObject returns no x-amz-version-id header, so
+// ComputeHash must return an empty version rather than erroring — callers
+// treat "" as "unpinned" (backward compatible with pre-GAP-01 rows).
+func TestComputeHash_NoVersionHeader_ReturnsEmptyVersionID(t *testing.T) {
+	transport := &s3MockTransport{statusCode: http.StatusOK, body: "hello world"}
+	store := newMockS3Store(transport, "test-bucket")
+
+	_, versionID, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	require.NoError(t, err)
+	assert.Empty(t, versionID)
 }
 
 func TestComputeHash_ObjectTooLarge_ReturnsError(t *testing.T) {
@@ -150,7 +210,7 @@ func TestComputeHash_ObjectTooLarge_ReturnsError(t *testing.T) {
 	transport := &s3MockTransport{statusCode: http.StatusOK, body: largeBody}
 	store := newMockS3Store(transport, "test-bucket")
 
-	_, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	_, _, err := store.ComputeHash(context.Background(), "tenant/user/signature")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "limit")
 }
@@ -163,7 +223,7 @@ func TestComputeHash_ObjectExactlyAtLimit_ReturnsHex(t *testing.T) {
 	transport := &s3MockTransport{statusCode: http.StatusOK, body: body}
 	store := newMockS3Store(transport, "test-bucket")
 
-	hash, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	hash, _, err := store.ComputeHash(context.Background(), "tenant/user/signature")
 	require.NoError(t, err, "exactly MaxSignatureSizeBytes must pass the size check")
 	assert.Len(t, hash, 64, "SHA-256 hex must still be 64 chars for boundary input")
 }
@@ -175,7 +235,7 @@ func TestComputeHash_ZeroByteObject_ReturnsEmptyHash(t *testing.T) {
 	transport := &s3MockTransport{statusCode: http.StatusOK, body: ""}
 	store := newMockS3Store(transport, "test-bucket")
 
-	hash, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	hash, _, err := store.ComputeHash(context.Background(), "tenant/user/signature")
 	require.NoError(t, err, "no minimum size is enforced today — zero bytes must pass")
 	assert.Equal(t,
 		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -186,7 +246,7 @@ func TestComputeHash_S3ServerError_ReturnsDependencyUnavailable(t *testing.T) {
 	transport := &s3MockTransport{statusCode: http.StatusInternalServerError, body: `<Error><Code>InternalError</Code></Error>`}
 	store := newMockS3Store(transport, "test-bucket")
 
-	_, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	_, _, err := store.ComputeHash(context.Background(), "tenant/user/signature")
 	require.Error(t, err)
 }
 
@@ -227,7 +287,7 @@ func TestPresignGet_ErrorPath_ReturnsDependencyUnavailable(t *testing.T) {
 	// PresignGet is a local operation (no HTTP call), but let's verify it succeeds
 	transport := &s3MockTransport{statusCode: http.StatusOK}
 	store := newMockS3Store(transport, "test-bucket")
-	url, err := store.PresignGet(context.Background(), "tenant/user/sig")
+	url, err := store.PresignGet(context.Background(), "tenant/user/sig", "")
 	// Should succeed (presign is local)
 	require.NoError(t, err)
 	assert.NotEmpty(t, url)
@@ -266,7 +326,7 @@ func TestComputeHash_BodyReadError_ReturnsHashObjectError(t *testing.T) {
 	})
 	store := s3adapter.New(client, "test-bucket", 15*time.Minute)
 
-	_, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	_, _, err := store.ComputeHash(context.Background(), "tenant/user/signature")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "hash object")
 }
@@ -300,7 +360,7 @@ func TestComputeHash_NoSuchKey_ReturnsNotFoundError(t *testing.T) {
 	}
 	store := newMockS3Store(transport, "test-bucket")
 
-	_, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	_, _, err := store.ComputeHash(context.Background(), "tenant/user/signature")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrUserNotFound),
 		"NoSuchKey from S3 must map to domain.ErrUserNotFound, got: %v", err)

@@ -10,6 +10,7 @@ import (
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
@@ -178,10 +179,13 @@ func TestAvailabilityRepository_ResetExpiredOOO_SysPoolClosed(t *testing.T) {
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
 	defer cleanup()
 
-	// Create a separate raw pool just for this test, then close it to trigger error.
-	closedPool, err := pgxpool.New(ctx, rawPool.Config().ConnString())
+	// Create a separate sysPool just for this test, then close it to trigger
+	// error. *pgcommon.Pool.NewPool pings at construction, so it must be
+	// built while still reachable — closing it afterward is what forces the
+	// error withPool then surfaces.
+	closedPool, err := pgcommon.NewPool(ctx, pgcommon.Config{DSN: rawPool.Config().ConnString()})
 	require.NoError(t, err)
-	closedPool.Close() // close immediately so any Exec returns an error
+	closedPool.Close()
 
 	repo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, closedPool)
 	_, err = repo.ResetExpiredOOO(ctx)

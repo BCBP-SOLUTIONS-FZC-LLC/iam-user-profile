@@ -92,9 +92,11 @@ func (s *stubObjectStore) DeleteAllVersions(_ context.Context, key string) error
 func (s *stubObjectStore) PresignPut(context.Context, uuid.UUID, uuid.UUID, string, int64) (*port.PresignResult, error) {
 	return nil, nil
 }
-func (s *stubObjectStore) PresignGet(context.Context, string) (string, error)  { return "", nil }
-func (s *stubObjectStore) Delete(context.Context, string) error                { return nil }
-func (s *stubObjectStore) ComputeHash(context.Context, string) (string, error) { return "", nil }
+func (s *stubObjectStore) PresignGet(context.Context, string, string) (string, error) { return "", nil }
+func (s *stubObjectStore) Delete(context.Context, string) error                       { return nil }
+func (s *stubObjectStore) ComputeHash(context.Context, string) (string, string, error) {
+	return "", "", nil
+}
 
 // ── LLD-v10 T-09: happy-path reconcile clears the flag ───────────────────────
 
