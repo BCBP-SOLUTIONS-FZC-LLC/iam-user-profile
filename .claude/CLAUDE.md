@@ -66,7 +66,8 @@ Clean Architecture — dependencies point inward; outer layers never import inne
 ```
 iam-user-profile/
 ├── api/
-│   └── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas
+│   ├── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas, plus the one inbound TenantOffboarded subscription; every message/operation tagged `published` or `consumed`
+│   └── embed.go                       # `//go:embed asyncapi.yaml` → AsyncAPISpec []byte — GET /asyncapi(.yaml) serve this, not a disk read (the distroless final image never has the source tree)
 ├── cmd/
 │   ├── server/
 │   │   ├── main.go                    # composition root (wiring)
@@ -90,7 +91,9 @@ iam-user-profile/
 │   │   │   ├── cache.go               # Valkey interface
 │   │   │   ├── object_store.go        # S3 signature put/presign
 │   │   │   ├── event_publisher.go
-│   │   │   └── event_publisher_context.go
+│   │   │   ├── event_publisher_context.go
+│   │   │   ├── idempotency.go         # IdempotencyStore — backs processed_events for inbound SQS handling
+│   │   │   └── logger.go              # Logger — Warn(msg, fields); satisfied directly by the gincommon-backed logger built in main.go
 │   │   └── service/                   # use cases
 │   │       ├── user_service.go
 │   │       ├── availability_service.go
@@ -109,7 +112,7 @@ iam-user-profile/
 │       │   │   ├── llm_context_handler.go
 │       │   │   ├── signature_handler.go
 │       │   │   ├── internal_handler.go    # /internal/users routes (provision, patch, delete, OOO)
-│       │   │   ├── asyncapi.go            # GET /asyncapi handler — rendered HTML view of api/asyncapi.yaml (cached via sync.Once)
+│       │   │   ├── asyncapi.go            # GET /asyncapi (rendered HTML, split into Published/Consumed sections) + GET /asyncapi.yaml (raw spec) — both serve api/embed.go's AsyncAPISpec []byte, not a disk read; parsed once via sync.Once
 │       │   │   ├── swagger_initializer.go # /swagger/*any handler + swaggo entrypoint
 │       │   │   ├── swagger_theme.go       # custom Swagger UI CSS
 │       │   │   ├── enums.go               # HTTP-layer enum registrations for swaggo
@@ -181,9 +184,9 @@ iam-user-profile/
 
 ```go
 require (
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon  v1.2.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon  v1.3.0
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events     v1.4.0
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon   v1.1.1
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon   v1.2.1
 )
 ```
 
@@ -215,7 +218,8 @@ require (
 - **`internal/adapter/inbound/http/internal_handler.go`** — internal-only routes: provision, patch, soft-delete, OOO delegation.
 - **`internal/adapter/outbound/postgres/user_repository.go`** — `Upsert`/`Update` pre-serialize `Credentials` via `json.Marshal` before passing to pgx (required for PgBouncer simple-protocol mode). `Upsert` `ON CONFLICT` clause includes: `provisional=false` on enrichment, one-way `source` promotion (`local→federated`), overridden-field gate in the diff, `WHERE users.deleted_at IS NULL` (prevents resurrection). `FindByID` / `FindManyByIDs` **return** soft-deleted rows with scrubbed fields (`status='deleted'`, `email='deleted+<id>@invalid'`, `display_name='Deleted user'`, `phone/job_title/credentials` null/empty) — per LLD §5.4 line 1078, dashboards and audit views reference historical assignees, so omitting them would break those surfaces. Only rows that truly don't exist appear in `POST /users:batch`'s `missing[]`. `SoftDelete` scrubs `job_title = NULL` (migration 000031 dropped NOT NULL). Implements the LLD v10 additions to `port.UserRepository`: `TouchLastIdpSync`, `ListSignatureErasurePending` / `ClearSignatureErasurePending` / `CountSignatureErasurePending` / `CountSignatureErasurePendingStale`, and `WithSysPool()` — the last five prefer the BYPASSRLS pool when it's wired.
 - **`internal/adapter/outbound/postgres/availability_repository.go`** — implements `port.AvailabilityRepository.ClearInboundDelegates` (LLD v10): on soft-delete AND on status→disabled, clears every row where `delegate_id = $userID` so a deactivated user is never anyone's delegate.
-- **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam-user-events`: channel, all four message types, Glue wire-format trait, per-event payload schemas.
+- **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam-user-events`: channel, all four outbound message types, Glue wire-format trait, per-event payload schemas — plus, separately, the one event this service *consumes* (`TenantOffboarded` on `iam.tenant.events`, produced by the Realm Provisioner). Every message and operation carries a `components.tags` entry, `published` or `consumed`, so the two directions are never ambiguous in the spec itself.
+- **`api/embed.go`** — `//go:embed asyncapi.yaml` → `AsyncAPISpec []byte`. `GET /asyncapi`/`GET /asyncapi.yaml` serve this compiled-in value; they used to `os.ReadFile` the file at runtime, which 500'd in the real deployed pod because the Dockerfile's distroless final stage copies only the compiled binaries, never the source tree.
 - **`internal/adapter/outbound/eventbus/codec.go`** — `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup keyed by `domain.GlueSchemaName(eventType)` — PascalCase registry names per LLD §7.3.1) and `NoopCodec` (dev/test) both implement platform-events' `events.Codec` directly (no local `Codec` interface). Injected via `events.WithCodec` into the SNS publisher in `cmd/server/main.go` — used only at SNS-publish time, never at outbox-enqueue time.
 - **`internal/adapter/outbound/eventbus/validator.go`** — `SchemaValidator` validates the JSON payload against the registered JSON Schema before it is enqueued. Returns an error for any unregistered event type (fail-closed). All 4 domain event types must be registered in `NewSchemaValidator`. It does not wrap or delegate to a wire-format codec — wire-format encoding happens later, at SNS-publish time.
 - **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → `Validator.Validate` → `outbox.Enqueue` (platform-events v1.3.1+; PgBouncer-safe JSONB since `OutboxRecord.Payload` became `json.RawMessage`). Always stores plain JSON — no wire-format encoding at this stage.

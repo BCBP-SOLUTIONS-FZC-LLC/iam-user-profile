@@ -111,7 +111,7 @@ Every error response uses the hybrid `ErrorResponse` shape (LLD §17 fields `{er
 
 ---
 
-**Document version:** 0.7 (aligned with platform-pgcommon v1.1.1 and platform-events v1.3.0; post-v10 hardening pass)
+**Document version:** 0.8 (aligned with platform-pgcommon v1.2.1, platform-gincommon v1.3.0, and platform-events v1.4.0; post-v10 hardening pass)
 
 **Date:** June 2026
 

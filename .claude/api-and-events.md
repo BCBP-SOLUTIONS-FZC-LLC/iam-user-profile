@@ -108,7 +108,7 @@ Return hits + DB rows in request order
 - Transactional outbox — event written to `outbox_events` in **same transaction** as business row.
 - Outbox runner polls every `OUTBOX_POLL_INTERVAL` (default 500 ms), publishes with at-least-once delivery.
 - Event ID is UUID v7 (idempotency key for consumers).
-- INSERT columns: `(id, event_type, payload, tenant_id, trace_id, created_at, scheduled_at)` — see `eventbus/publisher.go:insertEnvelope`.
+- INSERT columns: `(id, event_type, payload, tenant_id, trace_id, created_at, scheduled_at)` — written by `platform-events/pkg/outbox.Enqueue`, called directly from `eventbus/publisher.go`'s `Publisher.Enqueue`. (There is no local `insertEnvelope` wrapper any more — platform-events v1.3.1 fixed `Enqueue`'s own JSONB/PgBouncer encoding bug upstream, so the local workaround this doc used to describe was removed; see the Glue Schema Registry section below for the version history.)
 
 **Event types (dot-notation):**
 
@@ -129,14 +129,14 @@ Return hits + DB rows in request order
 
 In production each consuming service owns its queue; `init-localstack.sh` creates them so the full publish → fan-out pipeline works in local dev without running the consuming services.
 
-**Consumption (at MVP):**
-- **Primary provisioning path is HTTP** — Event Consumer calls endpoints 15/16 (not SQS subscription).
-- **SQS consumer** is wired but empty subscription (forward-compatible for future events like `billing.events` locale/currency projections).
-- Idempotency via `processed_events` table keyed on `(id, consumer)`.
+**Consuming:**
+- **Primary provisioning path is HTTP, not SQS** — Event Consumer calls endpoints 15/16 directly (LLD §7.1).
+- **One live SQS subscription:** `TenantOffboarded` on `iam.tenant.events` (produced by the Realm Provisioner), received on `tenant-lifecycle-user-profile-q` (DLQ `-dlq`), dispatched to `ProvisioningService.ScrubTenant` by `internal/adapter/inbound/consumer/user_event_consumer.go`. Drives the tenant-wide GDPR PII scrub (LLD §8.7a) — every not-already-deleted `users` row for the tenant is scrubbed in the same terminal state as a per-user delete, with no per-user `UserDeleted` fan-out. All other event types on that consumer are a no-op. This is the service's only inbound event; a future `billing.events` locale/currency projection would add a second queue (`billing-user-profile-q`) the same way.
+- Idempotency via `processed_events` table keyed on `(id, consumer)` — `consumer` is the hardcoded constant `"user_event_consumer"` (`internal/adapter/outbound/postgres/processed_events_repository.go`), not per-event-type, since this is the only consumer today.
 
 # AsyncAPI Contract
 
-**Spec:** `api/asyncapi.yaml` (AsyncAPI 3.0). Source of truth for channel binding, message schemas, and schema version metadata. CI gate: `asyncapi validate api/asyncapi.yaml` must pass on every PR.
+**Spec:** `api/asyncapi.yaml` (AsyncAPI 3.0). Source of truth for channel binding, message schemas, and schema version metadata. CI gate: `asyncapi validate api/asyncapi.yaml` must pass on every PR. Every message/operation carries a `components.tags` entry — `published` (the four outbound `user.*` events) or `consumed` (`TenantOffboarded`, above) — so the direction is explicit rather than inferred; the `GET /asyncapi` viewer renders the two as separate sections. The spec is compiled into the binary via `//go:embed` (`api/embed.go`), not read from disk at runtime — the Dockerfile's distroless final stage never copies the source tree into the image, so a disk read would 404/500 in the deployed pod (this bit the service until it was fixed; see `internal/adapter/inbound/http/asyncapi.go`).
 
 **Envelope + data structure (CloudEvents-aligned field names as of platform-events v1.3.0):** Each SNS message body carries the platform `EventEnvelope` with fields `(id, type, source, specversion, dataschema, tenant_id, subject, time, actor, trace_id, correlation_id, ip_address, user_agent, data)`:
 - `id` — RFC 4122 UUID v7, use as idempotency key in `processed_events(id, consumer)`
@@ -164,13 +164,13 @@ bytes 2-17 : schema version UUID (big-endian)
 
 **Encoding flow — validation at enqueue time, wire-format encoding at publish time:**
 ```
-json.Marshal(payload) → validator.Validate(ctx, eventType, rawJSON) → events.NewEnvelope(...) → insertEnvelope(ctx, tx, env)   [eventbus.Publisher.Enqueue]
+json.Marshal(payload) → validator.Validate(ctx, eventType, rawJSON) → events.NewEnvelope(...) → outbox.Enqueue(ctx, tx, env)   [eventbus.Publisher.Enqueue]
                                                                                                         ↓
                                                                                           outbox.Runner polls outbox_events
                                                                                                         ↓
                                                        events.WithCodec(codec) → codec.Encode(ctx, eventType, plainJSON) → SNS Publish   [platform-events SNS publisher]
 ```
-`insertEnvelope` is a PgBouncer-safe private function in `eventbus/publisher.go`. It passes the envelope as `json.RawMessage` (not `[]byte`) to avoid pgx encoding it as bytea hex (`\x…`) in simple-protocol mode, which is invalid JSONB. The upstream `platform-events/outbox.Enqueue` has this bug and is not used. Because encoding now happens at SNS-publish time (platform-events v1.4.0's `events.WithCodec` hook), `outbox_events.payload` always contains plain, schema-validated JSON — never a Glue-encoded binary header — regardless of whether `GLUE_REGISTRY_NAME` is set.
+`outbox.Enqueue` (called directly — no local wrapper) takes the envelope's payload as `events.Envelope[json.RawMessage]`, so pgx never has a `[]byte` to mis-encode as bytea hex (`\x…`) under PgBouncer simple-protocol mode. This was a real bug upstream in `platform-events/pkg/outbox` before v1.3.1; this service used to work around it with a local `insertEnvelope` function, but that workaround was removed once the fix landed upstream — `outbox.Enqueue` is called as-is today. Because encoding now happens at SNS-publish time (platform-events v1.4.0's `events.WithCodec` hook), `outbox_events.payload` always contains plain, schema-validated JSON — never a Glue-encoded binary header — regardless of whether `GLUE_REGISTRY_NAME` is set.
 
 **Codec selection at startup (`cmd/server/main.go`):**
 - `GLUE_REGISTRY_NAME` set → `GlueCodec` (fetches latest schema version IDs from Glue at startup; fails fast if any lookup fails). Passed to `events.NewSNSPublisher(..., events.WithCodec(rawCodec))` — used only at SNS-publish time.
@@ -183,7 +183,7 @@ json.Marshal(payload) → validator.Validate(ctx, eventType, rawJSON) → events
 
 **Failure mode:** Schema version IDs are cached in memory after the first fetch. A cold-start failure (Glue unreachable) panics the process rather than silently dropping events. Alert on `outbox_dead_letters_total` for delivery failures after startup.
 
-**Resolved — Glue encoding now happens at SNS-publish time, not at outbox-enqueue time:** Prior to platform-events v1.4.0, `Publisher.Enqueue` called `codec.Encode` directly, producing `[18-byte header][JSON bytes]` that flowed into the envelope's `Data` field and broke `json.Marshal` when writing to the JSONB `outbox_events.payload` column under PgBouncer simple-protocol mode. `main.go` used to guard against this by panicking at startup if `GLUE_REGISTRY_NAME` was set alongside `PG_BOUNCER_MODE=true` (the default in Helm), forcing production onto `NoopCodec`. This refactor moves wire-format encoding to the SNS publisher via platform-events v1.4.0's `events.WithCodec` hook (`internal/core/port/codec.go`'s `Codec.Encode`/`Decode`): the transactional outbox now always stores plain JSON (validated by `eventbus.SchemaValidator`, `internal/adapter/outbound/eventbus/validator.go`), and Glue encoding is applied transiently by the SNS publisher immediately before publish — never touching Postgres. `GLUE_REGISTRY_NAME` and `PG_BOUNCER_MODE=true` are now fully compatible; the startup panic has been removed.
+**Resolved — Glue encoding now happens at SNS-publish time, not at outbox-enqueue time:** Prior to platform-events v1.4.0, `Publisher.Enqueue` called `codec.Encode` directly, producing `[18-byte header][JSON bytes]` that flowed into the envelope's `Data` field and broke `json.Marshal` when writing to the JSONB `outbox_events.payload` column under PgBouncer simple-protocol mode. `main.go` used to guard against this by panicking at startup if `GLUE_REGISTRY_NAME` was set alongside `PG_BOUNCER_MODE=true` (the default in Helm), forcing production onto `NoopCodec`. This refactor moves wire-format encoding to the SNS publisher via platform-events v1.4.0's `events.WithCodec` hook: `GlueCodec`/`NoopCodec` (`internal/adapter/outbound/eventbus/codec.go`) implement platform-events' own `events.Codec` interface directly — there is no local `Codec` interface anywhere in this repo (not in `core/port`, not elsewhere). The transactional outbox now always stores plain JSON (validated by `eventbus.SchemaValidator`, `internal/adapter/outbound/eventbus/validator.go`), and Glue encoding is applied transiently by the SNS publisher immediately before publish — never touching Postgres. `GLUE_REGISTRY_NAME` and `PG_BOUNCER_MODE=true` are now fully compatible; the startup panic has been removed.
 
 **Config vars:**
 | Variable | Required in prod | Description |
