@@ -22,6 +22,7 @@ graph LR
     domain(["core/domain"])
     eventschema(["internal/eventschema"])
     requestctx(["pkg/requestctx"])
+    api(["api\nAsyncAPISpec []byte — go:embed asyncapi.yaml"])
 
     main        --> http_h
     main        --> consumer
@@ -45,6 +46,7 @@ graph LR
     http_h      --> port
     http_h      --> domain
     http_h      --> requestctx
+    http_h      --> api
 
     consumer    --> prov_svc
 

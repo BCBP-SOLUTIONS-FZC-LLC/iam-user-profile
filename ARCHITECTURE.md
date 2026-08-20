@@ -89,38 +89,86 @@ Arrows represent Go `import` relationships (module-internal only).
 graph LR
     main(["cmd/server/main.go"])
     reconciler(["cmd/reconciler/main.go\nsignature-erasure CronJob"])
+
     http_h(["adapter/inbound/http"])
+    consumer(["adapter/inbound/consumer"])
+
     postgres(["adapter/outbound/postgres"])
     valkey(["adapter/outbound/valkey"])
     eventbus(["adapter/outbound/eventbus"])
     s3(["adapter/outbound/s3"])
+    metrics(["adapter/outbound/metrics"])
+
     user_svc(["core/service — UserService"])
     avail_svc(["core/service — AvailabilityService"])
     prefs_svc(["core/service — PreferencesService"])
     llm_svc(["core/service — LLMContextService"])
     prov_svc(["core/service — ProvisioningService"])
     validator(["core/service — validator.go"])
+
     port(["core/port"])
     domain(["core/domain"])
+    eventschema(["internal/eventschema"])
     requestctx(["pkg/requestctx"])
+    api(["api\nAsyncAPISpec []byte — go:embed asyncapi.yaml"])
 
-    main     --> http_h
-    main     --> postgres
-    main     --> valkey
-    main     --> eventbus
-    main     --> s3
-    main     --> user_svc & avail_svc & prefs_svc & llm_svc & prov_svc
-    reconciler --> postgres & s3
-    http_h   --> user_svc & avail_svc & prefs_svc & llm_svc & prov_svc
-    http_h   --> validator & port & domain & requestctx
-    user_svc & avail_svc & prefs_svc & llm_svc & prov_svc --> port
-    user_svc & avail_svc & prefs_svc & llm_svc & prov_svc --> domain
-    validator --> domain
-    postgres & valkey & eventbus & s3 --> port
-    port     --> domain
+    main        --> http_h
+    main        --> consumer
+    main        --> postgres
+    main        --> valkey
+    main        --> eventbus
+    main        --> s3
+    main        --> metrics
+    main        --> user_svc
+    main        --> avail_svc
+    main        --> prefs_svc
+    main        --> llm_svc
+    main        --> prov_svc
+
+    http_h      --> user_svc
+    http_h      --> avail_svc
+    http_h      --> prefs_svc
+    http_h      --> llm_svc
+    http_h      --> prov_svc
+    http_h      --> validator
+    http_h      --> port
+    http_h      --> domain
+    http_h      --> requestctx
+    http_h      --> api
+
+    consumer    --> prov_svc
+
+    reconciler  --> postgres
+    reconciler  --> s3
+    reconciler  --> metrics
+
+    user_svc    --> port
+    user_svc    --> domain
+    user_svc    --> requestctx
+    avail_svc   --> port
+    avail_svc   --> domain
+    prefs_svc   --> port
+    prefs_svc   --> domain
+    llm_svc     --> port
+    llm_svc     --> domain
+    prov_svc    --> port
+    prov_svc    --> domain
+    validator   --> domain
+
+    postgres    --> port
+    postgres    --> domain
+    valkey      --> port
+    eventbus    --> port
+    eventbus    --> eventschema
+    s3          --> port
+    http_h      --> metrics
+
+    port        --> domain
 ```
 
-`core/domain` is the dependency sink — it imports nothing from this module. `core/port` imports only `core/domain`.
+`core/domain` is the dependency sink — it imports nothing from this module. `core/port` imports only `core/domain`. `api` (the embedded AsyncAPI spec, `api/embed.go`) is a leaf like `domain`/`requestctx` — only `adapter/inbound/http` imports it, to serve `GET /asyncapi`/`GET /asyncapi.yaml` without a disk read (see Developer tools below).
+
+*(This diagram was previously a hand-abbreviated summary that had drifted from its own `.mmd` source — missing the `consumer`, `metrics`, and `eventschema` nodes the source already had. Re-synced to match `docs/architecture/mermaid/package-dependencies.mmd` exactly, plus the new `api` node.)*
 
 ---
 
