@@ -29,6 +29,7 @@
           "username",
           "signature_key",
           "signature_image_hash",
+          "signature_version_id",
           "preferred_model",
           "writing_tone",
           "templates",

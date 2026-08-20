@@ -414,3 +414,47 @@ func TestPublisher_Enqueue_WithOtelSpan_PopulatesTraceIDs(t *testing.T) {
 	// The span context is valid → WithTraceID and WithCorrelationID opts are set
 	assert.Contains(t, tx.execSQL, "outbox_events")
 }
+
+// EB-23: every domain.Field* changed-fields constant must validate against the
+// real user.updated schema's changed_fields enum. FieldSignatureVersionID was
+// added to internal/core/domain/events.go and wired into a real changed_fields
+// event (user_service.go's GetUserForSignatureUpdate) without adding it to
+// internal/eventschema/user_updated.json's enum — SchemaValidator then rejected
+// every signature confirmation, rolling back the transaction. This test would
+// have caught it: any new Field* constant used in changed_fields must be added
+// to the schema enum (and api/asyncapi.yaml) in the same change, or every event
+// carrying it is silently unpublishable.
+func TestSchemaValidator_AllChangedFieldConstants_ValidateAgainstUserUpdatedSchema(t *testing.T) {
+	v, err := eventbus.NewSchemaValidator()
+	require.NoError(t, err)
+
+	// FieldSource is deliberately excluded from the schema enum — see its
+	// doc comment in internal/core/domain/events.go (immutable after
+	// provisioning, never emitted in changed_fields).
+	fields := []string{
+		domain.FieldDisplayName,
+		domain.FieldJobTitle,
+		domain.FieldTimezone,
+		domain.FieldLocale,
+		domain.FieldPhone,
+		domain.FieldCredentials,
+		domain.FieldEmail,
+		domain.FieldUsername,
+		domain.FieldSignatureKey,
+		domain.FieldSignatureImageHash,
+		domain.FieldSignatureVersionID,
+		domain.FieldPreferredModel,
+		domain.FieldWritingTone,
+		domain.FieldTemplates,
+		domain.FieldContextDocuments,
+		domain.FieldNotificationPreferences,
+		domain.FieldStatus,
+	}
+	for _, f := range fields {
+		t.Run(f, func(t *testing.T) {
+			payload := fmt.Appendf(nil, `{"user_id":"aabbccdd-0000-0000-0000-000000000001","changed_fields":["%s"]}`, f)
+			valErr := v.Validate(context.Background(), "user.updated", payload)
+			assert.NoError(t, valErr, "domain.Field constant %q must be present in user_updated.json's changed_fields enum", f)
+		})
+	}
+}

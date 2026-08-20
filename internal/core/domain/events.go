@@ -106,7 +106,7 @@ type UserProvisionedPayload struct {
 
 type UserUpdatedPayload struct {
 	UserID        UserID   `json:"user_id"        validate:"required"`
-	ChangedFields []string `json:"changed_fields" validate:"dive,oneof=display_name job_title timezone locale phone credentials email username signature_key signature_image_hash preferred_model writing_tone templates context_documents notification_preferences status"`
+	ChangedFields []string `json:"changed_fields" validate:"dive,oneof=display_name job_title timezone locale phone credentials email username signature_key signature_image_hash signature_version_id preferred_model writing_tone templates context_documents notification_preferences status"`
 	Email         *string  `json:"email,omitempty" validate:"omitempty,email"`
 }
 

@@ -8,11 +8,14 @@
 | Service | User Profile Service (`iam-user-profile`) |
 | Parent design | IAM High-Level Design v1.39 (Approved for LLD) |
 | Subsystem | Identity & Access Management |
-| Version | 0.31 (Draft — as-built reconciliation continued: caching, concurrency, GDPR/OOO flows, deployment, sign-off register) |
+| Version | 0.34 (Draft — §8.8 per-endpoint diagrams and §16 register reconciliation) |
 | Date | June 2026 |
 | Status | Draft for review |
 | Audience | Platform engineering, security, SRE |
 | Owner database | RDS PostgreSQL `user_profile` |
+| Revision | 0.34 (2026-08-20): **§8.8's 18 per-endpoint sequence diagrams and the remaining §16 register items audited against the code — 7 fixes, the most severe being two diagrams whose core mechanism was entirely fictional.** **§8.8.1 (`GET /users/:id`):** the diagram showed a cache-first read (`GET`/`SET up:user`) — **this endpoint never touches Valkey**; both code paths (`GetUserForDirectory`, `EnsureSelfProvisioned`) call Postgres directly, consistent with §6's own intro naming only `POST /users:batch` and `GET /llm-context` as the cached hot paths. **§8.8.12 (`DELETE .../signature`):** the diagram showed an immediate `UPDATE ... SET signature_key NULL` plus a synchronous post-commit S3 `DeleteObject` — the actual `ClearSignature` only sets `signature_erasure_pending=true`, deliberately preserves both signature fields, and makes zero S3 calls; erasure is 100% reconciler-driven, the identical pattern already corrected for §8.7 in rev 0.31 but never applied to this diagram. The as-built `signature_handler.go`'s own swaggo `@Description` made the same false "synchronous S3 delete" claim (likely the source the stale diagram was drawn from) — corrected alongside a misleading code comment on the same handler, and `docs/swagger/` regenerated. **§8.8.16 (`PATCH /internal/users/:id`):** the diagram showed one conditional SQL `UPDATE`/`CASE WHEN` — the actual `PatchIdentity` does a Go-level value-equality diff per field and skips the entire transaction when nothing changed (not just individual fields); also corrected cache invalidation from `up:user` alone to the actual three keys (`up:user`, `up:llmctx`, `up:sig`) — the `up:sig` line also had a stale "600s TTL" comment in the code itself, fixed to match the real ~300s `CacheBaseTTL` (rev 0.31 already corrected this TTL claim in the LLD's §6 table). **§8.8.5/§8.8.6/§8.8.7 (availability/LLM-prefs):** three smaller cache-key inaccuracies of the same class already found in §6/§8.9 — `PUT .../availability` and `PUT .../llm-preferences` each invalidate two keys, not the one previously shown; `GET .../llm-preferences` reads `up:llmprefs`, not `up:llmctx` (a different, undocumented-until-rev-0.31 key). **§16 register (1 fix):** B5 (and the matching §4.2 notes prose) claimed the `display_name_overridden`/`job_title_overridden` flags are "never exposed in the public API response body" — false; `UserResponse` (`dto.go`) declares both as ordinary JSON fields, populated on every read. The remaining ~30 checkable register items (A3, A5, A8, A9, B1, B4, C1, C3, C4, C7, C11, C12) were verified accurate; the rest are non-checkable process/HLD-version narrative. Diagrams §8.8.2/3/4/8/9/10/11/13/14/15/17/18 were not individually verified line-by-line in this pass and may warrant a future look. No schema/API/event *behavior* changed by the LLD corrections; the two code fixes (signature_handler.go's annotation/comment, provisioning_service.go's TTL comment) are documentation-only, no logic changed. |
+| Revision | 0.33 (2026-08-20): **§4.3/§4.4 reconciled against `internal/adapter/outbound/postgres/migrations/000001-000005` and `test/postgres/rls_test.go` — the same "documented DDL doesn't match as-built" bug class as rev 0.28/0.30, found in the one schema area (RLS) not yet audited.** **§4.3 (7 fixes):** the single monolithic `rls_check_tenant()` with an inline "fast path/slow path" was never the as-built design — corrected to the actual three-function split (`app_tenant_id()` for GUC parsing, `log_rls_violation()` for the sampled audit insert, `rls_check_tenant()` as the policy predicate calling both), with correct `STABLE`/`STRICT` qualifiers and parameter names. `rls_violation_log`'s `row_tenant_id`/`session_role` columns are nullable, not `NOT NULL`; its pruning index is `rls_violation_log_occurred_at_idx`, not `idx_rls_violation_log_time`; `NO FORCE ROW LEVEL SECURITY` is asserted explicitly alongside `DISABLE`. Policies are named `<table>_rls` (e.g. `users_rls`), not one shared `tenant_isolation` name — and, more significantly, `WITH CHECK` calls `rls_check_tenant(...)` identically to `USING`, not a bare `current_setting(...)` expression: the previous documentation would have meant write-side (INSERT/UPDATE) violations were never logged, when in fact they are. `admin_readonly`'s grant is an explicit per-table list (plus `NOLOGIN`), not `GRANT SELECT ON ALL TABLES IN SCHEMA public`. The migrator's `BYPASSRLS` grant also carries `CREATEROLE` (needed so migration `000005` can self-provision `admin_readonly` where Terraform hasn't already) and lives in `scripts/init-db.sql`, not a migration file. The documented "CI pipeline SQL check" for the BYPASSRLS/FORCE-RLS invariant was fictional in its exact form — it queried a nonexistent `pg_tables.forcerls` column — and is actually enforced by `test/postgres/rls_test.go`'s `TestAppRoleLacksBypassRLS`/`TestRLSForceEnabledOnTenantTables` Go integration tests (via `pg_class.relrowsecurity`/`relforcerowsecurity`), run through `make test-postgres`/`make ci`. **§4.4 (1 fix):** the migration history was consolidated at some point ("replaces legacy migrations 000001..000031") into today's six files; `signature_erasure_pending`/`last_idp_sync_at` are no longer separate additive migrations of their own (both are baked into `000001_schema.up.sql`'s baseline `CREATE TABLE`), and `idx_users_sig_erasure` is a plain `CREATE INDEX`, not `CREATE INDEX CONCURRENTLY` — both true of the pre-consolidation history, not the current migrations. No schema/API/event *behavior* changed — this revision only corrects the LLD's description of the as-built RLS mechanism and migration history. |
+| Revision | 0.32 (2026-08-20): **Three-way alignment check between `api/asyncapi.yaml`, `docs/swagger/swagger.yaml`, this LLD, and the code.** §9.1's claim that `expected_version` appears "on every mutable resource" was an over-generalization — `docs/swagger/swagger.yaml` and the code were already correct; corrected the LLD to name the actual four DTOs that carry it (`PatchUserRequest`, `PutAvailabilityRequest`, `PutLLMPrefsRequest`, `ConfirmSignatureRequest`) and to note `PutNotifPrefsRequest` has no version guard at all and the internal `PatchIdentityRequest` intentionally uses the separate `event_time` recency guard instead (§8.8.16). Separately (code fix, not LLD): `docs/swagger/swagger.yaml` was missing `403 insufficient_permissions` on all three internal endpoints (`POST /internal/users`, `PATCH /internal/users/:id`, `DELETE /internal/users/:id`) even though each handler can return it — the swaggo `@Failure` annotations on `internal_handler.go`'s `ProvisionUser`/`PatchIdentity`/`DeleteUser` were stale; added the missing annotations and regenerated `docs/swagger/`. **`api/asyncapi.yaml` three-way check (code fix, not LLD):** `api/asyncapi.yaml` and `internal/eventschema/user_updated.json` both correctly list `signature_version_id` as a valid `UserUpdated.changed_fields` value (added alongside the W3/GAP-01 signature-version-pinning work) and the JSON-Schema-based `eventbus.SchemaValidator` — the mechanism actually enforced at publish time — validates against that same list, so runtime behavior was always correct. The one thing behind was `internal/core/domain/events.go`'s `UserUpdatedPayload.ChangedFields` struct tag (`validate:"dive,oneof=..."`), a go-playground-validator tag that is never actually invoked for outbound domain events (only inbound HTTP DTOs use `binding.Validator`) but reads as authoritative documentation of allowed values — it was missing `signature_version_id`; corrected. Every other leg of the three-way check (payload schemas for all four event types, the `EventEnvelopeBase` required fields including `actor`, the Glue schema name mapping, channel/message names, and SNS `MessageAttribute` bindings) was already fully aligned across `api/asyncapi.yaml`, this LLD, and the code — no further discrepancies found. No schema/API/event *behavior* changed by either fix — both only correct previously-stale-but-inert documentation/struct-tag content. |
 | Revision | 0.31 (2026-08-19): **Continued as-built reconciliation across §6, §8.7, §8.9, §9, §13, §16 — same class of drift as rev 0.30, in the sections not yet covered.** **§6 Caching (4 fixes):** `up:sig` TTL corrected from a documented `600 s` to the actual `300 s ± 30 s jitter` (same as every other key); `up:sig`'s cached value corrected to include `version_id`/`updated_at`, not just `{object_key, hash}`; added the entirely undocumented `up:llmprefs:{tenant}:{user}` cache key; corrected a stale §6.3 claim that the SQS consumer "subscribes to nothing at MVP" (superseded by rev 0.26/0.30) to describe how the `TenantOffboarded` path invalidates cache (via the reused per-user `SoftDelete` path, no separate logic). **§8.7 GDPR soft-delete (2 fixes):** corrected the scrub `UPDATE` sample, which had `signature_key`/`signature_image_hash` nulled immediately — they are actually preserved while `signature_erasure_pending=true` so the reconciler knows what to erase, only nulled later by `ClearSignatureErasurePending`; added the previously-undocumented `timezone='UTC'`/`locale='en-US'` reset; and removed a documented "inline best-effort" synchronous S3 delete-all-versions step from the DELETE request path — that step was removed from the actual code (it would race the reconciler and mask true version-count failures), so erasure is 100% reconciler-driven with zero S3 calls in the request path. **§8.9 OOO sweep (1 fix, multi-part):** corrected from a documented external Kubernetes `CronJob` calling back into the service per row via RPC, to the actual single in-process ticker goroutine (`runOOOSweep`) that does the whole SELECT-and-reset in one process with no RPC boundary; corrected the sequence diagram's cache-invalidation step to delete both `up:user` and `up:llmctx` keys, not `up:user` alone. **§9 Concurrency (1 fix):** removed a documented `If-Match` header alternative to `expected_version` — only the body-field form is implemented; no `If-Match` handling exists anywhere in the code. **§13 Deployment (2 fixes):** corrected the HPA description from "RPS-based, up to 10" to its actual primary CPU(70%)/memory(75%)-utilization metrics, with RPS as an optional third metric requiring an undocumented `prometheus-adapter` prerequisite that silently no-ops without it; corrected "outbox pruning CronJob" (a resource that does not exist) to the actual in-process 24h ticker inside `runMaintenanceSweep`, with its real arguments (`processedEventsTTL`, not a hardcoded `24h`; limit `1000`, not `10000`) and removed a false claim that a `ReprocessDeadLetters` CronJob exists (it is an unwired library call). **§16 Register (2 fixes):** B3 corrected `GET /api/v1/internal/models` (read as this service's own route) to the actual outbound `GET {RAG_SERVICE_URL}/api/internal/models` call this service makes to the RAG & Generation Service; B8 corrected the `processed_events` pruning index name (`processed_events_processed_at_idx`, not `idx_processed_events_prune`) and its "hourly CronJob" framing to match the §13 correction above. No schema/API/event content changed — this revision only corrects the LLD's description of the as-built system. |
 | Revision | 0.30 (2026-08-19): **Broad as-built reconciliation across §4, §5/§10, §7, §11, §12, §17 — same "documented DDL doesn't match the migrations" bug class as rev 0.28, recurring in three more tables, plus event-architecture self-contradictions and undocumented observability/config/error surfaces.** **§4 Data Model (10 fixes):** added missing `writing_tone`/`notification_channel` ENUMs (§4.1); `user_availability`, `user_llm_preferences`, and `user_notification_preferences` primary keys corrected to their actual composite forms (`(user_id, tenant_id)` / `(user_id, tenant_id)` / `(user_id, tenant_id, event_type)`) — the identical single-column-PK documentation bug just fixed for `users` in rev 0.28; `user_llm_preferences.writing_tone` corrected from an undocumented `text` sentinel to the actual (and actually type-enforced) `writing_tone` ENUM; `user_availability`'s OOO-window CHECK corrected to its real, stricter name and logic (`chk_ooo_window`, requires both dates when `status='ooo'`); `users`' username/email uniqueness corrected from table-level `UNIQUE` constraints to the actual partial unique indexes (which permit reusing a soft-deleted user's email/username — a real behavioral difference); several index name/column corrections (`idx_user_avail_delegate`, `user_emails_primary_idx`) plus one undocumented index added (`user_availability_ooo_sweep_idx`); and §4.5's single `trg_sync_primary_email AFTER INSERT OR UPDATE` trigger — which would not deploy, since `OLD` doesn't exist on `INSERT` — corrected to the actual as-built split (`user_emails_sync_primary_insert` / `..._update`), with all five `touch_row` trigger names corrected to their real form. **§5/§10 (1 fix):** documented that `POST /users:batch` carries its own in-process rate limiter, which the "read endpoints are not re-implemented here" framing previously missed. **§7 Event Architecture (4 fixes):** corrected a self-contradiction where §7.3.1's Glue-encoding code sample and prose said encoding happens before `outbox.Enqueue`, directly contradicting this same document's own rev-0.27 correction that it happens at SNS-publish time; corrected the false claim that `ip_address`/`user_agent` aren't populated (they are, for user-initiated events); corrected the inbound queue name (`tenant-lifecycle-user-profile-q`, not `tenant-user-profile-q`) in §7.1; corrected `GlueCodec.Encode`'s signature in the wiring sample. **§11/§12/§17 (6 fixes):** corrected the RLS-violation metric name/label (`iam_rls_violations_total{violation_type=...}`, not `rls_violations_total{type=...}`); added the previously-undocumented `iam_signature_erasure_pending_stale` gauge; corrected `GLUE_REGISTRY_NAME`'s documented default (empty, not `iam-user-events`) and removed its stale mutual-exclusivity-panic claim (already superseded by rev 0.27); fixed a stale line-number citation; corrected `invalid_size`'s HTTP status (413, not 422); and added three live, previously-undocumented error codes (`duplicate_request` 409, `unsupported_media_type` 415, `duplicate_event_type` 400). No schema/API/event content changed — this revision only corrects the LLD's description of the as-built system. |
 | Revision | 0.29 (2026-08-19): **§3 corrected — no `api/openapi.yaml` exists; the OpenAPI 3 spec is generated.** The §3 package-layout tree listed `api/openapi.yaml` as a hand-maintained REST contract, symmetric with `api/asyncapi.yaml`. No such file exists or ever has; the REST spec is generated by `swag` (swaggo) from Gin-handler annotations into `docs/swagger/{swagger.yaml,swagger.json,docs.go}` via `make swag`, checked into git, and kept fresh by CI's `make swag-check` (fails the build on any drift from the annotations). **Decision: no canonical `api/openapi.yaml` is introduced** — the generated, CI-staleness-checked `docs/swagger/swagger.yaml` already serves that role at least as reliably as a hand-maintained file would, without the duplication/drift risk one would add; `api/asyncapi.yaml` stays hand-authored only because AsyncAPI has no equivalent generator to derive it from. Corrected every other direct reference to `api/openapi.yaml` (§5 error-taxonomy intro, §7 AsyncAPI cross-reference, §14 contract-test row) to point at the generated location instead. No schema/API/event content changed — this revision only corrects the LLD's description of where the REST contract lives and how it is produced. |
@@ -504,7 +507,7 @@ Notes:
 - **`credentials`** *(LLD rev 0.6)* is a **`jsonb` key→value map** (`map[string]string`), **not** a `text[]` of bare strings. Keys are credential categories (e.g. `certifications`, `employee_id`, `org`) and values are the corresponding labels (a value may itself be a comma-separated list). This is what enables **partial-merge PATCH semantics** (endpoint #3, §5.4): supplied keys are merged into the stored map and keys named in `delete_credentials[]` are removed, without rewriting the whole field. A flat `text[]` cannot express this — deletion would have to be by value rather than by label, and merge/patch would be impossible. Validated in the service layer at **≤ 32 keys, each key ≤ 64 chars, each value ≤ 64 chars** (values match `^[a-zA-Z0-9-/(). ]+$`). Stored as `jsonb`; the repository pre-serialises the map with `json.Marshal` before binding — this is required because PgBouncer transaction-pooling uses the simple-query protocol, which cannot bind a binary `jsonb` parameter, and is unrelated to the data-model choice. The earlier HLD/LLD `text[]` (`["P.Eng","PMP"]`) form is superseded; flagged for HLD §7.4 amendment in §16 A6.
 - **`record_version`** *(LLD addition)* is the optimistic-concurrency token used by §9.1 (a monotonic counter, not the `updated_at` timestamp — timestamps collide under sub-millisecond concurrent writes). It and `updated_at` are maintained automatically by the trigger in §4.5.
 - **`source`** *(LLD addition)* is a `user_source` ENUM (`'local' | 'federated'`) — same pattern as `user_status`, `email_source`, etc. (replaces a `text … CHECK` constraint; stricter, faster on index scans, enforced at type level). Records whether the row was created from a local-account provisioning event or a federated `IDENTITY_PROVIDER_FIRST_LOGIN` JIT event (HLD §8.2.4). Useful for support and for deciding which fields are authoritative (federated rows may have name/title overwritten by SAML attributes on each login — conditional on `_overridden` flags; see §8.2 and §16 B5). Adding a new source value requires `ALTER TYPE user_source ADD VALUE` (no full table rewrite in PostgreSQL ≥ 12).
-- **`display_name_overridden` / `job_title_overridden`** *(LLD addition, §16 B5)* per-field boolean flags, both `DEFAULT false`. When a user explicitly PATCHes `display_name` or `job_title` via endpoint #3, the service sets the corresponding flag to `true`. Subsequent SSO attribute refreshes (endpoint #16, Event Consumer) skip any field whose flag is `true` — the user's chosen value is preserved. On first JIT provisioning the flags are `false`, so the IdP-supplied values are always written initially. These flags are never exposed in the public API response body; they are internal write-control metadata only. A `tenant_admin`/`owner` can reset a flag to `false` by sending `display_name_overridden: false` in a PATCH — this re-enables IdP sync for that field on next login.
+- **`display_name_overridden` / `job_title_overridden`** *(LLD addition, §16 B5)* per-field boolean flags, both `DEFAULT false`. When a user explicitly PATCHes `display_name` or `job_title` via endpoint #3, the service sets the corresponding flag to `true`. Subsequent SSO attribute refreshes (endpoint #16, Event Consumer) skip any field whose flag is `true` — the user's chosen value is preserved. On first JIT provisioning the flags are `false`, so the IdP-supplied values are always written initially. **Correction (rev 0.34): these flags ARE exposed in the public API response body** — `UserResponse` (`internal/adapter/inbound/http/dto.go`) declares `DisplayNameOverridden`/`JobTitleOverridden` as ordinary (non-`omitempty`) JSON fields, populated by every `toUserResponse` call site (`GET /users/:id`, batch, self-read); they are not internal-only metadata as previously documented here. A `tenant_admin`/`owner` can reset a flag to `false` by sending `display_name_overridden: false` in a PATCH — this re-enables IdP sync for that field on next login.
 - **`status` lifecycle**: `active` → `disabled` ↔ `active`, and `active`/`disabled` → `deleted` (terminal). **`disabled`** is set by the Event Consumer (endpoint 16) when Keycloak emits a user-disable event (admin deactivation that stops login without deleting the account — distinct from GDPR delete); it is reversible by a matching enable event. Disabled users are still **returned** by reads (with a `status:"disabled"` flag) so dashboards can show "(deactivated)" on historical assignees, but they hold no active session (Keycloak blocks login). **`status='deleted'` + `deleted_at`** implements the GDPR soft-delete: PII is scrubbed but the row (and its `id`) is retained for audit FK integrity (HLD §13.3, §8.9). Read behaviour for deleted rows is defined in §5.4; a `deleted` row is never transitioned back. See §15. `status` is a native PostgreSQL `user_status` ENUM (replacing the prior `CHECK` constraint) — stricter, faster on index scans, and enforced at the type level; adding a new value requires `ALTER TYPE … ADD VALUE` (no full table rewrite in PostgreSQL ≥ 12).
 - **`email` uniqueness** is scoped to `(tenant_id, email)` — the same pattern as `username`. A global `UNIQUE(email)` would wrongly forbid the same address from existing under two different tenants. **Correction (rev 0.30):** this is enforced by the partial unique index `users_tenant_email_active_idx` (`WHERE status <> 'deleted'`), not a plain table-level `UNIQUE` constraint — see the DDL above. The index doubles as a lookup index, so no separate `idx_users_email` is strictly necessary for equality lookups, but the standalone `idx_users_email` on `email` alone is retained for cross-tenant admin queries (support tooling).
 - **Indexes**: `idx_users_tenant_id` supports all RLS-filtered list queries; `idx_users_email` supports cross-tenant admin lookups; `idx_users_status` supports dashboard and reporting queries that filter by lifecycle state.
@@ -730,16 +733,16 @@ REVOKE ALL ON user_emails                   FROM PUBLIC;
 
 CREATE TABLE IF NOT EXISTS rls_violation_log (
   id               bigserial   PRIMARY KEY,
-  occurred_at      timestamptz NOT NULL DEFAULT now(),
-  session_role     text        NOT NULL DEFAULT session_user,
-  violation_type   text        NOT NULL,    -- 'missing_or_invalid_guc' | 'cross_tenant_access' | 'missing_primary_email'
-  app_tenant_id    uuid,                    -- value of app.tenant_id GUC (NULL if not set / malformed)
-  row_tenant_id    uuid        NOT NULL,    -- tenant_id of the row that was blocked
-  user_id          uuid,                    -- subject user where applicable (enables fast indexed dedup)
   table_name       text        NOT NULL,
+  row_tenant_id    uuid,                    -- (rev 0.33: nullable, not NOT NULL as previously documented) tenant_id of the row that was blocked
+  app_tenant_id    uuid,                    -- value of app.tenant_id GUC (NULL if not set / malformed)
+  violation_type   text        NOT NULL,    -- 'missing_or_invalid_guc' | 'cross_tenant_access' | 'missing_primary_email'
+  user_id          uuid,                    -- subject user where applicable (enables fast indexed dedup)
+  session_role     text        DEFAULT SESSION_USER,             -- (rev 0.33: nullable, not NOT NULL as previously documented)
   client_addr      inet        DEFAULT inet_client_addr(),       -- network origin of the session
   application_name text        DEFAULT current_setting('application_name', true), -- identifies misbehaving service
-  query_text       text        -- populated explicitly in INSERT (not as column DEFAULT — avoids evaluating current_query() on every row)
+  query_text       text,       -- populated explicitly in INSERT (not as column DEFAULT — avoids evaluating current_query() on every row)
+  occurred_at      timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE INDEX idx_rls_violation_log_dedup
@@ -752,65 +755,81 @@ CREATE INDEX idx_rls_violation_log_dedup
 -- the policy, causing infinite recursion or silent failure.
 -- This is intentional and must never be changed.
 ALTER TABLE rls_violation_log DISABLE ROW LEVEL SECURITY;
+ALTER TABLE rls_violation_log NO FORCE ROW LEVEL SECURITY; -- (rev 0.33: also asserted explicitly, not just implied by DISABLE)
 
-CREATE INDEX idx_rls_violation_log_time ON rls_violation_log (occurred_at); -- pruning CronJob range scan
+CREATE INDEX rls_violation_log_occurred_at_idx ON rls_violation_log (occurred_at); -- (rev 0.33: actual name) pruning-sweep range scan (§13, in-process — not a CronJob)
 
--- Rate-limit: only the migrator + owner may write; app role gets INSERT only.
--- The app role never queries this table directly.
-REVOKE ALL ON rls_violation_log FROM PUBLIC;
-GRANT  INSERT ON rls_violation_log TO user_profile_app;
-GRANT  SELECT, INSERT, DELETE ON rls_violation_log TO user_profile_migrator;
+-- Correction (rev 0.33): grants on rls_violation_log are NOT restricted to
+-- "INSERT only for user_profile_app" as previously documented here — the
+-- as-built dev init script (scripts/init-db.sql) grants user_profile_app a
+-- blanket SELECT/INSERT/UPDATE/DELETE on every table via
+-- ALTER DEFAULT PRIVILEGES, with no table-specific carve-out for this one;
+-- production grants for the app role are provisioned outside this repo
+-- (Terraform), which this LLD does not have visibility into either way.
+-- The one grant that IS explicit and checkable is admin_readonly's SELECT
+-- access (below).
 
-CREATE OR REPLACE FUNCTION rls_check_tenant(row_tenant_id uuid, tbl text)
-RETURNS boolean
-LANGUAGE plpgsql
-STRICT                    -- returns NULL (= row hidden, fail-closed) if either input is NULL;
-                          -- avoids executing the body when row_tenant_id IS NULL (impossible given
-                          -- NOT NULL column constraints, but safe belt-and-suspenders)
-SECURITY DEFINER          -- runs as owner; can write to rls_violation_log regardless of caller role
-SET search_path = public  -- prevents search_path hijacking; no writable schema precedes public
-AS $$
-DECLARE
-  app_tenant uuid;
+-- Correction (rev 0.33): the actual implementation is THREE functions, not
+-- one — app_tenant_id() (GUC parsing), log_rls_violation() (sampled audit
+-- INSERT), and rls_check_tenant() (the policy predicate, which calls the
+-- other two). The previous single-function design with an inlined
+-- "fast path / slow path" split does not match the as-built migration
+-- (internal/adapter/outbound/postgres/migrations/000001_schema.up.sql,
+-- 000004_rls.up.sql) — there is no fast-path optimisation that skips a
+-- function call on the common case; every check calls app_tenant_id().
+
+-- app_tenant_id(): STABLE (not just STRICT) SECURITY DEFINER. Reads the GUC
+-- set by the pgcommon GUC bridge; fail-closed to NULL on any error
+-- (malformed UUID, GUC unset). Lives in 000001_schema.up.sql because RLS
+-- policies (000004) need it to already exist.
+CREATE OR REPLACE FUNCTION app_tenant_id() RETURNS uuid
+LANGUAGE plpgsql STABLE SECURITY DEFINER AS $$
+DECLARE v text;
 BEGIN
-  -- Fast path: single inline GUC cast, no intermediate variable, minimal branching.
-  -- On the hot path (correct GUC, matching tenant) this is the only work done.
-  -- If the GUC is malformed the cast raises an exception; the inner handler swallows
-  -- it and falls through to the slow/logging path below.
-  BEGIN
-    IF row_tenant_id = current_setting('app.tenant_id', true)::uuid THEN
-      RETURN true;   -- USING clause: true = row is visible to caller
-    END IF;
-  EXCEPTION WHEN others THEN
-    NULL;  -- malformed GUC → fall through; app_tenant stays NULL for violation log
-  END;
+  v := current_setting('app.tenant_id', true);
+  IF v IS NULL OR v = '' THEN RETURN NULL; END IF;
+  RETURN v::uuid;
+EXCEPTION WHEN OTHERS THEN RETURN NULL;
+END;
+$$;
 
-  -- Slow path: GUC not set, malformed, or cross-tenant mismatch.
-  -- Re-parse the GUC so the violation log captures the bad value.
-  BEGIN
-    app_tenant := current_setting('app.tenant_id', true)::uuid;
-  EXCEPTION WHEN others THEN
-    app_tenant := NULL;  -- treat malformed GUC as missing → fail-closed
-  END;
+-- log_rls_violation(): SECURITY DEFINER, 1% sampled INSERT into
+-- rls_violation_log. Swallows its own exceptions so a logging failure can
+-- never abort the caller's transaction — a stricter guarantee than the
+-- previously-documented single-function design provided.
+CREATE OR REPLACE FUNCTION log_rls_violation(
+  p_table_name text, p_row_tenant_id uuid, p_violation_type text
+) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = public AS $$
+BEGIN
+  IF random() > 0.01 THEN RETURN; END IF;
+  INSERT INTO rls_violation_log (table_name, row_tenant_id, app_tenant_id, violation_type, query_text)
+  VALUES (p_table_name, p_row_tenant_id, app_tenant_id(), p_violation_type, current_query());
+EXCEPTION WHEN OTHERS THEN
+  NULL; -- logging failure must never abort the caller's transaction
+END;
+$$;
 
-  -- Guard: sample at 1% to prevent log flooding under misconfigured-client attacks
-  -- or large scans with wrong GUC. Every violation category is still visible in
-  -- monitoring via violation_type; sampling only reduces volume.
-  IF random() < 0.01 THEN
-    INSERT INTO rls_violation_log (violation_type, app_tenant_id, row_tenant_id, table_name, query_text)
-    VALUES (
-      CASE WHEN app_tenant IS NULL THEN 'missing_or_invalid_guc' ELSE 'cross_tenant_access' END,
-      app_tenant,
-      row_tenant_id,
-      tbl,
-      current_query()   -- evaluated only here, inside the 1% sample branch — not on every row.
-                        -- current_query() is the standard PL/pgSQL function for this purpose;
-                        -- if ever deprecated, replace with a JOIN on pg_stat_activity.query
-                        -- (using pg_backend_pid()) in a post-hoc query against the log.
-    );
+-- rls_check_tenant(): STABLE STRICT SECURITY DEFINER — the policy predicate
+-- used in both USING and WITH CHECK (see the policy block below).
+CREATE OR REPLACE FUNCTION rls_check_tenant(p_tenant_id uuid, p_table_name text)
+RETURNS boolean
+LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER
+SET search_path = public AS $$
+DECLARE
+  v_app uuid;
+BEGIN
+  v_app := app_tenant_id();
+  IF v_app IS NULL THEN
+    PERFORM log_rls_violation(p_table_name, p_tenant_id, 'missing_or_invalid_guc');
+    RETURN false;   -- USING/WITH CHECK: false = row hidden / write rejected (fail-closed)
   END IF;
-
-  RETURN false;   -- USING clause: false = row is hidden (fail-closed)
+  IF p_tenant_id <> v_app THEN
+    PERFORM log_rls_violation(p_table_name, p_tenant_id, 'cross_tenant_access');
+    RETURN false;
+  END IF;
+  RETURN true;      -- USING/WITH CHECK: true = row visible / write allowed
 END;
 $$;
 
@@ -830,17 +849,27 @@ $$;
 -- This trades per-row audit logging for scan speed; violations are then caught at
 -- the service layer (structured logs on empty result sets) rather than at the DB level.
 
--- Explicit FOR ALL with BOTH a USING (read/visibility) and a WITH CHECK
+-- Explicit FOR ALL (the default when neither FOR SELECT/INSERT/UPDATE/DELETE
+-- is stated) with BOTH a USING (read/visibility) and a WITH CHECK
 -- (write/INSERT+UPDATE) clause. WITH CHECK is stated explicitly rather than
 -- relying on Postgres's "omitted WITH CHECK falls back to USING" behaviour, so
 -- that INSERTs (provisioning, §8.1/§8.2) and UPDATEs are constrained to the
 -- caller's tenant — a row can never be written with a foreign tenant_id.
-CREATE POLICY tenant_isolation ON users
-  FOR ALL
+--
+-- Correction (rev 0.33): the policy is named "<table>_rls" per table
+-- (users_rls, user_availability_rls, ...), not one shared "tenant_isolation"
+-- name — and WITH CHECK calls rls_check_tenant(...) IDENTICALLY to USING, not
+-- a bare current_setting(...) expression as previously documented. This is a
+-- real behavioral difference, not cosmetic: the previous WITH CHECK bypassed
+-- log_rls_violation entirely, meaning a rejected cross-tenant INSERT/UPDATE
+-- would never be recorded in rls_violation_log. As-built, write-side
+-- violations ARE logged, the same as read-side ones.
+CREATE POLICY users_rls ON users
   USING      (rls_check_tenant(tenant_id, 'users'))
-  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
--- identical FOR ALL ... USING rls_check_tenant(...) ... WITH CHECK policy on each
--- of the other four tenant-scoped tables.
+  WITH CHECK (rls_check_tenant(tenant_id, 'users'));
+-- identical USING/WITH CHECK policy (named "<table>_rls") on each of the
+-- other four tenant-scoped tables: user_availability_rls, user_llm_preferences_rls,
+-- user_notification_preferences_rls, user_emails_rls.
 
 -- processed_events is NOT tenant-scoped (operational table) → no RLS,
 -- accessed only by the consumer using the service role.
@@ -852,10 +881,19 @@ Because the GUC is set with `SET LOCAL` inside `pgcommon.RunInTx` / `WithConn`, 
 
 **Least-privilege role.** The service connects as a dedicated `user_profile_app` role that holds only `SELECT, INSERT, UPDATE, DELETE` on its own tables and **no DDL** (migrations run as a separate `user_profile_migrator` role at startup, §4.4), no `BYPASSRLS`, and no access to other services' schemas. This bounds the blast radius of a compromised connection to RLS-scoped data in this one database.
 
-**`admin_readonly` BYPASSRLS role safety.** Operator support tooling uses a separate `admin_readonly` role with `BYPASSRLS` for cross-tenant reads. This role is strictly read-only — it holds only `SELECT`, never `INSERT/UPDATE/DELETE`:
+**`admin_readonly` BYPASSRLS role safety.** Operator support tooling uses a separate `admin_readonly` role (`NOLOGIN BYPASSRLS` — `NOLOGIN` because it is assumed via `SET ROLE`/connection pooling by operator tooling, never a direct login) for cross-tenant reads. This role is strictly read-only — it holds only `SELECT`, never `INSERT/UPDATE/DELETE`:
 
 ```sql
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO admin_readonly;
+-- Correction (rev 0.33): the actual grant is an explicit per-table list, not
+-- a blanket "ALL TABLES IN SCHEMA public" — narrower than previously
+-- documented (internal/adapter/outbound/postgres/migrations/000005_admin_readonly_role.up.sql).
+-- In production this role is provisioned by Terraform (CREATE ROLE + BYPASSRLS);
+-- the migration re-asserts BYPASSRLS and attaches these grants idempotently,
+-- skipping gracefully (RAISE NOTICE) if the migrator lacks the privilege to do so.
+GRANT SELECT ON users, user_availability, user_llm_preferences,
+                user_notification_preferences, user_emails
+    TO admin_readonly;
+GRANT SELECT ON rls_violation_log, processed_events TO admin_readonly;
 -- No INSERT, UPDATE, DELETE — enforced at role level, not just convention.
 ```
 
@@ -865,31 +903,39 @@ Every session opened by `admin_readonly` writes a `cross_tenant_access` audit ev
 
 ### 4.4 Migrations
 
-Migrations live in `internal/adapter/outbound/postgres/migrations/` and run via `platform-pgcommon`'s `migrate.Runner` at startup (`Runner{DSN}.Up(ctx)` — HLD §15.3 main.go), which appends `lock_timeout=30s` to the DSN to avoid long lock waits during deploys. (The `users.signature_erasure_pending boolean NOT NULL DEFAULT false` column and `idx_users_sig_erasure` partial index, review K2, are a single additive migration — the constant default is catalog metadata in PostgreSQL ≥ 11, no table rewrite; the index builds `CONCURRENTLY`. The `users.last_idp_sync_at timestamptz` column, review L2, is likewise purely additive nullable — no backfill: `NULL` means "no IdP sync applied yet," so the first endpoint-16 event for each user applies unconditionally and sets the high-water mark.) `outbox.ApplySchema` runs separately, after the business migrations. Migrations are forward-only and additive where possible; column drops are split across two releases (deprecate-then-drop) to stay compatible with rolling deploys of 3–10 replicas.
+Migrations live in `internal/adapter/outbound/postgres/migrations/` and run via `platform-pgcommon`'s `migrate.Runner` at startup (`Runner{DSN}.Up(ctx)` — HLD §15.3 main.go), which appends `lock_timeout=30s` to the DSN to avoid long lock waits during deploys. **Correction (rev 0.33): the migration history has since been consolidated.** `000001_schema.up.sql` carries a header noting it "replaces legacy migrations 000001..000031" with "one clean file per concern" (`000001` schema, `000002` indexes, `000003` triggers, `000004` RLS, `000005` the `admin_readonly` role, `000006` additive `signature_version_id`) — so `users.signature_erasure_pending` and `users.last_idp_sync_at` are no longer separate additive migrations of their own; both columns are baked directly into `000001_schema.up.sql`'s initial `CREATE TABLE users`, and `idx_users_sig_erasure` (`000002_indexes.up.sql`) is a plain `CREATE INDEX`, not `CREATE INDEX CONCURRENTLY` — accurate history for the pre-consolidation migrations, not for the as-built ones. (The migration's own comment promises the legacy files are "archived under `archive/`"; no such directory exists in the repo — this LLD does not track that discrepancy further as it concerns the code's own comment, not this document.) `outbox.ApplySchema` runs separately, after the business migrations. Migrations are forward-only and additive where possible; column drops are split across two releases (deprecate-then-drop) to stay compatible with rolling deploys of 3–10 replicas.
 
 **RLS safety during migrations.** `user_profile_migrator` owns the tables and therefore would normally bypass RLS — but `FORCE ROW LEVEL SECURITY` (§4.3) overrides ownership bypass, so policies apply to the migrator role too. To prevent migrations from being blocked by their own RLS policies (e.g. a `SELECT` needed for a data migration with no `app.tenant_id` GUC set), the migrator role is granted `BYPASSRLS` explicitly and narrowly:
 
 ```sql
 -- Granted only to the migrator role, never to the application role.
-ALTER ROLE user_profile_migrator BYPASSRLS;
+-- Correction (rev 0.33): this is not a repo migration statement — it lives
+-- in the dev-only scripts/init-db.sql (production provisions the role via
+-- Terraform, mirroring admin_readonly above), and it grants CREATEROLE
+-- alongside BYPASSRLS, not BYPASSRLS alone: the migrator needs CREATEROLE
+-- so migration 000005 can self-provision admin_readonly in environments
+-- where Terraform hasn't already (dev/CI).
+ALTER ROLE user_profile_migrator BYPASSRLS CREATEROLE;
 ```
 
-The application role (`user_profile_app`) is **not** granted `BYPASSRLS` — it always operates under RLS. To verify this invariant survives each migration, the CI pipeline runs a post-migration check:
+The application role (`user_profile_app`) is **not** granted `BYPASSRLS` — it always operates under RLS. **Correction (rev 0.33): this invariant is verified by Go integration tests, not a standalone CI-pipeline SQL check** — `test/postgres/rls_test.go`'s `TestAppRoleLacksBypassRLS` and `TestRLSForceEnabledOnTenantTables` (run via `make test-postgres`, part of `make ci`) assert it on every run against a real Postgres (testcontainers). The previously-documented SQL sample below also queried a nonexistent `pg_tables.forcerls` column — `pg_tables` has no such column; the actual tests correctly query `pg_class.relrowsecurity`/`pg_class.relforcerowsecurity`:
 
 ```sql
--- CI verification: fails if app role has BYPASSRLS or if RLS is disabled on any table.
-SELECT rolname, rolbypassrls
+-- Equivalent to what TestAppRoleLacksBypassRLS asserts:
+SELECT rolname, rolbypassrls, rolsuper
 FROM pg_roles
-WHERE rolname = 'user_profile_app' AND rolbypassrls = true;
--- must return 0 rows
+WHERE rolname = 'user_profile_app';
+-- must show rolbypassrls = false, rolsuper = false
 
-SELECT tablename, rowsecurity, forcerls
-FROM pg_tables
-WHERE schemaname = 'public'
-  AND tablename IN ('users','user_availability','user_llm_preferences',
-                    'user_notification_preferences','user_emails')
-  AND (rowsecurity = false OR forcerls = false);
--- must return 0 rows
+-- Equivalent to what TestRLSForceEnabledOnTenantTables asserts (note: pg_class,
+-- not pg_tables — pg_tables has no forcerowsecurity-equivalent column):
+SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+FROM pg_class c
+WHERE c.relname IN ('users','user_availability','user_llm_preferences',
+                     'user_notification_preferences','user_emails');
+-- must show rowsecurity = true AND forcerowsecurity = true for all five —
+-- and, for rls_violation_log specifically, both must be false (RLS must stay
+-- disabled there to avoid the log-recursion described above).
 ```
 
 If either query returns rows the migration pipeline fails and the deploy is blocked.
@@ -1788,26 +1834,30 @@ sequenceDiagram
 
 #### 8.8.1 `GET /api/v1/users/:id` — full profile + availability
 
+**Correction (rev 0.34): this endpoint never touches Valkey.** The diagram below previously showed a cache-first read (`GET`/`SET up:user`), which does not exist on this path — `GetUserForDirectory` (other-user reads) and `EnsureSelfProvisioned` (self reads) both call Postgres directly with no cache interaction for the profile at all. This matches §6's own intro ("the cache exists to keep the hot `POST /users:batch` and `GET /llm-context` paths off Postgres") — `GET /users/:id` was never one of those two hot paths. The `up:user` key is populated only by `BatchGetUsers` (endpoint 2, §8.8.2) and invalidated by write paths; a single-user `GET` neither reads nor writes it.
+
 ```mermaid
 sequenceDiagram
     autonumber
     participant UP as User Profile
-    participant V as Valkey
     participant PG as Postgres
     UP->>UP: authz self or same-tenant member
-    UP->>V: GET up:user key
-    alt cache hit
-        V-->>UP: profile plus availability
-    else miss
+    alt caller is self
+        Note over UP,PG: 9.1a lazy self-provision (EnsureSelfProvisioned)
         UP->>PG: SELECT WHERE id eq $1
         alt row exists
-            PG-->>UP: row plus availability
-            UP->>V: SET up:user (300s)
-        else no row and caller is self
-            Note over UP,PG: 9.1a lazy self-provision
+            PG-->>UP: row
+        else no row
             UP->>PG: INSERT provisional ON CONFLICT DO NOTHING plus seed plus outbox
             PG-->>UP: provisional row
-        else no row and not self
+        end
+        UP->>PG: SELECT availability (skipped if status=deleted)
+    else caller reads another user (GetUserForDirectory)
+        UP->>PG: SELECT WHERE id eq $1
+        alt row exists
+            PG-->>UP: row (soft-deleted rows returned scrubbed, not 404)
+            UP->>PG: SELECT availability (skipped if status=deleted)
+        else no row
             UP-->>UP: 404 user_not_found
         end
     end
@@ -1894,7 +1944,7 @@ sequenceDiagram
     end
     UP->>PG: RunInTx UPSERT user_availability plus outbox UserAvailabilityChanged
     PG-->>UP: commit
-    UP->>UP: DEL up:user key
+    UP->>UP: DEL up:user AND up:llmctx keys (rev 0.34: llmctx embeds AvailabilityStatus — must not serve stale 'available' after a status change)
     UP-->>UP: 200 availability
     Note over UP,OB: user/admin direct availability set; for OOO-with-delegate Org and Membership calls endpoint 18 (sec 2.3, sec 8.6)
 ```
@@ -1908,7 +1958,7 @@ sequenceDiagram
     participant V as Valkey
     participant PG as Postgres
     UP->>UP: authz self, or tenant_admin or owner (private)
-    UP->>V: GET up:llmctx key
+    UP->>V: GET up:llmprefs key (rev 0.34: corrected — this is the raw-preferences cache key, distinct from up:llmctx, which caches the separate aggregated /llm-context read model, §5.4/§8.8.13)
     alt hit
         V-->>UP: llm prefs
     else miss
@@ -1934,7 +1984,7 @@ sequenceDiagram
         UP-->>UP: 409 version_conflict
     else ok
         PG-->>UP: commit
-        UP->>UP: DEL up:llmctx key
+        UP->>UP: DEL up:llmprefs AND up:llmctx keys (rev 0.34: previously showed up:llmctx only — the raw-prefs cache this very endpoint owns was missing)
         UP-->>UP: 200 llm_preferences, record_version
     end
 ```
@@ -2016,19 +2066,21 @@ sequenceDiagram
 
 #### 8.8.12 `DELETE /api/v1/users/:id/signature`
 
+**Correction (rev 0.34): this is the same reconciler-only erasure model as §8.7's GDPR soft-delete, not an immediate DB-null + synchronous S3 delete.** `ClearSignature` (`internal/core/service/user_service.go`) is a no-op if the user has no signature; otherwise it sets `signature_erasure_pending = true` while deliberately **preserving** `signature_key`/`signature_image_hash` (they're needed so the reconciler knows which object to act on) and makes **zero S3 calls** in the request path — identical in spirit to the correction already made to §8.7. The as-built `signature_handler.go`'s own swaggo `@Description` previously claimed "S3 delete is synchronous with a 10 s timeout," directly contradicting the code three lines below it; both the handler annotation and this diagram are corrected together.
+
 ```mermaid
 sequenceDiagram
     autonumber
     participant UP as User Profile
     participant PG as Postgres
-    participant S3 as S3
     participant OB as Outbox to SNS
     UP->>UP: authz self, or tenant_admin or owner
-    UP->>PG: RunInTx UPDATE users SET signature_key NULL, hash NULL plus outbox UserUpdated
+    UP->>PG: FindByID — no-op (200/204 without further action) if signature_key already empty
+    UP->>PG: RunInTx UPDATE users SET signature_erasure_pending=true (signature_key/hash PRESERVED) plus outbox UserUpdated{changed_fields:[signature_key,signature_image_hash]}
     PG-->>UP: commit
-    UP->>S3: DeleteObject (best-effort, post-commit)
     UP->>UP: DEL up:user and up:sig keys
     UP-->>UP: 204
+    Note over UP,OB: Zero S3 calls in this request path. The signature-erasure reconciler (§13, CronJob)<br/>later deletes all versions in primary + CRR replica buckets and clears<br/>signature_key/signature_image_hash/signature_erasure_pending via ClearSignatureErasurePending.
 ```
 
 #### 8.8.13 `GET /api/v1/internal/users/:id/llm-context` — RAG & Generation Service
@@ -2093,6 +2145,8 @@ sequenceDiagram
 
 #### 8.8.16 `PATCH /api/v1/internal/users/:id` — Keycloak-derived change (e.g. email)
 
+**Correction (rev 0.34): the write is a Go-level value-equality diff, not a single conditional SQL `UPDATE`/`CASE WHEN` evaluated at the DB.** `ProvisioningService.PatchIdentity` (`internal/core/service/provisioning_service.go`) loads the row, computes `changedFields` in Go by comparing each incoming value against the stored one (respecting `_overridden` flags), and **skips the transaction entirely** (no `UPDATE`, no event, no cache invalidation) when nothing actually changed — not just individual fields. `email`'s diff additionally gates the `user_emails` UPSERT (`emailChanged`), because an identical-value email replay would otherwise still soft-delete-and-reinsert the primary-email row and fire two spurious `sync_primary_email` mirror updates (§4.5). Also corrected: cache invalidation deletes three keys (`up:user`, `up:llmctx`, `up:sig`), not `up:user` alone — `up:sig` matters because a user transitioning to `disabled` should not keep serving a cached signature ref to the Approver workflow.
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -2101,11 +2155,18 @@ sequenceDiagram
     participant PG as Postgres
     participant OB as Outbox to SNS
     EC->>UP: PATCH internal/users/:id {email, display_name, job_title, event_time, ...} (iam-system principal)
-    UP->>PG: RunInTx: recency guard (review L2) — if event_time <= users.last_idp_sync_at → SKIP (stale/reordered webhook), 200 no-op;<br/>  else UPDATE users SET<br/>  email = EXCLUDED.email (always follows IdP),<br/>  display_name = CASE WHEN display_name_overridden THEN display_name ELSE $saml END,<br/>  job_title    = CASE WHEN job_title_overridden    THEN job_title    ELSE $saml END,<br/>  last_idp_sync_at = event_time;<br/>  UPSERT user_emails (new primary, old kept as history)
-    UP->>OB: outbox.Enqueue UserUpdated, changed_fields (only when applied)
-    PG-->>UP: commit
-    UP->>UP: DEL up:user key
-    UP-->>EC: 200
+    UP->>PG: SELECT current row
+    UP->>UP: recency guard (review L2) — if event_time <= users.last_idp_sync_at → SKIP (stale/reordered webhook), 200 no-op
+    UP->>UP: Go-level value-equality diff per field (email, username, display_name/job_title respecting _overridden, credentials, status) → changedFields[]
+    alt changedFields empty AND no event_time
+        UP-->>EC: 200 no-op (transaction never opened)
+    else
+        UP->>PG: RunInTx UPDATE users SET (only fields that actually changed) plus last_idp_sync_at=event_time;<br/>  UPSERT user_emails only if emailChanged (new primary, old kept as history)
+        UP->>OB: outbox.Enqueue UserUpdated, changedFields (only when non-empty)
+        PG-->>UP: commit
+        UP->>UP: DEL up:user, up:llmctx, up:sig keys
+        UP-->>EC: 200
+    end
     Note over OB: AuthZ Enrichment consumes UserUpdated only when email changed
     Note over UP,PG: display_name / job_title skipped when _overridden=true (sec 8.2, sec 16 B5)
     Note over UP,PG: stale event_time (<= last_idp_sync_at) skipped — no email/name regression (review L2)
@@ -2253,7 +2314,7 @@ sequenceDiagram
 
 ### 9.1 Optimistic concurrency
 
-Profile and preference updates use the monotonic **`record_version`** column (§4.2, bumped by the §4.5 trigger) as the version token — not `updated_at`, because timestamp equality is unreliable under sub-millisecond concurrent writes. `PATCH`/`PUT` requests carry the version the client last read as an `expected_version` body field (the OpenAPI schema lists it on every mutable resource). **Correction (rev 0.31): there is no `If-Match` header path** — a repo-wide check for `If-Match` outside tests returns nothing; `expected_version` (`internal/adapter/inbound/http/dto.go`) is the only implemented mechanism, previously documented as one of two alternatives. The write executes `UPDATE ... SET ... WHERE id=$1 AND record_version=$2`; zero rows affected means a concurrent writer won, and the handler returns `409 version_conflict` (§17); the client re-reads (`GET`) to obtain the current `record_version` and retries. *(As-built the 409 body does **not** embed `current_version` — the extra re-read on the rare conflict path is an accepted trade-off, not scheduled for change.)* The token is **optional**: omitting it is a last-writer-wins update, which is acceptable for a user editing their own profile; the guard matters for admin bulk edits racing a user's own change, and for the rare two-tab case. Reads (`GET /users/:id`, batch, preferences) return the current `record_version` so clients can round-trip it.
+Profile and preference updates use the monotonic **`record_version`** column (§4.2, bumped by the §4.5 trigger) as the version token — not `updated_at`, because timestamp equality is unreliable under sub-millisecond concurrent writes. `PATCH`/`PUT` requests carry the version the client last read as an `expected_version` body field. **Correction (rev 0.32): not every mutable resource carries it** — the actual field appears on exactly four DTOs (`PatchUserRequest`, `PutAvailabilityRequest`, `PutLLMPrefsRequest`, `ConfirmSignatureRequest`, per `docs/swagger/swagger.yaml`/`internal/adapter/inbound/http/dto.go`), not on `PutNotifPrefsRequest` (notification preferences have no optimistic-concurrency guard at all) or on the internal `PatchIdentityRequest` (which intentionally uses the separate `event_time`/`last_idp_sync_at` recency guard instead, §8.8.16, not `record_version`). **Correction (rev 0.31): there is no `If-Match` header path** — a repo-wide check for `If-Match` outside tests returns nothing; `expected_version` (`internal/adapter/inbound/http/dto.go`) is the only implemented mechanism, previously documented as one of two alternatives. The write executes `UPDATE ... SET ... WHERE id=$1 AND record_version=$2`; zero rows affected means a concurrent writer won, and the handler returns `409 version_conflict` (§17); the client re-reads (`GET`) to obtain the current `record_version` and retries. *(As-built the 409 body does **not** embed `current_version` — the extra re-read on the rare conflict path is an accepted trade-off, not scheduled for change.)* The token is **optional**: omitting it is a last-writer-wins update, which is acceptable for a user editing their own profile; the guard matters for admin bulk edits racing a user's own change, and for the rare two-tab case. Reads (`GET /users/:id`, batch, preferences) return the current `record_version` so clients can round-trip it.
 
 ### 9.1a Provisioning lag (read-before-create)
 
@@ -2506,7 +2567,7 @@ B3. ~~**`preferred_model` allow-list ownership (§4.2).**~~ **RESOLVED.** Canoni
 
 B4. ~~**Locale duplication (§5.4).**~~ **RESOLVED.** `llm-context` returns `users.locale` (the user's own locale) only. The RAG & Generation Service resolves `tenants.default_locale` independently via Org & Membership when building the system prompt. User Profile never reads or injects tenant locale — Org & Membership remains the sole source of truth for it.
 
-B5. ~~**Federated display-field ownership (§8.2).**~~ **RESOLVED.** Per-field `display_name_overridden` and `job_title_overridden` boolean columns added to `users` (both `DEFAULT false`). When a user explicitly PATCHes `display_name` or `job_title` via endpoint #3, the service sets the corresponding flag to `true`; subsequent SSO attribute refreshes (endpoint #16) skip flagged fields. Flags are never returned in the public API body. A `tenant_admin`/`owner` can reset a flag to `false` to re-enable IdP sync. On first JIT provisioning, flags are `false`, so IdP values are always written initially. See §4.2 DDL, §4.2 notes, §8.2, §5.3 endpoint #3, §8.8.3 Mermaid (PATCH — sets flag), and §8.8.16 Mermaid (internal PATCH — respects flag).
+B5. ~~**Federated display-field ownership (§8.2).**~~ **RESOLVED.** Per-field `display_name_overridden` and `job_title_overridden` boolean columns added to `users` (both `DEFAULT false`). When a user explicitly PATCHes `display_name` or `job_title` via endpoint #3, the service sets the corresponding flag to `true`; subsequent SSO attribute refreshes (endpoint #16) skip flagged fields. **Correction (rev 0.34): flags ARE returned in the public API body** (`UserResponse.DisplayNameOverridden`/`JobTitleOverridden`, `dto.go`) — not withheld as previously documented. A `tenant_admin`/`owner` can reset a flag to `false` to re-enable IdP sync. On first JIT provisioning, flags are `false`, so IdP values are always written initially. See §4.2 DDL, §4.2 notes, §8.2, §5.3 endpoint #3, §8.8.3 Mermaid (PATCH — sets flag), and §8.8.16 Mermaid (internal PATCH — respects flag).
 
 B6. ~~**Service SLO assignment (§11.1).**~~ **RESOLVED.** Explicit User Profile SLOs confirmed and recorded in §11.1: batch read (hot path) 30 ms p99; single read 20 ms p99; writes 100 ms p99; cache hit < 20 ms; DB fallback < 50 ms; availability 99.9% monthly. HLD/SLO catalogue to be updated with this service's explicit row.
 

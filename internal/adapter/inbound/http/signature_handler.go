@@ -193,7 +193,7 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 // DeleteSignature removes the stored signature from a user profile.
 //
 // @Summary      Delete user signature
-// @Description  Deletes the S3 object first, then clears the signature record from the user profile. The S3 delete is synchronous with a 10 s timeout — if it fails, the DB record is preserved and the error is returned to the caller.
+// @Description  Marks the signature for durable erasure (signature_erasure_pending=true); does not delete the S3 object synchronously. The signature-erasure reconciler CronJob deletes all object versions in both the primary and CRR replica buckets and clears the pending flag on confirmed erasure (LLD §8.7 K2). No-op if the user has no signature.
 // @Tags         Signature
 // @Produce      json
 // @Param        id   path      string  true  "User UUID"  format(uuid)
@@ -223,9 +223,11 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 		return
 	}
 
-	// Clear signature_key + signature_image_hash and flip
-	// signature_erasure_pending=true so the reconciler CronJob (LLD §8.7 K2)
-	// performs version-aware S3 erasure across primary + replica buckets.
+	// Flip signature_erasure_pending=true; signature_key/signature_image_hash
+	// are deliberately preserved until the reconciler confirms erasure (LLD
+	// §8.7 K2) — it needs them to know which S3 object to act on. The
+	// reconciler CronJob performs version-aware S3 erasure across primary +
+	// replica buckets and clears both fields via ClearSignatureErasurePending.
 	// A sync DeleteObject here would only add a delete-marker version in a
 	// versioned bucket — the actual signature bytes would linger, breaking
 	// GDPR erasure. The reconciler uses DeleteAllVersions for durable erasure.

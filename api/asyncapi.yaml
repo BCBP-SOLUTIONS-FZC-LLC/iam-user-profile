@@ -39,8 +39,11 @@ info:
     SNS hard limit: 256 KB per message (total wire size including the 18-byte Glue
     header and all SNS framing).
 
-    This service enforces a 240 KB soft limit at outbox-enqueue time (inside
-    insertEnvelope in eventbus/publisher.go). The 16 KB headroom covers:
+    A 240 KB soft limit is enforced at outbox-enqueue time by the shared
+    platform-events library (pkg/outbox.Enqueue's maxEnvelopeBytes check) —
+    not by this service's own eventbus/publisher.go, which calls
+    outbox.Enqueue directly and has no size-check of its own. The 16 KB
+    headroom covers:
       • 18-byte Glue wire-format header
       • SNS base64 encoding overhead (~33 % for binary attributes)
       • SNS JSON framing for the PublishInput body
@@ -890,8 +893,11 @@ components:
       title: User Deleted
       summary: |
         Emitted after soft-delete and PII scrub (GDPR Art. 17, HTTP endpoint 17).
-        The user row still exists with status=deleted and all PII fields zeroed.
-        Consumed by Audit, AuthZ, and Workflow Service (safety-net reassignment).
+        The user row still exists with status=deleted and most PII fields zeroed
+        immediately; signature_key/signature_image_hash are a deliberate exception —
+        they are preserved until the signature-erasure reconciler confirms the S3
+        object is fully erased (signature_erasure_pending=true in the interim),
+        then nulled. Consumed by Audit, AuthZ, and Workflow Service (safety-net reassignment).
       x-lifecycle:
         status: active    # active | deprecated | retired — see ARCHITECTURE.md § Schema Lifecycle
       x-owner:
@@ -1219,6 +1225,7 @@ components:
               - username
               - signature_key
               - signature_image_hash
+              - signature_version_id
               - preferred_model
               - writing_tone
               - templates
@@ -1236,6 +1243,7 @@ components:
               username: "User's login username within the tenant. Changing this is a breaking change for any consumer that stores it."
               signature_key: "S3 object key for the user's approval signature image. Used by the Approver workflow to embed signatures in documents."
               signature_image_hash: "SHA-256 hash of the signature image binary. Consumers should verify this hash before embedding the image."
+              signature_version_id: "S3 object versionId of the confirmed signature object, pinning the presigned GET (endpoint 14) to the exact version that matches signature_image_hash. Empty on buckets without versioning."
               preferred_model: "User's preferred LLM model identifier. Consumed by the RAG and Generation Service when building personalised prompts."
               writing_tone: "User's preferred LLM writing tone (e.g. formal, concise, empathetic). Consumed by the Generation Service."
               templates: "User's saved LLM prompt template set. Consumed by the Generation Service for quick-prompt selection."

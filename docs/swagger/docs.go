@@ -224,6 +224,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "403": {
+                        "description": "caller lacks the iam-system role",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "409": {
                         "description": "Conflict",
                         "schema": {
@@ -282,6 +288,12 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "caller lacks the iam-system role",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -351,6 +363,12 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "caller lacks the iam-system role",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -1224,7 +1242,7 @@ const docTemplate = `{
                         "TenantID": []
                     }
                 ],
-                "description": "Deletes the S3 object first, then clears the signature record from the user profile. The S3 delete is synchronous with a 10 s timeout — if it fails, the DB record is preserved and the error is returned to the caller.",
+                "description": "Marks the signature for durable erasure (signature_erasure_pending=true); does not delete the S3 object synchronously. The signature-erasure reconciler CronJob deletes all object versions in both the primary and CRR replica buckets and clears the pending flag on confirmed erasure (LLD §8.7 K2). No-op if the user has no signature.",
                 "produces": [
                     "application/json"
                 ],

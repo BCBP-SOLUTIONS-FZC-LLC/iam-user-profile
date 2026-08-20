@@ -322,8 +322,8 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 
 	// Invalidate the user-scoped cache keys. up:sig is included so that a
 	// disabled user's internal signature-URL reads (Approver service) fetch
-	// fresh state — otherwise the cached ref could serve up to the 600s TTL
-	// after the user is no longer usable.
+	// fresh state — otherwise the cached ref could serve up to the ~300s
+	// (CacheBaseTTL, jittered) TTL after the user is no longer usable.
 	if err := s.cache.Delete(ctx,
 		s.cache.UserKey(input.TenantID, input.UserID),
 		s.cache.LLMContextKey(input.TenantID, input.UserID),

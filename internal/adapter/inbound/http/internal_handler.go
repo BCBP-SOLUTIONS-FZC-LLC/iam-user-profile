@@ -39,6 +39,7 @@ func NewInternalHandler(prov *service.ProvisioningService, cache port.Cache, log
 // @Param        request          body      ProvisionRequest  true   "User provisioning payload"
 // @Success      200              {object}  UserResponse
 // @Failure      400              {object}  ErrorResponse
+// @Failure      403              {object}  ErrorResponse  "caller lacks the iam-system role"
 // @Failure      409              {object}  ErrorResponse
 // @Failure      422              {object}  ErrorResponse  "input validation failed (email format or display_name)"
 // @Failure      500              {object}  ErrorResponse
@@ -188,6 +189,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 // @Param        request  body      PatchIdentityRequest  true  "Identity fields to update"
 // @Success      200      {object}  UserResponse
 // @Failure      400      {object}  ErrorResponse
+// @Failure      403      {object}  ErrorResponse  "caller lacks the iam-system role"
 // @Failure      404      {object}  ErrorResponse
 // @Failure      422      {object}  ErrorResponse  "input validation failed (email or display_name)"
 // @Failure      500      {object}  ErrorResponse
@@ -303,6 +305,7 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 // @Param        id   path      string  true  "User UUID"  format(uuid)
 // @Success      200  "OK"
 // @Failure      400  {object}  ErrorResponse
+// @Failure      403  {object}  ErrorResponse  "caller lacks the iam-system role"
 // @Failure      404  {object}  ErrorResponse
 // @Failure      500  {object}  ErrorResponse
 // @Security     UserID
