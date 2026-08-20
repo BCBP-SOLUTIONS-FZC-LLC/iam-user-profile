@@ -858,7 +858,11 @@ operations:
       delegation pointers are tenant-scoped, so scrubbing the whole tenant leaves
       no surviving delegator in another tenant to dangle.
 
-      Idempotency key: (id, consumer="tenant-lifecycle") in processed_events.
+      Idempotency key: (id, consumer="user_event_consumer") in processed_events —
+      the same consumer name this service's one inbound SQS consumer always
+      uses (internal/adapter/outbound/postgres/processed_events_repository.go's
+      consumerName is hardcoded, not per-event-type, since today it is the only
+      consumer this service has; see that file's own doc comment).
     messages:
       - $ref: '#/channels/tenantOffboardedQueue/messages/TenantOffboarded'
 
@@ -1096,7 +1100,7 @@ components:
               description: Publishing service identifier — expected "iam-realm-provisioner".
             EventID:
               dataType: String
-              description: Dynamic — envelope id. This service uses it as the processed_events dedup key (consumer="tenant-lifecycle").
+              description: Dynamic — envelope id. This service uses it as the processed_events dedup key (consumer="user_event_consumer").
 
   schemas:
     # ── Shared envelope base ─────────────────────────────────────────────────
@@ -1520,8 +1524,8 @@ components:
           format: uuid
           description: |
             Producer-assigned envelope id. This service uses it as the
-            processed_events dedup key (consumer="tenant-lifecycle") — redelivery
-            with a previously-seen id is a safe no-op.
+            processed_events dedup key (consumer="user_event_consumer") —
+            redelivery with a previously-seen id is a safe no-op.
         type:
           type: string
           const: TenantOffboarded

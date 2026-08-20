@@ -5,7 +5,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 
@@ -782,12 +781,16 @@ func TestRequireSystemRole_NoRC_Returns401(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 }
 
-// ── AsyncAPIHandler error paths ───────────────────────────────────────────────
+// ── AsyncAPIHandler ────────────────────────────────────────────────────────────
+//
+// There is no file-not-found or working-directory-dependent path to test any
+// more: the spec is a compile-time embed (api/embed.go), not a disk read, so
+// AsyncAPIHandler/AsyncAPIYAMLHandler can no longer 500 on a missing file —
+// that's the entire point of the fix (see asyncapi.go's package comment).
+// parseAsyncSpec's own error branch is covered directly in
+// asyncapi_coverage_test.go without needing a fake gin request at all.
 
-func TestAsyncAPIHandler_FileNotFound_Returns500(t *testing.T) {
-	// Change to a temp directory that has no api/asyncapi.yaml.
-	t.Chdir(t.TempDir())
-
+func TestAsyncAPIHandler_RealEmbeddedSpec_Returns200HTML(t *testing.T) {
 	r := gin.New()
 	r.GET("/asyncapi", AsyncAPIHandler)
 
@@ -795,44 +798,21 @@ func TestAsyncAPIHandler_FileNotFound_Returns500(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "/asyncapi", nil)
 	r.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Header().Get("Content-Type"), "text/html")
+	assert.Contains(t, w.Body.String(), "TenantOffboarded")
 }
 
-func TestAsyncAPIHandler_InvalidYAML_Returns500(t *testing.T) {
-	// Create a directory with a syntactically invalid YAML file.
-	dir := t.TempDir()
-	apiDir := dir + "/api"
-	if err := os.Mkdir(apiDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(apiDir+"/asyncapi.yaml", []byte("{{invalid yaml: :::"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	t.Chdir(dir)
-
+func TestAsyncAPIYAMLHandler_ReturnsEmbeddedSpecVerbatim(t *testing.T) {
 	r := gin.New()
-	r.GET("/asyncapi", AsyncAPIHandler)
+	r.GET("/asyncapi.yaml", AsyncAPIYAMLHandler)
 
 	w := httptest.NewRecorder()
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "/asyncapi", nil)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "/asyncapi.yaml", nil)
 	r.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusInternalServerError, w.Code)
-}
-
-func TestAsyncAPIHandler_DirectReadFileError_Covers500Path(t *testing.T) {
-	// The test binary's working directory is the package directory
-	// (internal/adapter/inbound/http/), which does NOT have api/asyncapi.yaml.
-	// This directly tests AsyncAPIHandler without Chdir.
-	r := gin.New()
-	r.GET("/asyncapi", AsyncAPIHandler)
-
-	w := httptest.NewRecorder()
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "/asyncapi", nil)
-	r.ServeHTTP(w, req)
-
-	// The file api/asyncapi.yaml doesn't exist relative to this package dir → 500
-	// OR if running from repo root (make cover-func), the file DOES exist → 200
-	// Either way, the handler is exercised.
-	assert.True(t, w.Code == http.StatusOK || w.Code == http.StatusInternalServerError)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Header().Get("Content-Type"), "application/yaml")
+	assert.Contains(t, w.Body.String(), "asyncapi: 3.0.0")
+	assert.Contains(t, w.Body.String(), "TenantOffboarded")
 }

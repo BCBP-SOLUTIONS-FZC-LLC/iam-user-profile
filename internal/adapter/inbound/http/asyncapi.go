@@ -13,16 +13,15 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gopkg.in/yaml.v3"
+
+	apispec "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/api"
 )
 
-const asyncAPISpecPath = "api/asyncapi.yaml"
-
-// asyncSpecCache holds the parsed AsyncAPI spec after the first successful
-// request. The spec is a static YAML file baked into the container image, so
-// caching it avoids a disk read + YAML parse on every /asyncapi hit — a
-// non-trivial cost when documentation crawlers or CI probes hammer the
-// endpoint. Cache is invalidated only by a pod restart, which is the
-// intended lifecycle for a deploy-baked artifact.
+// asyncSpecOnce/asyncSpecVal/asyncSpecErr cache the parsed AsyncAPI spec
+// after the first request — apispec.AsyncAPISpec is a compile-time-embedded
+// []byte (api/embed.go), so there is no disk I/O to avoid here, only the
+// repeated YAML-unmarshal cost across what documentation crawlers or CI
+// probes may otherwise turn into a hot path.
 var (
 	asyncSpecOnce sync.Once
 	asyncSpecVal  *asyncSpec
@@ -31,19 +30,14 @@ var (
 
 func loadAsyncSpec() (*asyncSpec, error) {
 	asyncSpecOnce.Do(func() {
-		asyncSpecVal, asyncSpecErr = readAsyncSpec(asyncAPISpecPath)
+		asyncSpecVal, asyncSpecErr = parseAsyncSpec(apispec.AsyncAPISpec)
 	})
 	return asyncSpecVal, asyncSpecErr
 }
 
-// readAsyncSpec is the inner load-and-parse used by loadAsyncSpec. It is
-// factored out so both error branches (file read, YAML parse) can be unit
-// tested without racing sync.Once.
-func readAsyncSpec(path string) (*asyncSpec, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read AsyncAPI spec: %w", err)
-	}
+// parseAsyncSpec is the inner unmarshal used by loadAsyncSpec, factored out
+// so the error branch can be unit tested without racing sync.Once.
+func parseAsyncSpec(raw []byte) (*asyncSpec, error) {
 	var s asyncSpec
 	if err := yaml.Unmarshal(raw, &s); err != nil {
 		return nil, fmt.Errorf("parse AsyncAPI spec: %w", err)
@@ -159,27 +153,13 @@ func AsyncAPIHandler(c *gin.Context) {
 	c.String(http.StatusOK, buf.String())
 }
 
-// asyncSpecRawOnce/asyncSpecRawVal cache the spec's raw bytes separately from
-// the parsed asyncSpec above — AsyncAPIYAMLHandler serves the file verbatim
-// and has no use for the parsed form.
-var (
-	asyncSpecRawOnce sync.Once
-	asyncSpecRawVal  []byte
-	asyncSpecRawErr  error
-)
-
 // AsyncAPIYAMLHandler serves the raw AsyncAPI 3.0 spec (api/asyncapi.yaml)
 // verbatim — consumers that want the machine-readable contract rather than
-// the rendered catalog page at /asyncapi.
+// the rendered catalog page at /asyncapi. No caching needed here beyond
+// what the embed already gives us: apispec.AsyncAPISpec is already an
+// in-memory []byte, not a disk read.
 func AsyncAPIYAMLHandler(c *gin.Context) {
-	asyncSpecRawOnce.Do(func() {
-		asyncSpecRawVal, asyncSpecRawErr = os.ReadFile(asyncAPISpecPath)
-	})
-	if asyncSpecRawErr != nil {
-		c.JSON(http.StatusInternalServerError, newErrorResponse(c, "internal_error", "AsyncAPI spec unavailable", nil))
-		return
-	}
-	c.Data(http.StatusOK, "application/yaml; charset=utf-8", asyncSpecRawVal)
+	c.Data(http.StatusOK, "application/yaml; charset=utf-8", apispec.AsyncAPISpec)
 }
 
 // ── Renderer ──────────────────────────────────────────────────────────────────
