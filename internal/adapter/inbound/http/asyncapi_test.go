@@ -215,7 +215,62 @@ func TestRenderPropsTable_LongDescription_Truncated(t *testing.T) {
 	assert.Contains(t, buf.String(), "…")
 }
 
+// ── asyncMessage.isConsumed / splitMessagesByDirection ────────────────────────
+
+func TestIsConsumed_NoTags_ReturnsFalse(t *testing.T) {
+	msg := &asyncMessage{}
+	assert.False(t, msg.isConsumed())
+}
+
+func TestIsConsumed_PublishedTag_ReturnsFalse(t *testing.T) {
+	msg := &asyncMessage{Tags: []asyncRef{{Ref: "#/components/tags/published"}}}
+	assert.False(t, msg.isConsumed())
+}
+
+func TestIsConsumed_ConsumedTag_ReturnsTrue(t *testing.T) {
+	msg := &asyncMessage{Tags: []asyncRef{{Ref: "#/components/tags/consumed"}}}
+	assert.True(t, msg.isConsumed())
+}
+
+func TestSplitMessagesByDirection_Empty_ReturnsNilSlices(t *testing.T) {
+	pub, con := splitMessagesByDirection(map[string]asyncMessage{})
+	assert.Empty(t, pub)
+	assert.Empty(t, con)
+}
+
+func TestSplitMessagesByDirection_MixedTags_PartitionsCorrectly(t *testing.T) {
+	pub, con := splitMessagesByDirection(map[string]asyncMessage{
+		"UserUpdated":      {Tags: []asyncRef{{Ref: "#/components/tags/published"}}},
+		"UserProvisioned":  {Tags: []asyncRef{{Ref: "#/components/tags/published"}}},
+		"TenantOffboarded": {Tags: []asyncRef{{Ref: "#/components/tags/consumed"}}},
+	})
+	assert.Equal(t, []string{"UserProvisioned", "UserUpdated"}, pub)
+	assert.Equal(t, []string{"TenantOffboarded"}, con)
+}
+
 // ── renderMessage edge cases ──────────────────────────────────────────────────
+
+func TestRenderMessage_ConsumedTag_RendersReceiveBadge(t *testing.T) {
+	var buf bytes.Buffer
+	msg := &asyncMessage{
+		Title: "Tenant Offboarded",
+		Tags:  []asyncRef{{Ref: "#/components/tags/consumed"}},
+	}
+	renderMessage(&buf, "TenantOffboarded", msg, &asyncComponents{})
+	out := buf.String()
+	assert.Contains(t, out, `class="badge m-recv">RECEIVE`)
+	assert.NotContains(t, out, `class="badge m-send">SEND`)
+}
+
+func TestRenderMessage_PublishedTag_RendersSendBadge(t *testing.T) {
+	var buf bytes.Buffer
+	msg := &asyncMessage{
+		Title: "User Provisioned",
+		Tags:  []asyncRef{{Ref: "#/components/tags/published"}},
+	}
+	renderMessage(&buf, "UserProvisioned", msg, &asyncComponents{})
+	assert.Contains(t, buf.String(), `class="badge m-send">SEND`)
+}
 
 func TestRenderMessage_WithSummary_IncludesSummary(t *testing.T) {
 	var buf bytes.Buffer
@@ -338,16 +393,105 @@ func TestRenderPage_LongDescription_Truncated(t *testing.T) {
 	assert.Contains(t, buf.String(), "truncated")
 }
 
-func TestRenderPage_MissingMessages_SkipsUnknownNames(t *testing.T) {
-	// msgOrder has specific names; if they're not in Messages → !ok → continue
+func TestRenderPage_EmptyMessages_NoPanic(t *testing.T) {
 	spec := &asyncSpec{
 		Info:  asyncInfo{Title: "Test", Version: "1.0"},
 		Comps: asyncComponents{Messages: map[string]asyncMessage{}, Schemas: map[string]asyncSchema{}},
 	}
 	var buf bytes.Buffer
 	renderPage(&buf, spec, "dev")
-	// Should complete without panic even when all standard messages are missing
-	assert.Contains(t, buf.String(), "Messages")
+	// Should complete without panic even when there are no messages at all,
+	// and both direction headings should still render (empty sections).
+	assert.Contains(t, buf.String(), "Published Messages")
+	assert.Contains(t, buf.String(), "Consumed Messages")
+}
+
+// Regression test for the bug this fixes: renderPage used to walk a
+// hardcoded []string of message names for the main-content Messages
+// section (and another hardcoded list for Schemas), so any message/schema
+// not named in those lists never rendered a card at all — even though the
+// sidebar (which does iterate the full map) still linked to it, producing a
+// dead anchor. This asserts every message in s.Comps.Messages renders
+// somewhere, regardless of name.
+func TestRenderPage_AllMessagesRender_RegardlessOfName(t *testing.T) {
+	spec := &asyncSpec{
+		Info: asyncInfo{Title: "Test", Version: "1.0"},
+		Comps: asyncComponents{
+			Messages: map[string]asyncMessage{
+				"UserProvisioned": {
+					Title: "User Provisioned",
+					Tags:  []asyncRef{{Ref: "#/components/tags/published"}},
+				},
+				"SomeBrandNewConsumedEvent": {
+					Title: "Some Brand New Consumed Event",
+					Tags:  []asyncRef{{Ref: "#/components/tags/consumed"}},
+				},
+			},
+			Schemas: map[string]asyncSchema{},
+		},
+	}
+	var buf bytes.Buffer
+	renderPage(&buf, spec, "dev")
+	out := buf.String()
+	assert.Contains(t, out, `id="msg-UserProvisioned"`)
+	assert.Contains(t, out, `id="msg-SomeBrandNewConsumedEvent"`)
+}
+
+// Same regression, for Schemas: any schema present in the map must render a
+// card, not just the ones a hardcoded allowlist happened to name.
+func TestRenderPage_AllSchemasRender_RegardlessOfName(t *testing.T) {
+	spec := &asyncSpec{
+		Info: asyncInfo{Title: "Test", Version: "1.0"},
+		Comps: asyncComponents{
+			Messages: map[string]asyncMessage{},
+			Schemas: map[string]asyncSchema{
+				"SomeBrandNewSchema": {Properties: map[string]asyncProp{"id": {Type: "string"}}},
+			},
+		},
+	}
+	var buf bytes.Buffer
+	renderPage(&buf, spec, "dev")
+	assert.Contains(t, buf.String(), `id="schema-SomeBrandNewSchema"`)
+}
+
+// Published and consumed messages must render in their own, separately
+// headed sections — not one combined "Messages" list.
+func TestRenderPage_PublishedAndConsumed_RenderInSeparateSections(t *testing.T) {
+	spec := &asyncSpec{
+		Info: asyncInfo{Title: "Test", Version: "1.0"},
+		Comps: asyncComponents{
+			Messages: map[string]asyncMessage{
+				"UserProvisioned": {
+					Title: "User Provisioned",
+					Tags:  []asyncRef{{Ref: "#/components/tags/published"}},
+				},
+				"TenantOffboarded": {
+					Title: "Tenant Offboarded",
+					Tags:  []asyncRef{{Ref: "#/components/tags/consumed"}},
+				},
+			},
+			Schemas: map[string]asyncSchema{},
+		},
+	}
+	var buf bytes.Buffer
+	renderPage(&buf, spec, "dev")
+	out := buf.String()
+
+	pubIdx := strings.Index(out, `id="messages-published"`)
+	conIdx := strings.Index(out, `id="messages-consumed"`)
+	userIdx := strings.Index(out, `id="msg-UserProvisioned"`)
+	tenantIdx := strings.Index(out, `id="msg-TenantOffboarded"`)
+	mustBeTrue := func(cond bool, msg string) {
+		if !cond {
+			t.Fatalf("%s (pub=%d con=%d user=%d tenant=%d)", msg, pubIdx, conIdx, userIdx, tenantIdx)
+		}
+	}
+	mustBeTrue(pubIdx >= 0 && conIdx >= 0, "both section headings must be present")
+	mustBeTrue(pubIdx < userIdx && userIdx < conIdx, "UserProvisioned (published) must render inside the published section")
+	mustBeTrue(conIdx < tenantIdx, "TenantOffboarded (consumed) must render inside the consumed section")
+
+	// The consumed message gets the RECEIVE badge, not SEND.
+	assert.Contains(t, out, `class="badge m-recv">RECEIVE`)
 }
 
 // ── renderPropsTable: empty schemaID path ─────────────────────────────────────

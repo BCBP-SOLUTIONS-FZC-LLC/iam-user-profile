@@ -245,6 +245,10 @@ info:
 
 defaultContentType: application/json
 
+tags:
+  - $ref: '#/components/tags/published'
+  - $ref: '#/components/tags/consumed'
+
 servers:
   production:
     host: "sns.ap-south-1.amazonaws.com"
@@ -294,6 +298,24 @@ servers:
       SNS subscription filter: EventType IN [user.availability.changed, user.deleted]
         (Workflow reacts to OOO changes for task-reassignment hints and UserDeleted
          as a safety-net guard — see HLD §9.4 and §8.9)
+    security:
+      - $ref: '#/components/securitySchemes/iamRole'
+
+  # ── Inbound: the one event this service consumes (LLD §7.1) ────────────────
+  # Owned by this service (iam-user-profile), NOT by the producer. Subscribed to
+  # iam.tenant.events, which is owned and published by the Realm Provisioner.
+  sqsTenantLifecycle:
+    host: "sqs.ap-south-1.amazonaws.com"
+    protocol: sqs
+    description: |
+      SQS queue owned and managed by this service, subscribed to the
+      iam.tenant.events SNS topic (owned by the Realm Provisioner).
+      Queue: tenant-lifecycle-user-profile-q  |  DLQ: tenant-lifecycle-user-profile-q-dlq
+        (maxReceiveCount=5)
+      SNS subscription filter: EventType = TenantOffboarded
+        (no other iam.tenant.events type is delivered to this queue)
+      Naming note: deliberately does not follow the plain <topic>-<consumer>-q
+      convention (mirrors iam-group-mapping's equivalent queue name) — see LLD §7.1.
     security:
       - $ref: '#/components/securitySchemes/iamRole'
 
@@ -533,11 +555,44 @@ channels:
               name: user-wf-q-dlq
             maxReceiveCount: 5
 
+  # ── Inbound consumption channel (LLD §7.1) ─────────────────────────────────
+  # This is the only channel in this spec that this service RECEIVES from rather
+  # than publishes to. Canonical schema ownership sits with the Realm Provisioner's
+  # own AsyncAPI spec for iam.tenant.events — the message/schema definitions below
+  # are this service's consumer-side documentation and must be kept in sync with
+  # the upstream contract, not treated as authoritative for it.
+  tenantOffboardedQueue:
+    address: "tenant-lifecycle-user-profile-q"
+    servers:
+      - $ref: '#/servers/sqsTenantLifecycle'
+    description: |
+      SQS queue this service consumes from. Produced by the Realm Provisioner on
+      iam.tenant.events after a tenant's Keycloak realm export+delete is verified.
+      Drives the tenant-wide GDPR PII scrub (LLD §8.7a): every users row for the
+      tenant is scrubbed to the same terminal state as a per-user GDPR delete.
+    messages:
+      TenantOffboarded:
+        $ref: '#/components/messages/TenantOffboarded'
+    bindings:
+      sqs:
+        queue:
+          name: tenant-lifecycle-user-profile-q
+          fifoQueue: false
+          receiveMessageWaitTime: 20
+          messageRetentionPeriod: 345600    # 4 days (seconds)
+          visibilityTimeout: 30
+          redrivePolicy:
+            deadLetterQueue:
+              name: tenant-lifecycle-user-profile-q-dlq
+            maxReceiveCount: 5
+
 operations:
   publishUserEvents:
     action: send
     channel:
       $ref: '#/channels/iamUserEvents'
+    tags:
+      - $ref: '#/components/tags/published'
     summary: Publish user lifecycle events
     description: |
       iam-user-profile publishes these events atomically with the business write
@@ -698,6 +753,8 @@ operations:
     action: receive
     channel:
       $ref: '#/channels/auditLogQueue'
+    tags:
+      - $ref: '#/components/tags/published'
     summary: Audit Log archives all user lifecycle events (7-year retention)
     description: |
       Consumer: Audit Log Service
@@ -716,6 +773,8 @@ operations:
     action: receive
     channel:
       $ref: '#/channels/authzEnrichmentQueue'
+    tags:
+      - $ref: '#/components/tags/published'
     summary: AuthZ Enrichment invalidates decision cache on email/OOO change or user deletion
     description: |
       Consumer: AuthZ Enrichment Service
@@ -742,6 +801,8 @@ operations:
     action: receive
     channel:
       $ref: '#/channels/workflowServiceQueue'
+    tags:
+      - $ref: '#/components/tags/published'
     summary: Workflow Service reacts to OOO changes and user deletion
     description: |
       Consumer: Workflow Service
@@ -762,6 +823,45 @@ operations:
       - $ref: '#/channels/workflowServiceQueue/messages/UserAvailabilityChanged'
       - $ref: '#/channels/workflowServiceQueue/messages/UserDeleted'
 
+  # ── Inbound operation — the only event this service consumes (LLD §7.1) ────
+  consumeTenantOffboarded:
+    action: receive
+    channel:
+      $ref: '#/channels/tenantOffboardedQueue'
+    tags:
+      - $ref: '#/components/tags/consumed'
+    summary: Consume TenantOffboarded — drives the tenant-wide GDPR PII scrub
+    description: |
+      Consumer: this service (iam-user-profile)
+      Producer: Realm Provisioner, after realm export+delete is verified
+      Queue   : tenant-lifecycle-user-profile-q  |  DLQ: tenant-lifecycle-user-profile-q-dlq
+      Filter  : EventType = TenantOffboarded (no other iam.tenant.events type is delivered)
+
+      This is a consume-side reaction, not a request/response call. On receipt:
+        1. Dedup on the envelope id against processed_events — skip if already applied.
+        2. Batch-scrub (LIMIT 1000 loop, RLS-scoped to tenant_id) every not-already-
+           'deleted' users row for the tenant to the same PII-erased terminal state
+           as the per-user GDPR delete (LLD §8.7a): display_name, phone, job_title,
+           credentials, email, username, timezone, and locale are reset; the
+           user_availability / user_llm_preferences / user_notification_preferences /
+           user_emails rows for each user are deleted.
+        3. Signature erasure is deferred to the signature-erasure reconciler (K2),
+           exactly as in the per-user path — signature_key/signature_image_hash are
+           preserved with signature_erasure_pending=true until confirmed erased.
+      Redelivery is a safe no-op — the scrub re-selects only not-yet-scrubbed rows,
+      matching the tenant-offboarding saga's resumability guarantee.
+
+      Deliberately does NOT emit a per-user UserDeleted fan-out (LLD §8.7a) — the
+      tenant-level TenantOffboarded is already the authoritative audit signal, and
+      the realm is deleted so no user of the tenant can authenticate regardless.
+      Deliberately does NOT run the inbound-delegate-pointer sweep (J1) either —
+      delegation pointers are tenant-scoped, so scrubbing the whole tenant leaves
+      no surviving delegator in another tenant to dangle.
+
+      Idempotency key: (id, consumer="tenant-lifecycle") in processed_events.
+    messages:
+      - $ref: '#/channels/tenantOffboardedQueue/messages/TenantOffboarded'
+
 components:
   securitySchemes:
     iamRole:
@@ -769,6 +869,27 @@ components:
       name: Authorization
       in: header
       description: AWS IAM role attached to the pod via IRSA (IAM Roles for Service Accounts).
+
+  tags:
+    published:
+      name: published
+      description: |
+        This service is the producer. Emitted onto the iam-user-events SNS topic
+        via the transactional outbox (LLD §7.3/§7.4); the four UserProvisioned /
+        UserUpdated / UserAvailabilityChanged / UserDeleted messages, the
+        publishUserEvents send operation, and the downstream fan-out receive
+        operations (Audit/AuthZ/Workflow — informational, documenting how other
+        teams consume what this service publishes) all carry this tag.
+    consumed:
+      name: consumed
+      description: |
+        This service is the consumer, not the producer. Per LLD §7.1, User Profile
+        does not appear as a consumer in the HLD §9.1 SNS/SQS topology except for
+        this one subscription: TenantOffboarded on iam.tenant.events, which drives
+        the tenant-wide GDPR PII scrub (LLD §8.7a). Canonical schema ownership for
+        anything tagged consumed sits with the producing service's own spec, not
+        this file — treat these definitions as this service's consumer-side
+        documentation, kept in sync with upstream, not as the source of truth.
 
   messageTraits:
     glueWireFormat:
@@ -787,6 +908,8 @@ components:
       x-owner:
         team: team-user-platform
         slack: "#user-events"
+      tags:
+        - $ref: '#/components/tags/published'
       contentType: application/json
       traits:
         - $ref: '#/components/messageTraits/glueWireFormat'
@@ -825,6 +948,8 @@ components:
       x-owner:
         team: team-user-platform
         slack: "#user-events"
+      tags:
+        - $ref: '#/components/tags/published'
       contentType: application/json
       traits:
         - $ref: '#/components/messageTraits/glueWireFormat'
@@ -862,6 +987,8 @@ components:
       x-owner:
         team: team-user-platform
         slack: "#user-events"
+      tags:
+        - $ref: '#/components/tags/published'
       contentType: application/json
       traits:
         - $ref: '#/components/messageTraits/glueWireFormat'
@@ -903,6 +1030,8 @@ components:
       x-owner:
         team: team-user-platform
         slack: "#user-events"
+      tags:
+        - $ref: '#/components/tags/published'
       contentType: application/json
       traits:
         - $ref: '#/components/messageTraits/glueWireFormat'
@@ -928,6 +1057,46 @@ components:
             Subject:
               dataType: String
               description: Dynamic — set from envelope.subject at publish time (the user_id this event is about). Enables per-subject SNS filter policies (v1.3.0 addition).
+
+    # ── Consumed message (LLD §7.1) ──────────────────────────────────────────
+    # Producer is the Realm Provisioner, not this service. Documented here as
+    # this service's consumer-side contract — see the "consumed" tag description
+    # and the tenantOffboardedQueue channel note for the ownership caveat.
+    TenantOffboarded:
+      name: TenantOffboarded
+      title: Tenant Offboarded
+      summary: |
+        Consumed by this service (not published). Produced by the Realm Provisioner
+        once a tenant's Keycloak realm export+delete is verified; drives this
+        service's tenant-wide GDPR PII scrub (LLD §7.1, §8.7a).
+      x-lifecycle:
+        status: active    # active | deprecated | retired — see ARCHITECTURE.md § Schema Lifecycle
+      x-owner:
+        team: team-tenant-lifecycle   # producing team — NOT team-user-platform
+        slack: "#tenant-lifecycle"
+      tags:
+        - $ref: '#/components/tags/consumed'
+      contentType: application/json
+      traits:
+        - $ref: '#/components/messageTraits/glueWireFormat'
+      payload:
+        $ref: '#/components/schemas/TenantOffboardedEnvelope'
+      bindings:
+        sns:
+          messageAttributes:
+            EventType:
+              dataType: String
+              value: TenantOffboarded
+              description: Set by the producer (Realm Provisioner). This is the value this service's SNS filter policy on tenant-lifecycle-user-profile-q matches against.
+            TenantID:
+              dataType: String
+              description: Dynamic — the tenant being offboarded. Matches envelope.tenant_id.
+            Source:
+              dataType: String
+              description: Publishing service identifier — expected "iam-realm-provisioner".
+            EventID:
+              dataType: String
+              description: Dynamic — envelope id. This service uses it as the processed_events dedup key (consumer="tenant-lifecycle").
 
   schemas:
     # ── Shared envelope base ─────────────────────────────────────────────────
@@ -1327,3 +1496,65 @@ components:
           type: string
           format: date-time
           description: UTC timestamp of the soft-delete and PII scrub.
+
+    # ── Consumed event schemas (LLD §7.1) ────────────────────────────────────
+    # Not built on EventEnvelopeBase deliberately: that schema's type enum is
+    # scoped to this service's own published user.* events, so reusing it here
+    # would let a producer-side change to iam.tenant.events silently widen or
+    # break this service's outbound event enum. Kept as a separate, minimal,
+    # self-contained envelope instead. Canonical ownership is the Realm
+    # Provisioner's own AsyncAPI spec — treat this as consumer-side documentation
+    # to be kept in sync with upstream, not as the source of truth for it.
+    TenantOffboardedEnvelope:
+      type: object
+      required:
+        - id
+        - type
+        - tenant_id
+        - source
+        - time
+        - data
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: |
+            Producer-assigned envelope id. This service uses it as the
+            processed_events dedup key (consumer="tenant-lifecycle") — redelivery
+            with a previously-seen id is a safe no-op.
+        type:
+          type: string
+          const: TenantOffboarded
+        tenant_id:
+          type: string
+          format: uuid
+          description: The tenant whose realm export+delete has been verified.
+        source:
+          type: string
+          description: Publishing service identifier — expected "iam-realm-provisioner".
+          example: "iam-realm-provisioner"
+        time:
+          type: string
+          format: date-time
+          description: UTC time the envelope was emitted by the producer.
+        data:
+          $ref: '#/components/schemas/TenantOffboardedPayload'
+
+    TenantOffboardedPayload:
+      type: object
+      required:
+        - tenant_id
+      additionalProperties: true
+      description: |
+        Canonical schema owned by the Realm Provisioner (tenant-offboarding-workflow.md).
+        Documented here only as this service's consumer-side contract (LLD §7.1, §8.7a) —
+        verify against the upstream spec before relying on fields beyond tenant_id.
+      properties:
+        tenant_id:
+          type: string
+          format: uuid
+          description: The tenant to scrub. Drives the batched scrub loop in LLD §8.7a.
+        offboarded_at:
+          type: string
+          format: date-time
+          description: UTC timestamp the offboarding was finalized by the Realm Provisioner.

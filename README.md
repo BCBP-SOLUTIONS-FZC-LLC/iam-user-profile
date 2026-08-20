@@ -146,7 +146,7 @@ iam-user-profile/
 │   └── adapter/
 │       ├── inbound/
 │       │   ├── http/                  # Gin handlers, DTOs, middleware; also serves /asyncapi and /swagger UI
-│       │   └── consumer/              # SQS consumer (wired, empty subscription at MVP)
+│       │   └── consumer/              # SQS consumer — TenantOffboarded -> ScrubTenant (tenant-wide GDPR scrub); other event types no-op
 │       └── outbound/
 │           ├── postgres/              # Repository implementations + golang-migrate migrations + MaintenanceSweeper
 │           ├── valkey/                # Cache (go-redis/v9)
@@ -154,7 +154,7 @@ iam-user-profile/
 │           ├── s3/                    # Signature object store (aws-sdk-go-v2)
 │           └── metrics/               # Custom Prometheus counters (iam_users_*, iam_signatures_*, …)
 ├── pkg/requestctx/                    # Typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}
-├── api/asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas
+├── api/asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas, plus the one inbound TenantOffboarded subscription (tagged `published`/`consumed`)
 ├── docs/
 │   ├── swagger/                       # Auto-generated Swaggo output (checked in)
 │   └── architecture/                  # README + mermaid/*.mmd source diagrams
@@ -188,15 +188,15 @@ Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, 
 | **Cache** | Valkey (Redis-compatible) | User profiles cached 5 min ± 30 s jitter; invalidated on write |
 | **Events** | AWS SNS + transactional outbox | `platform-events` — outbox runner polls every 500 ms |
 | **Signature storage** | AWS S3 | Tenant-scoped prefix `<tenant_id>/`; presigned PUT URLs expire in 300 s |
-| **Message queue** | AWS SQS | Consumer wired; empty subscription at MVP (forward-compat) |
+| **Message queue** | AWS SQS | One active inbound subscription — `tenant-lifecycle-user-profile-q` (`TenantOffboarded` from the Realm Provisioner's `iam.tenant.events`), driving the tenant-wide GDPR scrub |
 
 ### Shared library dependencies
 
 | Library | Version | Purpose |
 |---------|---------|---------|
-| `platform-gincommon` | v1.2.0 | HTTP middleware, Zap logging, OTel tracing, Prometheus metrics |
-| `platform-pgcommon` | v1.1.1 | pgx/v5 pool, RLS GUC injection, migrations, error helpers |
-| `platform-events` | v1.3.0 | Transactional outbox, SNS publisher, SQS consumer |
+| `platform-gincommon` | v1.3.0 | HTTP middleware, Zap logging, OTel tracing, Prometheus metrics |
+| `platform-pgcommon` | v1.2.1 | pgx/v5 pool, RLS GUC injection, migrations, error helpers |
+| `platform-events` | v1.4.0 | Transactional outbox, SNS publisher, SQS consumer |
 
 ---
 
@@ -456,6 +456,8 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
 
 **Idempotency:** The `id` field is a UUID v7. Record `(id, consumer_name)` in a `processed_events` table and skip duplicates — the outbox uses at-least-once delivery.
 
+> This section covers the direction you'll integrate with most: subscribing to what this service publishes. For completeness, this service also has exactly one *inbound* subscription of its own — `TenantOffboarded` on `iam.tenant.events` (produced by the Realm Provisioner, drives the tenant-wide GDPR scrub). It isn't something other services call or publish to, so it's not covered here; see `api/asyncapi.yaml` (tagged `consumed`) or the `GET /asyncapi` viewer's "Consumed Messages" section if you need its schema.
+
 ### 10. Handling errors
 
 **Validation errors (422)** — field-level array, returned for input problems:
@@ -647,7 +649,7 @@ Two API documentation viewers are available when `APP_ENV` is not `production`. 
 | **Swagger UI** | `http://localhost:8080/swagger/index.html` | Interactive REST API explorer — try-it-out, model schemas, authentication headers |
 | **AsyncAPI viewer** | `http://localhost:8080/asyncapi` | Event contract browser — SNS message types, payload schemas, Glue wire-format docs, deep-linking to individual fields via `#schema-X.fieldName` |
 
-The AsyncAPI viewer shows an environment badge (`DEV` / `STAGING` / `PROD`) driven by the `ENV` environment variable (green / amber / red). Search, expand/collapse per schema, copy field names, and light/dark mode are all built in — no CDN dependencies, rendered server-side.
+The AsyncAPI viewer shows an environment badge (`DEV` / `STAGING` / `PROD`) driven by the `ENV` environment variable (green / amber / red). Search, expand/collapse per schema, copy field names, and light/dark mode are all built in — no CDN dependencies, rendered server-side. Messages render in two separate sections — **Published Messages** (this service is the producer — `SEND` badge) and **Consumed Messages** (this service is the subscriber — `RECEIVE` badge) — driven by the `published`/`consumed` tags in `api/asyncapi.yaml`.
 
 ```bash
 # Open after make run
@@ -695,8 +697,11 @@ make docker-up
 | `user-audit-q` | SQS queue (all events) | `http://localhost:4566/000000000000/user-audit-q` |
 | `user-authz-q` | SQS queue (user.updated, user.availability.changed, user.deleted) | `http://localhost:4566/000000000000/user-authz-q` |
 | `user-wf-q` | SQS queue (user.availability.changed, user.deleted) | `http://localhost:4566/000000000000/user-wf-q` |
+| `tenant-lifecycle-user-profile-q` | SQS queue — **inbound**, this service's own consumer (`SQS_QUEUE_URL`) | `http://localhost:4566/000000000000/tenant-lifecycle-user-profile-q` |
 
 The queue is subscribed to the topic with `RawMessageDelivery=true` — SQS bodies are plain JSON envelopes, not wrapped in an SNS notification object.
+
+`tenant-lifecycle-user-profile-q` is different from the three queues above it: it's not a fan-out subscriber to `iam-user-events` — it's the one queue *this service* consumes from (`TenantOffboarded`, produced in real environments by the Realm Provisioner on `iam.tenant.events`). There's no local SNS topic or subscription for it, since there's no local producer for `iam.tenant.events`; see Step 4a below to exercise it directly.
 
 #### Step 2 — Verify SNS/SQS exist
 
@@ -791,6 +796,26 @@ curl -s -X PUT http://localhost:8080/api/v1/users/$USER_ID/availability \
 curl -s -X DELETE http://localhost:8080/api/v1/internal/users/$USER_ID \
   -H "x-user-id: $USER_ID" -H "x-tenant-id: $TENANT_ID" \
   -H "x-tenant-roles: iam-system" | jq .
+```
+
+#### Step 4a — Trigger the inbound path (`TenantOffboarded`)
+
+Everything above is the *outbound* direction (this service publishing). This service also **consumes** exactly one event — `TenantOffboarded` — on the `tenant-lifecycle-user-profile-q` queue created in Step 1. There's no local SNS topic for it (no local producer), so exercise the consumer by sending directly to the queue:
+
+```bash
+docker compose exec localstack \
+  awslocal sqs send-message \
+    --queue-url http://localhost:4566/000000000000/tenant-lifecycle-user-profile-q \
+    --message-body "{\"id\":\"$(python3 -c 'import uuid; print(uuid.uuid4())')\",\"type\":\"TenantOffboarded\",\"source\":\"iam-realm-provisioner\",\"specversion\":\"1\",\"tenant_id\":\"$TENANT_ID\",\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"data\":{\"tenant_id\":\"$TENANT_ID\"}}" \
+    --region ap-south-1
+```
+
+The service's SQS consumer picks this up, dedups on `id` against `processed_events`, and scrubs every not-already-deleted `users` row for `tenant_id` to the same PII-erased state as a per-user GDPR delete (LLD §8.7a) — no per-user `UserDeleted` event is emitted for this path. Confirm with:
+
+```bash
+docker compose exec postgres \
+  psql -U user_profile_app -d user_profile -c \
+  "SELECT id, status, display_name, email FROM users WHERE tenant_id = '$TENANT_ID';"
 ```
 
 #### Step 5 — Read messages from SQS

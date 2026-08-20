@@ -533,6 +533,16 @@ sequenceDiagram
 
 **Schema name convention.** `event_type` is dot-lowercase on the wire (Cloud-Events convention). Glue Schema Registry stores schemas under **PascalCase** names because AsyncAPI `components/messages/*` entries use PascalCase, and `schema-gov extract` derives Glue names from those. `domain.GlueSchemaName(eventType)` is the single mapping function — the `GlueCodec` calls it at startup to fetch the schema version ID for each registered event type. If a new event is added, register both sides of the mapping there.
 
+**Consumed event types:**
+
+This service is a producer for the four events above and, separately, a **consumer** for exactly one event on a different topic (`iam.tenant.events`, owned by the Realm Provisioner — LLD §7.1). The two directions are unrelated topics/registries and are kept visually distinct: `api/asyncapi.yaml` tags every message and operation `published` or `consumed` via `components.tags`, and the `GET /asyncapi` viewer renders them as separate "Published Messages" / "Consumed Messages" sections rather than one undifferentiated list (see Developer tools below).
+
+| Type (`EventType` SNS attribute) | Producer | Queue this service owns | Data key fields | Drives |
+|------|------|------|--------------------|---------------|
+| `TenantOffboarded` | Realm Provisioner | `tenant-lifecycle-user-profile-q` (DLQ `-dlq`) | `tenant_id` | Tenant-wide GDPR PII scrub (LLD §8.7a) — batched, idempotent via `processed_events`, no per-user `UserDeleted` fan-out |
+
+Canonical schema ownership for `TenantOffboarded` sits with the Realm Provisioner's own AsyncAPI spec, not this repo — the `TenantOffboardedEnvelope`/`TenantOffboardedPayload` schemas in `api/asyncapi.yaml` are this service's consumer-side documentation and must be kept in sync with the upstream contract manually; they deliberately do not extend `EventEnvelopeBase` (whose `type` enum is scoped to this service's own `user.*` events) for that reason.
+
 **Consumer contract — events are informational, not authorization grants**
 
 Events describe what happened in this service at the time they were published. They are **not** an authorization mechanism and must not be treated as one.
@@ -956,7 +966,7 @@ Two API documentation viewers are registered in `cmd/server/main.go` when `APP_E
 
 | Handler | File | Route | Purpose |
 |---------|------|-------|---------|
-| `AsyncAPIHandler` | `asyncapi.go` | `GET /asyncapi` | Server-side HTML renderer for `api/asyncapi.yaml`. Parses the AsyncAPI 3.0 spec at request time, renders sorted message and schema cards with: real-time search, expand/collapse, required-field row highlights, `$ref` clickable links, example values, copy-to-clipboard, active sidebar link, deep-linking via `#schema-X.fieldName`. |
+| `AsyncAPIHandler` | `asyncapi.go` | `GET /asyncapi` | Server-side HTML renderer for `api/asyncapi.yaml`. Parses the AsyncAPI 3.0 spec at request time, renders sorted message and schema cards with: real-time search, expand/collapse, required-field row highlights, `$ref` clickable links, example values, copy-to-clipboard, active sidebar link, deep-linking via `#schema-X.fieldName`. Messages/operations are split into separate "Published Messages" (SEND badge) and "Consumed Messages" (RECEIVE badge) sections by `components.tags.published`/`.consumed` — see Event and outbox flow above. |
 | `SwaggerThemeHandler` | `swagger_theme.go` | (intercepted at `/swagger/index.css`) | Serves BCBP brand CSS overrides injected into Swagger UI by a wrapper closure in `main.go` that intercepts the `index.css` subrequest from `gin-swagger`'s wildcard handler. |
 | `SwaggerInitializerHandler` | `swagger_initializer.go` | (intercepted at `/swagger/swagger-initializer.js`) | Serves a custom `swagger-initializer.js` that includes `KeepModelTogglePlugin` — preserves model collapse toggles after expand for array-type nested schemas. |
 
@@ -967,6 +977,7 @@ Two API documentation viewers are registered in `cmd/server/main.go` when `APP_E
 - `api/asyncapi.yaml` is read from disk on every request (no caching needed for a dev-only tool).
 - Property ordering is lexicographic (`sortedKeys[T]`) to eliminate random map-iteration noise across page loads.
 - Deep-link format: `#schema-UserProvisionedPayload.email` — hash contains `.` to signal field-level linking; HTML `id` uses `--` separator (`field--UserProvisionedPayload--email`) because `.` is invalid in element IDs.
+- Messages and schemas render from `sortedKeys()` over the full `components.messages`/`components.schemas` maps, not a hardcoded name list — a prior version of `renderPage` walked a fixed `[]string{"UserProvisioned", ...}` allowlist for the main-content sections while the sidebar iterated the real map, so any message/schema not in that list (e.g. `TenantOffboarded` when it was added) got a working sidebar link to a card that never rendered. `splitMessagesByDirection` partitions the message map into published/consumed name lists once per render, reused by both the sidebar and the two Messages sections.
 - Dark/light preference is persisted to `localStorage` under the key `asyncapi-theme`.
 - The environment badge (DEV / STAGING / PROD) is driven by the `ENV` environment variable, independent of `APP_ENV`.
 
