@@ -13,7 +13,11 @@ info:
       bytes 2-17 : schema version UUID (big-endian)
 
     Glue registry : iam-user-events  (ap-south-1, JSON data format)
-    Schemas       : one per event type, named by dot-notation event type string (e.g. user.provisioned)
+    Schemas       : one per event type, named by the PascalCase Glue schema name
+                    (e.g. UserProvisioned) that domain.GlueSchemaName maps the
+                    dot-notation event type (e.g. user.provisioned) to — the
+                    dot-notation string is the envelope `type`/SNS `EventType`
+                    attribute value, not the Glue registry schema name
 
     Schema versioning: the authoritative schema version identifier is the 16-byte
     UUID in the Glue wire-format header (bytes 2–17). The same UUID is echoed into

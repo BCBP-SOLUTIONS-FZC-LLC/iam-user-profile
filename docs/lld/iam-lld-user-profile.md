@@ -8,14 +8,15 @@
 | Service | User Profile Service (`iam-user-profile`) |
 | Parent design | IAM High-Level Design v1.39 (Approved for LLD) |
 | Subsystem | Identity & Access Management |
-| Version | 0.37 (Draft — `api/embed.go` added to the §3/README/ARCHITECTURE.md directory trees; package-dependency diagram resynced) |
+| Version | 0.38 (Draft — §7.3.1 Glue schema-name claim from rev 0.35 was itself wrong; reverted to PascalCase and root cause fixed in `api/asyncapi.yaml`) |
 | Date | June 2026 |
 | Status | Draft for review |
 | Audience | Platform engineering, security, SRE |
 | Owner database | RDS PostgreSQL `user_profile` |
-| Revision | 0.37 (2026-08-20): **Follow-up to rev 0.36 — `api/embed.go` (new in that revision) was missing from every directory-tree overview in this LLD, README.md, and ARCHITECTURE.md; added it to all three.** §3's package-layout tree now lists `api/embed.go` alongside `api/asyncapi.yaml`; README's Architecture tree does the same. **Separately, while touching ARCHITECTURE.md's Package dependency graph to add an `api` node: found and fixed a pre-existing, unrelated drift — the diagram embedded in ARCHITECTURE.md had fallen out of sync with its own named source file, `docs/architecture/mermaid/package-dependencies.mmd`.** The embedded copy was missing the `consumer`, `metrics`, and `eventschema` nodes/edges that the `.mmd` file already had (i.e., the `.mmd` had been updated at some point without the embedded copy being re-synced, the opposite direction of drift from a typical stale-source problem). Re-synced the embedded diagram to match the `.mmd` file exactly, then added the new `api` node (`api/embed.go`'s `AsyncAPISpec []byte`) and its one edge (`http_h --> api`, the only importer) to both. No schema/API/event *behavior* changed — this revision is documentation-only, closing a gap the previous revision left and fixing an older, unrelated diagram-sync bug found in the same file while doing so. |
-| Revision | 0.36 (2026-08-20): **Code fix (not LLD content, but recorded here per convention): `GET /asyncapi` and `GET /asyncapi.yaml` were reading `api/asyncapi.yaml` off disk at runtime via `os.ReadFile`, but the Dockerfile's distroless final stage copies only the two compiled binaries — never the source tree — into the image. Outside `APP_ENV=production` these routes are active by default (`DocsConfig.active()`: `Environment != "production" \|\| Enabled`), so any real deployed pod hitting either route would 500, silently, in every environment this was ever actually tested short of `make run` from a source checkout.** Fixed by porting `iam-tender-acl`'s identical fix for the identical problem (same viewer code, same distroless-binary-only Dockerfile pattern): added `api/embed.go` with a `//go:embed asyncapi.yaml` `AsyncAPISpec []byte`, so the spec compiles into the binary and needs no on-disk file at runtime. `internal/adapter/inbound/http/asyncapi.go`: `readAsyncSpec(path string)` → `parseAsyncSpec(raw []byte)` (parses `apispec.AsyncAPISpec` instead of a file path); `AsyncAPIYAMLHandler` now serves `apispec.AsyncAPISpec` directly instead of its own `sync.Once`-cached disk read (no cache needed — it's already an in-memory `[]byte`). Test fallout: the three tests that exercised the old file-not-found/invalid-YAML paths via `t.Chdir` (`TestAsyncAPIHandler_FileNotFound_Returns500`, `TestAsyncAPIHandler_InvalidYAML_Returns500`, `TestAsyncAPIHandler_DirectReadFileError_Covers500Path`) tested a failure surface that no longer exists and were replaced with direct handler tests against the real embedded spec; `asyncapi_coverage_test.go`'s three `readAsyncSpec` tests were replaced with `parseAsyncSpec` equivalents plus a new regression test (`TestLoadAsyncSpec_RealEmbeddedSpec`) asserting the embed actually resolves to a real, parseable spec — a safety net so a future embed misconfiguration fails loudly in CI rather than silently 500ing only once deployed. **Two smaller inaccuracies caught and corrected alongside, both pre-existing (from rev 0.35, not introduced by this fix):** `api/asyncapi.yaml`'s `TenantOffboarded` operation/message/schema descriptions cited the `processed_events` dedup consumer name as `consumer="tenant-lifecycle"` — the actual hardcoded value in `internal/adapter/outbound/postgres/processed_events_repository.go`'s `consumerName` constant is `"user_event_consumer"` (this service has only one inbound consumer today, so the constant isn't per-event-type); corrected in all three places. ARCHITECTURE.md's AsyncAPI viewer design notes said the spec was "read from disk... baked into the container image" — already an unverified assumption before this fix, and describing the wrong mechanism after it; corrected to describe the `go:embed` mechanism and the still-accurate `sync.Once` parse-cache behavior. No schema/API/event *behavior* changed by the two smaller corrections — only the embed fix changes behavior, and only by making previously-500ing routes work. |
-| Revision | 0.35 (2026-08-20): **`api/asyncapi.yaml` gains a formal inbound side, and README.md/ARCHITECTURE.md are reconciled against the as-built code.** Previously `api/asyncapi.yaml` only defined the outbound `iam-user-events` contract; §7.1's inbound `TenantOffboarded` subscription existed only as LLD prose. Added to the spec: a `sqsTenantLifecycle` server, `tenantOffboardedQueue` channel, `consumeTenantOffboarded` receive operation, `TenantOffboarded` message, and `TenantOffboardedEnvelope`/`TenantOffboardedPayload` schemas (deliberately not built on `EventEnvelopeBase`, whose `type` enum is scoped to this service's own `user.*` events) — and a new `components.tags` pair (`published`/`consumed`) applied to every message and operation in the file, so the direction of each is explicit rather than inferred from context (§7.3). **Code change (not LLD, but read this LLD's own description of it):** `internal/adapter/inbound/http/asyncapi.go`'s `GET /asyncapi` viewer was updated to read these tags and render "Published Messages"/"Consumed Messages" as separate sidebar groups and page sections; this also fixed a latent bug where `renderPage` walked a hardcoded `[]string` name list for the main-content Messages/Schemas sections while the sidebar iterated the real map — any entry not in that list got a dead sidebar link (harmless until `TenantOffboarded` was the first entry to actually hit it). **README.md/ARCHITECTURE.md alignment (doc-only, no LLD content changed):** corrected README's package-layout tree and storage/messaging table, which still said the SQS consumer had "empty subscription at MVP" — stale since the `TenantOffboarded` subscription went live (§7.1, already correctly described elsewhere in this LLD and in `.claude/CLAUDE.md`); corrected README's shared-library version table (`platform-gincommon` v1.2.0→v1.3.0, `platform-pgcommon` v1.1.1→v1.2.1, `platform-events` v1.3.0→v1.4.0) to match `go.mod`; added the `tenant-lifecycle-user-profile-q` row and a worked example to README's local-dev LocalStack section, which listed only the three outbound fan-out queues despite `scripts/init-localstack.sh` already provisioning the inbound queue; added a "Consumed event types" table to ARCHITECTURE.md's Event and outbox flow section, mirroring its existing "Published event types" table. No schema/API/event *behavior* changed by any of this — the inbound subscription and its scrub behavior already existed and were already correctly described in §7.1/§8.7a; this revision only formalizes it in the machine-readable contract and brings the other two docs into agreement with this LLD and the code.
+| Revision | 0.38 (2026-08-21): **Rev 0.35's §7.3.1 "correction" (Glue schema names are dot-notation, not PascalCase) was itself wrong — reverted, and the root cause fixed in `api/asyncapi.yaml`.** Rev 0.35 changed the Registry layout table from PascalCase (`UserProvisioned`, …) to dot-notation (`user.provisioned`, …) on the strength of `api/asyncapi.yaml`'s own `info.description` text, which made the same claim. Traced through the actual runtime path instead of trusting the comment: `internal/adapter/outbound/eventbus/codec.go`'s `fetchVersionID` calls `domain.GlueSchemaName(eventType)` — an explicit `switch` mapping `user.provisioned` → `UserProvisioned` etc. — and passes that **PascalCase** result as `SchemaId.SchemaName` in the AWS `glue.GetSchemaVersionInput` call. That is what Glue actually looks up; the registry has never held dot-notation schema names. `api-and-events.md` already had this right ("Schema names in the registry are PascalCase per LLD §7.3.1") and was not touched by rev 0.35's change, so the two `.claude/` and LLD docs briefly disagreed with each other. Reverted the Registry layout table to PascalCase and rewrote the naming-forms note to trace the actual code path rather than cite the YAML comment. **Root cause, fixed in the same pass (code fix, not LLD):** `api/asyncapi.yaml`'s `info.description` itself asserted the wrong convention ("named by dot-notation event type string") — this is presumably what rev 0.35 was trusting when it made the same mistake. Corrected in `api/asyncapi.yaml` to describe the real PascalCase-via-`domain.GlueSchemaName` mechanism. No schema/API/event *behavior* changed — the actual Glue lookups were always correct; only a description string in `api/asyncapi.yaml` and this LLD's transcription of it were wrong. |
+| Revision | 0.37 (2026-08-21): **§3 package tree reconciled against the as-built repository (`find internal cmd api pkg deploy test docs`), the same "documented layout ≠ real tree" audit applied to §4 in rev 0.28/0.30/0.33.** The tree had drifted materially: it showed a single `cmd/server` composition root and omitted **`cmd/reconciler/`** (the signature-erasure CronJob binary, §13) and `cmd/server/swagger_info.go`; it was missing three ports (`event_publisher_context.go`, `idempotency.go`, `logger.go`), four services (`signature_erasure_service.go`, `validator.go`, `helpers.go`, `logging.go`), and most of `internal/adapter/inbound/http/` (`internal_handler.go`, `router.go`, `middleware.go`, `enums.go`, `errors.go`, `validation.go`, `asyncapi.go`, `swagger_initializer.go`, `swagger_theme.go`); it omitted the `internal/adapter/outbound/metrics/` adapter, the `internal/eventschema/` package (the four JSON Schemas + loader referenced throughout §7), the `pkg/requestctx/` package, `api/embed.go`, and `deploy/iam/` + `deploy/monitoring/`. It also listed items that do not exist — a `test/smoke/` directory (smoke tests live in `.github/scripts/smoke-tests.sh`) and per-environment `values-{dev,staging,prod}.yaml` (the chart has a single `values.yaml`) — and understated `test/` (which has a large `test/unit/<pkg>/` tree). The §3 intro was corrected from "the only composition root" to the two real roots, with a pointer to the CI arch-lint (`.go-arch-lint.yml`). No code changed — this revision only corrects the LLD's description of the on-disk layout. |
+| Revision | 0.36 (2026-08-21): **§7.3 now links to the co-located `api/asyncapi.yaml` instead of embedding it.** This is the in-repository copy of the LLD (`docs/lld/`), so the spec sits two directories up at [`../../api/asyncapi.yaml`](../../api/asyncapi.yaml); reproducing its ~1560 lines inline duplicated the contract and invited drift — precisely the anti-duplication rationale rev 0.29 applied to the REST/OpenAPI spec, and the reason `api/asyncapi.yaml` is already declared the single source of truth (§7.3, §7.2). The verbatim embed added in rev 0.35 is replaced by a reference block; the "What defines" structural bullets and the §7.3.1 Glue reconciliation are retained. (The standalone published copy under `docs/IAM_service/` may still carry the full embed for readers who do not have the repo checked out — the two are intentionally allowed to differ on *embed-vs-link* only, never on content.) No schema/API/event content changed. |
+| Revision | 0.35 (2026-08-20): **§7.3 now reproduces the complete as-built `api/asyncapi.yaml` verbatim, replacing the ~114-line hand-simplified skeleton the LLD previously carried.** The skeleton was materially thinner than — and in places inconsistent with — the real 1564-line contract: it defined only the four produced messages with flat payloads and omitted the file's `servers` block (the SNS topic + four SQS consumer servers), the four consumer channels (`auditLogQueue`/`authzEnrichmentQueue`/`workflowServiceQueue`/`tenantOffboardedQueue`), the consumed **`TenantOffboarded`** message and its `consumeTenantOffboarded` receive operation, the per-event `*Envelope` wrappers composing `EventEnvelopeBase`, the `messageTraits.glueWireFormat` 18-byte Glue wire-format header, the `additionalProperties: true` open-schema contract, and the entire `info.x-*` governance suite (`x-forward-compatibility`, `x-semantic-contract`, `x-consumer-sdk`, `x-version-governance`, `x-usage-override`) plus the 256 KB/240 KB size limits and `.v2` evolution rules. The §7.3 "What defines" bullets were rewritten to describe the real structure. **§7.3.1 Glue schema-name correction:** the registry table listed PascalCase names (`UserProvisioned`, …); the as-built file names Glue schemas by the **dot-notation** event-type string (`user.provisioned`, `user.updated`, `user.availability.changed`, `user.deleted`) — corrected, with a note distinguishing the three deliberate naming forms (PascalCase AsyncAPI message + `EventType` attribute; dot-notation Glue schema + envelope `type`). This supersedes rev 0.32's claim that the Glue schema-name mapping and channel/message set were "already fully aligned" — that check compared against the skeleton, not the full file. No schema/API/event *behavior* changed — this revision only brings the LLD's embedded contract into byte-for-byte agreement with `api/asyncapi.yaml`. |
 | Revision | 0.34 (2026-08-20): **§8.8's 18 per-endpoint sequence diagrams and the remaining §16 register items audited against the code — 7 fixes, the most severe being two diagrams whose core mechanism was entirely fictional.** **§8.8.1 (`GET /users/:id`):** the diagram showed a cache-first read (`GET`/`SET up:user`) — **this endpoint never touches Valkey**; both code paths (`GetUserForDirectory`, `EnsureSelfProvisioned`) call Postgres directly, consistent with §6's own intro naming only `POST /users:batch` and `GET /llm-context` as the cached hot paths. **§8.8.12 (`DELETE .../signature`):** the diagram showed an immediate `UPDATE ... SET signature_key NULL` plus a synchronous post-commit S3 `DeleteObject` — the actual `ClearSignature` only sets `signature_erasure_pending=true`, deliberately preserves both signature fields, and makes zero S3 calls; erasure is 100% reconciler-driven, the identical pattern already corrected for §8.7 in rev 0.31 but never applied to this diagram. The as-built `signature_handler.go`'s own swaggo `@Description` made the same false "synchronous S3 delete" claim (likely the source the stale diagram was drawn from) — corrected alongside a misleading code comment on the same handler, and `docs/swagger/` regenerated. **§8.8.16 (`PATCH /internal/users/:id`):** the diagram showed one conditional SQL `UPDATE`/`CASE WHEN` — the actual `PatchIdentity` does a Go-level value-equality diff per field and skips the entire transaction when nothing changed (not just individual fields); also corrected cache invalidation from `up:user` alone to the actual three keys (`up:user`, `up:llmctx`, `up:sig`) — the `up:sig` line also had a stale "600s TTL" comment in the code itself, fixed to match the real ~300s `CacheBaseTTL` (rev 0.31 already corrected this TTL claim in the LLD's §6 table). **§8.8.5/§8.8.6/§8.8.7 (availability/LLM-prefs):** three smaller cache-key inaccuracies of the same class already found in §6/§8.9 — `PUT .../availability` and `PUT .../llm-preferences` each invalidate two keys, not the one previously shown; `GET .../llm-preferences` reads `up:llmprefs`, not `up:llmctx` (a different, undocumented-until-rev-0.31 key). **§16 register (1 fix):** B5 (and the matching §4.2 notes prose) claimed the `display_name_overridden`/`job_title_overridden` flags are "never exposed in the public API response body" — false; `UserResponse` (`dto.go`) declares both as ordinary JSON fields, populated on every read. The remaining ~30 checkable register items (A3, A5, A8, A9, B1, B4, C1, C3, C4, C7, C11, C12) were verified accurate; the rest are non-checkable process/HLD-version narrative. Diagrams §8.8.2/3/4/8/9/10/11/13/14/15/17/18 were not individually verified line-by-line in this pass and may warrant a future look. No schema/API/event *behavior* changed by the LLD corrections; the two code fixes (signature_handler.go's annotation/comment, provisioning_service.go's TTL comment) are documentation-only, no logic changed. |
 | Revision | 0.33 (2026-08-20): **§4.3/§4.4 reconciled against `internal/adapter/outbound/postgres/migrations/000001-000005` and `test/postgres/rls_test.go` — the same "documented DDL doesn't match as-built" bug class as rev 0.28/0.30, found in the one schema area (RLS) not yet audited.** **§4.3 (7 fixes):** the single monolithic `rls_check_tenant()` with an inline "fast path/slow path" was never the as-built design — corrected to the actual three-function split (`app_tenant_id()` for GUC parsing, `log_rls_violation()` for the sampled audit insert, `rls_check_tenant()` as the policy predicate calling both), with correct `STABLE`/`STRICT` qualifiers and parameter names. `rls_violation_log`'s `row_tenant_id`/`session_role` columns are nullable, not `NOT NULL`; its pruning index is `rls_violation_log_occurred_at_idx`, not `idx_rls_violation_log_time`; `NO FORCE ROW LEVEL SECURITY` is asserted explicitly alongside `DISABLE`. Policies are named `<table>_rls` (e.g. `users_rls`), not one shared `tenant_isolation` name — and, more significantly, `WITH CHECK` calls `rls_check_tenant(...)` identically to `USING`, not a bare `current_setting(...)` expression: the previous documentation would have meant write-side (INSERT/UPDATE) violations were never logged, when in fact they are. `admin_readonly`'s grant is an explicit per-table list (plus `NOLOGIN`), not `GRANT SELECT ON ALL TABLES IN SCHEMA public`. The migrator's `BYPASSRLS` grant also carries `CREATEROLE` (needed so migration `000005` can self-provision `admin_readonly` where Terraform hasn't already) and lives in `scripts/init-db.sql`, not a migration file. The documented "CI pipeline SQL check" for the BYPASSRLS/FORCE-RLS invariant was fictional in its exact form — it queried a nonexistent `pg_tables.forcerls` column — and is actually enforced by `test/postgres/rls_test.go`'s `TestAppRoleLacksBypassRLS`/`TestRLSForceEnabledOnTenantTables` Go integration tests (via `pg_class.relrowsecurity`/`relforcerowsecurity`), run through `make test-postgres`/`make ci`. **§4.4 (1 fix):** the migration history was consolidated at some point ("replaces legacy migrations 000001..000031") into today's six files; `signature_erasure_pending`/`last_idp_sync_at` are no longer separate additive migrations of their own (both are baked into `000001_schema.up.sql`'s baseline `CREATE TABLE`), and `idx_users_sig_erasure` is a plain `CREATE INDEX`, not `CREATE INDEX CONCURRENTLY` — both true of the pre-consolidation history, not the current migrations. No schema/API/event *behavior* changed — this revision only corrects the LLD's description of the as-built RLS mechanism and migration history. |
 | Revision | 0.32 (2026-08-20): **Three-way alignment check between `api/asyncapi.yaml`, `docs/swagger/swagger.yaml`, this LLD, and the code.** §9.1's claim that `expected_version` appears "on every mutable resource" was an over-generalization — `docs/swagger/swagger.yaml` and the code were already correct; corrected the LLD to name the actual four DTOs that carry it (`PatchUserRequest`, `PutAvailabilityRequest`, `PutLLMPrefsRequest`, `ConfirmSignatureRequest`) and to note `PutNotifPrefsRequest` has no version guard at all and the internal `PatchIdentityRequest` intentionally uses the separate `event_time` recency guard instead (§8.8.16). Separately (code fix, not LLD): `docs/swagger/swagger.yaml` was missing `403 insufficient_permissions` on all three internal endpoints (`POST /internal/users`, `PATCH /internal/users/:id`, `DELETE /internal/users/:id`) even though each handler can return it — the swaggo `@Failure` annotations on `internal_handler.go`'s `ProvisionUser`/`PatchIdentity`/`DeleteUser` were stale; added the missing annotations and regenerated `docs/swagger/`. **`api/asyncapi.yaml` three-way check (code fix, not LLD):** `api/asyncapi.yaml` and `internal/eventschema/user_updated.json` both correctly list `signature_version_id` as a valid `UserUpdated.changed_fields` value (added alongside the W3/GAP-01 signature-version-pinning work) and the JSON-Schema-based `eventbus.SchemaValidator` — the mechanism actually enforced at publish time — validates against that same list, so runtime behavior was always correct. The one thing behind was `internal/core/domain/events.go`'s `UserUpdatedPayload.ChangedFields` struct tag (`validate:"dive,oneof=..."`), a go-playground-validator tag that is never actually invoked for outbound domain events (only inbound HTTP DTOs use `binding.Validator`) but reads as authoritative documentation of allowed values — it was missing `signature_version_id`; corrected. Every other leg of the three-way check (payload schemas for all four event types, the `EventEnvelopeBase` required fields including `actor`, the Glue schema name mapping, channel/message names, and SNS `MessageAttribute` bindings) was already fully aligned across `api/asyncapi.yaml`, this LLD, and the code — no further discrepancies found. No schema/API/event *behavior* changed by either fix — both only correct previously-stale-but-inert documentation/struct-tag content. |
@@ -133,13 +134,16 @@ The frontend does not call User Profile directly. User Profile does not create d
 
 ## 3. Architecture and Package Layout
 
-The service follows the platform Clean Architecture / Ports-and-Adapters layout (HLD §15.3): dependencies point inward, `core/domain` imports nothing external, and `cmd/server/main.go` is the only composition root.
+The service follows the platform Clean Architecture / Ports-and-Adapters layout (HLD §15.3): dependencies point inward, `core/domain` imports nothing external, and wiring lives only in the two composition roots — `cmd/server/main.go` (the HTTP API) and `cmd/reconciler/main.go` (the signature-erasure CronJob, §13). Inward-only dependency direction is enforced in CI by `.go-arch-lint.yml` / `.github/scripts/arch-lint.sh` (§3.2).
 
 ```
 iam-user-profile/
 ├── cmd/
-│   └── server/
-│       └── main.go                       # composition root (wiring, see HLD §15.3)
+│   ├── server/                            # HTTP API composition root (wiring, HLD §15.3)
+│   │   ├── main.go
+│   │   └── swagger_info.go                # swaggo @info metadata for the generated OpenAPI spec
+│   └── reconciler/                        # signature-erasure reconciler CronJob (K2, §13)
+│       └── main.go
 ├── internal/
 │   ├── core/
 │   │   ├── domain/                        # entities, value objects, domain errors
@@ -156,43 +160,68 @@ iam-user-profile/
 │   │   │   ├── preferences_repository.go
 │   │   │   ├── cache.go
 │   │   │   ├── object_store.go            # S3 signature put/presign
-│   │   │   └── event_publisher.go
+│   │   │   ├── event_publisher.go
+│   │   │   ├── event_publisher_context.go # ctx-scoped publisher accessor (outbox inside the tx)
+│   │   │   ├── idempotency.go             # processed_events dedup port
+│   │   │   └── logger.go                  # logging port
 │   │   └── service/                       # use cases
 │   │       ├── user_service.go
-│   │       ├── availability_service.go
+│   │       ├── availability_service.go    # incl. SweepExpiredOOO in-process OOO sweep (§8.9)
 │   │       ├── preferences_service.go
 │   │       ├── llm_context_service.go
-│   │       └── provisioning_service.go    # applies inbound events → user rows
-│   └── adapter/
-│       ├── inbound/
-│       │   ├── http/                      # Gin handlers, DTOs, route registration
-│       │   │   ├── user_handler.go
-│       │   │   ├── availability_handler.go
-│       │   │   ├── preferences_handler.go
-│       │   │   ├── llm_context_handler.go
-│       │   │   ├── signature_handler.go
-│       │   │   └── dto.go
-│       │   └── consumer/                  # SQS consumer for Keycloak-derived events
-│       │       └── user_event_consumer.go
-│       └── outbound/
-│           ├── postgres/                  # repository impls + migrations/
-│           ├── valkey/                    # cache impl (go-redis/v9)
-│           ├── eventbus/                  # single-topic SNS publisher + outbox runner
-│           └── s3/                        # signature object store (aws-sdk-go-v2)
+│   │       ├── provisioning_service.go    # internal provisioning → user rows; ScrubTenant on TenantOffboarded (§8.7a)
+│   │       ├── signature_erasure_service.go # durable S3 signature erasure reconcile (K2, §13)
+│   │       ├── validator.go               # shared input/domain validation
+│   │       ├── helpers.go
+│   │       └── logging.go
+│   ├── adapter/
+│   │   ├── inbound/
+│   │   │   ├── http/                      # Gin handlers, DTOs, router, middleware, Swagger UI
+│   │   │   │   ├── user_handler.go
+│   │   │   │   ├── availability_handler.go
+│   │   │   │   ├── preferences_handler.go
+│   │   │   │   ├── llm_context_handler.go
+│   │   │   │   ├── signature_handler.go
+│   │   │   │   ├── internal_handler.go    # POST/PATCH/DELETE /internal/users (§5.3, §8.8.16)
+│   │   │   │   ├── router.go              # route registration
+│   │   │   │   ├── middleware.go          # RequireAuth, ContextMiddleware, GUC bridge
+│   │   │   │   ├── dto.go / enums.go / errors.go / validation.go
+│   │   │   │   ├── asyncapi.go            # serves the embedded api/asyncapi.yaml
+│   │   │   │   └── swagger_initializer.go / swagger_theme.go   # Swagger UI
+│   │   │   └── consumer/                  # SQS consumer — TenantOffboarded (§7.1)
+│   │   │       └── user_event_consumer.go
+│   │   └── outbound/
+│   │       ├── postgres/                  # repository impls, db.go, migrate.go, outbox_publisher.go, maintenance.go
+│   │       │   └── migrations/            # 000001_schema … 000005_admin_readonly_role (up/down .sql)
+│   │       ├── valkey/                    # cache impl (go-redis/v9)
+│   │       ├── eventbus/                  # SNS publisher + Glue codec + JSON-Schema validator
+│   │       ├── s3/                        # signature object store (aws-sdk-go-v2)
+│   │       └── metrics/                   # business metrics (Prometheus)
+│   └── eventschema/                       # JSON Schemas for the 4 events + loader
+│       ├── user_provisioned.json / user_updated.json
+│       ├── user_availability_changed.json / user_deleted.json
+│       └── schemas.go
+├── pkg/
+│   └── requestctx/                        # request-scoped tenant/user/trace context (exported package)
+│       └── context.go
 ├── api/
-│   ├── asyncapi.yaml                      # AsyncAPI 3.0 spec (iam.user.events — hand-authored source of
-│   │                                       # truth for event schemas; no REST equivalent lives here, see note below)
-│   └── embed.go                           # `//go:embed asyncapi.yaml` → AsyncAPISpec []byte (rev 0.36) — GET
-│                                           # /asyncapi(.yaml) serve this, not a disk read; the only importer
-│                                           # is adapter/inbound/http, since the Dockerfile's distroless final
-│                                           # stage never copies the source tree into the deployed image
-├── docs/swagger/                          # OpenAPI 3 spec for the REST surface — GENERATED, not hand-authored
-│   ├── swagger.yaml                       # by `make swag` (swaggo, from handler annotations in cmd/server
-│   ├── swagger.json                       # and internal/adapter/inbound/http); checked into git; CI's
-│   └── docs.go                            # `make swag-check` regenerates and fails the build if these drift
-├── deploy/helm/                           # Chart, values-{dev,staging,prod}.yaml, templates/
-├── test/{postgres,integration,e2e,smoke,fixtures}/  # postgres/ = RLS + DB integration tests (testcontainers)
-├── Dockerfile  docker-compose.yml  Makefile  go.mod  .golangci.yml
+│   ├── asyncapi.yaml                      # AsyncAPI 3.0 spec (iam.user.events) — hand-authored source of truth (§7.3)
+│   └── embed.go                           # go:embed of asyncapi.yaml (served by http/asyncapi.go)
+├── docs/
+│   ├── swagger/                           # OpenAPI 3 REST spec — GENERATED by `make swag` (swaggo), checked in;
+│   │   ├── swagger.yaml / swagger.json / docs.go   #   CI `make swag-check` fails the build on any drift
+│   ├── lld/iam-lld-user-profile.md        # this document
+│   ├── architecture/                      # README.md + mermaid/
+│   └── runbook-schema-registry.md
+├── deploy/
+│   ├── helm/                              # Chart.yaml, values.yaml, templates/ (incl. signature-erasure-cronjob.yaml)
+│   ├── iam/                               # IAM policy (policy.json, policy.tf.example)
+│   └── monitoring/                        # Prometheus alert rules (app + schema-registry)
+├── test/                                  # unit/<pkg>/… , postgres/ (RLS + DB, testcontainers), integration/, e2e/, fixtures/
+├── scripts/                               # init-db.sql, init-localstack.sh, coverage/swagger helpers
+├── .github/                               # workflows (ci, schema-registry, release, …) + scripts (arch-lint, swag-check)
+├── ARCHITECTURE.md  README.md  CHANGELOG.md  CONTRIBUTING.md
+└── Dockerfile  docker-compose.yml  docker-compose.pro.yml  Makefile  go.mod  go.sum  .golangci.yml  .go-arch-lint.yml
 ```
 
 **Correction (rev 0.29): there is no `api/openapi.yaml`, hand-maintained or otherwise.** This section previously listed one alongside `api/asyncapi.yaml`, implying a symmetric pair of hand-authored contracts. As-built, the REST OpenAPI spec is **generated** by `swag` (swaggo) from Gin-handler doc-comment annotations (`@Summary`, `@Param`, `@Success`, etc., across `cmd/server/swagger_info.go` and `internal/adapter/inbound/http/*.go`) into `docs/swagger/{swagger.yaml,swagger.json,docs.go}` via `make swag`; the generated artifacts are checked into the repo, and CI's `make swag-check` (`.github/scripts/check-swagger-stale.sh`) regenerates them on every PR and fails the build on any diff, so the committed spec cannot drift from the handler annotations it was built from.
@@ -358,10 +387,10 @@ erDiagram
     USERS ||..o{ USER_AVAILABILITY : "is delegate for (soft ref, not FK)"
 
     USERS {
-        uuid id PK "= keycloak sub; composite PK with tenant_id"
-        uuid tenant_id PK "RLS scope; NOT NULL; composite PK with id"
-        citext username "UNIQUE (tenant_id, username); nullable"
-        citext email "nullable; NULL = no active primary email"
+        uuid id PK "= keycloak sub, composite PK with tenant_id"
+        uuid tenant_id PK "RLS scope, NOT NULL, composite PK with id"
+        citext username "UNIQUE (tenant_id, username), nullable"
+        citext email "nullable, NULL = no active primary email"
         text display_name
         boolean display_name_overridden "user overrode IdP value"
         text job_title
@@ -375,7 +404,7 @@ erDiagram
         user_status status "ENUM: active|disabled|deleted"
         user_source source "ENUM: local|federated"
         boolean provisional "lazy-stub flag"
-        bigint record_version "optimistic lock; CHECK > 0"
+        bigint record_version "optimistic lock, CHECK > 0"
         timestamptz created_at
         timestamptz updated_at
         timestamptz deleted_at
@@ -383,7 +412,7 @@ erDiagram
 
     USER_AVAILABILITY {
         uuid user_id PK "FK (user_id, tenant_id) -> users"
-        uuid tenant_id "FK anchor; NOT NULL"
+        uuid tenant_id "FK anchor, NOT NULL"
         user_availability_status status "ENUM: available|ooo|busy"
         timestamptz ooo_from
         timestamptz ooo_until
@@ -395,11 +424,11 @@ erDiagram
 
     USER_LLM_PREFERENCES {
         uuid user_id PK "FK (user_id, tenant_id) -> users"
-        uuid tenant_id "FK anchor; NOT NULL"
+        uuid tenant_id "FK anchor, NOT NULL"
         text preferred_model "empty-string sentinel default"
         text writing_tone "service-validated: formal|technical|concise|persuasive|neutral"
-        text_array templates "inline prompt templates; NOT NULL DEFAULT {}; max 20; no NULLs"
-        text_array context_documents "inline text snippets; NOT NULL DEFAULT {}; max 10; no NULLs"
+        text_array templates "inline prompt templates, NOT NULL DEFAULT {}, max 20, no NULLs"
+        text_array context_documents "inline text snippets, NOT NULL DEFAULT {}, max 10, no NULLs"
         bigint record_version "CHECK > 0"
         timestamptz updated_at
     }
@@ -407,8 +436,8 @@ erDiagram
     USER_NOTIFICATION_PREFERENCES {
         uuid user_id PK "FK (user_id, tenant_id) -> users"
         text event_type PK "open vocabulary"
-        uuid tenant_id "FK anchor; NOT NULL"
-        text_array channels "NOT NULL DEFAULT {}; max 4; no NULLs"
+        uuid tenant_id "FK anchor, NOT NULL"
+        text_array channels "NOT NULL DEFAULT {}, max 4, no NULLs"
         urgency_threshold_level urgency_threshold "ENUM: any|normal|high|critical"
         bigint record_version "CHECK > 0"
         timestamptz created_at
@@ -419,10 +448,10 @@ erDiagram
     USER_EMAILS {
         uuid id PK
         uuid user_id "FK (user_id, tenant_id) -> users"
-        uuid tenant_id "FK anchor; NOT NULL"
+        uuid tenant_id "FK anchor, NOT NULL"
         citext email "UNIQUE active: (tenant_id, email) WHERE deleted_at IS NULL"
         boolean is_primary "UNIQUE active: (user_id) WHERE is_primary AND deleted_at IS NULL"
-        timestamptz verified_at "NULL = unverified; replaces verified boolean"
+        timestamptz verified_at "NULL = unverified, replaces verified boolean"
         email_source source "ENUM: local|sso|import|admin"
         bigint record_version "CHECK > 0"
         timestamptz created_at
@@ -431,7 +460,7 @@ erDiagram
     }
 
     PROCESSED_EVENTS {
-        text event_id PK "composite PK; TEXT — also accepts external broker message IDs"
+        text event_id PK "composite PK, TEXT — also accepts external broker message IDs"
         text consumer PK "composite PK with event_id"
         timestamptz processed_at
     }
@@ -1383,14 +1412,6 @@ If Valkey is unavailable, all reads fall through to Postgres (degraded latency, 
 - **The User Profile SQS consumer has one active subscription: `TenantOffboarded` on `iam.tenant.events`** (§16 C14), which drives the tenant-wide GDPR PII scrub (§8.7a). **Correction (rev 0.30):** the queue is actually named **`tenant-lifecycle-user-profile-q`** (DLQ: **`tenant-lifecycle-user-profile-q-dlq`**, `maxReceiveCount=5`) — not `tenant-user-profile-q` as previously documented; confirmed in `.env-example`, `docker-compose.yml`, and `scripts/init-localstack.sh`. It does not follow the plain HLD §9.1 `<topic>-<consumer>-q` convention (the `lifecycle` segment is deliberate, mirroring `iam-group-mapping`'s equivalent queue name). Created and owned by this service, with an SNS filter policy on `EventType = TenantOffboarded` so no other `iam.tenant.events` type is delivered. Idempotency is via `processed_events` (§4.2), keyed on the envelope `id`. This is the reason the `inbound/consumer` adapter (previously forward-compat scaffolding) is now wired to a live subscription. A future `billing.events` locale/currency projection would add a second queue **`billing-user-profile-q`** the same way; nothing else is subscribed today.
 - **Why UP consumes this event (cross-service PII completeness).** Tenant offboarding (§8.10.7 / `tenant-offboarding-workflow.md`) must scrub the tenant's PII everywhere it lives. Realm Provisioner deletes the Keycloak realm and Org & Membership scrubs its own tenant-scoped rows, but **User Profile holds per-user PII in its own database** (`display_name`, `phone`, `job_title`, `credentials`, the signature S3 object, availability) that neither of those reaches. Each service scrubs the data **it** owns on the same terminal `TenantOffboarded` event; UP owning its own erasure is both the GDPR-correct boundary and consistent with the durable signature-erasure the per-user path already performs (K2).
 
-**Received events/calls (summary reference, mirrors the §7.4 published-events table).** Only one row is an actual SNS/SQS event; the other two are synchronous HTTP calls included here because they are this service's other inbound triggers (HLD §5.3) — the table only covers shape/origin, the consume-side mechanics live with the rest of each flow, per the rationale below:
-
-| Inbound type | Triggered when | Payload (key fields) | Producer — mechanics detailed in |
-|---|---|---|---|
-| `POST /api/v1/internal/users` (HTTP, endpoint 15) | Keycloak user created | `user_id, tenant_id, email, source` | Event Consumer (HLD §5.3) — §8.8.15 |
-| `PATCH /api/v1/internal/users/:id` (HTTP, endpoint 16) | Keycloak user attribute changed (e.g. email) | `user_id, changed_fields[], event_time` | Event Consumer (HLD §5.3) — §8.8.16 (recency guard vs. `last_idp_sync_at`) |
-| `TenantOffboarded` (SQS, `tenant-lifecycle-user-profile-q`) | Realm Provisioner verifies realm export+delete | `tenant_id` | Realm Provisioner — §8.7a (idempotent batched scrub loop) |
-
 > Design rationale: routing provisioning through the Event Consumer's HTTP calls (rather than having User Profile subscribe to `iam.keycloak.events` directly) matches HLD §5.3 and §4.3's async path description, and avoids two services both parsing raw Keycloak events.
 
 ### 7.2 Serialization format
@@ -1405,132 +1426,24 @@ Event payloads are serialized as **JSON** (UTF-8). This is the format registered
 
 The event contract for `iam.user.events` is specified in **`api/asyncapi.yaml`** (AsyncAPI 3.0). This file is the single source of truth for channel name, message envelope structure, per-event JSON payload schemas, and schema version metadata — the same source-of-truth role the generated `docs/swagger/swagger.yaml` plays for the REST surface (§3), though it is hand-authored rather than generated, since there is no annotation-driven equivalent of `swag` for AsyncAPI documents.
 
-**What `api/asyncapi.yaml` defines:**
+**What `api/asyncapi.yaml` defines** (the file is far richer than an idealised skeleton — it models both the produced topic and the consumed queues, and carries the platform's schema-governance contract inline):
 
-- **Channel** — `iam/user/events` bound to the SNS topic ARN; protocol binding `sns`.
-- **Messages** — one message definition per event type (`UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted`), each with a JSON Schema payload and a `schemaFormat` referencing the Glue Schema Registry entry (see §7.3.1).
-- **Envelope fields (CloudEvents-aligned, `platform-events` v1.3.0).** The JSON body carries `id` (UUID v7, consumer dedup key), `type` (the **dot-notation** event type, e.g. `user.provisioned`), `source` (`iam-user-profile`), `specversion` (was `schema_version`), `time` (RFC 3339; was `timestamp`), `data` (the JSON payload; was `payload`), `tenant_id`, `trace_id`, plus the v1.3.0 additions `subject` (resource URI/identifier), `actor` (who caused the event — audit), and `dataschema` (Glue Schema Registry version UUID echoed by the codec, §7.3.1; was `schema_id`). **Correction (rev 0.30):** `ip_address`/`user_agent` audit fields exist in the envelope and **are** populated by this service — `internal/adapter/outbound/eventbus/publisher.go` sets both via `events.WithIPAddress`/`events.WithUserAgent` for every user-initiated event; they are empty only for background/system-originated events (no request context exists then), which is expected, not a gap. **SNS MessageAttributes** (set by the publisher, used for SQS filter policies): `EventType` (attribute *name* is PascalCase; its *value* is the dot-notation `type`, e.g. `user.provisioned`), `TenantID`, `Source`, `EventID`, and `Subject` (v1.3.0). This service sets `subject`, `actor`, and `dataschema` at construction via `events.WithSubject`/`WithActor`/`WithSchemaID`.
-- **Operations** — `publish` (this service is the producer, `publishUserEvents`); downstream services (`Audit`, `AuthZ Enrichment`, `Workflow Service`) have `receive` operations documenting their fan-out subscriptions to *this service's* topic. Separately, `consumeTenantOffboarded` is a `receive` operation for the one event *this service* subscribes to (§7.1) — the direction is the opposite of the other three `receive` operations, which is exactly what the `published`/`consumed` tags below disambiguate.
-- **Tags (added alongside `TenantOffboarded`, §7.1).** `components.tags` defines two reusable tags — `published` (this service is the producer: `publishUserEvents` and the three downstream fan-out `receive` operations, plus the four `user.*` messages) and `consumed` (this service is the subscriber: `consumeTenantOffboarded` and the `TenantOffboarded` message). Every message and operation in the file carries exactly one of the two. The `GET /asyncapi` viewer (`internal/adapter/inbound/http/asyncapi.go`; ARCHITECTURE.md § Developer tools) reads these tags to render "Published Messages" and "Consumed Messages" as separate sidebar groups and page sections rather than one undifferentiated list.
+- **`servers`** — the `production` SNS topic (`iam.user.events`) plus the four SQS consumer servers (`sqsAuditLog`, `sqsAuthZEnrichment`, `sqsWorkflowService`, `sqsTenantLifecycle`), each with its `iamRole` security scheme.
+- **Channels** — the outbound `iamUserEvents` channel (bound to the SNS topic) **and** the four consumer channels it fans out to: `auditLogQueue`, `authzEnrichmentQueue`, `workflowServiceQueue`, and `tenantOffboardedQueue` (the one inbound channel — the `TenantOffboarded` subscription of §7.1). Each queue channel carries its `sqs` bindings (queue name + redrive/DLQ policy).
+- **Messages** — five: the four produced (`UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted`) **and** the one consumed (`TenantOffboarded`). Each references a per-event *Envelope* schema (`UserProvisionedEnvelope`, …) that composes the shared `EventEnvelopeBase` with its `data` payload schema (`UserProvisionedPayload`, …). All payload schemas declare **`additionalProperties: true`** — an explicit open-schema contract (new optional fields may appear in any Glue version without a `.v2` bump; CI Pass 5 forbids re-introducing `additionalProperties: false`).
+- **`components/messageTraits.glueWireFormat`** — documents the **18-byte AWS Glue wire-format header** prefixed to every SNS body before the envelope JSON: byte 0 = header version `0x03`, byte 1 = compression `0x00`, bytes 2–17 = the schema-version UUID (big-endian). That same UUID is echoed into the envelope's `dataschema` for decoded-body inspection; it is absent in dev/test (`NoopCodec`, no Glue header).
+- **Envelope fields (CloudEvents-aligned, `platform-events` v1.3.0), `EventEnvelopeBase`.** `id` (UUID v7, dedup key), `type` (**dot-notation**, e.g. `user.provisioned`), `source` (`iam-user-profile`), `specversion`, `time` (RFC 3339), `data`, `tenant_id`, `trace_id`, plus `subject`, `actor` (audit), `dataschema` (the Glue schema-version UUID), and the `ip_address`/`user_agent` audit fields (populated for user-initiated events; empty for background/system-originated events). **SNS MessageAttributes** (for SQS filter policies): `EventType` (name PascalCase; value the dot-notation `type`), `TenantID`, `Source`, `EventID`, `Subject`.
+- **Operations** — one `send` (`publishUserEvents`) and four `receive` (`receiveAuditLog`, `receiveAuthZEnrichment`, `receiveWorkflowService`, and `consumeTenantOffboarded` — the inbound).
+- **Schema-governance extensions (`info.x-*`)** — the file carries the platform contract inline: `x-forward-compatibility` (non-breaking changes deploy without a consumer migration cycle; per-language lenient-decode settings), `x-semantic-contract` (structural diff can't catch unit/meaning drift; the "Pass B" signal), `x-consumer-sdk` (mandatory lenient decoding; CI Pass 6 strict-mode scan), `x-version-governance` (Glue version numbers are internal counters; the `.v2` compaction protocol above `SCHEMA_VERSIONS_ALERT_THRESHOLD`), and `x-usage-override` (the CloudWatch NEVER_SEEN escape hatch). These encode the rules §7.3.1 and §16 reference.
+- **Size + evolution rules (`info.description`)** — the 256 KB SNS hard limit / 240 KB soft limit at outbox-enqueue, per-event payload budget guidance, and the backward-compatible-vs-breaking (`event.name.v2`) evolution rules.
 
-**Skeleton `api/asyncapi.yaml`:**
+**The canonical spec is referenced, not reproduced inline.** It lives beside this document in the repository and is the single source of truth; embedding its ~1560 lines here would duplicate the contract and invite drift — the same anti-duplication rationale rev 0.29 applied to the REST spec (§3). CI validates it on every PR (`schema-gov validate --asyncapi api/asyncapi.yaml`, §7.3.1), so the file — not this document — is authoritative.
 
-```yaml
-asyncapi: 3.0.0
-info:
-  title: iam-user-profile events
-  version: 1.0.0
-  description: Outbound events published to iam.user.events (SNS → SQS fan-out)
+> **📄 [`api/asyncapi.yaml`](../../api/asyncapi.yaml)** — AsyncAPI 3.0, hand-authored, CI-validated.
+>
+> Relative to this file (`docs/lld/iam-lld-user-profile.md`) the path is **`../../api/asyncapi.yaml`**; from the repository root it is **`api/asyncapi.yaml`**.
 
-channels:
-  iam/user/events:
-    address: iam.user.events
-    bindings:
-      sns:
-        name: iam-user-profile-events
-    messages:
-      UserProvisioned:
-        $ref: '#/components/messages/UserProvisioned'
-      UserUpdated:
-        $ref: '#/components/messages/UserUpdated'
-      UserAvailabilityChanged:
-        $ref: '#/components/messages/UserAvailabilityChanged'
-      UserDeleted:
-        $ref: '#/components/messages/UserDeleted'
-
-operations:
-  publishUserEvents:
-    action: send
-    channel:
-      $ref: '#/channels/iam~1user~1events'
-    messages:
-      - $ref: '#/channels/iam~1user~1events/messages/UserProvisioned'
-      - $ref: '#/channels/iam~1user~1events/messages/UserUpdated'
-      - $ref: '#/channels/iam~1user~1events/messages/UserAvailabilityChanged'
-      - $ref: '#/channels/iam~1user~1events/messages/UserDeleted'
-
-components:
-  messages:
-    UserProvisioned:
-      name: UserProvisioned
-      title: User provisioned for the first time
-      schemaFormat: application/vnd.aai.asyncapi+json;version=3.0.0
-      payload:
-        $ref: '#/components/schemas/UserProvisionedPayload'
-    UserUpdated:
-      name: UserUpdated
-      title: User profile or email changed
-      schemaFormat: application/vnd.aai.asyncapi+json;version=3.0.0
-      payload:
-        $ref: '#/components/schemas/UserUpdatedPayload'
-    UserAvailabilityChanged:
-      name: UserAvailabilityChanged
-      title: Availability or OOO status changed
-      schemaFormat: application/vnd.aai.asyncapi+json;version=3.0.0
-      payload:
-        $ref: '#/components/schemas/UserAvailabilityChangedPayload'
-    UserDeleted:
-      name: UserDeleted
-      title: User soft-deleted and PII scrubbed
-      schemaFormat: application/vnd.aai.asyncapi+json;version=3.0.0
-      payload:
-        $ref: '#/components/schemas/UserDeletedPayload'
-
-  schemas:
-    # Shared envelope fields (embedded in every message)
-    EventEnvelope:
-      type: object
-      required: [id, source, tenant_id, trace_id, schema_version, event_type]
-      properties:
-        id:           { type: string, format: uuid, description: UUID v7 — consumer dedup key }
-        source:       { type: string, const: iam-user-profile }
-        tenant_id:    { type: string, format: uuid }
-        trace_id:     { type: string }
-        schema_version: { type: string, description: Incremented on additive payload changes }
-        event_type:   { type: string, description: PascalCase; used as SNS MessageAttribute for filter policies }
-
-    UserProvisionedPayload:
-      allOf:
-        - $ref: '#/components/schemas/EventEnvelope'
-        - type: object
-          required: [user_id, email, source, created_at]
-          properties:
-            user_id:    { type: string, format: uuid }
-            email:      { type: string, format: email, nullable: true }
-            source:     { type: string, enum: [local, federated] }
-            created_at: { type: string, format: date-time }
-
-    UserUpdatedPayload:
-      allOf:
-        - $ref: '#/components/schemas/EventEnvelope'
-        - type: object
-          required: [user_id, changed_fields]
-          properties:
-            user_id:        { type: string, format: uuid }
-            changed_fields: { type: array, items: { type: string }, minItems: 1 }
-            email:          { type: string, format: email, nullable: true, description: Present only when email is in changed_fields }
-
-    UserAvailabilityChangedPayload:
-      allOf:
-        - $ref: '#/components/schemas/EventEnvelope'
-        - type: object
-          required: [user_id, status]
-          properties:
-            user_id:          { type: string, format: uuid }
-            status:           { type: string, enum: [available, ooo, busy] }
-            ooo_from:         { type: string, format: date-time, nullable: true }
-            ooo_until:        { type: string, format: date-time, nullable: true }
-            delegate_user_id: { type: string, format: uuid, nullable: true }
-
-    UserDeletedPayload:
-      allOf:
-        - $ref: '#/components/schemas/EventEnvelope'
-        - type: object
-          required: [user_id, deleted_at]
-          properties:
-            user_id:    { type: string, format: uuid }
-            deleted_at: { type: string, format: date-time }
-```
+The bullets above summarise everything that file defines; consult it directly for the exact channel/operation/message/schema definitions, the `EventEnvelopeBase` field list, the `messageTraits.glueWireFormat` header spec, and the `info.x-*` governance blocks.
 
 **CI gate (platform-schemagov v0.3.0).** Schema governance is delegated to the shared **`platform-schemagov`** tool — the `schema-gov` CLI, run via the pinned Docker image `ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:v0.3.0` (no inline validation logic in the workflow). On every PR `schema-gov validate --asyncapi api/asyncapi.yaml` runs in the schema-registry workflow alongside the OpenAPI/Swagger check (§13); the spec must pass (JSON Schema Draft-07 structural validity + AsyncAPI 3.0 `x-lifecycle`) before merge. The same image provides the rest of the pipeline: `diff` (breaking-change detection), `enforce-lifecycle` (deprecated/retired gate), `register` (idempotent Glue registration — the only safe path), `usage-check`, `metrics`, `extract`, `changelog`, and (new in v0.3.0) `prune` (orphaned-schema cleanup — see §7.3.1).
 
@@ -1548,6 +1461,8 @@ Each event type's JSON Schema is registered as a separate schema version in a si
 | `iam-user-events` | `UserUpdated` | JSON | 1 |
 | `iam-user-events` | `UserAvailabilityChanged` | JSON | 1 |
 | `iam-user-events` | `UserDeleted` | JSON | 1 |
+
+**Correction (rev 0.37): Glue schema names are PascalCase, not dot-notation.** `api/asyncapi.yaml`'s own `info.description` used to claim otherwise ("one per event type, named by dot-notation event type string") — that was itself wrong and has been corrected in the file alongside this LLD fix. The actual runtime path is unambiguous: `internal/adapter/outbound/eventbus/codec.go`'s `fetchVersionID` calls `domain.GlueSchemaName(eventType)` (an explicit `switch` mapping `user.provisioned` → `UserProvisioned`, etc., §7.3) and passes the **PascalCase result** as `SchemaId.SchemaName` in the AWS `glue.GetSchemaVersionInput` call — that PascalCase string is what Glue actually looks up. Two naming forms are in play, not three: PascalCase for both the Glue schema name and the AsyncAPI message definition / `EventType` SNS attribute *name* (they're the same string); dot-notation only for the wire-level `type`/`EventType` attribute *value* and the envelope `type` field. `api-and-events.md` already had this right ("Schema names in the registry are PascalCase per LLD §7.3.1").
 
 **Serialization:** JSON (§7.2). **Correction (rev 0.30): Glue encoding happens at SNS-publish time, not before `outbox.Enqueue`** — this section previously said the opposite, contradicting this document's own §3.3.2/§3.3.3 correction (rev 0.27) for the same `platform-events` v1.4.0 change. `Publisher.Enqueue` (`internal/adapter/outbound/eventbus/publisher.go`) only marshals the plain JSON payload, validates it against its registered JSON Schema via `SchemaValidator`, and calls `outbox.Enqueue` — no Glue codec is involved at that point, and `outbox_events.payload` always holds plain JSON. Encoding against the registered schema version happens later, when the outbox runner hands the record to `events.NewSNSPublisher`'s configured `events.WithCodec(rawCodec)` hook, immediately before the SNS `PutMessage` call. Encoding embeds the schema version ID as a header prefix in the payload bytes, so consumers can retrieve the exact schema version used for each message without side-channel lookup.
 
@@ -1962,7 +1877,7 @@ sequenceDiagram
     PG-->>UP: commit
     UP->>UP: DEL up:user AND up:llmctx keys (rev 0.34: llmctx embeds AvailabilityStatus — must not serve stale 'available' after a status change)
     UP-->>UP: 200 availability
-    Note over UP,OB: user/admin direct availability set; for OOO-with-delegate Org and Membership calls endpoint 18 (sec 2.3, sec 8.6)
+    Note over UP,OB: user/admin direct availability set, for OOO-with-delegate Org and Membership calls endpoint 18 (sec 2.3, sec 8.6)
 ```
 
 #### 8.8.6 `GET /api/v1/users/:id/llm-preferences`
@@ -1994,7 +1909,7 @@ sequenceDiagram
     participant PG as Postgres
     participant OB as Outbox to SNS
     UP->>UP: authz self only
-    UP->>UP: validate preferred_model against allow-list from RAG & Generation Service (TTL-cached; else 422 unknown_model), then expected_version
+    UP->>UP: validate preferred_model against allow-list from RAG & Generation Service (TTL-cached, else 422 unknown_model), then expected_version
     UP->>PG: RunInTx UPDATE user_llm_preferences WHERE user_id AND record_version plus outbox UserUpdated
     alt version mismatch
         UP-->>UP: 409 version_conflict
@@ -2071,7 +1986,7 @@ sequenceDiagram
     UP->>UP: recompute SHA-256 server-side
     alt hash mismatch (server hash != client-supplied hash)
         UP-->>UP: 422 hash_mismatch (no DB write, no S3 delete — object orphaned)
-        Note over UP,S3: S3 object left in place; orphaned objects cleaned by lifecycle rule.<br/>Client must re-presign, re-upload, and re-confirm with a correct hash.
+        Note over UP,S3: S3 object left in place, orphaned objects cleaned by lifecycle rule.<br/>Client must re-presign, re-upload, and re-confirm with a correct hash.
     else hash matches
         UP->>PG: RunInTx UPDATE users SET signature_key, signature_image_hash plus outbox UserUpdated
         PG-->>UP: commit
@@ -2177,7 +2092,7 @@ sequenceDiagram
     alt changedFields empty AND no event_time
         UP-->>EC: 200 no-op (transaction never opened)
     else
-        UP->>PG: RunInTx UPDATE users SET (only fields that actually changed) plus last_idp_sync_at=event_time;<br/>  UPSERT user_emails only if emailChanged (new primary, old kept as history)
+        UP->>PG: RunInTx UPDATE users SET (only fields that actually changed) plus last_idp_sync_at=event_time,<br/>  UPSERT user_emails only if emailChanged (new primary, old kept as history)
         UP->>OB: outbox.Enqueue UserUpdated, changedFields (only when non-empty)
         PG-->>UP: commit
         UP->>UP: DEL up:user, up:llmctx, up:sig keys
@@ -2214,7 +2129,7 @@ sequenceDiagram
         alt all versions gone in both regions
             UP->>PG: clear users.signature_erasure_pending
         else any failure
-            Note over UP,S3: marker stays set → `signature-erasure` reconciler (§13) retries to convergence,<br/>pages via iam_signature_erasure_failed_total (§11.2); lifecycle rule backstops noncurrent versions
+            Note over UP,S3: marker stays set → `signature-erasure` reconciler (§13) retries to convergence,<br/>pages via iam_signature_erasure_failed_total (§11.2), lifecycle rule backstops noncurrent versions
         end
         UP-->>EC: 200
     end
@@ -2231,7 +2146,7 @@ sequenceDiagram
     participant PG as Postgres
     participant OB as Outbox to SNS
     U->>OM: POST /org/delegations {delegate_user_id, ooo_from, ooo_until, scope, ...}
-    OM->>OM: pre-flight: validate delegate active + same tenant<br/>(SELECT users WHERE id=delegate; no DB write yet)
+    OM->>OM: pre-flight: validate delegate active + same tenant<br/>(SELECT users WHERE id=delegate, no DB write yet)
     alt delegate invalid or cross-tenant
         OM-->>U: 422 immediately (no state written)
     else delegate valid
