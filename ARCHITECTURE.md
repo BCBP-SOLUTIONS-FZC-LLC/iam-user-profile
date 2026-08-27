@@ -5,7 +5,7 @@
 
 This document describes the internal structure, dependency rules, and runtime data flows of `iam-user-profile`.
 
-`iam-user-profile` is a **private Go service** (`github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`, Go 1.26.5+) deployed as a containerised microservice (3–10 replicas, HPA on RPS). It owns the application-side user record — everything Keycloak does not own.
+`iam-user-profile` is a **private Go service** (`github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`, Go 1.26.6+) designed to run as a containerised microservice (3–10 replicas, HPA on CPU/memory utilization with RPS as an optional third metric) — not yet deployed to any live environment (see [`VERSIONING.md`](VERSIONING.md)). It owns the application-side user record — everything Keycloak does not own.
 
 ---
 
@@ -355,41 +355,41 @@ sequenceDiagram
 
 ## OOO with delegation
 
-Setting OOO with a delegate is a **two-service, ordered write** coordinated by Org & Membership. User Profile is written first — this ordering guarantees no `DelegationStarted` event without a matching availability record.
+Setting OOO with a delegate is a **two-service, ordered write** coordinated by the Delegation service. User Profile is written first — this ordering guarantees no `DelegationStarted` event without a matching availability record.
 
 > Source: [`docs/architecture/mermaid/ooo-delegate-flow.mmd`](docs/architecture/mermaid/ooo-delegate-flow.mmd)
 
 ```mermaid
 sequenceDiagram
     participant User
-    participant OM as Org & Membership
+    participant DEL as Delegation Service
     participant UPAvail as PUT /internal/users/:id/availability
     participant AvailSVC as AvailabilityService
     participant UserSVC as UserService (delegate check)
     participant DB as PostgreSQL
 
-    User ->>+ OM: POST /delegations {delegate_id, ooo_from, ooo_until}
-    Note over OM: pre-flight: validate delegate active + same tenant
+    User ->>+ DEL: POST /delegations {delegate_id, ooo_from, ooo_until}
+    Note over DEL: pre-flight: validate delegate active + same tenant
 
     alt delegate invalid
-        OM -->> User: 422 invalid_delegate
+        DEL -->> User: 422 invalid_delegate
     else valid
-        OM ->>+ UPAvail: PUT /internal/users/:id/availability\n{status:ooo, ooo_from, ooo_until, delegate_id}
+        DEL ->>+ UPAvail: PUT /internal/users/:id/availability\n{status:ooo, ooo_from, ooo_until, delegate_id}
         UPAvail ->>+ AvailSVC: SetAvailability(...)
         AvailSVC ->>+ UserSVC: FindByID(delegate_id) — defence-in-depth re-validation
         alt delegate raced to inactive
-            UserSVC -->> OM: 422 invalid_delegate
-            OM -->> User: 422
+            UserSVC -->> DEL: 422 invalid_delegate
+            DEL -->> User: 422
         else still active
             UserSVC -->>- AvailSVC: *domain.User (active)
             AvailSVC ->>+ DB: RunInTx{ UPSERT user_availability · INSERT outbox_events(user.availability.changed) }
             DB -->>- AvailSVC: committed
             AvailSVC -->>- UPAvail: *domain.Availability
-            UPAvail -->>- OM: 200 AvailabilityResponse
-            Note over OM: ONLY now commits delegation row
-            OM ->>+ DB: RunInTx{ INSERT delegations · INSERT outbox_events(DelegationStarted) }
-            DB -->>- OM: committed
-            OM -->>- User: 201 DelegationResponse
+            UPAvail -->>- DEL: 200 AvailabilityResponse
+            Note over DEL: ONLY now commits delegation row
+            DEL ->>+ DB: RunInTx{ INSERT delegations · INSERT outbox_events(DelegationStarted) }
+            DB -->>- DEL: committed
+            DEL -->>- User: 201 DelegationResponse
         end
     end
 
@@ -407,7 +407,7 @@ UPDATE user_availability
 RETURNING user_id;
 ```
 
-For each returned `user_id` (the delegator whose delegate just went away) the service emits a `UserAvailabilityChanged` event via the outbox and invalidates the delegator's cache entry (`DEL up:user:{tenant}:{delegator}`). This guarantees dashboards and downstream authZ never observe a dangling `delegate_id` pointing at an inactive or deleted user, and it converges without requiring Org & Membership to reconcile.
+For each returned `user_id` (the delegator whose delegate just went away) the service emits a `UserAvailabilityChanged` event via the outbox and invalidates the delegator's cache entry (`DEL up:user:{tenant}:{delegator}`). This guarantees dashboards and downstream authZ never observe a dangling `delegate_id` pointing at an inactive or deleted user, and it converges without requiring the Delegation service to reconcile.
 
 ---
 
@@ -667,7 +667,7 @@ graph LR
 - `iam_signature_erasure_pending_stale` — gauge of rows whose flag has been set longer than the 15-min SLA. Non-zero on a stable window is a stuck-reconciler signal.
 - `iam_signature_erasure_failed_total{version, error_reason}` — counter of reconciler failures classified by `error_reason ∈ {list_error, delete_primary, delete_replica, clear_flag}`. Alerts should split PromQL by reason.
 - `iam_provisional_users_stale` — gauge populated every 5 min by `runProvisionalStaleExporter` (uses `sysPool`).
-- `iam_rls_violations_total{violation_type}` — counter incremented by the `runRLSViolationExporter` goroutine in `cmd/server/main.go`, which scrapes `rls_violation_log.occurred_at` (renamed from `logged_at` in migration `000028`) every 5 minutes and translates new rows into deltas by `violation_type` (`missing_or_invalid_guc`, `cross_tenant_access`). Migration `000024` populates the two `violation_type` values.
+- `iam_rls_violations_total{violation_type}` — counter incremented by the `runRLSViolationExporter` goroutine in `cmd/server/main.go`, which scrapes `rls_violation_log.occurred_at` every 5 minutes and translates new rows into deltas by `violation_type` (`missing_or_invalid_guc`, `cross_tenant_access`).
 
 ### sysPool architecture (LLD §4.4)
 
@@ -679,7 +679,7 @@ The server maintains **two** `*pgxpool.Pool` instances:
   - `UserRepository.ListSignatureErasurePending` / `ClearSignatureErasurePending` / `CountSignatureErasurePending` / `CountSignatureErasurePendingStale`.
   - `MaintenanceSweeper.CountProvisionalStale`.
 
-In production `SYSTEM_DATABASE_URL` must target a `BYPASSRLS` role (`user_profile_migrator` or the compliance `admin_readonly` role added by migration 000029). In dev it falls back to `DATABASE_URL` with a startup warning; cross-tenant queries then return 0 rows under RLS.
+In production `SYSTEM_DATABASE_URL` must target a `BYPASSRLS` role (`user_profile_migrator` or the compliance `admin_readonly` role provisioned in `000001_schema.up.sql`). In dev it falls back to `DATABASE_URL` with a startup warning; cross-tenant queries then return 0 rows under RLS.
 
 ### Cross-region GDPR erasure (LLD §8.7 K2)
 
@@ -759,7 +759,7 @@ All mutable responses include `record_version` (monotonic counter, not a timesta
 
 ```sql
 -- Repositories UPDATE only the changed columns; touch_row() trigger bumps
--- record_version + updated_at (guarded by OLD.* IS DISTINCT FROM NEW.* — migration 016).
+-- record_version + updated_at (guarded by OLD.* IS DISTINCT FROM NEW.*).
 UPDATE users
    SET display_name = $1
  WHERE id = $2 AND record_version = $3;
@@ -818,7 +818,7 @@ The `outbox_events` table is the durability backstop for all three options — e
 | Signature tenant scope | `ValidateSignatureKey` enforces `{tenantID}/` prefix before any S3 call |
 | Username always lowercase | Handler normalises with `strings.ToLower` before `ValidateUsername` runs |
 | Idempotent provisioning | `INSERT ... ON CONFLICT (id) DO UPDATE` — safe to replay Keycloak webhooks |
-| OOO delegate ordering | User Profile write succeeds before Org & Membership commits delegation — no orphan `DelegationStarted` |
+| OOO delegate ordering | User Profile write succeeds before the Delegation service commits delegation — no orphan `DelegationStarted` |
 | Presigned URL not cached | Approver service must fetch a fresh URL per render — TTL 300 s |
 | Optimistic lock version is monotonic | DB trigger increments `record_version`; application never sets it directly |
 | `payload.tenant_id` never present in events | `domain/events.go` comment + AsyncAPI `components/schemas` note; `envelope.tenant_id` is authoritative — payload structs intentionally omit it to eliminate mismatch risk |
@@ -1003,7 +1003,7 @@ STRIDE analysis of `iam-user-profile`. Threats marked **External** are dependenc
 
 **Out of scope (platform controls):**
 - JWT issuance, MFA, Keycloak session management — owned by `iam-keycloakclient`
-- Delegation grants and role assignments — owned by Org & Membership Service
+- Role assignments — owned by Org & Membership Service; delegation grants — owned by the Delegation Service
 - AWS account-level IAM, VPC, and SNS topic policies — owned by platform infrastructure
 
 ---

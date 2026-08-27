@@ -3,7 +3,7 @@
 Application-side user record for the XpertPMS platform — everything about a user that Keycloak does not own.
 
 **Repository:** `github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`  
-**Module:** Go 1.26.5+ · private module · deployed as a containerised microservice (3–10 replicas, HPA on RPS)
+**Module:** Go 1.26.6+ · private module · designed to run as a containerised microservice (3–10 replicas, HPA on CPU/memory utilization with RPS as an optional third metric) — not yet deployed to any live environment (`v0.1.0` is the only Git tag pushed so far; see [`VERSIONING.md`](VERSIONING.md))
 
 ---
 
@@ -14,7 +14,7 @@ This service is the authoritative store for the **mutable, application-layer pro
 | Layer | What it owns | What it does NOT own |
 |-------|-------------|----------------------|
 | **Identity display** | `display_name`, `job_title`, timezone, locale, phone, credentials | Email, username, roles, password — owned by Keycloak |
-| **Availability** | Current status (`available` / `busy` / `ooo`), OOO window, delegate pointer | Delegation grants — owned by Org & Membership service |
+| **Availability** | Current status (`available` / `busy` / `ooo`), OOO window, delegate pointer | Delegation grants — owned by the Delegation service |
 | **Signature** | S3 object key for the approver signature image, SHA-256 hash | Signature verification workflow — owned by Approver service |
 | **LLM preferences** | Preferred model, writing tone, prompt templates, context documents | Model routing, inference — owned by RAG & Generation service |
 | **Notifications** | Per-event-type channel and urgency threshold settings | Notification delivery — owned by Notification service |
@@ -159,7 +159,8 @@ iam-user-profile/
 │   └── embed.go                       # `//go:embed asyncapi.yaml` → AsyncAPISpec []byte, so GET /asyncapi(.yaml) work from the compiled binary alone — the Dockerfile's distroless stage never copies the source tree in
 ├── docs/
 │   ├── swagger/                       # Auto-generated Swaggo output (checked in)
-│   └── architecture/                  # README + mermaid/*.mmd source diagrams
+│   ├── architecture/                  # README + mermaid/*.mmd source diagrams
+│   └── lld/                           # Low-Level Design — the runtime contract in full
 ├── deploy/helm/                       # Helm chart; supports classic Ingress and Envoy Gateway HTTPRoute
 ├── scripts/                           # Local dev + build tooling only (governance lives in platform-schemagov)
 └── test/
@@ -186,7 +187,7 @@ Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, 
 
 | Concern | Technology | Notes |
 |---------|-----------|-------|
-| **Primary store** | PostgreSQL 15+ | Row-Level Security on every table; GUC `app.user_id` / `app.tenant_id` set per transaction |
+| **Primary store** | PostgreSQL 17 | Row-Level Security on every table; GUC `app.user_id` / `app.tenant_id` set per transaction |
 | **Cache** | Valkey (Redis-compatible) | User profiles cached 5 min ± 30 s jitter; invalidated on write |
 | **Events** | AWS SNS + transactional outbox | `platform-events` — outbox runner polls every 500 ms |
 | **Signature storage** | AWS S3 | Tenant-scoped prefix `<tenant_id>/`; presigned PUT URLs expire in 300 s |
@@ -212,7 +213,7 @@ Every caller must:
 
 1. Run on the **internal service mesh** (mTLS + NetworkPolicy). Public internet cannot reach `/internal/*`.
 2. Forward `x-user-id`, `x-tenant-id`, and `x-tenant-roles` headers — populated by your own middleware from the incoming request context.
-3. Add `x-tenant-roles: iam-system` **only** on internal write calls (`POST /internal/users`, etc.). This role is reserved for the event consumer and Org & Membership service.
+3. Add `x-tenant-roles: iam-system` **only** on internal write calls (`POST /internal/users`, etc.). This role is reserved for the event consumer and the Delegation service.
 
 ### 2. HTTP client setup
 
@@ -362,9 +363,9 @@ x-tenant-roles: iam-system
 
 **Upload path fields (public `POST /users/:id/signature`):** the presign request now requires `byte_size` (integer, `1..1_048_576`) — the server rejects uploads that do not match this declared size, so the caller must know the byte length before requesting a URL. The presign response uses `expires_in` (seconds); the previous `expires_in_seconds` and `max_file_size_bytes` fields have been removed. On the confirm call (`PUT /users/:id/signature`), the SHA-256 hash field is `sha256` (previously `signature_image_hash`).
 
-### 7. Org & Membership service — OOO with delegation
+### 7. Delegation service — OOO with delegation
 
-When a user sets OOO through Org & Membership (which manages the delegation grant), that service **drives the User Profile write** after its own pre-flight checks:
+When a user sets OOO through the Delegation service (which manages the delegation grant), that service **drives the User Profile write** after its own pre-flight checks:
 
 ```bash
 PUT /api/v1/internal/users/:id/availability
@@ -384,9 +385,9 @@ Content-Type:   application/json
 ```
 
 **Call order is critical:**
-1. Org & Membership validates delegate (active, same tenant).
-2. Org & Membership calls `PUT /internal/users/:id/availability` — User Profile re-validates delegate as defence-in-depth.
-3. **Only if step 2 succeeds** does Org & Membership commit its own delegation row and emit `DelegationStarted`.
+1. The Delegation service validates delegate (active, same tenant).
+2. The Delegation service calls `PUT /internal/users/:id/availability` — User Profile re-validates delegate as defence-in-depth.
+3. **Only if step 2 succeeds** does the Delegation service commit its own delegation row and emit `DelegationStarted`.
 
 This ordering guarantees no `DelegationStarted` event without a matching `user_availability` record.
 
@@ -549,7 +550,7 @@ Two background workers run independently of the HTTP path and are worth knowing 
 
 ### Prerequisites
 
-- Go 1.26.5+
+- Go 1.26.6+
 - Docker (for PostgreSQL, Valkey, and LocalStack)
 - `GOPRIVATE=github.com/BCBP-SOLUTIONS-FZC-LLC/*` (private modules)
 
@@ -957,7 +958,7 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `PG_SSLMODE` | `disable` / `require` | `require` | TLS mode; set `disable` for local dev |
 | `PG_BOUNCER_MODE` | `true` / `false` | `false` (prod); `true` (local dev) | Enables simple-query protocol; required when pool routes through PgBouncer transaction pooling |
 | `MIGRATION_DATABASE_URL` | `postgres://...@localhost:5434/...` | — | **Required.** Direct Postgres DSN for migrations (bypasses PgBouncer — advisory locks are session-scoped). In local dev use host port `5434` (docker-compose maps `5434:5432`); in deployed environments use the in-cluster Postgres service on port `5432`. Must NOT point at PgBouncer. |
-| `SYSTEM_DATABASE_URL` | `postgres://user_profile_migrator:...@postgres:5432/user_profile?sslmode=require` | — | **LLD §4.4** BYPASSRLS pool DSN. Used by the erasure reconciler, the OOO expiry sweep, and the compliance-metric exporters (`runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`, `runRLSViolationExporter`). Must target a role with `BYPASSRLS` — either `user_profile_migrator` or the `admin_readonly` role (migration 000029). Falls back to `DATABASE_URL` in dev with a startup warning; cross-tenant queries then return 0 rows under RLS. |
+| `SYSTEM_DATABASE_URL` | `postgres://user_profile_migrator:...@postgres:5432/user_profile?sslmode=require` | — | **LLD §4.4** BYPASSRLS pool DSN. Used by the erasure reconciler, the OOO expiry sweep, and the compliance-metric exporters (`runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`, `runRLSViolationExporter`). Must target a role with `BYPASSRLS` — either `user_profile_migrator` or the `admin_readonly` role (provisioned in `internal/adapter/outbound/postgres/migrations/000001_schema.up.sql`). Falls back to `DATABASE_URL` in dev with a startup warning; cross-tenant queries then return 0 rows under RLS. |
 | `PG_MAX_CONNS` | `10` | `10` | Pool max connections |
 | `PG_MIN_CONNS` | `0` | `0` | Pool min idle connections |
 | `PG_SLOW_QUERY_THRESHOLD` | `200ms` | `200ms` | Log queries slower than this |
@@ -1361,7 +1362,7 @@ This service does **not** handle:
 |---------|---------------|
 | Authentication, JWT issuance, MFA | Keycloak |
 | Tenant, department, role management | Keycloak + Org & Membership service |
-| Delegation grants (who can act for whom) | Org & Membership service |
+| Delegation grants (who can act for whom) | Delegation service |
 | Audit logs | Audit service |
 | LLM inference, model routing | RAG & Generation service |
 | Notification delivery | Notification service |

@@ -790,7 +790,7 @@ operations:
         Changes to other fields (display_name, timezone, etc.) are silently discarded.
       On UserAvailabilityChanged: update the OOO/delegate state in the AuthZ cache so
         authorization decisions reflect whether the user is OOO and who their delegate is.
-        Authoritative delegation grants are still owned by Org & Membership; this event
+        Authoritative delegation grants are owned by the Delegation Service; this event
         carries the display-pointer for fast cache updates without an HTTP round-trip.
       On UserDeleted: evict the user's cache entry unconditionally so no stale
         authorization decisions are served for a deleted subject (HLD §9.4).
@@ -815,8 +815,9 @@ operations:
 
       On UserAvailabilityChanged: update the OOO warning surface on the task
         override screen — "Bob is OOO, delegate: Carol" (HLD §10.5, §8.6 step 1).
-        This is a display hint only; authoritative task rerouting is driven by the
-        DelegationStarted event on iam.membership.events (Org & Membership).
+        This is a display hint only; authoritative task rerouting is driven by
+        delegation-lifecycle events on the Delegation Service's own iam.delegation.events
+        topic, not this one.
       On UserDeleted: safety-net guard. If a user deletion bypassed the §8.9
         active-workflow reconciliation (SCIM sync, operator script, API misuse),
         Workflow auto-pauses any affected workflow instances and fires a SEV-2
@@ -1488,7 +1489,7 @@ components:
           format: uuid
           description: |
             Display pointer to the designated delegate.
-            Authoritative delegation grants are owned by Org & Membership Service.
+            Authoritative delegation grants are owned by the Delegation Service.
 
     UserDeletedPayload:
       type: object

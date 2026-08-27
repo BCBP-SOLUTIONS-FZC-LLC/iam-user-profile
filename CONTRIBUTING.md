@@ -4,7 +4,7 @@ This is an internal IAM microservice for the XpertPMS platform. This guide cover
 
 ## Prerequisites
 
-- Go 1.26.5+ (matches `go.mod`)
+- Go 1.26.6+ (matches `go.mod`)
 - Docker (required for PostgreSQL + Valkey integration tests via `testcontainers-go`)
 - `golangci-lint` and `swag` are managed as Go tools — no separate install needed
 - `GOPRIVATE=github.com/BCBP-SOLUTIONS-FZC-LLC/*` (private module access)
@@ -210,7 +210,7 @@ fix(eventbus): pre-serialise JSONB payload for PgBouncer simple protocol
 
 ## Deployment
 
-This service is deployed as a containerised microservice (3–10 replicas, HPA on RPS). Releases are handled via the CI/CD pipeline:
+This service is designed to run as a containerised microservice (3–10 replicas, HPA on CPU/memory utilization with RPS as an optional third metric) — not yet deployed to any live environment (see `VERSIONING.md`). Releases are handled via the CI/CD pipeline:
 
 **On push to `main`:**
 1. `validate-test` (race detector + single global ≥ 95 % coverage gate) and `validate-quality` (fmt/tidy/vet/lint/vuln/mod-verify) run in parallel.

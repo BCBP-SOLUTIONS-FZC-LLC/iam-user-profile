@@ -4,7 +4,7 @@ This file provides guidance to Claude Code when working with the **User Profile 
 
 ## What This Repo Is
 
-`iam-user-profile` is a **private Go service** (module: `github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`, Go 1.26.5+) that owns the application-side user record — everything about a user that Keycloak does not own. The service is deployed as a containerized microservice (3–10 replicas, HPA on RPS).
+`iam-user-profile` is a **private Go service** (module: `github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`, Go 1.26.6+) that owns the application-side user record — everything about a user that Keycloak does not own. It is designed to run as a containerized microservice (3–10 replicas, HPA on CPU/memory utilization with RPS as an optional third metric) but has not yet been deployed to any live environment (`v0.1.0` is the only Git tag pushed so far — see `VERSIONING.md`).
 
 **Key responsibilities:**
 - Display identity (name, job title, credentials, timezone, locale)
@@ -13,7 +13,7 @@ This file provides guidance to Claude Code when working with the **User Profile 
 - LLM preferences (model, writing tone, templates, context documents)
 - Notification preferences (channel + urgency per event type)
 
-**Does NOT own:** credentials, JWT issuance, MFA, tenant/department/roles (Keycloak), delegation grants (Org & Membership), audit logs.
+**Does NOT own:** credentials, JWT issuance, MFA, tenant/department/roles (Keycloak), delegation grants (Delegation Service — `iam-delegation`), audit logs.
 
 **Source of truth for:** `signature_key` (bare S3 object key used by Approver workflow); `GET /users/:id/llm-context` (consumed by RAG & Generation Service for personalized system prompts).
 
@@ -102,7 +102,14 @@ iam-user-profile/
 │   │       ├── provisioning_service.go
 │   │       ├── signature_erasure_service.go # LLD v10: scans pending flags, deletes S3 versions, clears flag (used by cmd/reconciler)
 │   │       ├── validator.go           # ValidateDisplayName, ValidatePhone, ValidateTone, etc.
-│   │       └── helpers.go
+│   │       ├── helpers.go
+│   │       └── logging.go
+│   ├── eventschema/                   # JSON Schemas (draft-07) the four domain event payloads validate against
+│   │   ├── schemas.go                 # embeds + loads the JSON files below; consumed by eventbus.SchemaValidator
+│   │   ├── user_provisioned.json
+│   │   ├── user_updated.json
+│   │   ├── user_availability_changed.json
+│   │   └── user_deleted.json
 │   └── adapter/
 │       ├── inbound/
 │       │   ├── http/                  # Gin handlers, DTOs, middleware
@@ -112,6 +119,7 @@ iam-user-profile/
 │       │   │   ├── llm_context_handler.go
 │       │   │   ├── signature_handler.go
 │       │   │   ├── internal_handler.go    # /internal/users routes (provision, patch, delete, OOO)
+│       │   │   ├── router.go              # SetupRouter — registers every route (public, internal, health, swagger, asyncapi)
 │       │   │   ├── asyncapi.go            # GET /asyncapi (rendered HTML, split into Published/Consumed sections) + GET /asyncapi.yaml (raw spec) — both serve api/embed.go's AsyncAPISpec []byte, not a disk read; parsed once via sync.Once
 │       │   │   ├── swagger_initializer.go # /swagger/*any handler + swaggo entrypoint
 │       │   │   ├── swagger_theme.go       # custom Swagger UI CSS
@@ -133,12 +141,13 @@ iam-user-profile/
 │           │   ├── user_repository.go
 │           │   ├── availability_repository.go
 │           │   ├── preferences_repository.go
+│           │   ├── processed_events_repository.go # IdempotencyStore impl (SQS consumer dedup)
 │           │   ├── outbox_publisher.go    # legacy EventPublisher impl (kept; superseded by eventbus/)
-│           │   ├── db.go                  # TxRunner, withPool helper, transaction utilities
-│           │   ├── maintenance.go         # MaintenanceSweeper (housekeeping DELETEs + CountProvisionalStale for compliance gauge)
 │           │   ├── db.go                  # DSNFromEnv, MigrationDSNFromEnv, SystemDSNFromEnv, TxRunner, withPool
+│           │   ├── logger_adapter.go      # adapts Logger to pgmigrate.Runner's logging interface
+│           │   ├── maintenance.go         # MaintenanceSweeper (housekeeping DELETEs + CountProvisionalStale for compliance gauge)
 │           │   ├── migrate.go
-│           │   └── migrations/
+│           │   └── migrations/            # 000001_schema.up.sql / .down.sql (single consolidated migration)
 │           ├── valkey/                # cache impl (go-redis/v9)
 │           │   └── cache.go
 │           ├── s3/                    # signature object store (aws-sdk-go-v2)
@@ -156,6 +165,8 @@ iam-user-profile/
 │   ├── architecture/
 │   │   ├── README.md                  # index of mermaid diagrams
 │   │   └── mermaid/                   # .mmd source files (layer model, flows, etc.)
+│   ├── lld/
+│   │   └── iam-lld-user-profile.md    # Low-Level Design — the runtime contract in full, with a disciplined as-built-reconciliation revision log
 │   └── runbook-schema-registry.md     # operator runbook for Glue registry drift, rollback, IAM (LLD v10)
 ├── scripts/                           # local dev + build tooling (NO governance logic)
 │   ├── init-db.sql                    # local dev DB setup (roles, extensions)
@@ -177,7 +188,10 @@ iam-user-profile/
 │   └── fixtures/                      # shared test helpers
 ├── Dockerfile  docker-compose.yml  Makefile  go.mod  .golangci.yml
 ├── ARCHITECTURE.md                    # detailed architecture documentation (~900 lines)
-└── README.md                          # onboarding + quick-start (~1300 lines)
+├── README.md                          # onboarding + quick-start (~1300 lines)
+├── VERSIONING.md                      # SemVer policy, runtime-contract scope, release process, compatibility matrix
+├── CHANGELOG.md                       # per-version history (Keep a Changelog format)
+└── CONTRIBUTING.md                    # dev setup, extension guides, testing/lint requirements, deployment
 ```
 
 ### Shared library dependencies
@@ -216,7 +230,7 @@ require (
 - **`internal/adapter/inbound/http/errors.go`** — `mustRC` (extracts typed `RequestContext` or aborts with 401), `unwrapDomainError`.
 - **`internal/adapter/inbound/http/validation.go`** — `respondValidationErrors`, `checkRateLimit`, `checkPresignRateLimit`.
 - **`internal/adapter/inbound/http/internal_handler.go`** — internal-only routes: provision, patch, soft-delete, OOO delegation.
-- **`internal/adapter/outbound/postgres/user_repository.go`** — `Upsert`/`Update` pre-serialize `Credentials` via `json.Marshal` before passing to pgx (required for PgBouncer simple-protocol mode). `Upsert` `ON CONFLICT` clause includes: `provisional=false` on enrichment, one-way `source` promotion (`local→federated`), overridden-field gate in the diff, `WHERE users.deleted_at IS NULL` (prevents resurrection). `FindByID` / `FindManyByIDs` **return** soft-deleted rows with scrubbed fields (`status='deleted'`, `email='deleted+<id>@invalid'`, `display_name='Deleted user'`, `phone/job_title/credentials` null/empty) — per LLD §5.4 line 1078, dashboards and audit views reference historical assignees, so omitting them would break those surfaces. Only rows that truly don't exist appear in `POST /users:batch`'s `missing[]`. `SoftDelete` scrubs `job_title = NULL` (migration 000031 dropped NOT NULL). Implements the LLD v10 additions to `port.UserRepository`: `TouchLastIdpSync`, `ListSignatureErasurePending` / `ClearSignatureErasurePending` / `CountSignatureErasurePending` / `CountSignatureErasurePendingStale`, and `WithSysPool()` — the last five prefer the BYPASSRLS pool when it's wired.
+- **`internal/adapter/outbound/postgres/user_repository.go`** — `Upsert`/`Update` pre-serialize `Credentials` via `json.Marshal` before passing to pgx (required for PgBouncer simple-protocol mode). `Upsert` `ON CONFLICT` clause includes: `provisional=false` on enrichment, one-way `source` promotion (`local→federated`), overridden-field gate in the diff, `WHERE users.deleted_at IS NULL` (prevents resurrection). `FindByID` / `FindManyByIDs` **return** soft-deleted rows with scrubbed fields (`status='deleted'`, `email='deleted+<id>@invalid'`, `display_name='Deleted user'`, `phone/job_title/credentials` null/empty) — per LLD §5.4 line 1078, dashboards and audit views reference historical assignees, so omitting them would break those surfaces. Only rows that truly don't exist appear in `POST /users:batch`'s `missing[]`. `SoftDelete` scrubs `job_title = NULL` (the column is nullable). Implements the LLD v10 additions to `port.UserRepository`: `TouchLastIdpSync`, `ListSignatureErasurePending` / `ClearSignatureErasurePending` / `CountSignatureErasurePending` / `CountSignatureErasurePendingStale`, and `WithSysPool()` — the last five prefer the BYPASSRLS pool when it's wired.
 - **`internal/adapter/outbound/postgres/availability_repository.go`** — implements `port.AvailabilityRepository.ClearInboundDelegates` (LLD v10): on soft-delete AND on status→disabled, clears every row where `delegate_id = $userID` so a deactivated user is never anyone's delegate.
 - **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam-user-events`: channel, all four outbound message types, Glue wire-format trait, per-event payload schemas — plus, separately, the one event this service *consumes* (`TenantOffboarded` on `iam.tenant.events`, produced by the Realm Provisioner). Every message and operation carries a `components.tags` entry, `published` or `consumed`, so the two directions are never ambiguous in the spec itself.
 - **`api/embed.go`** — `//go:embed asyncapi.yaml` → `AsyncAPISpec []byte`. `GET /asyncapi`/`GET /asyncapi.yaml` serve this compiled-in value; they used to `os.ReadFile` the file at runtime, which 500'd in the real deployed pod because the Dockerfile's distroless final stage copies only the compiled binaries, never the source tree.
@@ -242,3 +256,7 @@ Detailed reference docs in `.claude/`:
 Supplementary docs in the repo root:
 - **`README.md`** — onboarding, prerequisites, quick-start, local dev setup
 - **`ARCHITECTURE.md`** — detailed architecture narrative with Mermaid diagrams
+- **`VERSIONING.md`** — SemVer policy, runtime-contract scope, release process, compatibility matrix
+- **`CHANGELOG.md`** — per-version history (Keep a Changelog format)
+- **`CONTRIBUTING.md`** — dev setup, extension guides, testing/lint requirements, deployment pipeline
+- **`docs/lld/iam-lld-user-profile.md`** — Low-Level Design; the runtime contract in full
