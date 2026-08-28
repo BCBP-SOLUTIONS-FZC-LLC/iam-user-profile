@@ -62,7 +62,7 @@
   - `iam_signature_erasure_failed_total{version, error_reason}` (LLD v10) — reconciler failures. `error_reason` labels: `list_error`, `delete_primary`, `delete_replica`, `clear_flag`. Alert authors must split PromQL by reason to distinguish AWS-side failures from DB-side ones.
   - `iam_rls_violations_total{violation_type}` (LLD v10) — Prometheus counter re-exported from `rls_violation_log` by the in-process exporter (see below); labels: `missing_or_invalid_guc`, `cross_tenant_access`.
 - **Compliance-metric exporters (LLD v10) — all use the `sysPool` (`SYSTEM_DATABASE_URL`, BYPASSRLS role) so cross-tenant reads succeed:**
-  - `runRLSViolationExporter` — every 5 min, scrapes `rls_violation_log.occurred_at` (renamed from `logged_at` in migration 000028), groups by `violation_type`, updates `iam_rls_violations_total`.
+  - `runRLSViolationExporter` — every 5 min, scrapes `rls_violation_log.occurred_at`, groups by `violation_type`, updates `iam_rls_violations_total`.
   - `runProvisionalStaleExporter` — every 5 min, counts `users WHERE provisional AND created_at < now()-15min`, sets `iam_provisional_users_stale` gauge.
   - `runSignatureErasurePendingExporter` — every 5 min, sets both the pending and pending-stale gauges from long-running server pods (the CronJob-only path was unreliable because the reconciler pod exits between scrapes).
 - **New / updated alerts (LLD v10):**

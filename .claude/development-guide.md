@@ -6,7 +6,7 @@
 
 3. **Lazy self-provisioning (9.1a)** — close the window where user has a valid JWT but row doesn't exist yet; `GET /users/:id` (self) creates a minimal row.
 
-4. **Org & Membership is OOO-with-delegate coordinator** (§2.3) — splits availability (presentation) from delegations (authoritative rerouting). User Profile holds only the display pointer; Org & Membership owns the full delegation grant and hard time bounds.
+4. **Delegation Service (`iam-delegation`) is OOO-with-delegate coordinator** (§2.3) — splits availability (presentation) from delegations (authoritative rerouting). User Profile holds only the display pointer; the Delegation Service owns the full delegation grant and hard time bounds (the fourth O&M extraction, ADR-0008 Option C — Org & Membership itself no longer owns delegation).
 
 5. **Transactional outbox** — business row + event row commit atomically; no dual-write risk; at-least-once delivery.
 
@@ -28,7 +28,7 @@
 - **Signature erasure reconciler:** Do not delete S3 versions inline in the soft-delete path. Set `signature_erasure_pending=true` in the same transaction; `cmd/reconciler/` (CronJob every 5 min, invokes `signature_erasure_service.go`) will delete versions and clear the flag out-of-band.
 - **New cache key:** Add to `internal/adapter/outbound/valkey/`, update invalidation logic in handlers.
 - **New notification type:** Add `event_type` string to open vocabulary; validated against an allow-list (no CHECK constraint — allows new types without migration).
-- **LLM array field limits:** **`ValidateContextDocuments`** (≤ 10 items × ≤ 1000 chars) and **`ValidateTemplates`** (≤ 20 items × ≤ 500 chars) enforce LLD array limits. Both are called in `preferences_handler.go` `PutLLMPrefs`. DB-level `CHECK` constraints are in migration 017 as defense-in-depth.
+- **LLM array field limits:** **`ValidateContextDocuments`** (≤ 10 items × ≤ 1000 chars) and **`ValidateTemplates`** (≤ 20 items × ≤ 500 chars) enforce LLD array limits. Both are called in `preferences_handler.go` `PutLLMPrefs`. DB-level `CHECK` constraints (`chk_context_documents_max_10`, `chk_templates_max_20`, etc.) are in `000001_schema.up.sql` as defense-in-depth.
 - **New data field on user:** Add column to `users` table migration → domain entity → DTOs → endpoint response → tests.
 - **New outbound event type:** Add struct to `internal/core/domain/events.go` → build in service → enqueue in transaction via `port.EventPublisher` → register the schema name in `internal/adapter/outbound/eventbus/codec.go` and in `NewSchemaValidator` (`internal/adapter/outbound/eventbus/validator.go`) → add message + payload schema to `api/asyncapi.yaml` → run `make extract-schemas` and commit the resulting `internal/eventschema/*.json` → update the event table in [api-and-events.md](api-and-events.md#events).
 - **Replace logger/tracer:** Implement `port.Logger`/`port.Tracer` in `internal/adapter/outbound/`, inject via `Config`.

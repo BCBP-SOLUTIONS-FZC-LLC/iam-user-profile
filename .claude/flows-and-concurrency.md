@@ -40,16 +40,16 @@ When user requests `GET /api/v1/users/:id` (self) before Event Consumer has run:
 3. Event Consumer's later `POST /internal/users` enriches the row via `DO UPDATE` (and clears `provisional=false`).
 4. Request for someone else's not-yet-provisioned id returns `404` (lazy creation is self-only).
 
-## OOO with delegate (Endpoint 18, Org & Membership coordinator)
+## OOO with delegate (Endpoint 18, Delegation Service coordinator)
 
-1. **User** → Org & Membership `POST /delegations`.
-2. **Org & Membership (pre-flight):** Validate delegate active + same tenant (fails fast → 422).
-3. **Org & Membership** → User Profile `PUT /internal/users/:id/availability` with OOO details.
+1. **User** → Delegation Service (`iam-delegation`) `POST /delegations`.
+2. **Delegation Service (pre-flight):** Validate delegate active + same tenant (fails fast → 422).
+3. **Delegation Service** → User Profile `PUT /internal/users/:id/availability` with OOO details.
 4. **User Profile:** Re-validate delegate (defense-in-depth); fail 422 if race detected.
 5. **User Profile:** `RunInTx{ UPSERT user_availability; Enqueue user.availability.changed }`.
-6. **Org & Membership (only if step 5 succeeded):** `RunInTx{ INSERT delegations; Enqueue DelegationStarted }`.
+6. **Delegation Service (only if step 5 succeeded):** `RunInTx{ INSERT delegations; Enqueue DelegationStarted }`.
 
-**Order matters:** User Profile is called *before* Org & Membership commits its delegation row. This guarantees no `DelegationStarted` without a matching `user_availability` record.
+**Order matters:** User Profile is called *before* the Delegation Service commits its delegation row. This guarantees no `DelegationStarted` without a matching `user_availability` record.
 
 ## OOO expiry sweep (background, runOOOSweep)
 
@@ -69,8 +69,8 @@ Reached only after HLD §8.9 active-workflow reconciliation passes upstream. Ret
 
 1. Handler checks if `status='deleted'` already; if so, 200 no-op (idempotent, replay-safe).
 2. `RunInTx{`
-   - `UPDATE users SET status='deleted', deleted_at=now(), email='deleted+{id}@invalid', username=NULL, display_name='Deleted user', display_name_overridden=false, job_title=NULL, job_title_overridden=false, timezone='UTC', locale='en-US', credentials='{}', signature_erasure_pending=(signature_key IS NOT NULL), phone=NULL` — full PII scrub (see `user_repository.go:SoftDelete`; GDPR Art. 17). **`job_title` is scrubbed to `NULL` per LLD §8.7 (column was made nullable in migration 000031). `signature_key`/`signature_image_hash` are deliberately NOT nulled here (correction, LLD rev 0.31) — they are preserved while `signature_erasure_pending=true` so the reconciler knows which S3 object to version-erase, and only nulled later by `ClearSignatureErasurePending` on confirmed erasure; do not call S3 inline.**
-   - `DELETE user_availability, user_llm_preferences, user_notification_preferences, user_emails` (explicit; triggers don't fire on soft-delete). Scoped by `(user_id, tenant_id)` because `user_id` is no longer globally unique after migration 008.
+   - `UPDATE users SET status='deleted', deleted_at=now(), email='deleted+{id}@invalid', username=NULL, display_name='Deleted user', display_name_overridden=false, job_title=NULL, job_title_overridden=false, timezone='UTC', locale='en-US', credentials='{}', signature_erasure_pending=(signature_key IS NOT NULL), phone=NULL` — full PII scrub (see `user_repository.go:SoftDelete`; GDPR Art. 17). **`job_title` is scrubbed to `NULL` per LLD §8.7 (the column is nullable). `signature_key`/`signature_image_hash` are deliberately NOT nulled here (correction, LLD rev 0.31) — they are preserved while `signature_erasure_pending=true` so the reconciler knows which S3 object to version-erase, and only nulled later by `ClearSignatureErasurePending` on confirmed erasure; do not call S3 inline.**
+   - `DELETE user_availability, user_llm_preferences, user_notification_preferences, user_emails` (explicit; triggers don't fire on soft-delete). Scoped by `(user_id, tenant_id)` because `user_id` is not globally unique — the composite `(id, tenant_id)` primary key allows the same `id` to exist in more than one tenant.
    - `Enqueue user.deleted` via the tx-bound publisher.
    - `sweepInboundDelegatesTx(txCtx, tenantID, userID, "soft_delete")` — clears every row where this user was someone else's delegate + enqueues `user.availability.changed` per affected delegator (LLD v10; see "Inbound-delegate sweep" above). ALL of this commits atomically.
    `}`
@@ -107,7 +107,7 @@ The reconciler bypasses even the LLD §5.4 read path — it uses `ListSignatureE
 
 `runMaintenanceSweep` runs once every 24 hours:
 
-1. `sweeper.CleanOldRows(ctx, processedEventsTTL, rlsLogTTL)` deletes rows from `processed_events` older than `PROCESSED_EVENTS_TTL_DAYS` (default 7 days) and rows from `rls_violation_log` older than 30 days. Queries the **`occurred_at`** column (renamed from `logged_at` in migration 000028).
+1. `sweeper.CleanOldRows(ctx, processedEventsTTL, rlsLogTTL)` deletes rows from `processed_events` older than `PROCESSED_EVENTS_TTL_DAYS` (default 7 days) and rows from `rls_violation_log` older than 30 days. Queries the **`occurred_at`** column.
 2. `runner.PrunePublished(ctx, processedEventsTTL, 1000)` deletes rows from `outbox_events` where `published_at IS NOT NULL` and the row is older than `PROCESSED_EVENTS_TTL_DAYS`. Deletes at most 1000 rows per call to keep lock hold time bounded.
 
 ## Compliance-metric exporters (background)

@@ -8,11 +8,13 @@
 | Service | User Profile Service (`iam-user-profile`) |
 | Parent design | IAM High-Level Design v1.39 (Approved for LLD) |
 | Subsystem | Identity & Access Management |
-| Version | 0.39 (Draft — §7.3 trimmed to a link plus a short intro; the "What api/asyncapi.yaml defines" bullet-point transcription removed) |
+| Version | 0.41 (Draft — Org & Membership renamed to the Delegation Service throughout the OOO-delegation coordinator role, matching the ADR-0008 Option C extraction) |
 | Date | June 2026 |
 | Status | Draft for review |
 | Audience | Platform engineering, security, SRE |
 | Owner database | RDS PostgreSQL `user_profile` |
+| Revision | 0.41 (2026-08-28): **Org & Membership renamed to the Delegation Service throughout the OOO-delegation coordinator role (ADR-0008 Option C extraction).** Delegation was carved out of `iam-org-membership` into a standalone `iam-delegation` service — confirmed by reading that repo's own `README.md`/`.claude/CLAUDE.md` directly: `iam-delegation` now owns the `delegations` + `delegation_tenant_settings` tables (Org & Membership no longer has them), its internal dependency **DLG-6** is exactly "availability-first pointer-set/clear calls against `iam-user-profile`" (i.e. the Delegation Service, not Org & Membership, now calls this service's endpoint #18), it publishes `DelegationStarted`/`DelegationEnded`/`DelegationReviewRequested` to its own `iam.delegation.events` topic (not `iam.membership.events`), and Org & Membership's own I-8 projection "no longer embeds `active_delegations[]` at all." This revision corrects every current-state description of the OOO-with-delegation coordinator role to name the Delegation Service instead of Org & Membership — mirroring the identical fix already applied to `ARCHITECTURE.md`, `README.md`, `docs/architecture/mermaid/ooo-delegate-flow.mmd`, and the `.claude/` reference docs. **Sections touched:** §2.1 (availability/OOO scope note), §2.2 (delegation-grants ownership row), §2.3 (the full availability-vs-delegation design note, incl. the `iam.membership.events` → `iam.delegation.events` topic correction and the `POST /org/delegations` → `POST /delegations` path correction), §5.2 (internal-route NetworkPolicy allow-list and endpoint-#18 caller identity), §5.3 (endpoint #18 catalogue row), §7.4 (`UserAvailabilityChanged` note distinguishing it from the Delegation Service's `DelegationStarted`), the §8 narrative-to-diagram flow-mapping table (§8.6 row), §8.6 (full "Set OOO with delegate" narrative + path), §8.8 preamble (internal-caller list + call-18 identity), §8.8.16 (disable → clear inbound delegate pointers note), §8.8.18 (section header, sequence diagram `OM`→`DEL` participant + all message arrows, and the delegation-end note), §8.9 (Path A header and full paragraph, plus the sweep idempotency/timing notes and the "no duplicate event" note), §14 test-matrix row (OOO expiry auto-reset), and §16 register items B1 and C6 (C6's historical narrative is left describing what was true at rev 0.19, with an added note that the coordinator role has since moved). **Deliberately left unchanged:** every reference to Org & Membership's *other* responsibilities never part of this extraction — tenant/department/role/membership ownership (§2.2), tender ACL and plan/licensing ownership (§2.2), the authoritative I-8 membership/entitlement projection AuthZ Enrichment rebuilds from (§6.3, confirmed I-8 was never claimed to embed delegation data in this LLD), tenant-slug/tenant-locale source of truth (§5.4), department/role-mapping ownership (§8.1), the assignee-picker user-listing endpoint (§5.3), the tenant-offboarding PII-scrub narrative (§7.1/§8.7a/§16 C14), the shared `iam_` metric-prefix precedent (§11.2/§16 C8), the EVT-14 last-writer-wins precedent (§8.8.16), and the HLD §3.4 per-service SLO table citation (§11.1) — none of these were ever part of the delegation-coordinator role, and all still correctly describe Org & Membership. The historical `| Revision |` log rows above (notably rev 0.19, 0.20, 0.25, 0.26) are untouched, per this document's own append-only convention of correcting forward rather than rewriting history. No schema/API/event *behavior* changed — this service's own endpoint #18 semantics are identical regardless of which service calls it; this revision only corrects the LLD's description of which external service is the caller. |
+| Revision | 0.40 (2026-08-27): **Migrations re-consolidated from six files to one — `000001_schema.up.sql`/`.down.sql` now contain the entire schema (extensions, ENUMs, `app_tenant_id()`, all seven tables, all indexes, trigger functions/attachments, RLS, and the `admin_readonly` role); `000002_indexes`, `000003_triggers`, `000004_rls`, `000005_admin_readonly_role`, and `000006_signature_version_id` no longer exist as separate files.** This service has never been deployed, so there was no rolling-upgrade history across those six files worth preserving as separate incremental steps — the rev-0.33 note below documents an earlier six-file consolidation from a pre-existing 31-file history; this is a second pass collapsing that six-file layout to one. `signature_version_id` (previously the standalone additive `000006`) is now a plain column in `000001_schema.up.sql`'s initial `CREATE TABLE users`, same as `signature_erasure_pending`/`last_idp_sync_at` already were. The consolidated `up`/`down` pair was verified round-trip against a real PostgreSQL 16 container (apply → drop → no leftover tables/functions/types) and the full `test/postgres` suite (`TestRLSPolicyEnforcement`, `TestRLSOnAvailability*`, `TestRLSForceEnabledOnTenantTables`, `TestAppRoleLacksBypassRLS`) passes unchanged against it. Updated every citation below that pointed at a now-removed filename or a line number that shifted (§3 directory tree, §4.2's `user_emails_primary_idx` citation, §4.3's `app_tenant_id`/`admin_readonly` citations, §4.4's own migration-file description, §4.5's trigger-split citation) to point at `000001_schema.up.sql`. No schema/API/event *behavior* changed — the as-built DDL is byte-for-byte the same statements in the same relative order, only the file boundaries moved. |
 | Revision | 0.39 (2026-08-21): **§7.3 cut down to the reference link only — the "What `api/asyncapi.yaml` defines" bullet-point summary (added in rev 0.35/0.36) is removed.** That summary was itself a paraphrase of the file's structure (servers/channels/messages/envelope fields/operations/`x-*` extensions) sitting right above the sentence declaring the file "referenced, not reproduced" — a paraphrase is still a transcription that can drift from the file the moment either side changes, which is exactly the anti-duplication problem §7.3 already argues for avoiding (rev 0.29's same rationale for the REST spec). Kept: the one-paragraph intro, the anti-duplication rationale (now pointing to §7.3.1/§7.4/§7.5 for the specifics that used to live in the removed bullets), and the `api/asyncapi.yaml` link block. §7.3.1 (Glue Schema Registry) is unaffected. No schema/API/event content changed — documentation-only. |
 | Revision | 0.38 (2026-08-21): **Rev 0.35's §7.3.1 "correction" (Glue schema names are dot-notation, not PascalCase) was itself wrong — reverted, and the root cause fixed in `api/asyncapi.yaml`.** Rev 0.35 changed the Registry layout table from PascalCase (`UserProvisioned`, …) to dot-notation (`user.provisioned`, …) on the strength of `api/asyncapi.yaml`'s own `info.description` text, which made the same claim. Traced through the actual runtime path instead of trusting the comment: `internal/adapter/outbound/eventbus/codec.go`'s `fetchVersionID` calls `domain.GlueSchemaName(eventType)` — an explicit `switch` mapping `user.provisioned` → `UserProvisioned` etc. — and passes that **PascalCase** result as `SchemaId.SchemaName` in the AWS `glue.GetSchemaVersionInput` call. That is what Glue actually looks up; the registry has never held dot-notation schema names. `api-and-events.md` already had this right ("Schema names in the registry are PascalCase per LLD §7.3.1") and was not touched by rev 0.35's change, so the two `.claude/` and LLD docs briefly disagreed with each other. Reverted the Registry layout table to PascalCase and rewrote the naming-forms note to trace the actual code path rather than cite the YAML comment. **Root cause, fixed in the same pass (code fix, not LLD):** `api/asyncapi.yaml`'s `info.description` itself asserted the wrong convention ("named by dot-notation event type string") — this is presumably what rev 0.35 was trusting when it made the same mistake. Corrected in `api/asyncapi.yaml` to describe the real PascalCase-via-`domain.GlueSchemaName` mechanism. No schema/API/event *behavior* changed — the actual Glue lookups were always correct; only a description string in `api/asyncapi.yaml` and this LLD's transcription of it were wrong. |
 | Revision | 0.37 (2026-08-21): **§3 package tree reconciled against the as-built repository (`find internal cmd api pkg deploy test docs`), the same "documented layout ≠ real tree" audit applied to §4 in rev 0.28/0.30/0.33.** The tree had drifted materially: it showed a single `cmd/server` composition root and omitted **`cmd/reconciler/`** (the signature-erasure CronJob binary, §13) and `cmd/server/swagger_info.go`; it was missing three ports (`event_publisher_context.go`, `idempotency.go`, `logger.go`), four services (`signature_erasure_service.go`, `validator.go`, `helpers.go`, `logging.go`), and most of `internal/adapter/inbound/http/` (`internal_handler.go`, `router.go`, `middleware.go`, `enums.go`, `errors.go`, `validation.go`, `asyncapi.go`, `swagger_initializer.go`, `swagger_theme.go`); it omitted the `internal/adapter/outbound/metrics/` adapter, the `internal/eventschema/` package (the four JSON Schemas + loader referenced throughout §7), the `pkg/requestctx/` package, `api/embed.go`, and `deploy/iam/` + `deploy/monitoring/`. It also listed items that do not exist — a `test/smoke/` directory (smoke tests live in `.github/scripts/smoke-tests.sh`) and per-environment `values-{dev,staging,prod}.yaml` (the chart has a single `values.yaml`) — and understated `test/` (which has a large `test/unit/<pkg>/` tree). The §3 intro was corrected from "the only composition root" to the two real roots, with a pointer to the CI arch-lint (`.go-arch-lint.yml`). No code changed — this revision only corrects the LLD's description of the on-disk layout. |
@@ -98,7 +100,7 @@ The service owns and is the sole writer for:
 
 - **Core identity profile** — display name, job title, professional credentials (a `jsonb` key→value map of category → value, e.g. `{"certifications": "P.Eng, PMP", "employee_id": "E-1042"}`), phone, timezone, locale, and the per-tenant username/email projection mirrored from Keycloak.
 - **Signature reference** — `signature_key` (a bare S3 object key; presigned URLs minted at read time) and `signature_image_hash`. This is the authoritative source for the approval-artifact pipeline (HLD §8.8), which refers to it as `signature_url`.
-- **Availability / OOO** — availability status, OOO window, an optional delegate user reference, and an auto-message. (Note: the *delegation grant* with time bounds and scope is owned by Org & Membership in `delegations`; User Profile holds only the lightweight availability flag and delegate pointer surfaced in the dashboard header — see §2.3.)
+- **Availability / OOO** — availability status, OOO window, an optional delegate user reference, and an auto-message. (Note: the *delegation grant* with time bounds and scope is owned by the Delegation Service in `delegations`; User Profile holds only the lightweight availability flag and delegate pointer surfaced in the dashboard header — see §2.3.)
 - **LLM preferences** — preferred model, writing tone, a set of inline prompt templates, and always-included inline context snippets (free text, stored verbatim — not references into an external store).
 - **Notification preferences** — per-event-type channel selection and urgency threshold.
 
@@ -108,7 +110,7 @@ The service owns and is the sole writer for:
 |---|---|---|
 | Credentials, password policy, MFA, JWT issuance | Keycloak | Identity provider owns all authentication |
 | Tenant, department, membership, tenant roles | Org & Membership | Authorization domain model |
-| Delegation grants (scope, time bounds) | Org & Membership (`delegations`) | Drives workflow rerouting; User Profile keeps only the display-level delegate pointer |
+| Delegation grants (scope, time bounds) | Delegation Service (`delegations`) | Drives workflow rerouting; User Profile keeps only the display-level delegate pointer |
 | Tender access grants / ACL overlay | Org & Membership | Authorization overlay |
 | Plan / feature flags / seat licensing | Org & Membership | Plan domain |
 | Audit records | Audit Log | Append-only compliance store |
@@ -118,16 +120,16 @@ The service **never calls the Keycloak Admin API** and **never writes to another
 
 ### 2.3 The availability vs. delegation split (design note)
 
-The HLD references both `user_availability.delegate_id` (User Profile, §7.4) and the `delegations` table (Org & Membership, §7.3). These are intentionally different:
+The HLD references both `user_availability.delegate_id` (User Profile, §7.4) and the `delegations` table (Delegation Service, §7.3). These are intentionally different:
 
-- **`delegations`** (Org & Membership) is the *authoritative* record that drives workflow rerouting. It carries `scope` (`all`/`department`/`tender`), `scope_id`, and hard time bounds, and it emits `DelegationStarted` / `DelegationEnded` on `iam.membership.events`, which the Workflow Service consumes to reroute pending activities.
+- **`delegations`** (Delegation Service) is the *authoritative* record that drives workflow rerouting. It carries `scope` (`all`/`department`/`tender`), `scope_id`, and hard time bounds, and it emits `DelegationStarted` / `DelegationEnded` on `iam.delegation.events`, which the Workflow Service consumes to reroute pending activities.
 - **`user_availability`** (User Profile) is a *presentation-and-warning* record. It holds the simple `available`/`ooo`/`busy` flag, the OOO window, a free-text `note`, and a `delegate_id` pointer used to render "Bob is OOO — delegating to Carol" in the dashboard header (HLD §10.5) and the "Bob is OOO" warning on the override screen (HLD §8.6 step 1).
 
-To keep these consistent, when a user sets OOO with a delegate, the frontend issues a **single** call to Org & Membership (`POST /delegations`). Org & Membership is the coordinator and owns the full sequence (§8.6):
+To keep these consistent, when a user sets OOO with a delegate, the frontend issues a **single** call to the Delegation Service (`POST /delegations`). The Delegation Service is the coordinator and owns the full sequence (§8.6):
 
-1. **Pre-flight validation** — Org & Membership validates that the delegate user is active and belongs to the same tenant before touching any database. A failure here returns 422 directly to the user immediately, before any state is written.
-2. **User Profile first** — Org & Membership calls `PUT /api/v1/internal/users/:id/availability` and waits for a 200. User Profile upserts `user_availability` and emits `UserAvailabilityChanged`. User Profile also re-validates the delegate (defense-in-depth — catches the narrow race where the delegate was disabled between step 1 and step 2); if this check fails, 422 propagates back to Org & Membership and the delegation row is never written.
-3. **Delegation row committed last** — only after User Profile succeeds does Org & Membership execute `RunInTx{ INSERT delegations; outbox.Enqueue("DelegationStarted") }`. This ensures the delegation record and the availability presentation record are always consistent — there is no window where `DelegationStarted` is in the outbox but `user_availability` is still `available`.
+1. **Pre-flight validation** — the Delegation Service validates that the delegate user is active and belongs to the same tenant before touching any database. A failure here returns 422 directly to the user immediately, before any state is written.
+2. **User Profile first** — the Delegation Service calls `PUT /api/v1/internal/users/:id/availability` and waits for a 200. User Profile upserts `user_availability` and emits `UserAvailabilityChanged`. User Profile also re-validates the delegate (defense-in-depth — catches the narrow race where the delegate was disabled between step 1 and step 2); if this check fails, 422 propagates back to the Delegation Service and the delegation row is never written.
+3. **Delegation row committed last** — only after User Profile succeeds does the Delegation Service execute `RunInTx{ INSERT delegations; outbox.Enqueue("DelegationStarted") }`. This ensures the delegation record and the availability presentation record are always consistent — there is no window where `DelegationStarted` is in the outbox but `user_availability` is still `available`.
 
 The frontend does not call User Profile directly. User Profile does not create delegation grants. Workflow Service consumes `UserAvailabilityChanged` for the OOO warning surface (HLD §10.5) and `DelegationStarted` for the authoritative pending-activity reroute (HLD §9.4). See §8.6 for the full sequence and §16 B1 for the resolution record.
 
@@ -193,7 +195,7 @@ iam-user-profile/
 │   │   │       └── user_event_consumer.go
 │   │   └── outbound/
 │   │       ├── postgres/                  # repository impls, db.go, migrate.go, outbox_publisher.go, maintenance.go
-│   │       │   └── migrations/            # 000001_schema … 000005_admin_readonly_role (up/down .sql)
+│   │       │   └── migrations/            # 000001_schema.up.sql / .down.sql (single consolidated migration)
 │   │       ├── valkey/                    # cache impl (go-redis/v9)
 │   │       ├── eventbus/                  # SNS publisher + Glue codec + JSON-Schema validator
 │   │       ├── s3/                        # signature object store (aws-sdk-go-v2)
@@ -483,7 +485,7 @@ CREATE TYPE writing_tone             AS ENUM ('formal', 'technical', 'concise', 
 CREATE TYPE notification_channel     AS ENUM ('email', 'sms', 'in_app', 'push'); -- (rev 0.30) validates user_notification_preferences.channels[] elements
 ```
 
-**Correction (rev 0.30):** the two ENUM types above were missing from this list — they exist in `000001_schema.up.sql:18,20` alongside the other five.
+**Correction (rev 0.30):** the two ENUM types above were missing from this list — they exist in `000001_schema.up.sql:17,19` alongside the other five.
 
 ### 4.2 Tables
 
@@ -584,7 +586,7 @@ CREATE INDEX user_availability_ooo_sweep_idx ON user_availability (ooo_until)
                                      WHERE status = 'ooo' AND ooo_until IS NOT NULL; -- (rev 0.30) narrower partial index the §8.9 OOO-expiry sweep actually scans
 ```
 
-**Correction (rev 0.30), same bug class as the rev-0.28 `users` fix:** the actual primary key is the composite `CONSTRAINT user_availability_pkey PRIMARY KEY (user_id, tenant_id)` (`000001_schema.up.sql:78`), not `PRIMARY KEY (user_id)` alone as previously documented — consistent with every other child table's composite `(user_id, tenant_id)` FK target. Also corrected: the CHECK constraint is named `chk_ooo_window`, not `ooo_window_valid`, and is materially stricter than documented — it requires **both** `ooo_from` and `ooo_until` to be set whenever `status = 'ooo'` (the previously-documented version would have permitted `status = 'ooo'` with no dates at all); and `idx_user_avail_delegate` is keyed on `(tenant_id, delegate_id)`, not `delegate_id` alone.
+**Correction (rev 0.30), same bug class as the rev-0.28 `users` fix:** the actual primary key is the composite `CONSTRAINT user_availability_pkey PRIMARY KEY (user_id, tenant_id)` (`000001_schema.up.sql:84`), not `PRIMARY KEY (user_id)` alone as previously documented — consistent with every other child table's composite `(user_id, tenant_id)` FK target. Also corrected: the CHECK constraint is named `chk_ooo_window`, not `ooo_window_valid`, and is materially stricter than documented — it requires **both** `ooo_from` and `ooo_until` to be set whenever `status = 'ooo'` (the previously-documented version would have permitted `status = 'ooo'` with no dates at all); and `idx_user_avail_delegate` is keyed on `(tenant_id, delegate_id)`, not `delegate_id` alone.
 
 `delegate_id` is **not** a foreign key with `REFERENCES users(id)` enforced at the DB level on purpose: although the delegate is normally in the same tenant, enforcing the FK would couple availability writes to user-row existence ordering during bulk imports. Referential validity is checked in the service layer (the delegate must be an `active` user in the same tenant) and surfaced as `422` if invalid.
 
@@ -625,7 +627,7 @@ CREATE TABLE user_llm_preferences (
 CREATE INDEX idx_user_llm_prefs_tenant ON user_llm_preferences (tenant_id);
 ```
 
-**Correction (rev 0.30), same bug class as the rev-0.28 `users` fix:** the actual primary key is the composite `CONSTRAINT user_llm_preferences_pkey PRIMARY KEY (user_id, tenant_id)` (`000001_schema.up.sql:104`), not `PRIMARY KEY (user_id)` alone. Also, `writing_tone` is the nullable `writing_tone` ENUM (`000001_schema.up.sql:99`, values `formal|technical|concise|persuasive|neutral`, §4.1), not a `text NOT NULL DEFAULT ''` sentinel — it **is** enforced at the type level, contrary to what this section previously said; `NULL` (not `''`) means "preference not set".
+**Correction (rev 0.30), same bug class as the rev-0.28 `users` fix:** the actual primary key is the composite `CONSTRAINT user_llm_preferences_pkey PRIMARY KEY (user_id, tenant_id)` (`000001_schema.up.sql:110`), not `PRIMARY KEY (user_id)` alone. Also, `writing_tone` is the nullable `writing_tone` ENUM (`000001_schema.up.sql:105`, values `formal|technical|concise|persuasive|neutral`, §4.1), not a `text NOT NULL DEFAULT ''` sentinel — it **is** enforced at the type level, contrary to what this section previously said; `NULL` (not `''`) means "preference not set".
 
 The HLD §7.4 row has no `tenant_id`. **(LLD addition)**: a `tenant_id` column is added so the table can carry the same RLS policy as every other tenant-scoped table (HLD §7.2 requires *every domain row* in `user_profile` to have an indexed, required `tenant_id`). Without it, RLS could not be applied and the table would be the weak link in Layer-2 isolation. `preferred_model` is validated against an allow-list **owned by the RAG & Generation Service**, fetched via an outbound `GET {RAG_SERVICE_URL}/api/internal/models` call *(rev 0.31: this is a call this service makes **to** the RAG & Generation Service, not a route this service exposes — no `models` route exists in this service's own router, and there is no `/v1` segment; corrected from a previously-documented `GET /api/v1/internal/models`, which read as this service's own API namespace)* on service startup and refreshed on a 5-minute TTL. This keeps the catalogue in one place (RAG & Generation Service, which is responsible for actually calling the Claude API) and lets it change without a User Profile migration or config redeployment. If the fetch fails, the last cached list is used (fail-open for the write validation only — RAG & Generation Service re-validates the stored model name at inference time). The allow-list is enforced at the service layer, not as a DB CHECK constraint, for the same reason. See §16 B3. `context_documents` and `templates` store **inline free text**, not references. Earlier drafts modelled them as `uuid[]` pointers into a separate document/template service; no such service exists or is planned in this platform, so the columns hold the actual content the user always wants applied — `context_documents` holds context snippets / excerpts (≤ 10 entries, each ≤ 1000 chars) and `templates` holds prompt-template strings (≤ 20 entries, each ≤ 500 chars). The RAG & Generation Service consumes this text **directly** when assembling the system prompt (generation-flow step 5); there is nothing to resolve, look up, or own across a service boundary, and no risk of dangling references. Cardinality and per-element length are enforced primarily at the API layer (`max=10`/`max=20`, `dive,min=1`); the DB adds defense-in-depth CHECKs: `chk_context_documents_max_10` / `chk_templates_max_20` (`array_length` returns `NULL` on an empty array, so the `IS NULL` branch explicitly allows `'{}'`), and `chk_context_documents_no_nulls` / `chk_templates_no_nulls`, which reject any array containing a `NULL` element — PostgreSQL's `NOT NULL` column modifier does not propagate into array elements, so this must be enforced explicitly.
 
@@ -693,7 +695,7 @@ CREATE UNIQUE INDEX user_emails_primary_idx ON user_emails (user_id, tenant_id)
                                             WHERE is_primary = true AND deleted_at IS NULL; -- enforces at most one active primary email per user
 ```
 
-**Correction (rev 0.30):** this index is named `user_emails_primary_idx` and keyed on `(user_id, tenant_id)`, not `uq_user_primary_email` on `user_id` alone as previously documented (`internal/adapter/outbound/postgres/migrations/000002_indexes.up.sql:53-54`).
+**Correction (rev 0.30):** this index is named `user_emails_primary_idx` and keyed on `(user_id, tenant_id)`, not `uq_user_primary_email` on `user_id` alone as previously documented (`internal/adapter/outbound/postgres/migrations/000001_schema.up.sql:237,241`).
 
 Rationale: federated JIT (HLD §8.2.4 / §5.3) matches an incoming SSO identity to an existing user "from email match". A dedicated table lets a user carry more than one verified address (corporate alias migrations) and records which address each row matched on. The primary address is mirrored back onto `users.email`. This is flagged in §16 as confirm-with-product, since the HLD does not detail multi-email semantics.
 
@@ -811,14 +813,14 @@ CREATE INDEX rls_violation_log_occurred_at_idx ON rls_violation_log (occurred_at
 -- INSERT), and rls_check_tenant() (the policy predicate, which calls the
 -- other two). The previous single-function design with an inlined
 -- "fast path / slow path" split does not match the as-built migration
--- (internal/adapter/outbound/postgres/migrations/000001_schema.up.sql,
--- 000004_rls.up.sql) — there is no fast-path optimisation that skips a
--- function call on the common case; every check calls app_tenant_id().
+-- (internal/adapter/outbound/postgres/migrations/000001_schema.up.sql)
+-- — there is no fast-path optimisation that skips a function call on the
+-- common case; every check calls app_tenant_id().
 
 -- app_tenant_id(): STABLE (not just STRICT) SECURITY DEFINER. Reads the GUC
 -- set by the pgcommon GUC bridge; fail-closed to NULL on any error
--- (malformed UUID, GUC unset). Lives in 000001_schema.up.sql because RLS
--- policies (000004) need it to already exist.
+-- (malformed UUID, GUC unset). Declared early in 000001_schema.up.sql
+-- because the RLS policies later in the same file need it to already exist.
 CREATE OR REPLACE FUNCTION app_tenant_id() RETURNS uuid
 LANGUAGE plpgsql STABLE SECURITY DEFINER AS $$
 DECLARE v text;
@@ -923,7 +925,7 @@ Because the GUC is set with `SET LOCAL` inside `pgcommon.RunInTx` / `WithConn`, 
 ```sql
 -- Correction (rev 0.33): the actual grant is an explicit per-table list, not
 -- a blanket "ALL TABLES IN SCHEMA public" — narrower than previously
--- documented (internal/adapter/outbound/postgres/migrations/000005_admin_readonly_role.up.sql).
+-- documented (internal/adapter/outbound/postgres/migrations/000001_schema.up.sql).
 -- In production this role is provisioned by Terraform (CREATE ROLE + BYPASSRLS);
 -- the migration re-asserts BYPASSRLS and attaches these grants idempotently,
 -- skipping gracefully (RAISE NOTICE) if the migrator lacks the privilege to do so.
@@ -940,7 +942,7 @@ Every session opened by `admin_readonly` writes a `cross_tenant_access` audit ev
 
 ### 4.4 Migrations
 
-Migrations live in `internal/adapter/outbound/postgres/migrations/` and run via `platform-pgcommon`'s `migrate.Runner` at startup (`Runner{DSN}.Up(ctx)` — HLD §15.3 main.go), which appends `lock_timeout=30s` to the DSN to avoid long lock waits during deploys. **Correction (rev 0.33): the migration history has since been consolidated.** `000001_schema.up.sql` carries a header noting it "replaces legacy migrations 000001..000031" with "one clean file per concern" (`000001` schema, `000002` indexes, `000003` triggers, `000004` RLS, `000005` the `admin_readonly` role, `000006` additive `signature_version_id`) — so `users.signature_erasure_pending` and `users.last_idp_sync_at` are no longer separate additive migrations of their own; both columns are baked directly into `000001_schema.up.sql`'s initial `CREATE TABLE users`, and `idx_users_sig_erasure` (`000002_indexes.up.sql`) is a plain `CREATE INDEX`, not `CREATE INDEX CONCURRENTLY` — accurate history for the pre-consolidation migrations, not for the as-built ones. (The migration's own comment promises the legacy files are "archived under `archive/`"; no such directory exists in the repo — this LLD does not track that discrepancy further as it concerns the code's own comment, not this document.) `outbox.ApplySchema` runs separately, after the business migrations. Migrations are forward-only and additive where possible; column drops are split across two releases (deprecate-then-drop) to stay compatible with rolling deploys of 3–10 replicas.
+Migrations live in `internal/adapter/outbound/postgres/migrations/` and run via `platform-pgcommon`'s `migrate.Runner` at startup (`Runner{DSN}.Up(ctx)` — HLD §15.3 main.go), which appends `lock_timeout=30s` to the DSN to avoid long lock waits during deploys. **Correction (rev 0.40): the migration history is now a single file.** `000001_schema.up.sql`/`.down.sql` contain the entire schema — extensions, ENUMs, `app_tenant_id()`, all seven tables (including `signature_erasure_pending`, `last_idp_sync_at`, and `signature_version_id` directly on the initial `CREATE TABLE users`), all indexes (`idx_users_sig_erasure` is a plain `CREATE INDEX`, not `CREATE INDEX CONCURRENTLY`), trigger functions/attachments, RLS, and the `admin_readonly` role, in that order. There is no separate `000002`–`000006` any more, and no `archive/` directory (this service has never been deployed, so there is no rolling-upgrade history across the old six files worth preserving). `outbox.ApplySchema` runs separately, after the business migrations. Migrations are forward-only and additive where possible; once a real deployment exists, column drops should be split across two releases (deprecate-then-drop) to stay compatible with rolling deploys of 3–10 replicas — not a constraint that applied to this consolidation, since nothing has ever been deployed against the six-file layout it replaces.
 
 **RLS safety during migrations.** `user_profile_migrator` owns the tables and therefore would normally bypass RLS — but `FORCE ROW LEVEL SECURITY` (§4.3) overrides ownership bypass, so policies apply to the migrator role too. To prevent migrations from being blocked by their own RLS policies (e.g. a `SELECT` needed for a data migration with no `app.tenant_id` GUC set), the migrator role is granted `BYPASSRLS` explicitly and narrowly:
 
@@ -1111,7 +1113,7 @@ CREATE TRIGGER user_emails_sync_primary_update
   EXECUTE FUNCTION sync_primary_email();
 ```
 
-**Correction (rev 0.30): the single `trg_sync_primary_email AFTER INSERT OR UPDATE ...` trigger shown above in prior revisions would not deploy.** `OLD` does not exist for a pure `INSERT` event, so a `WHEN` clause referencing `OLD.*` on a trigger that fires on `AFTER INSERT OR UPDATE` fails at `CREATE TRIGGER` time in PostgreSQL. The as-built migration (`internal/adapter/outbound/postgres/migrations/000003_triggers.up.sql:129-142`) necessarily splits it into two triggers on the same `sync_primary_email()` function, shown above: `user_emails_sync_primary_insert` fires unconditionally on every `INSERT` (a newly-inserted primary row has no prior state to compare against — Case 1 always applies or is a no-op), and `user_emails_sync_primary_update` fires on `UPDATE OF is_primary, email, deleted_at` with the original `OLD`-referencing `WHEN` guard, which is valid there. The `touch_row` trigger names are also corrected above to their as-built `<table>_touch_row` form (e.g. `users_touch_row`, not `trg_touch_users`).
+**Correction (rev 0.30): the single `trg_sync_primary_email AFTER INSERT OR UPDATE ...` trigger shown above in prior revisions would not deploy.** `OLD` does not exist for a pure `INSERT` event, so a `WHEN` clause referencing `OLD.*` on a trigger that fires on `AFTER INSERT OR UPDATE` fails at `CREATE TRIGGER` time in PostgreSQL. The as-built migration (`internal/adapter/outbound/postgres/migrations/000001_schema.up.sql:380-390`) necessarily splits it into two triggers on the same `sync_primary_email()` function, shown above: `user_emails_sync_primary_insert` fires unconditionally on every `INSERT` (a newly-inserted primary row has no prior state to compare against — Case 1 always applies or is a no-op), and `user_emails_sync_primary_update` fires on `UPDATE OF is_primary, email, deleted_at` with the original `OLD`-referencing `WHEN` guard, which is valid there. The `touch_row` trigger names are also corrected above to their as-built `<table>_touch_row` form (e.g. `users_touch_row`, not `trg_touch_users`).
 
 (The `WHEN` clause compares `OLD.*`/`NEW.*` *before* the trigger runs, so it sees the row as the UPDATE statement proposes it — `updated_at` has not yet been touched, so an otherwise-identical row correctly evaluates as not-distinct and the trigger is skipped. Mutations always change at least one business column, so they always fire.) All five domain tables now carry `updated_at` and `record_version`, maintained automatically by `touch_row()`. Because the version bump happens in a `BEFORE UPDATE` trigger, the §9.1 guard (`WHERE id=$1 AND record_version=$2`) compares against the pre-update value and the new value is written atomically in the same statement.
 
@@ -1142,10 +1144,10 @@ CREATE TRIGGER user_emails_sync_primary_update
 
 **Internal routes (`/api/v1/internal/*`).** These are not user-facing and use a distinct authorization model:
 
-- They are reachable only from in-mesh service callers (NetworkPolicy allow-list of the Event Consumer, Org & Membership, RAG & Generation Service, and Tender service accounts); the public Envoy listener does not route `/internal/*`.
+- They are reachable only from in-mesh service callers (NetworkPolicy allow-list of the Event Consumer, the Delegation Service, RAG & Generation Service, and Tender service accounts); the public Envoy listener does not route `/internal/*`.
 - The read endpoints (`/llm-context`, `/signature`) still carry the end user's `x-user-id`/`x-tenant-id` (e.g. the RAG & Generation Service forwards the calling user's identity per HLD §8.7) and run under that tenant's GUC.
 - The write endpoints (`POST/PATCH/DELETE /internal/users`) are called by the Event Consumer with the **target tenant's** `x-tenant-id` and the reserved system principal `x-user-id` (`…00a1`, "iam-system"), establishing the RLS write actor described in §4.3. The system principal is accepted only on `/internal/*` and is rejected elsewhere.
-- Endpoint #18 (`PUT /api/v1/internal/users/:id/availability`) is called by **Org & Membership** (not the Event Consumer) under its own service-account identity, also with the target tenant's `x-tenant-id` (§2.3, §8.6, §8.8.18).
+- Endpoint #18 (`PUT /api/v1/internal/users/:id/availability`) is called by **the Delegation Service** (not the Event Consumer) under its own service-account identity, also with the target tenant's `x-tenant-id` (§2.3, §8.6, §8.8.18).
 
 ### 5.3 Endpoint catalogue
 
@@ -1168,7 +1170,7 @@ CREATE TRIGGER user_emails_sync_primary_update
 | 15 | `POST /api/v1/internal/users` | **Event Consumer** provision/JIT-create user from auth event | service caller | invalidates |
 | 16 | `PATCH /api/v1/internal/users/:id` | **Event Consumer** apply Keycloak-derived change (email change, etc.) | service caller | invalidates |
 | 17 | `DELETE /api/v1/internal/users/:id` | **Event Consumer / lifecycle** soft-delete + PII scrub (HLD §8.9, §15) | service caller | invalidates |
-| 18 | `PUT /api/v1/internal/users/:id/availability` | **Org & Membership**: on delegation **create**, sets `status:ooo` + `delegate_id` (§2.3, §8.6); on delegation **end**, clears the **delegate pointer only** (`delegate_id:null`, status/`ooo_until` untouched) — it never asserts `status:available` (the user's return is User-Profile-owned: §8.9 Path B `ooo_until` sweep or endpoint #5; review J2) | service caller | invalidates |
+| 18 | `PUT /api/v1/internal/users/:id/availability` | **Delegation Service**: on delegation **create**, sets `status:ooo` + `delegate_id` (§2.3, §8.6); on delegation **end**, clears the **delegate pointer only** (`delegate_id:null`, status/`ooo_until` untouched) — it never asserts `status:available` (the user's return is User-Profile-owned: §8.9 Path B `ooo_until` sweep or endpoint #5; review J2) | service caller | invalidates |
 
 Public listing of users for assignee pickers (`GET /tenants/:id/users`) is **owned by Org & Membership** (HLD §5.6), not here — User Profile only supplies the per-user display fields that the picker hydrates via `POST /users:batch`.
 
@@ -1522,7 +1524,7 @@ The canonical payload schemas live in `api/asyncapi.yaml` (§7.3) and are regist
 Notes:
 
 - `UserUpdated` carries a `changed_fields` array so AuthZ can cheaply decide whether the change is relevant (it only cares about email). The HLD's "`UserUpdated → AuthZ (if email change)`" is implemented by the consumer's filter on `changed_fields`, not by emitting a different event type (which would break filter policies). This array is constrained to `minItems: 1` in the AsyncAPI schema.
-- `UserAvailabilityChanged` is the OOO signal Workflow Service reads (HLD §9.4) for the "Bob is OOO" reassignment hint, distinct from the authoritative `DelegationStarted` event that Org & Membership emits (§2.3).
+- `UserAvailabilityChanged` is the OOO signal Workflow Service reads (HLD §9.4) for the "Bob is OOO" reassignment hint, distinct from the authoritative `DelegationStarted` event that the Delegation Service emits (§2.3).
 - `UserDeleted` is emitted by this service when the soft-delete completes; the actual reconciliation gating (active-workflow check) happens upstream in the §8.9 flow before `DELETE /internal/users/:id` is called.
 
 ### 7.5 Idempotency and ordering
@@ -1543,7 +1545,7 @@ This section has three parts: **§8.1–§8.7 are narrative walkthroughs** of th
 | §8.3 Dashboard header load | §8.8.1 (`GET /users/:id`) |
 | §8.4 LLM context | §8.8.13 (`GET /internal/users/:id/llm-context`) |
 | §8.5 Approver signature | §8.8.14 (`GET /internal/users/:id/signature`) |
-| §8.6 Set OOO with delegate | §8.8.18 (`PUT /internal/users/:id/availability` — Org & Membership coordinator) |
+| §8.6 Set OOO with delegate | §8.8.18 (`PUT /internal/users/:id/availability` — Delegation Service coordinator) |
 | §8.7 GDPR soft-delete | §8.8.17 (`DELETE /internal/users/:id`) |
 | §8.9 OOO expiry auto-reset | in-process sweep (no API endpoint, not a CronJob) |
 
@@ -1603,29 +1605,29 @@ Approver clicks Approve → Tender Service → GET /api/v1/internal/users/:id/si
 
 User Profile is the source of truth for the signature (HLD §5.5) but does not render or store the artifact — it only serves a freshly-minted presigned URL and the hash.
 
-### 8.6 Set OOO with delegate (Org & Membership as coordinator, §2.3)
+### 8.6 Set OOO with delegate (Delegation Service as coordinator, §2.3)
 
 ```
-User → POST /org/delegations {user_id, delegate_user_id, ooo_from, ooo_until, scope, ...}
+User → POST /delegations {user_id, delegate_user_id, ooo_from, ooo_until, scope, ...}
 
-  Step 1 — Org & Membership pre-flight (before any DB write):
+  Step 1 — Delegation Service pre-flight (before any DB write):
     SELECT status, tenant_id FROM users WHERE id = delegate_user_id
     → delegate inactive or cross-tenant → 422 returned directly to user (fast path)
 
-  Step 2 — Org & Membership → PUT /api/v1/internal/users/:id/availability
+  Step 2 — Delegation Service → PUT /api/v1/internal/users/:id/availability
                                {status:"ooo", ooo_from, ooo_until, delegate_id}
     User Profile: re-validate delegate active + same tenant
                   (defense-in-depth; catches race where delegate was disabled after step 1)
-                  → 422 propagated back to Org & Membership → 422 returned to user; no delegation row written
+                  → 422 propagated back to the Delegation Service → 422 returned to user; no delegation row written
     User Profile: RunInTx{ upsert user_availability; outbox.Enqueue("UserAvailabilityChanged") }
     User Profile: DEL up:user cache key
     → 200 OK
 
-  Step 3 — Org & Membership RunInTx (only if step 2 succeeded):
+  Step 3 — Delegation Service RunInTx (only if step 2 succeeded):
     INSERT delegations; outbox.Enqueue("DelegationStarted")
 ```
 
-Ordering matters: User Profile is called **before** Org & Membership commits its own delegation row. This guarantees there is never a `DelegationStarted` event in the outbox without a matching `user_availability` record — the state that drove the original design had this backwards. Workflow Service consumes `UserAvailabilityChanged` for the OOO warning surface (HLD §10.5) and `DelegationStarted` for the authoritative pending-activity reroute (HLD §9.4).
+Ordering matters: User Profile is called **before** the Delegation Service commits its own delegation row. This guarantees there is never a `DelegationStarted` event in the outbox without a matching `user_availability` record — the state that drove the original design had this backwards. Workflow Service consumes `UserAvailabilityChanged` for the OOO warning surface (HLD §10.5) and `DelegationStarted` for the authoritative pending-activity reroute (HLD §9.4).
 
 ### 8.7 GDPR soft-delete (HLD §8.9, §13.3)
 
@@ -1729,7 +1731,7 @@ New invariant **UP-scrub tenant rule (§15):** on `TenantOffboarded`, User Profi
 
 A sequence diagram per §5.3 endpoint. To avoid repetition, every request first passes the shared **Request Preamble** (§8.8.0); the per-endpoint diagrams start *after* it, at the User Profile handler, assuming the `x-*` identity headers and the RLS `app.tenant_id` GUC are already established. The preamble shows AuthZ Enrichment injecting only the identity headers this service consumes (`x-tenant-id` / `x-user-id` / `x-tenant-roles`); the gateway also injects `x-plan` / `x-feature-flags` per HLD §8.3, which User Profile does not read. Every `PG` interaction is implicitly tenant-scoped by RLS (§4.3).
 
-**Public vs internal callers in the preamble.** Endpoints 1–12 are end-user requests and the preamble applies as drawn (end-user JWT → `jwt_authn` → enrichment). The internal endpoints **8.8.13–8.8.18** are service-to-service calls on the mesh (RAG & Generation Service, Tender, Event Consumer, Org & Membership): they do not carry an end-user JWT and so skip the `jwt_authn`/enrichment steps — identity is conveyed by mTLS plus the `x-*` headers the calling service sets (for write calls 15–17 the reserved `iam-system` principal, §4.3; for call 18 the Org & Membership service account), and reachability is gated by NetworkPolicy (§5.1). The per-endpoint diagrams for 13–18 therefore begin directly at the User Profile handler with those headers already present, not via the public `jwt_authn` path.
+**Public vs internal callers in the preamble.** Endpoints 1–12 are end-user requests and the preamble applies as drawn (end-user JWT → `jwt_authn` → enrichment). The internal endpoints **8.8.13–8.8.18** are service-to-service calls on the mesh (RAG & Generation Service, Tender, Event Consumer, the Delegation Service): they do not carry an end-user JWT and so skip the `jwt_authn`/enrichment steps — identity is conveyed by mTLS plus the `x-*` headers the calling service sets (for write calls 15–17 the reserved `iam-system` principal, §4.3; for call 18 the Delegation Service's service account), and reachability is gated by NetworkPolicy (§5.1). The per-endpoint diagrams for 13–18 therefore begin directly at the User Profile handler with those headers already present, not via the public `jwt_authn` path.
 
 #### 8.8.0 Request preamble (shared by every endpoint)
 
@@ -2093,7 +2095,7 @@ sequenceDiagram
 
 **Recency guard — out-of-order IdP webhooks can't regress attributes (review L2).** Endpoint 16 applies `email`/`display_name`/`job_title` from Keycloak, and its SQS-sourced upstream (the Event Consumer) is **unordered** — concurrent processing or a retry can deliver two distinct change webhooks for the same user out of order, so a stale change arriving last would otherwise regress `users.email` (and the `user_emails` primary) to an outdated value. `processed_events`-style dedup covers exact **replays**, not **reordering**. So the PATCH carries the source webhook's CloudEvents `time` as `event_time`, and endpoint 16 applies the change **only if `event_time > users.last_idp_sync_at`** (or `last_idp_sync_at IS NULL`), advancing `last_idp_sync_at = event_time` in the same `UPDATE`; a stale/reordered event is a **200 no-op** (skipped, no `UserUpdated` emitted, `iam_stale_idp_sync_skipped_total` incremented, §11.2). This makes the attribute projection **order-independent** (newest IdP change wins), the same last-writer-wins-by-producer-time discipline as the Org & Membership EVT-14 guard. It is a **consume-side** guard needing only the `time` the webhook envelope already carries; the Event Consumer may *additionally* serialize per-user for defence in depth, but correctness no longer depends on EC ordering. (This applies only to the IdP-driven attribute sync; user-initiated `PATCH /users/:id` (endpoint 3) continues to use `record_version` optimistic locking, §9.1.)
 
-**Disable → clear inbound delegate pointers (review J1/K1).** When this internal PATCH transitions a user to `status='disabled'`, the handler runs the **same inbound-pointer sweep** as the GDPR delete (§8.7): in the same `RunInTx`, `UPDATE user_availability SET delegate_id = NULL WHERE tenant_id = <target> AND delegate_id = :id RETURNING user_id`, then `outbox.Enqueue("UserAvailabilityChanged")` per affected delegator (status unchanged), **and post-commit `DEL up:user:{tenant}:{delegator}` for each delegator in the `RETURNING` set** (review K1) — otherwise their cached projection re-serves the stale delegate pointer for up to the 300 s TTL, defeating the sweep. A `disabled` user holds no session and cannot act on rerouted work, so leaving them as another user's displayed delegate is misleading — and it is consistent with Org & Membership, whose `delegations` require an **active** delegate (DEL-1), so O&M ends the authoritative grant when the delegate is disabled. The delegator's own `status` is left untouched (they remain OOO). Re-enabling the delegate does **not** silently resurrect the pointer (it doesn't resurrect O&M's ended grant either); the delegator re-selects a delegate if still needed. An `enable` transition (`disabled → active`) runs no sweep.
+**Disable → clear inbound delegate pointers (review J1/K1).** When this internal PATCH transitions a user to `status='disabled'`, the handler runs the **same inbound-pointer sweep** as the GDPR delete (§8.7): in the same `RunInTx`, `UPDATE user_availability SET delegate_id = NULL WHERE tenant_id = <target> AND delegate_id = :id RETURNING user_id`, then `outbox.Enqueue("UserAvailabilityChanged")` per affected delegator (status unchanged), **and post-commit `DEL up:user:{tenant}:{delegator}` for each delegator in the `RETURNING` set** (review K1) — otherwise their cached projection re-serves the stale delegate pointer for up to the 300 s TTL, defeating the sweep. A `disabled` user holds no session and cannot act on rerouted work, so leaving them as another user's displayed delegate is misleading — and it is consistent with the Delegation Service, whose `delegations` require an **active** delegate (DEL-1), so the Delegation Service ends the authoritative grant when the delegate is disabled. The delegator's own `status` is left untouched (they remain OOO). Re-enabling the delegate does **not** silently resurrect the pointer (it doesn't resurrect the Delegation Service's ended grant either); the delegator re-selects a delegate if still needed. An `enable` transition (`disabled → active`) runs no sweep.
 
 #### 8.8.17 `DELETE /api/v1/internal/users/:id` — soft-delete + PII scrub (GDPR)
 
@@ -2123,41 +2125,41 @@ sequenceDiagram
     end
 ```
 
-#### 8.8.18 `PUT /api/v1/internal/users/:id/availability` — Org & Membership coordinator (§2.3, §8.6)
+#### 8.8.18 `PUT /api/v1/internal/users/:id/availability` — Delegation Service coordinator (§2.3, §8.6)
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant U  as User
-    participant OM as Org & Membership
+    participant DEL as Delegation Service
     participant UP as User Profile
     participant PG as Postgres
     participant OB as Outbox to SNS
-    U->>OM: POST /org/delegations {delegate_user_id, ooo_from, ooo_until, scope, ...}
-    OM->>OM: pre-flight: validate delegate active + same tenant<br/>(SELECT users WHERE id=delegate, no DB write yet)
+    U->>DEL: POST /delegations {delegate_user_id, ooo_from, ooo_until, scope, ...}
+    DEL->>DEL: pre-flight: validate delegate active + same tenant<br/>(SELECT users WHERE id=delegate, no DB write yet)
     alt delegate invalid or cross-tenant
-        OM-->>U: 422 immediately (no state written)
+        DEL-->>U: 422 immediately (no state written)
     else delegate valid
-        Note over OM,UP: iam-system principal, target tenant x-tenant-id
-        OM->>UP: PUT internal/users/:id/availability {status:"ooo", ooo_from, ooo_until, delegate_id}
-        UP->>UP: re-validate delegate active + same tenant<br/>(defense-in-depth — catches race since OM pre-flight)
+        Note over DEL,UP: iam-system principal, target tenant x-tenant-id
+        DEL->>UP: PUT internal/users/:id/availability {status:"ooo", ooo_from, ooo_until, delegate_id}
+        UP->>UP: re-validate delegate active + same tenant<br/>(defense-in-depth — catches race since DEL pre-flight)
         alt re-validation fails (race)
-            UP-->>OM: 422
-            OM-->>U: 422 (no delegation row written)
+            UP-->>DEL: 422
+            DEL-->>U: 422 (no delegation row written)
         else
             UP->>PG: RunInTx UPSERT user_availability plus outbox UserAvailabilityChanged
             PG-->>UP: commit
             UP->>UP: DEL up:user key
-            UP-->>OM: 200 availability
-            OM->>PG: RunInTx INSERT delegations plus outbox DelegationStarted
-            PG-->>OM: commit
-            OM-->>U: 201 delegation
+            UP-->>DEL: 200 availability
+            DEL->>PG: RunInTx INSERT delegations plus outbox DelegationStarted
+            PG-->>DEL: commit
+            DEL-->>U: 201 delegation
         end
     end
     Note over UP,OB: Workflow Service consumes UserAvailabilityChanged for OOO warning surface (HLD sec 10.5)<br/>DelegationStarted drives authoritative pending-activity reroute (HLD sec 9.4)
 ```
 
-**Ending a delegation via #18 (review J2).** The diagram above is the **create** path. When Org & Membership later **ends** the delegation (expiry, admin cancel, or delegate-removed §8.8), it calls #18 with **`{delegate_id: null}`** — a partial update that clears only the delegate pointer and emits `UserAvailabilityChanged`, leaving `status` and `ooo_until` as they are. #18 deliberately does **not** accept "end the OOO" as an O&M action: whether the user is back is User Profile's to decide (the §8.9 Path B `ooo_until` sweep, or the user's own endpoint #5). This keeps a single owner for the availability *status* (User Profile) and prevents an early delegation end from wrongly flipping a still-away user to `available` (§8.9 Path A).
+**Ending a delegation via #18 (review J2).** The diagram above is the **create** path. When the Delegation Service later **ends** the delegation (expiry, admin cancel, or delegate-removed §8.8), it calls #18 with **`{delegate_id: null}`** — a partial update that clears only the delegate pointer and emits `UserAvailabilityChanged`, leaving `status` and `ooo_until` as they are. #18 deliberately does **not** accept "end the OOO" as a Delegation Service action: whether the user is back is User Profile's to decide (the §8.9 Path B `ooo_until` sweep, or the user's own endpoint #5). This keeps a single owner for the availability *status* (User Profile) and prevents an early delegation end from wrongly flipping a still-away user to `available` (§8.9 Path A).
 
 ### 8.9 OOO expiry auto-reset (in-process sweep)
 
@@ -2165,9 +2167,9 @@ sequenceDiagram
 
 When a user sets OOO with an `ooo_until` timestamp, two mechanisms work together to ensure the status is cleared automatically:
 
-**Path A — Delegation-driven OOO (Org & Membership coordinator)**
+**Path A — Delegation-driven OOO (Delegation Service coordinator)**
 
-When the delegation was created by Org & Membership (§8.6, §8.8.18), Org & Membership owns the *delegate-pointer* side of the end — but **not** the user's availability status (review J2). On **any** delegation end (natural expiry, admin cancel, or delegate-removed §8.8), O&M calls endpoint #18 with **`{delegate_id: null}` only** — clearing the now-defunct delegate pointer while leaving `status` and `ooo_until` untouched — and it does **not** send `status: available`. The reason: *a delegation ending is not the same event as the delegator returning.* An **early** termination — the delegate is removed from the tenant (O&M §8.8), or an admin cancels the grant — while the user is still inside their OOO window must leave the user `ooo` (they are still away, just without a delegate), not silently mark them available and assignable. The user's transition back to `available` is owned entirely by User Profile: either **Path B** below (the `ooo_until` sweep resets the whole row when the window elapses) or the user's own explicit `PUT /availability {status:available}` (endpoint #5). In the normal §8.6 case where the delegation's `ends_at` equals the OOO `ooo_until`, Path B resets the row at exactly that instant regardless of O&M, so no `available` assertion from O&M is needed there either — the two paths converge. Endpoint #18 clearing only the pointer still emits `UserAvailabilityChanged`, so the dashboard header and Workflow OOO surface refresh to drop the delegate while keeping the OOO warning.
+When the delegation was created by the Delegation Service (§8.6, §8.8.18), the Delegation Service owns the *delegate-pointer* side of the end — but **not** the user's availability status (review J2). On **any** delegation end (natural expiry, admin cancel, or delegate-removed §8.8), the Delegation Service calls endpoint #18 with **`{delegate_id: null}` only** — clearing the now-defunct delegate pointer while leaving `status` and `ooo_until` untouched — and it does **not** send `status: available`. The reason: *a delegation ending is not the same event as the delegator returning.* An **early** termination — the delegate is removed from the tenant (Delegation Service §8.8), or an admin cancels the grant — while the user is still inside their OOO window must leave the user `ooo` (they are still away, just without a delegate), not silently mark them available and assignable. The user's transition back to `available` is owned entirely by User Profile: either **Path B** below (the `ooo_until` sweep resets the whole row when the window elapses) or the user's own explicit `PUT /availability {status:available}` (endpoint #5). In the normal §8.6 case where the delegation's `ends_at` equals the OOO `ooo_until`, Path B resets the row at exactly that instant regardless of the Delegation Service, so no `available` assertion from the Delegation Service is needed there either — the two paths converge. Endpoint #18 clearing only the pointer still emits `UserAvailabilityChanged`, so the dashboard header and Workflow OOO surface refresh to drop the delegate while keeping the OOO warning.
 
 **Path B — User-self-set OOO (with `ooo_until`)**
 
@@ -2197,11 +2199,11 @@ WHERE  user_id  = $1
 -- outbox.Enqueue UserAvailabilityChanged committed in the same transaction
 ```
 
-The UPDATE and `outbox.Enqueue` commit in the same `RunInTx` (transactional outbox — no dual-write risk). The `WHERE` re-check inside the handler makes the sweep idempotent: if Org & Membership already cleared the row via endpoint #18 (Path A) between the SELECT and the handler call, the UPDATE matches zero rows and no event is enqueued.
+The UPDATE and `outbox.Enqueue` commit in the same `RunInTx` (transactional outbox — no dual-write risk). The `WHERE` re-check inside the handler makes the sweep idempotent: if the Delegation Service already cleared the row via endpoint #18 (Path A) between the SELECT and the handler call, the UPDATE matches zero rows and no event is enqueued.
 
 The sweep uses `idx_user_avail_ooo` (§4.2 — partial index on rows where `status <> 'available'`), so it touches only OOO/busy rows and is near-instant even at scale.
 
-**Timing and lag:** The sweep ticker fires every `OOO_SWEEP_INTERVAL_SECONDS` (default 60 s, §12). A user whose `ooo_until` just passed may see up to 60 s of stale `ooo` status. This is acceptable for a presentation-layer flag; the authoritative delegation record at Org & Membership already has hard time bounds.
+**Timing and lag:** The sweep ticker fires every `OOO_SWEEP_INTERVAL_SECONDS` (default 60 s, §12). A user whose `ooo_until` just passed may see up to 60 s of stale `ooo` status. This is acceptable for a presentation-layer flag; the authoritative delegation record at the Delegation Service already has hard time bounds.
 
 **Sequence diagram:**
 
@@ -2225,7 +2227,7 @@ sequenceDiagram
     Note over OB: Outbox runner picks up UserAvailabilityChanged → SNS iam.user.events<br/>Workflow Service clears any OOO warning surface (HLD sec 10.5)
 ```
 
-**No duplicate event with Path A:** If Org & Membership calls endpoint #18 to clear OOO before the sweep fires, `ooo_until` is already `NULL` and `status` is already `'available'` — the sweep's `WHERE` clause matches nothing, so no second event is emitted.
+**No duplicate event with Path A:** If the Delegation Service calls endpoint #18 to clear OOO before the sweep fires, `ooo_until` is already `NULL` and `status` is already `'available'` — the sweep's `WHERE` clause matches nothing, so no second event is emitted.
 
 ---
 
@@ -2421,7 +2423,7 @@ Loaded by `config.Load()` from env (12-factor); secrets (DSN) from AWS Secrets M
 | Cross-user read minimization (§5.2/§5.4, review L1) | `GET /users/:B` by member A (not self, not admin) → response **omits `phone`** but includes display_name/job_title/credentials/availability/email; the same `GET` by B (self) or by a `tenant_admin`/`owner` → `phone` present. Batch (#2) of B by A → no `phone` (already the contract). Assert the redaction is in the projection layer (the row still has `phone` in the DB; it's dropped at serialization by caller relationship). |
 | Durable signature erasure (§8.7/§8.8.17/§13, review K2) | GDPR-delete a user with a signature → assert `users.signature_erasure_pending` is set in the scrub tx; a fake object store with **multiple versions** of the key → the reconciler deletes **all versions** (+ delete markers) in **both** primary and replica buckets and only then clears the marker; `iam_signature_erasure_pending` returns to 0. **Failure path:** make the replica-bucket delete fail → marker stays set, `iam_signature_erasure_failed_total`++; next reconciler run (replica healthy) converges and clears it. Assert a plain single-`DeleteObject` (leaving noncurrent versions) would **not** clear the marker — the reconciler verifies zero remaining versions before clearing. |
 | Tenant-offboarding scrub (§7.1/§8.7a, cross-check OFF1/§16 C14) | Seed a tenant with several `active` users (some with a signature, some OOO with a same-tenant `delegate_id`); consume a `TenantOffboarded {tenant_id}` event → assert **every** `users` row for that tenant is scrubbed to the terminal state (PII erased, `status='deleted'`, `id` retained, `signature_erasure_pending=true` for rows that had a signature), `user_availability`/`user_llm_preferences`/`user_notification_preferences`/`user_emails` deleted, and `up:*` cache keys evicted. Assert **no per-user `UserDeleted`** is emitted (only the tenant-level event is authoritative) and **no J1 delegate-pointer sweep events** (the whole tenant is scrubbed). **Idempotency:** redelivering the same event is a no-op (`processed_events` dedup; the batch re-selects only non-`deleted` rows). **Resumability:** simulate a crash after the first batch → the next delivery scrubs the remaining rows. Assert the `signature-erasure` reconciler (K2) then clears every `signature_erasure_pending` marker. A user in a **different** tenant is untouched (RLS-scoped). |
-| OOO expiry auto-reset (§8.9) | User sets `status='ooo'` with `ooo_until` 2 min in the future; the in-process sweep fires after `ooo_until` passes → `status` becomes `'available'`, `ooo_from/ooo_until/delegate_id` are NULL, `UserAvailabilityChanged` event emitted, cache key evicted. Path A (Org & Membership clears via endpoint #18 before sweep fires) → sweep's WHERE clause matches nothing, no duplicate event. |
+| OOO expiry auto-reset (§8.9) | User sets `status='ooo'` with `ooo_until` 2 min in the future; the in-process sweep fires after `ooo_until` passes → `status` becomes `'available'`, `ooo_from/ooo_until/delegate_id` are NULL, `UserAvailabilityChanged` event emitted, cache key evicted. Path A (the Delegation Service clears via endpoint #18 before sweep fires) → sweep's WHERE clause matches nothing, no duplicate event. |
 | Delegation-end clears pointer, not status (§8.9 Path A / #18, review J2) | Endpoint #18 with `{delegate_id: null}` on a row that is `ooo` with `ooo_until` still in the **future** → `delegate_id` becomes NULL, **`status` stays `ooo`** and `ooo_until` is unchanged, `UserAvailabilityChanged` emitted (status:ooo, delegate_user_id:null). Assert the user is **not** flipped to `available` (regression guard for the early-termination case). A subsequent Path B sweep after `ooo_until` passes then resets the row to `available` as normal. Endpoint #18 with `{status:'available'}` (explicit return) still clears the whole row. |
 | Signature security | Presigned PUT rejects wrong content-type / oversized / unencrypted uploads; **`image/svg+xml` is rejected at presign**; confirm rejects an `object_key` outside the caller's `{tenant_id}/` prefix; server-side rehash matches uploaded bytes |
 | Rate limiting | Valkey token bucket enforces 10/min/user **across replicas** (two pods share the budget), `429` beyond |
@@ -2478,7 +2480,7 @@ A9. ~~**`user_availability` column names; `processed_events` shape.**~~ **RESOLV
 
 ### B. Decisions to confirm (product / cross-team)
 
-B1. ~~**Availability vs. delegation double-write (§2.3, §8.6).**~~ **RESOLVED.** Org & Membership is the coordinator. The frontend calls `POST /delegations` once. Org & Membership (1) pre-validates the delegate (fast 422 to user before any DB write), (2) calls `PUT /api/v1/internal/users/:id/availability` (endpoint #18) and waits for a 200, then (3) commits its own delegation row and enqueues `DelegationStarted`. This ordering ensures there is never a `DelegationStarted` event without a matching `user_availability` record. User Profile re-validates the delegate as defense-in-depth (race guard). See §2.3, §8.6, and §8.8.18 for the full design.
+B1. ~~**Availability vs. delegation double-write (§2.3, §8.6).**~~ **RESOLVED.** The Delegation Service is the coordinator. The frontend calls `POST /delegations` once. The Delegation Service (1) pre-validates the delegate (fast 422 to user before any DB write), (2) calls `PUT /api/v1/internal/users/:id/availability` (endpoint #18) and waits for a 200, then (3) commits its own delegation row and enqueues `DelegationStarted`. This ordering ensures there is never a `DelegationStarted` event without a matching `user_availability` record. User Profile re-validates the delegate as defense-in-depth (race guard). See §2.3, §8.6, and §8.8.18 for the full design.
 
 B2. ~~**`user_emails` semantics (§4.2).**~~ **RESOLVED (HLD v1.39 §7.4; see A5).** The multi-email model, `verified_at`, `is_primary` semantics, and verified-on-provision behaviour are defined authoritatively in this LLD §4.2 / §4.5 and are now reflected in HLD **v1.39 §7.4**. Closed with A5.
 
@@ -2546,7 +2548,7 @@ C8. **`iam_` metric prefix shared across IAM services (architecture-review J4) �
 
 C7. **Never-enriched provisional stub had no signal (architecture-review J3) — RESOLVED (LLD rev 0.20).** The §9.1a lazy stub (`provisional=true`, sentinel email) is normally enriched by endpoint 15 within seconds; if that authoritative call never arrives (dropped Event-Consumer event / lost webhook / broken invite path), the stub persisted indefinitely with no real primary email and no alert — an invisible degraded user masking a broken provisioning path. Added a scheduled gauge `iam_provisional_users_stale` (count of `provisional=true` rows older than 15 min) + a **warn** alert on `> 0` (§11.2), plus a §9.1a note and a §14 test. Turns a silent failure into a paged signal. No schema change (the `provisional`/`created_at` columns already exist).
 
-C6. **Endpoint #18 conflated "delegation ended" with "delegator returned" (architecture-review J2) — RESOLVED (LLD rev 0.19).** §8.9 Path A had Org & Membership call endpoint #18 with `status: available` on any delegation end, which force-cleared the delegator's OOO. An **early** end (delegate removed §8.8, or admin cancel) while the user is still inside their OOO window wrongly flipped a still-away user to `available`/assignable and wiped their `ooo_until`. Fixed by splitting the two intents at endpoint #18: on delegation **end**, O&M sends **`{delegate_id: null}` only** (clear the pointer, leave `status`/`ooo_until`), never `status: available`. The delegator's return to `available` is owned **solely by User Profile** — the §8.9 Path B `ooo_until` sweep or the user's explicit endpoint #5 — so a delegation-end never overrides the authoritative OOO window. On natural co-expiry (`ends_at` ≈ `ooo_until`) Path B resets the row within its ≤60 s cadence, so the user still ends up available. Paired with the Org & Membership LLD change (rev 1.46, §16 A49). Cascaded: §8.9 Path A, §8.8.18 end-call note, endpoint-#18 catalogue row, §4.2 delegate note reconciled, §14 test. No HLD change (the `UserAvailabilityChanged` event and endpoint already exist).
+C6. **Endpoint #18 conflated "delegation ended" with "delegator returned" (architecture-review J2) — RESOLVED (LLD rev 0.19).** §8.9 Path A had Org & Membership call endpoint #18 with `status: available` on any delegation end, which force-cleared the delegator's OOO. An **early** end (delegate removed §8.8, or admin cancel) while the user is still inside their OOO window wrongly flipped a still-away user to `available`/assignable and wiped their `ooo_until`. Fixed by splitting the two intents at endpoint #18: on delegation **end**, O&M sends **`{delegate_id: null}` only** (clear the pointer, leave `status`/`ooo_until`), never `status: available`. The delegator's return to `available` is owned **solely by User Profile** — the §8.9 Path B `ooo_until` sweep or the user's explicit endpoint #5 — so a delegation-end never overrides the authoritative OOO window. On natural co-expiry (`ends_at` ≈ `ooo_until`) Path B resets the row within its ≤60 s cadence, so the user still ends up available. Paired with the Org & Membership LLD change (rev 1.46, §16 A49) — Org & Membership was the delegation coordinator at the time this fix landed; that role has since moved to the standalone Delegation Service (ADR-0008 Option C, rev 0.41). Cascaded: §8.9 Path A, §8.8.18 end-call note, endpoint-#18 catalogue row, §4.2 delegate note reconciled, §14 test. No HLD change (the `UserAvailabilityChanged` event and endpoint already exist).
 
 C5. **Inbound delegate-pointer cleanup on delete/disable (architecture-review J1) — RESOLVED (LLD rev 0.18).** `user_availability.delegate_id` is a soft reference validated only at write time; nothing invalidated it when the referenced delegate was later GDPR-deleted (§8.7) or disabled (endpoint 16), so a delegator's row could dangle at a scrubbed/deactivated identity ("delegating to Deleted user" in the dashboard header). Fixed by sweeping inbound pointers in the same transaction on both paths — `UPDATE user_availability SET delegate_id = NULL WHERE tenant_id = <target> AND delegate_id = :id` + `UserAvailabilityChanged` per affected delegator — with a new supporting partial index `idx_user_avail_delegate`. The delegator's `status` is deliberately left unchanged (delegate-gone ≠ delegator-returned — that conflation is the separate J2 concern). No HLD change (behavior + an LLD-owned index; the event already exists). Cascaded: §4.2 `user_availability` index + `delegate_id` note, §8.7 delete flow, §8.8.16 disable note, §14 test. See the review doc `iam-user-profile-architecture-review.md` J1.
 
