@@ -40,6 +40,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/logger"
 	pgmigrate "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/migrate"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgmetrics"
 )
 
 func main() {
@@ -68,7 +69,22 @@ func main() {
 	// prometheus.DefaultRegisterer until gincommon's own Init runs, which is
 	// exactly the registry these collectors were already implicitly using;
 	// this just makes that explicit instead of assumed.
-	metrics.Register(gincommon.MetricsRegisterer())
+	serviceName := envOr("APP_NAME", "iam-user-profile")
+	buildVersion := envOr("BUILD_VERSION", "dev")
+	cfg := gincommon.Config{
+		Logger:       log,
+		ServiceName:  serviceName,
+		BuildVersion: buildVersion,
+	}
+	metricsReg := gincommon.MetricsRegisterer()
+	metrics.Register(metricsReg)
+	// Register platform-events' outbox/publish/consume metrics on the same
+	// registry as gincommon HTTP metrics and this service's business counters.
+	events.InitWithRegisterer(serviceName, buildVersion, metricsReg)
+
+	// pgmetrics.Init publishes pgcommon_* pool/query instruments on the same
+	// registry as gincommon HTTP metrics and platform-events outbox metrics.
+	pgmetrics.InitWithRegisterer(serviceName, buildVersion, metricsReg)
 
 	// 2. Tracing — only initialise when an explicit OTLP endpoint is configured.
 	//    The library defaults to localhost:4317 when the env var is empty, which
@@ -78,12 +94,6 @@ func main() {
 		shutdownTracing = gincommon.InitTracingFromEnv()
 	} else {
 		shutdownTracing = func() {}
-	}
-
-	cfg := gincommon.Config{
-		Logger:       log,
-		ServiceName:  envOr("APP_NAME", "iam-user-profile"),
-		BuildVersion: envOr("BUILD_VERSION", "dev"),
 	}
 
 	// 3. Database — pgcommon.ConfigFromEnv reads DATABASE_URL/PG_* directly so
@@ -129,10 +139,7 @@ func main() {
 	// still wired with the same Logger as the app pool above, so slow
 	// cross-tenant queries are traced through the same structured logger
 	// instead of nowhere, and this pool gets a real Health() for /readyz.
-	sysPool, err := pgcommon.NewPool(context.Background(), pgcommon.Config{
-		DSN:    sysDSN,
-		Logger: pgadapter.NewLoggerAdapter(log),
-	})
+	sysPool, err := pgcommon.NewPool(context.Background(), pgadapter.SystemPoolConfig(sysDSN, log))
 	if err != nil {
 		panic(fmt.Sprintf("connect sysPool: %v", err))
 	}
@@ -148,11 +155,11 @@ func main() {
 	ctx, cancelBackgroundWork := context.WithCancel(context.Background())
 	defer cancelBackgroundWork() // safety net — cancel() is also called explicitly in shutdown
 
-	if err := pgadapter.RunMigrations(ctx, migrationDSN, log); err != nil {
-		panic(fmt.Sprintf("domain migrations: %v", err))
-	}
 	if err := outbox.ApplySchema(ctx, &pgmigrate.Runner{DSN: migrationDSN}); err != nil {
 		panic(fmt.Sprintf("outbox schema: %v", err))
+	}
+	if err := pgadapter.RunMigrations(ctx, migrationDSN, log); err != nil {
+		panic(fmt.Sprintf("domain migrations: %v", err))
 	}
 
 	// 4. Cache
@@ -208,7 +215,7 @@ func main() {
 	if err != nil {
 		panic(fmt.Sprintf("init event validator: %v", err))
 	}
-	outboxPublisher := eventbusadapter.New("iam-user-profile", validator)
+	outboxPublisher := eventbusadapter.New("iam-user-profile", validator).WithLogger(log)
 	txRunner := pgadapter.NewTxRunner(pool, outboxPublisher)
 
 	// 6. Events publisher + outbox runner
@@ -243,23 +250,23 @@ func main() {
 	if n, err := strconv.Atoi(os.Getenv("OUTBOX_MAX_ATTEMPTS")); err == nil && n > 0 {
 		outboxMaxAttempts = n
 	}
-	var outboxDrainTimeout time.Duration
+	outboxDrainTimeout := 30 * time.Second
 	if s := os.Getenv("OUTBOX_DRAIN_TIMEOUT"); s != "" {
 		if d, err := time.ParseDuration(s); err == nil && d > 0 {
 			outboxDrainTimeout = d
 		}
 	}
-	outboxPublishConcurrency := 1
+	outboxPublishConcurrency := 4
 	if n, err := strconv.Atoi(os.Getenv("OUTBOX_PUBLISH_CONCURRENCY")); err == nil && n > 0 {
 		outboxPublishConcurrency = n
 	}
-	var outboxPublishTimeout time.Duration
+	outboxPublishTimeout := 10 * time.Second
 	if s := os.Getenv("OUTBOX_PUBLISH_TIMEOUT"); s != "" {
 		if d, err := time.ParseDuration(s); err == nil && d > 0 {
 			outboxPublishTimeout = d
 		}
 	}
-	var outboxStartupJitter time.Duration
+	outboxStartupJitter := 2 * time.Second
 	if s := os.Getenv("OUTBOX_STARTUP_JITTER"); s != "" {
 		if d, err := time.ParseDuration(s); err == nil && d > 0 {
 			outboxStartupJitter = d
@@ -275,6 +282,7 @@ func main() {
 	outboxRunner, err := outbox.NewRunner(outbox.Config{
 		Pool:               pool,
 		Publisher:          snsPublisher,
+		Logger:             log,
 		PollInterval:       outboxPollInterval,
 		BatchSize:          outboxBatchSize,
 		MaxAttempts:        outboxMaxAttempts,
@@ -380,7 +388,7 @@ func main() {
 			log.Error("outbox runner stopped", map[string]interface{}{"error": err.Error()})
 		}
 	}()
-	processedEventsTTL := 7 * 24 * time.Hour
+	processedEventsTTL := 8 * 24 * time.Hour
 	if n, err := strconv.Atoi(os.Getenv("PROCESSED_EVENTS_TTL_DAYS")); err == nil && n > 0 {
 		processedEventsTTL = time.Duration(n) * 24 * time.Hour
 	}

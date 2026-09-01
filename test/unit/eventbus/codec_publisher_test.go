@@ -308,6 +308,89 @@ func TestPublisher_Enqueue_TxExecError(t *testing.T) {
 	require.Error(t, err, "Enqueue must propagate tx.Exec errors")
 }
 
+// ── fakeLogger ────────────────────────────────────────────────────────────────
+// fakeLogger is an eventbus.Logger test double that records the last message
+// logged at each level, so WithLogger tests can assert on which branch fired.
+type fakeLogger struct {
+	debugMsg, infoMsg, warnMsg, errorMsg string
+}
+
+func (f *fakeLogger) Debug(msg string, _ map[string]any) { f.debugMsg = msg }
+func (f *fakeLogger) Info(msg string, _ map[string]any)  { f.infoMsg = msg }
+func (f *fakeLogger) Warn(msg string, _ map[string]any)  { f.warnMsg = msg }
+func (f *fakeLogger) Error(msg string, _ map[string]any) { f.errorMsg = msg }
+
+// TestPublisher_WithLogger_Enqueue_Success_LogsDebug verifies WithLogger
+// returns the same *Publisher (chainable) and that a successful Enqueue
+// emits a Debug trace, not an Error one.
+func TestPublisher_WithLogger_Enqueue_Success_LogsDebug(t *testing.T) {
+	log := &fakeLogger{}
+	pub := eventbus.New("test-service", noopValidator{}).WithLogger(log)
+	tx := &mockTx{}
+	event := &domain.DomainEvent{
+		Type:     domain.EventUserProvisioned,
+		TenantID: uuid.New(),
+		Subject:  uuid.New().String(),
+		Actor:    uuid.New().String(),
+		Data: domain.UserProvisionedPayload{
+			UserID:    uuid.New(),
+			Email:     "with-logger@example.com",
+			Source:    domain.UserSourceLocal,
+			CreatedAt: validTime(),
+		},
+	}
+
+	err := pub.Enqueue(context.Background(), tx, event)
+
+	require.NoError(t, err)
+	assert.Equal(t, "outbox.Enqueue", log.debugMsg, "success must log a Debug trace")
+	assert.Empty(t, log.errorMsg, "success must not log an Error trace")
+}
+
+// TestPublisher_WithLogger_Enqueue_TxExecError_LogsError verifies a failed
+// Enqueue (tx.Exec error) logs through Error when a Logger is attached.
+func TestPublisher_WithLogger_Enqueue_TxExecError_LogsError(t *testing.T) {
+	log := &fakeLogger{}
+	pub := eventbus.New("test-service", noopValidator{}).WithLogger(log)
+	tx := &mockTx{execErr: fmt.Errorf("tx exec failed")}
+	event := &domain.DomainEvent{
+		Type:     domain.EventUserProvisioned,
+		TenantID: uuid.New(),
+		Data: domain.UserProvisionedPayload{
+			UserID:    uuid.New(),
+			Email:     "with-logger-err@example.com",
+			Source:    domain.UserSourceLocal,
+			CreatedAt: validTime(),
+		},
+	}
+
+	err := pub.Enqueue(context.Background(), tx, event)
+
+	require.Error(t, err)
+	assert.Equal(t, "outbox.Enqueue failed", log.errorMsg, "tx.Exec failure must log an Error trace")
+}
+
+// TestPublisher_NoLogger_Enqueue_DoesNotPanic verifies Enqueue is safe to
+// call without ever attaching a Logger (the pre-existing, most common path).
+func TestPublisher_NoLogger_Enqueue_DoesNotPanic(t *testing.T) {
+	pub := eventbus.New("test-service", noopValidator{})
+	tx := &mockTx{execErr: fmt.Errorf("tx exec failed")}
+	event := &domain.DomainEvent{
+		Type:     domain.EventUserProvisioned,
+		TenantID: uuid.New(),
+		Data: domain.UserProvisionedPayload{
+			UserID:    uuid.New(),
+			Email:     "no-logger@example.com",
+			Source:    domain.UserSourceLocal,
+			CreatedAt: validTime(),
+		},
+	}
+
+	require.NotPanics(t, func() {
+		_ = pub.Enqueue(context.Background(), tx, event)
+	})
+}
+
 // EB-18: Enqueue returns an error when the event payload cannot be marshaled to JSON.
 func TestPublisher_Enqueue_UnmarshalablePayload_Error(t *testing.T) {
 	pub := eventbus.New("test-service", noopValidator{})

@@ -58,6 +58,21 @@ func ApplyStatementTimeout(dsn string) string {
 	return dsn
 }
 
+// SystemPoolConfig returns pgcommon.Config for the BYPASSRLS system pool (LLD §4.4).
+// The system pool deliberately has no GUCProvider — cross-tenant reconciler/sweep
+// queries run under a BYPASSRLS role — but still connects through PgBouncer in
+// production, so PGBouncerMode is forced true unconditionally (SimpleProtocol +
+// MinConns:0). The Go zero-value false would leave the pool on extended protocol
+// and default MinConns to 2, breaking transaction-pooling deployments even when
+// the main app pool correctly reads PG_BOUNCER_MODE via ConfigFromEnv.
+func SystemPoolConfig(dsn string, log Logger) pgcommon.Config {
+	return pgcommon.Config{
+		DSN:           dsn,
+		PGBouncerMode: true,
+		Logger:        NewLoggerAdapter(log),
+	}
+}
+
 // SystemDSNFromEnv returns the DSN to use for privileged cross-tenant reads
 // and updates (LLD §4.4 sysPool caller). This must be a role with BYPASSRLS
 // so the reconciler, the OOO sweep, and the compliance-metric exporters can

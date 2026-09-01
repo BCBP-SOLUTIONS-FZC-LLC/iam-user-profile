@@ -31,11 +31,19 @@ type Validator interface {
 type Publisher struct {
 	source    string
 	validator Validator
+	log       Logger // optional — see WithLogger
 }
 
 // New creates a Publisher with the given source label and Validator.
 func New(source string, validator Validator) *Publisher {
 	return &Publisher{source: source, validator: validator}
+}
+
+// WithLogger routes per-enqueue debug/error traces through the shared
+// gincommon-backed sink instead of leaving them silent.
+func (p *Publisher) WithLogger(log Logger) *Publisher {
+	p.log = log
+	return p
 }
 
 func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.DomainEvent) error {
@@ -71,5 +79,19 @@ func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.Domain
 		opts = append(opts, events.WithCorrelationID(spanCtx.SpanID().String()))
 	}
 	env := events.NewEnvelope(event.Type, p.source, json.RawMessage(raw), opts...)
-	return outbox.Enqueue(ctx, tx, env)
+	if p.log != nil {
+		if envBytes, err := json.Marshal(env); err == nil {
+			p.log.Debug("outbox.Enqueue", map[string]interface{}{"type": event.Type, "envelope": string(envBytes)})
+		}
+	}
+	if err := outbox.Enqueue(ctx, tx, env); err != nil {
+		if p.log != nil {
+			p.log.Error("outbox.Enqueue failed", map[string]interface{}{
+				"type":  event.Type,
+				"error": err.Error(),
+			})
+		}
+		return err
+	}
+	return nil
 }

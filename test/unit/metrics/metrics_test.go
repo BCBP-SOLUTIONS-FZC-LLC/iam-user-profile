@@ -156,6 +156,36 @@ func TestRegister_LLDv10_MetricsAreUsable(t *testing.T) {
 	})
 }
 
+// TestRegister_ConsumerMetrics_Initialized covers the two SQS-consumer
+// counters (IDEMP-4 duplicate-skip tracking and unknown-event
+// acknowledgment) registered alongside the LLD v10 metrics.
+func TestRegister_ConsumerMetrics_Initialized(t *testing.T) {
+	func() {
+		defer func() { recover() }() //nolint:errcheck
+		metrics.Register()
+	}()
+	assert.NotNil(t, metrics.ProcessedEventsDuplicates, "iam_processed_events_duplicates_total")
+	assert.NotNil(t, metrics.UnknownEventAcknowledged, "iam_unknown_event_acknowledged_total")
+}
+
+// TestRegister_ConsumerMetrics_AreUsable proves the label sets the consumer
+// code uses compile-match the Prometheus registration for both counters.
+func TestRegister_ConsumerMetrics_AreUsable(t *testing.T) {
+	func() {
+		defer func() { recover() }() //nolint:errcheck
+		metrics.Register()
+	}()
+	if metrics.ProcessedEventsDuplicates == nil {
+		t.Skip("metrics not initialised — duplicate-registration race")
+	}
+	assert.NotPanics(t, func() {
+		metrics.ProcessedEventsDuplicates.WithLabelValues("user_event_consumer").Inc()
+	})
+	assert.NotPanics(t, func() {
+		metrics.UnknownEventAcknowledged.WithLabelValues("SomeUnhandledEvent").Inc()
+	})
+}
+
 // TestRegister_AvailabilityChanges_AllValidStatuses verifies the counter vec
 // accepts each of the three valid availability status labels.
 func TestRegister_AvailabilityChanges_AllValidStatuses(t *testing.T) {

@@ -8,6 +8,63 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Multi-consumer idempotency store, inbound Glue decoding, consumer metrics
+
+- **`port.IdempotencyStore` generalized from a single hardcoded consumer to an
+  explicit `consumer` parameter.** `IsProcessed`/`MarkProcessed` now take
+  `(ctx, consumer, eventID string)` instead of `(ctx, eventID uuid.UUID)` —
+  `event_id` was always stored as `text`, so the UUID typing was never
+  load-bearing. New `domain.ProcessedEventsConsumer` string type with
+  `ConsumerTenantLifecycle = "user_event_consumer"` (the legacy wire value,
+  kept so existing `processed_events` rows stay valid across deploys) and a
+  `postgres.DefaultProcessedEventsConsumer()` accessor.
+- **New `MarkProcessedInTx(ctx, tx, consumer, eventID)`** — records the
+  dedup row inside a caller-supplied transaction, so a future handler that
+  needs to commit its dedup marker atomically with a business write (the
+  `iam-org-membership` EVT-14 pattern) can join an existing tx instead of
+  opening its own. `MarkProcessed` is now a thin wrapper over it.
+- **New `CleanupExpired(ctx, olderThan)`** on `ProcessedEventsRepository` —
+  deletes `processed_events` rows older than the given TTL and returns the
+  count deleted, for a future retention sweep (PE-1).
+- **New `eventbus.GlueDecodeCodec`** — a decode-only `events.Codec` with no
+  Glue client, registry name, or schema names; stripping the 18-byte Glue
+  wire header is fully self-describing. Wired into the SQS consumer via
+  `events.WithConsumerCodec(eventbus.GlueDecodeCodec{})` so inbound events
+  from other Glue-encoding publishers (e.g. `iam-realm-provisioner`'s
+  `TenantOffboarded`) decode correctly regardless of this service's own
+  publish-side `GLUE_REGISTRY_NAME` configuration. `GlueCodec.Decode` and
+  the new codec now share a `stripGlueHeader` helper.
+- **Two new Prometheus counters**: `iam_processed_events_duplicates_total{consumer}`
+  (incremented when the idempotency pre-check finds an already-processed
+  event — IDEMP-4) and `iam_unknown_event_acknowledged_total{event_type}`
+  (incremented when an inbound event has no registered handler and is
+  acknowledged without processing, previously logged at `Warn` with no
+  metric — the log level for this case is now `Info`, since an
+  unrecognised-but-expected event type on a co-produced topic is normal
+  forward-compat behavior, not a warning condition).
+- **`events.WithConcurrency(concurrency)` and an explicit `Region`** added to
+  the SQS consumer's `SQSConfig`.
+- **New `internal/adapter/inbound/consumer/guc.go`** — extracts the
+  `withTenantGUC` helper (binds a synthetic `iam-system` GUC for a target
+  tenant) out of `user_event_consumer.go`, consolidating the pattern for
+  reuse by future event handlers on this consumer.
+- **New `postgres.SystemPoolConfig(dsn, log)`** helper centralizing the
+  BYPASSRLS system-pool config shared by `cmd/server/main.go` and
+  `cmd/reconciler/main.go` — forces `PGBouncerMode: true` unconditionally
+  (the system pool has no `GUCProvider` and always connects through
+  PgBouncer in production; the Go zero-value `false` would silently leave
+  it on extended protocol and default `MinConns` to 2, breaking
+  transaction-pooling deployments). `cmd/reconciler/main.go` previously
+  built this config inline without forcing `PGBouncerMode`.
+- **Metrics registry wiring**: `cmd/server/main.go` now explicitly passes
+  the same `prometheus.Registerer` gincommon's HTTP metrics use to
+  `platform-events`' `events.InitWithRegisterer` and
+  `platform-pgcommon/pkg/pgmetrics`' `InitWithRegisterer`, so outbox/consume
+  metrics and `pgcommon_*` pool/query instruments land on the same registry
+  as gincommon and this service's own business counters instead of an
+  implicit/separate one.
+- `cmd/reconciler/main.go` now calls `gincommon.Shutdown(log)` on exit.
+
 ### Changed — Migrations consolidated to a single file
 
 - **`internal/adapter/outbound/postgres/migrations/000002_indexes` through `000006_signature_version_id`

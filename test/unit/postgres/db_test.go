@@ -75,3 +75,10 @@ func TestMigrationDSNFromEnv_FallsBackToDSNFromEnv(t *testing.T) {
 	dsn := pgadapter.MigrationDSNFromEnv()
 	assert.Equal(t, "postgres://user:pass@host:5432/db?sslmode=disable", dsn)
 }
+
+func TestSystemPoolConfig_ForcesPGBouncerMode(t *testing.T) {
+	cfg := pgadapter.SystemPoolConfig("postgres://sys@host/db", nil)
+	assert.Equal(t, "postgres://sys@host/db", cfg.DSN)
+	assert.True(t, cfg.PGBouncerMode, "sysPool must force PGBouncerMode:true — zero-value false breaks PgBouncer txn pooling")
+	assert.Nil(t, cfg.GUCProvider, "sysPool must not inject tenant GUCs")
+}

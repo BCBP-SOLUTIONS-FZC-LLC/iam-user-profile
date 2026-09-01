@@ -58,17 +58,17 @@ func NewTestDB(ctx context.Context, t *testing.T) (pool *pgcommon.Pool, rawPool 
 		t.Fatalf("NewTestDB: raw pool: %v", err)
 	}
 
-	// Domain migrations
-	if err := pgadapter.RunMigrations(ctx, superDSN); err != nil {
-		rawPool.Close()
-		_ = pgContainer.Terminate(ctx)
-		t.Fatalf("NewTestDB: domain migrations: %v", err)
-	}
-	// Outbox schema
+	// Outbox schema must be applied before domain migrations when the domain
+	// migration customises outbox_events — mirrors cmd/server/main.go.
 	if err := outbox.ApplySchema(ctx, &pgmigrate.Runner{DSN: superDSN}); err != nil {
 		rawPool.Close()
 		_ = pgContainer.Terminate(ctx)
 		t.Fatalf("NewTestDB: outbox schema: %v", err)
+	}
+	if err := pgadapter.RunMigrations(ctx, superDSN); err != nil {
+		rawPool.Close()
+		_ = pgContainer.Terminate(ctx)
+		t.Fatalf("NewTestDB: domain migrations: %v", err)
 	}
 
 	// Create app role (no BYPASSRLS → RLS enforced)
