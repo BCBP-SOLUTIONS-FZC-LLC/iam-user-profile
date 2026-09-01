@@ -81,12 +81,12 @@ For full layout details see [CLAUDE.md](.claude/CLAUDE.md) and [ARCHITECTURE.md]
 
 ### Adding a new repository migration
 
-1. Add `NNNN_description.up.sql` and `NNNN_description.down.sql` to `internal/adapter/outbound/postgres/migrations/`. **Numbering is monotonic** — the latest is `000031`, so the next new migration starts at `000032`. Never reuse a number and never re-order existing ones (some environments have already applied them).
+1. Add `NNNN_description.up.sql` and `NNNN_description.down.sql` to `internal/adapter/outbound/postgres/migrations/`. **Numbering is monotonic** — the only migration today is `000001_schema` (the entire schema, consolidated into one file since this service has never been deployed and has no rolling-upgrade history to preserve), so the next new migration starts at `000002`. Never reuse a number and never re-order existing ones once any environment has applied them.
 2. The embedded FS is recompiled on next build — no code changes needed.
 3. Verify: `make docker-up && make run` (migrations run automatically at startup).
 4. Add or update RLS policy tests in `test/postgres/rls_test.go` if the migration touches tenant-scoped tables.
 5. If the migration adds a new column that repositories read, update `scanUser` (or the equivalent scan helper) — pgx will error on `Scan` count mismatch otherwise.
-6. If the column is nullable and the domain struct field is a value type (e.g. `string`), scan through a pointer (`*string`) and copy into the struct only when non-nil — mirroring the `job_title` pattern after migration 000031.
+6. If the column is nullable and the domain struct field is a value type (e.g. `string`), scan through a pointer (`*string`) and copy into the struct only when non-nil — mirroring the `job_title` pattern in `000001_schema.up.sql`.
 7. **New indexes on tenant tables MUST use `CREATE INDEX CONCURRENTLY`** (LLD §11 rolling-deploy safety). Plain `CREATE INDEX` takes an `AccessExclusiveLock` on the table and will stall writes on large tables. `CONCURRENTLY` requires the statement to run **outside a transaction**, so the migration must not be wrapped in `BEGIN/COMMIT` (golang-migrate handles this when the SQL file contains no explicit transaction). Note: `CONCURRENTLY` cannot be used inside `CREATE TABLE`; only for stand-alone `CREATE INDEX`.
 
 ### Adding a new domain event type

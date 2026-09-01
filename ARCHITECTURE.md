@@ -671,10 +671,10 @@ graph LR
 
 ### sysPool architecture (LLD §4.4)
 
-The server maintains **two** `*pgxpool.Pool` instances:
+The server maintains **two** `*pgcommon.Pool` instances:
 
-- `pool` — the RLS-enforced app pool, GUC-injected via `pgcommon.GUCSetFromContext`. Used for every tenant-scoped request path.
-- `sysPool` — a BYPASSRLS pool built from `SYSTEM_DATABASE_URL`. Used ONLY by:
+- `pool` — the RLS-enforced app pool, GUC-injected via `pgcommon.GUCSetFromContext`. Built from `pgcommon.ConfigFromEnv()` (env-driven `PGBouncerMode`, pool sizing, slow-query threshold). Used for every tenant-scoped request path.
+- `sysPool` — a BYPASSRLS pool built from `SYSTEM_DATABASE_URL` via `pgadapter.SystemPoolConfig` (`PGBouncerMode: true` forced unconditionally — the sysPool still routes through PgBouncer in production even without `GUCProvider`). Used ONLY by:
   - `AvailabilityRepository.ResetExpiredOOOAtomic` (OOO expiry sweep).
   - `UserRepository.ListSignatureErasurePending` / `ClearSignatureErasurePending` / `CountSignatureErasurePending` / `CountSignatureErasurePendingStale`.
   - `MaintenanceSweeper.CountProvisionalStale`.
@@ -828,11 +828,70 @@ The `outbox_events` table is the durability backstop for all three options — e
 | SchemaValidator is fail-closed | `SchemaValidator.Validate` returns an error for any event type not registered at startup — the event is never enqueued. Prevents silent publishing of schema-less events. |
 | SoftDelete is idempotent | `ProvisioningService.SoftDelete` returns `nil` when the user is not found — Keycloak may retry `user.deleted` events after the row is already gone; treating not-found as success prevents event-processing loops. |
 | Soft-deleted users are visible via FindByID and FindManyByIDs | `user_repository.go` — no `status != 'deleted'` filter; callers receive `status: "deleted"` rows (LLD §5.4) |
-| `touch_row()` only bumps `record_version` when data actually changes | Migration 016 WHEN guard — no-op UPDATE leaves `record_version` unchanged; prevents spurious event publishing on idempotent writes |
+| `touch_row()` only bumps `record_version` when data actually changes | `WHEN (OLD.* IS DISTINCT FROM NEW.*)` guard on the trigger — no-op UPDATE leaves `record_version` unchanged; prevents spurious event publishing on idempotent writes |
 | IdP recency guard on `PATCH /internal/users/:id` | `ProvisioningService.PatchIdentity` — event_time <= `users.last_idp_sync_at` short-circuits the patch (no columns, no event, `iam_stale_idp_sync_skipped_total++`); orthogonal to `record_version`, protects against out-of-order Keycloak webhooks |
 | GDPR signature erasure is crash-safe | `SoftDelete` only flips `signature_erasure_pending = true`; `cmd/reconciler/` calls `DeleteAllVersions` (paginated `ListObjectVersions` + `DeleteObjects` loop) and clears the flag on success — a failed reconciler run leaves the flag set for retry on the next run |
 | No dangling `delegate_id` after user goes inactive | Inbound-delegate sweep on soft-delete and status→disabled: `UPDATE user_availability SET delegate_id = NULL … RETURNING user_id`, then `UserAvailabilityChanged` per delegator + `DEL up:user:{tenant}:{delegator}` |
 | Glue schema names are PascalCase (single mapping function) | `domain.GlueSchemaName(eventType)` — the `GlueCodec` fetches schema version IDs at startup using this mapping; any new event type must register both sides |
+
+---
+
+## Deployment
+
+### Container image — two binaries
+
+The `Dockerfile` builds and copies **two** entrypoints into the distroless final image:
+
+| Binary | Path in image | Purpose |
+|---|---|---|
+| `iam-user-profile` | `/iam-user-profile` (image `ENTRYPOINT`) | HTTP server (`cmd/server`) — long-running, serves the public/internal REST API, runs the outbox runner, the SQS consumer, and five background sweepers (`runOOOSweep`, `runMaintenanceSweep`, `runRLSViolationExporter`, `runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`) |
+| `reconciler` | `/reconciler` | Single-purpose signature-erasure reconciler (`cmd/reconciler`) — one-shot, invoked by the signature-erasure K8s CronJob every 5 minutes (LLD §8.7 K2, §11.1 erasure SLA) |
+
+Two-stage Dockerfile: a Go builder stage (base image pinned to a SHA digest, tracked in `.docker-digests` and updated via `make pin-base-images`) compiles both binaries with `CGO_ENABLED=0`, the runtime stage is `gcr.io/distroless/static-debian12:nonroot` (no shell, no package manager, runs as non-root, `EXPOSE 8080 9090`). The deployed container copies only the two compiled binaries, never the source tree — which is why `api/asyncapi.yaml` must be compiled in via `//go:embed` rather than read from disk at runtime (see Developer tools below).
+
+### Helm chart
+
+`deploy/helm/` renders a single `Deployment` for the server plus one `CronJob` for the reconciler, sharing the same image — the CronJob's container overrides `command: ["/reconciler"]` (the image's default entrypoint is the server binary).
+
+| Setting | Value | Notes |
+|---|---|---|
+| Replicas | 3–10 | HPA on CPU (70%) + memory (75%) utilization, `targetRPSPerReplica: 500` as an optional third metric |
+| PodDisruptionBudget | `minAvailable: 2` | requires `replicaCount >= 3` |
+| `terminationGracePeriodSeconds` | 75 s | 30 s HTTP drain + 30 s outbox drain + 15 s buffer — see the shutdown-order note in Failure domains |
+| `startupProbe` | `GET /healthz`, 24 × 5 s = 120 s budget | covers the migration window on cold start; liveness/readiness take over once it passes |
+| `livenessProbe` / `readinessProbe` | `GET /healthz` (15 s period) / `GET /readyz` (10 s period) | `startupProbe` owns the initial delay for both |
+| `/metrics` | separate `service.metricsPort` (9090), separate `http.Server` from the API port | lets a NetworkPolicy grant the monitoring namespace scrape access without also granting it reach to the tenant-facing API surface — mirrors `iam-org-membership`'s and `iam-tender-acl`'s identical split |
+
+**CronJob** — one, unlike the multi-job pattern some sibling IAM services use, since signature erasure is this service's only scheduled reconciliation work (the OOO sweep and the other four background exporters run as in-process goroutines inside the long-running server instead, see Observability stack):
+
+| CronJob | Schedule | Purpose |
+|---|---|---|
+| `<release>-signature-erasure` | `*/5 * * * *` (`signatureErasure.schedule`) | LLD §8.7 K2 / §11.1 erasure SLA: lists `users` rows with `signature_erasure_pending=true` (batches of `signatureErasure.batchSize`, default 100), deletes every S3 object version + delete marker for each user's signature key — and the CRR replica bucket's versions too when `signatureErasure.replicaBucket` is set, since S3 does not replicate version-specific deletes — then clears the flag on confirmed erasure |
+
+`concurrencyPolicy: Forbid` (never two runs overlapping) and `activeDeadlineSeconds: 360` mirror the reconciler's own ~5-minute client-side context timeout, so a hung run cannot outlive its schedule and pile up; `signatureErasure.enabled: false` skips rendering the CronJob entirely (e.g. local dev, where GDPR erasure is out of scope). Dedicated `resources` (CPU 100m/500m, memory 128Mi/256Mi) are set separately from the server `Deployment`'s.
+
+Pod AWS access (SNS/SQS/S3/Glue) is via the ServiceAccount's IRSA annotation (`eks.amazonaws.com/role-arn`) when configured; falls back to `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` env vars otherwise. `deploy/iam/` documents the reference IAM policy — notably the `s3:ListBucketVersions`/`s3:DeleteObjectVersion`/`s3:GetObjectVersion` SIDs the erasure reconciler needs that a plain read/write signature policy would not otherwise grant.
+
+### Migration safety
+
+Rolling deploy. `migrate.Runner` appends `lock_timeout=30s` to the migration DSN to avoid long lock waits during deploys. Because this service has never been deployed, the entire schema is one consolidated `000001_schema.up.sql`/`.down.sql` (see Row-Level Security below and `.claude/database.md`) rather than an incremental migration history — there is no rolling-upgrade compatibility constraint to satisfy yet. Future changes should follow CONTRIBUTING's "Adding a new repository migration" checklist once a real deployment exists: new indexes on tenant tables via `CREATE INDEX CONCURRENTLY` (a plain `CREATE INDEX` takes an `AccessExclusiveLock` and stalls writes), and column drops split across two releases (deprecate-then-drop) to stay compatible with a rolling deploy of 3–10 replicas.
+
+---
+
+## Testing strategy
+
+- **Unit** (`test/unit/`, no Docker) — one package per service/adapter under test (`user_service`, `availability_service`, `preferences_service`, `llm_context_service`, `provisioning_service`, `signature_erasure_service`, `validator`, `helpers`, `port`, `domain`, `events`, `cache`, `eventbus`, `handler`, `metrics`, `s3`, `postgres`, `requestctx`), each using `testify/mock` fakes of the relevant `core/port` interface. `make test-unit` runs this tree alongside the white-box internal tests below.
+- **White-box internal tests** (`TEST_INTERNAL_PKGS` in the Makefile: `internal/adapter/inbound/http`, `internal/adapter/outbound/eventbus`, `internal/adapter/outbound/postgres`, `internal/adapter/outbound/s3`, `internal/core/service`) — package-internal tests colocated with the code they cover, needing no Docker (e.g. `asyncapi_test.go`, `ratelimit_test.go`, `scan_helpers_test.go`, `reset_one_row_test.go`).
+- **Postgres / RLS** (`test/postgres/`, testcontainers-go, real PG, full migration suite, `-tags=integration`):
+  - RLS fail-closed cases (`rls_test.go`) — same-tenant reads succeed, cross-tenant reads/writes return not-found, missing GUC fails closed.
+  - `TestRLSForceEnabledOnTenantTables` / `TestAppRoleLacksBypassRLS` — durable schema checks against `pg_class.relrowsecurity`/`relforcerowsecurity` and `pg_roles`, not just behavioral RLS assertions, so a future migration that silently drops `FORCE ROW LEVEL SECURITY` or grants `BYPASSRLS` to the app role is caught even though `ENABLE ROW LEVEL SECURITY` alone would still pass the behavioral tests.
+  - `outbox_pgbouncer_test.go` — exercises `eventbus.Publisher.Enqueue` with `PGBouncerMode: true` (`pgx.QueryExecModeSimpleProtocol`), the one protocol mode `test/fixtures/db.go`'s default (`PGBouncerMode: false`, extended protocol) does not cover — the class of bug this catches is a JSONB column silently encoded via `fmt.Sprintf("%v", ...)` under simple-protocol mode instead of proper binary encoding.
+  - `processed_events_repository_test.go` — SQS consumer idempotency-ledger behavior.
+- **Integration** (`test/integration/`, `-tags=integration`, real Postgres): repository-level tests — `user_repository_test.go`, `availability_repository_test.go`, `preferences_repository_test.go`, `outbox_publisher_test.go`, `idempotency_test.go` — plus dedicated coverage-gap files (`coverage_gaps_test.go`, `repo_error_paths_test.go`, `syspool_coverage_test.go`) exercising less-common branches (scan errors, `sysPool` fallback paths) not otherwise reachable from the main flow tests.
+- **E2E** (`test/e2e/`, `-tags=e2e`, requires Docker + LocalStack for SNS/SQS/S3): full-stack tests against a real server process — `TestE2E_UserLifecycle`, `TestE2E_RLSCrossTenantIsolation`, `TestE2E_PatchIdentity_OverrideFlags`, and the event-publishing suite (`TestE2E_EventPublishing_OutboxPipeline`/`_GlueEncoding`/`_OutboxSubjectAndActor`/`_FullPipeline`, `TestE2E_SNSFilterPolicies_QueueRouting`, `TestE2E_DLQ_PoisonMessage_E2E13`). The DLQ test accounts for LocalStack evaluating a queue's `RedrivePolicy` lazily — only when a receive is next attempted against the source queue — unlike real AWS SQS's background sweep.
+- **Smoke** (`make test-smoke`, CI only, `.github/scripts/smoke-tests.sh`) — inspects the CI-built image (`/healthz` 200) without making an HTTP request against a live deployment; builds the image locally first when run outside CI.
+
+Coverage is measured over `./internal/...` and `./pkg/...` only (`-coverpkg`), merged across the unit, postgres, and integration suites (`scripts/merge_coverage.py`, max-count-per-block strategy across the three profiles — e2e is excluded from the gate) into one `coverage.out`. The CI gate (`coverage-gate.sh`) fails the build below **95%** combined statement coverage. `make test` runs unit + postgres + integration in parallel for local development (~60 s wall-clock vs. ~120 s sequential); `make test-ci` additionally runs with `-race` and coverage-gates — used by `make ci`.
 
 ---
 
