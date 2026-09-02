@@ -2,16 +2,15 @@
 
 **Database:** `user_profile` on shared RDS PostgreSQL Multi-AZ (HLD §7.1), fronted by PgBouncer in transaction-pooling mode.
 
-**Pool configuration:**
+**Pool configuration** (`cmd/server/main.go`):
 ```go
-pgcommon.NewPool(ctx, pgcommon.Config{
-    PGBouncerMode: os.Getenv("PG_BOUNCER_MODE") == "true", // SimpleProtocol + txn-local GUC injection
-    GUCProvider: pgcommon.GUCSetFromContext,
-    MinConns: 0,                   // required under PgBouncer txn pooling
-    MaxConns: 10–20,               // per pod instance (confirmed during load test)
-})
+pgCfg, warnings := pgcommon.ConfigFromEnv() // reads PG_BOUNCER_MODE, PG_MAX_CONNS, PG_MIN_CONNS, etc.
+pgCfg.DSN = pgadapter.DSNFromEnv()
+pgCfg.GUCProvider = pgcommon.GUCSetFromContext
+pgCfg.Logger = pgadapter.NewLoggerAdapter(log)
+pool, err := pgcommon.NewPool(ctx, pgCfg)
 ```
-The Go zero-value of `PGBouncerMode` is `false`, but this repo ships with `PG_BOUNCER_MODE=true` in both `.env-example` and `deploy/helm/values.yaml` — every environment (local dev via docker-compose PgBouncer, staging, production) runs in simple-protocol mode. Set to `false` only for direct-Postgres debugging without PgBouncer in front.
+`PGBouncerMode` is env-driven via `ConfigFromEnv` (not hand-rolled in main). This repo ships with `PG_BOUNCER_MODE=true` in both `.env-example` and `deploy/helm/values.yaml` — every environment (local dev via docker-compose PgBouncer, staging, production) runs in simple-protocol mode. Set to `false` only for direct-Postgres debugging without PgBouncer in front.
 
 **PgBouncer simple-protocol JSONB caveat:** `PGBouncerMode: true` sets `pgx.QueryExecModeSimpleProtocol`. In this mode pgx cannot encode Go types (e.g. `map[string]string`) as JSONB using the binary protocol — it falls back to `fmt.Sprintf("%v", ...)` which produces `"map[]"`, causing a PostgreSQL parse error. Any JSONB column must be pre-serialized with `json.Marshal` and passed as `string`. See `user_repository.go` `Upsert`/`Update` for the pattern. **Test pool in `test/fixtures/db.go` uses `PGBouncerMode: false`** (extended protocol), so integration tests will not catch this class of bug.
 
@@ -35,7 +34,13 @@ The Go zero-value of `PGBouncerMode` is `false`, but this repo ships with `PG_BO
 - `rls_violation_log` itself has RLS **disabled** (`ALTER TABLE ... DISABLE ROW LEVEL SECURITY` + `NO FORCE ROW LEVEL SECURITY` in `000001_schema.up.sql`) so `log_rls_violation()` — invoked from RLS-policy triggers — cannot recurse into itself.
 
 **BYPASSRLS pool for cross-tenant reads (LLD §4.4):**
-The service uses a **second** `*pgxpool.Pool` (`sysPool`) built from `SYSTEM_DATABASE_URL` in `cmd/server/main.go` and `cmd/reconciler/main.go`. In production this DSN targets a role with `BYPASSRLS` — either the migrator role or the compliance `admin_readonly` role (provisioned in `000001_schema.up.sql`). Falls back to `DATABASE_URL` in dev with a startup warning; cross-tenant queries then return zero rows under RLS. The BYPASSRLS pool is used by:
+The service uses a **second** `*pgcommon.Pool` (`sysPool`) built from `SYSTEM_DATABASE_URL` via `pgadapter.SystemPoolConfig` in `cmd/server/main.go` and `cmd/reconciler/main.go`:
+```go
+sysPool, err := pgcommon.NewPool(ctx, pgadapter.SystemPoolConfig(pgadapter.SystemDSNFromEnv(), log))
+```
+`SystemPoolConfig` forces `PGBouncerMode: true` unconditionally — the sysPool still routes through PgBouncer in production even though it deliberately omits `GUCProvider` (BYPASSRLS role). A bare `pgcommon.Config{DSN, Logger}` literal would leave `PGBouncerMode` at the Go zero-value `false`, breaking transaction-pooling deployments.
+
+In production `SYSTEM_DATABASE_URL` targets a role with `BYPASSRLS` — either the migrator role or the compliance `admin_readonly` role (provisioned in `000001_schema.up.sql`). Falls back to `DSNFromEnv()` in dev with a startup warning; cross-tenant queries then return zero rows under RLS. The BYPASSRLS pool is used by:
 
 - OOO expiry sweep (`AvailabilityRepository.ResetExpiredOOOAtomic` — needs to see every tenant's expired rows).
 - Signature-erasure reconciler (`UserRepository.ListSignatureErasurePending` / `ClearSignatureErasurePending`).

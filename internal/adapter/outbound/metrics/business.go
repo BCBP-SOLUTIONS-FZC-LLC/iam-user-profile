@@ -59,6 +59,14 @@ var (
 	// violation_type so alerts can page on cross_tenant_access separately from
 	// warn-level missing_or_invalid_guc.
 	RLSViolations *prometheus.CounterVec
+
+	// ProcessedEventsDuplicates counts SQS redeliveries filtered by the
+	// processed_events composite PK (IDEMP-4).
+	ProcessedEventsDuplicates *prometheus.CounterVec
+
+	// UnknownEventAcknowledged counts inbound events with no registered
+	// handler — acked forward-compat so new event types do not wedge the queue.
+	UnknownEventAcknowledged *prometheus.CounterVec
 )
 
 // Register registers all business metrics with the default Prometheus registry.
@@ -144,6 +152,16 @@ func Register(reg ...prometheus.Registerer) {
 		Help: "Row-level-security violations scraped from rls_violation_log, by violation_type.",
 	}, []string{"violation_type"})
 
+	ProcessedEventsDuplicates = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "iam_processed_events_duplicates_total",
+		Help: "Inbound SQS messages skipped because event_id was already in processed_events.",
+	}, []string{"consumer"})
+
+	UnknownEventAcknowledged = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "iam_unknown_event_acknowledged_total",
+		Help: "Inbound events with no handler registered — acknowledged without processing.",
+	}, []string{"event_type"})
+
 	registerer.MustRegister(
 		UsersProvisioned,
 		UsersDeleted,
@@ -156,6 +174,8 @@ func Register(reg ...prometheus.Registerer) {
 		SignatureErasurePendingStale,
 		SignatureErasureFailed,
 		RLSViolations,
+		ProcessedEventsDuplicates,
+		UnknownEventAcknowledged,
 	)
 
 	// Pre-initialise with the current version label so the first scrape shows
@@ -174,6 +194,7 @@ func Register(reg ...prometheus.Registerer) {
 	// "no data" until the first violation is ever recorded.
 	RLSViolations.WithLabelValues("missing_or_invalid_guc")
 	RLSViolations.WithLabelValues("cross_tenant_access")
+	ProcessedEventsDuplicates.WithLabelValues("user_event_consumer")
 	for _, s := range []string{"available", "busy", "ooo"} {
 		AvailabilityChanges.WithLabelValues(version, s)
 	}

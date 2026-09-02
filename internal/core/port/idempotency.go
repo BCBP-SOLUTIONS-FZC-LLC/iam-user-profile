@@ -3,31 +3,34 @@ package port
 import (
 	"context"
 
-	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // IdempotencyStore is the persistence port backing the processed_events
-// table, used to make inbound SQS event handling safe under at-least-once
-// delivery and consumer retries.
+// table (§9.2 IDEMP-2/4), shaped to mirror iam-org-membership and
+// iam-realm-provisioner.
 //
-// The store is deliberately split into a read (IsProcessed) and a write
-// (MarkProcessed) rather than a single atomic claim-then-process call: a
-// handler should check first and mark only AFTER its side effects have
-// fully succeeded. If a delivery were marked processed before its work
-// completes and the handler then crashed, a marked-but-never-finished
-// event would be silently skipped on redelivery. Checking first and
-// marking last avoids that: a crash mid-handler simply leaves the event
-// unmarked, so redelivery reruns the (idempotent) handler to completion.
+// This service's sole consumer (TenantOffboarded / ScrubTenant) uses the
+// check-then-act, mark-last pattern: IsProcessed is a cheap pre-check;
+// MarkProcessed runs only after the handler fully succeeds. A crash
+// between the business write and the mark leaves the event unmarked for a
+// safe redelivery — correct because ScrubTenant is itself idempotent.
 //
-// The underlying table's retention is enforced by
-// postgres.MaintenanceSweeper.CleanOldRows, not a parameter here — this
-// port only covers the per-event read/write path a consumer needs.
+// MarkProcessedInTx exists for handlers that must record dedup atomically
+// with a single-tx projection (the org-membership EVT-14 pattern). This
+// service's scrub path does not use it today but the port exposes it for
+// parity with sibling IAM services.
 type IdempotencyStore interface {
 	// IsProcessed reports whether eventID has already been recorded as
-	// successfully processed.
-	IsProcessed(ctx context.Context, eventID uuid.UUID) (bool, error)
+	// successfully processed by consumer.
+	IsProcessed(ctx context.Context, consumer, eventID string) (bool, error)
 
-	// MarkProcessed records eventID as successfully processed. Safe to
-	// call more than once for the same eventID.
-	MarkProcessed(ctx context.Context, eventID uuid.UUID) error
+	// MarkProcessed records eventID as processed by consumer. Safe to call
+	// more than once for the same (consumer, eventID) pair.
+	MarkProcessed(ctx context.Context, consumer, eventID string) error
+
+	// MarkProcessedInTx records eventID as processed by consumer inside tx,
+	// so the write commits or rolls back atomically with whatever business
+	// state change tx also contains.
+	MarkProcessedInTx(ctx context.Context, tx pgx.Tx, consumer, eventID string) error
 }

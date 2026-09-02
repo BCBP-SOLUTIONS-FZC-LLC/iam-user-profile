@@ -32,20 +32,23 @@ const (
 // which codec is configured; wire-format encoding (e.g. the Glue header) is
 // applied transiently by the SNS publisher immediately before publish.
 
+// Logger is the structured logging interface eventbus adapters use.
+// Matches platform-gincommon's port.Logger shape so the same Zap-backed
+// logger built in main.go satisfies it directly.
+type Logger interface {
+	Debug(msg string, fields map[string]interface{})
+	Info(msg string, fields map[string]interface{})
+	Warn(msg string, fields map[string]interface{})
+	Error(msg string, fields map[string]interface{})
+}
+
 // GlueCodec prepends the AWS Glue Schema Registry wire-format header to each payload:
 //
 //	[0x03][0x00][16-byte schema version UUID (big-endian)]
 //
 // Schema version IDs are fetched from Glue at startup and cached in memory.
 // A cache miss triggers a fresh lookup; the result is stored for subsequent calls.
-// Logger is the structured logging interface StartRefresher's background
-// goroutine uses for non-fatal refresh failures. Matches gincommon's own
-// port.Logger shape (trimmed to the single method needed) so the same
-// Zap-backed logger built in main.go satisfies it directly.
-type Logger interface {
-	Warn(msg string, fields map[string]interface{})
-}
-
+// log is optional — see WithLogger on GlueCodec.
 type GlueCodec struct {
 	client       *glue.Client
 	registryName string
@@ -113,13 +116,7 @@ func (g *GlueCodec) Encode(ctx context.Context, schemaName string, payload json.
 // header — the schema version UUID is self-contained in the encoded bytes
 // at offset 2:18 — so it is not cross-checked against anything here.
 func (g *GlueCodec) Decode(_ context.Context, _ string, encoded []byte) (json.RawMessage, error) {
-	if len(encoded) < glueHeaderSize {
-		return nil, fmt.Errorf("glue codec: encoded payload is %d bytes — shorter than the %d-byte Glue header", len(encoded), glueHeaderSize)
-	}
-	if encoded[0] != glueHeaderVersion {
-		return nil, fmt.Errorf("glue codec: unexpected header version byte 0x%02x — want 0x%02x", encoded[0], glueHeaderVersion)
-	}
-	return json.RawMessage(encoded[glueHeaderSize:]), nil
+	return stripGlueHeader(encoded)
 }
 
 func (g *GlueCodec) versionID(ctx context.Context, schemaName string) (string, error) {
@@ -212,6 +209,36 @@ func prependGlueHeader(schemaVersionID string, payload []byte) ([]byte, error) {
 	copy(out[2:18], id[:])
 	copy(out[glueHeaderSize:], payload)
 	return out, nil
+}
+
+func stripGlueHeader(encoded []byte) (json.RawMessage, error) {
+	if len(encoded) < glueHeaderSize {
+		return nil, fmt.Errorf("glue codec: encoded payload is %d bytes — shorter than the %d-byte Glue header", len(encoded), glueHeaderSize)
+	}
+	if encoded[0] != glueHeaderVersion {
+		return nil, fmt.Errorf("glue codec: unexpected header version byte 0x%02x — want 0x%02x", encoded[0], glueHeaderVersion)
+	}
+	return json.RawMessage(encoded[glueHeaderSize:]), nil
+}
+
+// GlueDecodeCodec decodes Glue-wire-format payloads without a Glue client,
+// registry name, or schema names — stripping the header is fully
+// self-describing. Used by the inbound SQS consumer to decode events
+// produced by iam-realm-provisioner (and other Glue-encoded publishers)
+// regardless of this service's own publish-side Glue configuration.
+type GlueDecodeCodec struct{}
+
+var _ events.Codec = GlueDecodeCodec{}
+
+// Encode always fails — GlueDecodeCodec is decode-only.
+func (GlueDecodeCodec) Encode(_ context.Context, eventType string, _ json.RawMessage) (encoded []byte, schemaVersionID string, err error) {
+	return nil, "", fmt.Errorf("glue decode codec: Encode is not supported (decode-only, event type %q) — use GlueCodec to publish", eventType)
+}
+
+// Decode strips the Glue wire header from encoded, returning the raw JSON
+// payload.
+func (GlueDecodeCodec) Decode(_ context.Context, _ string, encoded []byte) (json.RawMessage, error) {
+	return stripGlueHeader(encoded)
 }
 
 // NoopCodec returns payloads unchanged. Used when no Glue registry is configured

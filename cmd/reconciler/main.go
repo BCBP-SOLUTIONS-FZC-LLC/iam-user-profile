@@ -24,6 +24,7 @@ import (
 	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/logger"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 )
@@ -40,6 +41,7 @@ func main() {
 	if err != nil {
 		die("failed to init logger: %v", err)
 	}
+	defer func() { _ = gincommon.Shutdown(log) }()
 
 	batchSize, _ := strconv.Atoi(envOr("SIGNATURE_ERASURE_RECONCILE_BATCH", "100"))
 	if batchSize <= 0 {
@@ -75,10 +77,7 @@ func main() {
 	// *pgcommon.Pool (not a raw pgxpool.Pool), deliberately with no
 	// GUCProvider — same rationale as cmd/server/main.go's sysPool — wired
 	// with the same Logger as the main pool above.
-	sysPool, err := pgcommon.NewPool(ctx, pgcommon.Config{
-		DSN:    pgadapter.SystemDSNFromEnv(),
-		Logger: pgadapter.NewLoggerAdapter(log),
-	})
+	sysPool, err := pgcommon.NewPool(ctx, pgadapter.SystemPoolConfig(pgadapter.SystemDSNFromEnv(), log))
 	if err != nil {
 		die("connect sysPool: %v", err)
 	}

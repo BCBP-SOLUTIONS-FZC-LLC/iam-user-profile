@@ -53,6 +53,20 @@ const (
 	QueueWorkflow = "user-wf-q"    // Workflow Service — user.availability.changed, user.deleted
 )
 
+// ProcessedEventsConsumer is the frozen processed_events.consumer value for
+// this service's inbound SQS subscription (tenant-lifecycle-user-profile-q).
+// The string value is stable across releases — do not rename without a
+// migration plan, since it is part of the composite primary key.
+type ProcessedEventsConsumer string
+
+const (
+	// ConsumerTenantLifecycle is the sole inbound consumer today (GAP-02:
+	// TenantOffboarded from iam-realm-provisioner). The legacy wire value
+	// "user_event_consumer" is retained so existing processed_events rows
+	// remain valid across deploys.
+	ConsumerTenantLifecycle ProcessedEventsConsumer = "user_event_consumer"
+)
+
 // ChangedField constants are the canonical values for UserUpdatedPayload.ChangedFields.
 // Using constants instead of raw strings keeps the event contract in one place and
 // avoids typos that silently produce values outside the AsyncAPI enum.

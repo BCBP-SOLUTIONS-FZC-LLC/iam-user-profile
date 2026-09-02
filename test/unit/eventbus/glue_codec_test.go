@@ -2,6 +2,7 @@ package eventbus_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -303,4 +304,34 @@ func TestNewGlueCodec_EmptySchemaList_Succeeds(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, codec)
 	assert.Equal(t, 0, transport.getCallCount())
+}
+
+// ── GlueDecodeCodec (decode-only, no Glue client) ────────────────────────────
+
+func TestGlueDecodeCodec_Decode_StripsHeader(t *testing.T) {
+	payload := []byte(`{"tenant_id":"abc"}`)
+	encoded := buildGlueHeader(payload)
+
+	decoded, err := (eventbus.GlueDecodeCodec{}).Decode(context.Background(), "any-schema-id", encoded)
+	require.NoError(t, err)
+	assert.Equal(t, payload, []byte(decoded))
+}
+
+func TestGlueDecodeCodec_Decode_TooShort_ReturnsError(t *testing.T) {
+	_, err := (eventbus.GlueDecodeCodec{}).Decode(context.Background(), "any-schema-id", []byte{0x03, 0x00, 0x01})
+	require.Error(t, err)
+}
+
+func TestGlueDecodeCodec_Decode_WrongVersionByte_ReturnsError(t *testing.T) {
+	encoded := buildGlueHeader([]byte(`{}`))
+	encoded[0] = 0x99 // wrong version byte
+
+	_, err := (eventbus.GlueDecodeCodec{}).Decode(context.Background(), "any-schema-id", encoded)
+	require.Error(t, err)
+}
+
+func TestGlueDecodeCodec_Encode_NotSupported_ReturnsError(t *testing.T) {
+	_, _, err := (eventbus.GlueDecodeCodec{}).Encode(context.Background(), "TenantOffboarded", json.RawMessage(`{}`))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "TenantOffboarded")
 }
