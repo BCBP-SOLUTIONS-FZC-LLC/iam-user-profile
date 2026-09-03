@@ -5,6 +5,8 @@ image:
   pullPolicy: IfNotPresent
   tag: ""
 
+imagePullSecrets: []
+
 serviceAccount:
   create: true
   # Annotations added to the ServiceAccount — use for IRSA on EKS:
@@ -132,6 +134,27 @@ secretValues:
   S3_BUCKET: ""
 
 terminationGracePeriodSeconds: 75   # 30 s HTTP drain + 30 s outbox drain + 15 s buffer
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532      # distroless nonroot UID
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+nodeSelector: {}
+tolerations: []
 
 # podDisruptionBudget — ensures at least 2 pods survive voluntary disruptions
 # (node drains, cluster upgrades). Requires replicaCount >= 3 (the default);
