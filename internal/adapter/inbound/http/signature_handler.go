@@ -3,7 +3,6 @@ package http
 import (
 	"context"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
@@ -175,7 +174,7 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 	}
 
 	if metrics.SignaturesUploaded != nil {
-		metrics.SignaturesUploaded.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
+		metrics.SignaturesUploaded.WithLabelValues().Inc()
 	}
 
 	status := http.StatusOK
@@ -237,7 +236,7 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 	}
 
 	if metrics.SignaturesDeleted != nil {
-		metrics.SignaturesDeleted.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
+		metrics.SignaturesDeleted.WithLabelValues().Inc()
 	}
 
 	c.Status(http.StatusNoContent)

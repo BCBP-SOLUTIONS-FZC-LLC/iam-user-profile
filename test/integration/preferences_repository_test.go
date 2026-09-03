@@ -9,9 +9,9 @@ import (
 
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -173,7 +173,7 @@ func TestPreferencesRepository_NotifPrefs_Replace(t *testing.T) {
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-func seedUserForPrefs(ctx context.Context, t *testing.T, rawPool *pgxpool.Pool, tenantID, userID uuid.UUID) {
+func seedUserForPrefs(ctx context.Context, t *testing.T, rawPool *dbseed.Pool, tenantID, userID uuid.UUID) {
 	t.Helper()
 	now := time.Now().UTC()
 	_, err := rawPool.Exec(ctx, `

@@ -106,7 +106,7 @@ func (s *PreferencesService) UpdateLLMPrefs(ctx context.Context, tenantID, userI
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, changedFields))
+			return pub.Enqueue(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, changedFields))
 		}
 		return nil
 	})
@@ -175,7 +175,7 @@ func (s *PreferencesService) ReplaceNotifPrefs(ctx context.Context, tenantID, us
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, []string{domain.FieldNotificationPreferences}))
+			return pub.Enqueue(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, []string{domain.FieldNotificationPreferences}))
 		}
 		return nil
 	})

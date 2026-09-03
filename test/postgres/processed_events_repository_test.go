@@ -10,6 +10,7 @@ import (
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -119,13 +120,11 @@ func TestProcessedEventsRepository_CancelledCtx_QueryErrors(t *testing.T) {
 	t.Run("MarkProcessedInTx", func(t *testing.T) {
 		// MarkProcessedInTx takes an already-open tx directly (it does not
 		// call withPool itself), so a cancelled context has to be handed
-		// to Exec on a live tx to force the wrap-error branch — begin the
+		// to Exec on a live tx to force the wrap-error branch — open the
 		// tx with a live context, then pass the cancelled one to Exec.
-		tx, err := rawPool.Begin(context.Background())
-		require.NoError(t, err)
-		defer func() { _ = tx.Rollback(context.Background()) }()
-
-		err = repo.MarkProcessedInTx(cancelledCtx, tx, consumer, uuid.New().String())
+		err := rawPool.WithTx(context.Background(), func(_ context.Context, tx pgx.Tx) error {
+			return repo.MarkProcessedInTx(cancelledCtx, tx, consumer, uuid.New().String())
+		})
 		require.Error(t, err)
 	})
 }

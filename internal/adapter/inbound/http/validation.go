@@ -19,8 +19,11 @@ import (
 )
 
 // HandlerLogger is the structured logging interface required by HTTP handlers.
-// It matches the platform-gincommon port.Logger signature.
+// It matches the platform-gincommon port.Logger signature exactly so the
+// Zap-backed logger from logger.NewLogger satisfies it directly.
 type HandlerLogger interface {
+	Debug(msg string, fields map[string]any)
+	Info(msg string, fields map[string]any)
 	Warn(msg string, fields map[string]any)
 	Error(msg string, fields map[string]any)
 }

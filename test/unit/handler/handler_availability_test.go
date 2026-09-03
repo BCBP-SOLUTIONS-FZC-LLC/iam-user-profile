@@ -283,8 +283,42 @@ func TestPutAvailability_Available_Returns200(t *testing.T) {
 	assert.Equal(t, "available", resp["status"])
 }
 
-// HDL-UA-26: PutAvailability — set status "ooo" with valid window returns 200.
+// HDL-UA-26: PutAvailability — set status "ooo" with a window starting now
+// (or in the past) activates immediately and returns 200.
 func TestPutAvailability_OOO_Returns200(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	r, h := makeAvailRouter(repo)
+	r.Use(withRC(userID, tenantID, "tenant_user"))
+	r.PUT("/users/:id/availability", h.PutAvailability)
+
+	from := time.Now().UTC()
+	until := from.Add(7 * 24 * time.Hour)
+	body := jsonBody(map[string]any{
+		"status":    "ooo",
+		"ooo_from":  from.Format(time.RFC3339),
+		"ooo_until": until.Format(time.RFC3339),
+		"note":      "Annual leave",
+	})
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPut,
+		"/users/"+userID.String()+"/availability", body)
+	req.Header.Set("Content-Type", "application/json")
+	w := doRequest(r, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	var resp map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal(t, "ooo", resp["status"])
+}
+
+// HDL-UA-26b: PutAvailability — a future-dated window (starts_at ahead of
+// now, e.g. a delegation created ahead of its start date) must NOT activate
+// immediately (cross-service bug fix, LLD §8.6a): the response still shows
+// the user's current status, not ooo, until the forward sweep activates it.
+func TestPutAvailability_OOO_FutureStart_Returns200WithCurrentStatus(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
@@ -310,7 +344,10 @@ func TestPutAvailability_OOO_Returns200(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "ooo", resp["status"])
+	assert.Equal(t, "available", resp["status"],
+		"a future-dated OOO must not flip the displayed status to ooo immediately")
+	assert.Equal(t, from.Format(time.RFC3339), resp["ooo_from"],
+		"the scheduled window must still be persisted for the activation sweep")
 }
 
 // HDL-UA-27: PutAvailability — invalid UUID returns 400.

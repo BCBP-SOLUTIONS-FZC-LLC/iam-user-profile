@@ -37,4 +37,4 @@ func TestWithEventPublisher_NilValue(t *testing.T) {
 
 type mockPublisher struct{}
 
-func (m *mockPublisher) EnqueueCtx(_ context.Context, _ *domain.DomainEvent) error { return nil }
+func (m *mockPublisher) Enqueue(_ context.Context, _ *domain.DomainEvent) error { return nil }

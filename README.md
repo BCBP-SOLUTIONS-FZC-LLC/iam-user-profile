@@ -987,7 +987,7 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `OUTBOX_STARTUP_JITTER` | `2s` | `0` | Random delay before the first outbox poll cycle (prevents thundering herd on deployment) |
 | `OUTBOX_CLAIM_LEASE_DURATION` | `10m` | `10m` | How long the outbox runner leases a batch before another runner can claim it |
 | `SIGNATURE_ERASURE_RECONCILE_BATCH` | `100` | `100` | Max user rows processed per signature-erasure reconcile tick |
-| `PROCESSED_EVENTS_TTL_DAYS` | `7` | `7` | Days to retain processed SQS event IDs in `processed_events` before pruning |
+| `PROCESSED_EVENTS_TTL_DAYS` | `8` | `8` | Days to retain processed SQS event IDs in `processed_events` before pruning (PE-1: strictly > 7-day SQS lifetime) |
 | `CACHE_TTL_SECONDS` | `300` | `300` | Base TTL in seconds for Valkey cache entries (actual TTL = base ± 30 s jitter) |
 | `OOO_SWEEP_INTERVAL_SECONDS` | `60` | `60` | Interval for expiring OOO windows |
 | `RAG_SERVICE_URL` | `http://localhost:8081` | — | RAG & Generation service (LLM model allow-list) |

@@ -11,12 +11,12 @@ import (
 	eventbusadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
 	pgmigrate "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/migrate"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -30,7 +30,7 @@ import (
 //   - simplePool : PGBouncerMode true  → pgx.QueryExecModeSimpleProtocol, mirrors
 //     production when the service sits behind PgBouncer transaction pooling.
 //   - rawPool    : postgres superuser, used only to read back the inserted row.
-func setupOutboxPGBouncerTestDB(t *testing.T) (simplePool *pgcommon.Pool, rawPool *pgxpool.Pool) {
+func setupOutboxPGBouncerTestDB(t *testing.T) (simplePool *pgcommon.Pool, rawPool *dbseed.Pool) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping postgres integration test in short mode")
@@ -55,7 +55,7 @@ func setupOutboxPGBouncerTestDB(t *testing.T) (simplePool *pgcommon.Pool, rawPoo
 	superDSN, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
 	require.NoError(t, err)
 
-	rawPool, err = pgxpool.New(ctx, superDSN)
+	rawPool, err = dbseed.New(ctx, superDSN)
 	require.NoError(t, err)
 	t.Cleanup(rawPool.Close)
 
@@ -135,7 +135,7 @@ func TestEventbusPublisher_Enqueue_UnderPGBouncerSimpleProtocol(t *testing.T) {
 	}
 
 	err := simplePool.WithTx(ctx, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
-		return pub.Enqueue(ctx, tx, event)
+		return pub.Enqueue(pgadapter.WithTx(ctx, tx), event)
 	})
 	require.NoError(t, err,
 		"Enqueue must succeed under PGBouncerMode:true (simple protocol) — "+

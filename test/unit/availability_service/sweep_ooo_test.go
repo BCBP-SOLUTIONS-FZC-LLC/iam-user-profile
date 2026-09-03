@@ -7,8 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
@@ -35,7 +33,7 @@ func (r *expiredOOORepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availabil
 
 func (r *expiredOOORepo) ResetExpiredOOOAtomic(
 	ctx context.Context,
-	enqueueFn func(context.Context, pgx.Tx, *domain.Availability) error,
+	enqueueFn func(context.Context, *domain.Availability) error,
 ) (int, error) {
 	if r.resetErr != nil {
 		return 0, r.resetErr
@@ -43,7 +41,7 @@ func (r *expiredOOORepo) ResetExpiredOOOAtomic(
 	count := 0
 	var firstErr error
 	for _, a := range r.expired {
-		if err := enqueueFn(ctx, nil, a); err != nil {
+		if err := enqueueFn(ctx, a); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -97,7 +95,7 @@ type sweepPublisher struct {
 	calls     int
 }
 
-func (p *sweepPublisher) Enqueue(_ context.Context, _ pgx.Tx, e *domain.DomainEvent) error {
+func (p *sweepPublisher) Enqueue(_ context.Context, e *domain.DomainEvent) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.calls++

@@ -92,6 +92,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   *behavior* changed — this service's own endpoint #18 semantics are identical regardless of which
   service calls it; this was a documentation-only correction.
 
+### Fixed — Future-dated OOO no longer activates immediately (cross-service, with `iam-delegation`)
+
+- **`PUT /internal/users/:id/availability` with an `ooo_from` genuinely in the
+  future used to flip `status` to `ooo` immediately** — a caller (notably
+  the Delegation Service creating a delegation with a future `starts_at`)
+  would see the delegator marked OOO, and its delegate start receiving
+  routed work, before the leave actually began. `SetAvailability` now keeps
+  the caller's *current* status when `ooo_from` is more than clock-skew
+  tolerance in the future, persisting the OOO window fields (`ooo_from`,
+  `ooo_until`, `delegate_id`, `note`) without flipping `status` yet. A new
+  `ActivatePendingOOOAtomic` sweep, run every tick alongside the existing
+  `SweepExpiredOOO` (`runOOOSweep` in `cmd/server/main.go`), flips
+  `status → ooo` in a single `UPDATE` once `ooo_from` is reached — the same
+  statement also handles the case where the service was down through an
+  entire OOO window (`ooo_until` already past by the time the row is
+  picked up): it clears the stale scheduling fields instead of activating
+  a window that already ended. Exposed to the core layer as an optional
+  `port.OOOActivator` capability interface (not a new required method on
+  `AvailabilityRepository`, to avoid touching every hand-rolled test fake
+  that implements it) — `AvailabilityService.ActivatePendingOOO` type-
+  asserts for it and no-ops if the repository doesn't implement it. New
+  migration `000002_ooo_activation_sweep_index` adds a partial index on
+  `(ooo_from) WHERE status <> 'ooo' AND ooo_from IS NOT NULL`. This service
+  now defers the status flip regardless of what any caller requests — see
+  `iam-delegation`'s `CHANGELOG.md`/`ARCHITECTURE.md` (DLG-D25) for the
+  counterpart fix, which independently defers `DelegationStarted` and the
+  `SetAvailability` call itself until `starts_at` is reached.
+
 ### Changed — Metrics moved to a dedicated port
 
 - **`/metrics` no longer shares the API's gin router/port (`APP_PORT`, 8080)** — it now serves

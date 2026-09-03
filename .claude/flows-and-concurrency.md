@@ -107,7 +107,7 @@ The reconciler bypasses even the LLD §5.4 read path — it uses `ListSignatureE
 
 `runMaintenanceSweep` runs once every 24 hours:
 
-1. `sweeper.CleanOldRows(ctx, processedEventsTTL, rlsLogTTL)` deletes rows from `processed_events` older than `PROCESSED_EVENTS_TTL_DAYS` (default 7 days) and rows from `rls_violation_log` older than 30 days. Queries the **`occurred_at`** column.
+1. `sweeper.CleanOldRows(ctx, processedEventsTTL, rlsLogTTL)` deletes rows from `processed_events` older than `PROCESSED_EVENTS_TTL_DAYS` (default 8 days, PE-1) and rows from `rls_violation_log` older than 30 days. Queries the **`occurred_at`** column.
 2. `runner.PrunePublished(ctx, processedEventsTTL, 1000)` deletes rows from `outbox_events` where `published_at IS NOT NULL` and the row is older than `PROCESSED_EVENTS_TTL_DAYS`. Deletes at most 1000 rows per call to keep lock hold time bounded.
 
 ## Compliance-metric exporters (background)

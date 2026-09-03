@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"sync"
 	"time"
 
@@ -61,8 +60,7 @@ var _ events.Codec = (*GlueCodec)(nil)
 
 // WithLogger attaches log so StartRefresher's background refresh-failure
 // warnings route through the same Zap-backed sink as the rest of the
-// service. Optional — nil is a valid value (the default), in which case
-// those warnings fall back to slog.Default().
+// service. Optional — nil skips the refresh warning (tests).
 func (g *GlueCodec) WithLogger(log Logger) *GlueCodec {
 	g.log = log
 	return g
@@ -188,10 +186,10 @@ func (g *GlueCodec) StartRefresher(ctx context.Context, interval time.Duration) 
 					} else if g.log != nil {
 						g.log.Warn("glue schema version refresh failed — using cached ID",
 							map[string]interface{}{"schema": name, "error": err.Error()})
-					} else {
-						slog.Warn("glue schema version refresh failed — using cached ID",
-							"schema", name, "error", err.Error())
 					}
+					// No slog.Default() fallback — production always calls
+					// WithLogger(log) with the gincommon Zap sink; tests that
+					// omit WithLogger simply skip the refresh warning.
 				}
 			}
 		}

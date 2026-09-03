@@ -5,7 +5,7 @@ package provisioning_service_test
 //
 //   • sweepInboundDelegates: avail==nil early return
 //   • sweepInboundDelegates: ClearInboundDelegates repo error is swallowed
-//   • sweepInboundDelegates: publisher.EnqueueCtx error is swallowed
+//   • sweepInboundDelegates: publisher.Enqueue error is swallowed
 //   • sweepInboundDelegates: cache.Delete error is swallowed
 //   • PatchIdentity: TouchLastIdpSync error propagates
 //   • PatchIdentity: post-commit FindByID error propagates
@@ -85,14 +85,14 @@ func TestSweepInboundDelegates_ClearError_RollsBackTx(t *testing.T) {
 	require.Contains(t, err.Error(), "clear inbound delegates")
 }
 
-// ── LLD-v10 T-26: sweep swallows EnqueueCtx errors ───────────────────────────
+// ── LLD-v10 T-26: sweep swallows Enqueue errors ───────────────────────────
 
-// erroringPublisher lets us force EnqueueCtx to fail without breaking the
+// erroringPublisher lets us force Enqueue to fail without breaking the
 // primary UserDeleted enqueue that runs inside the tx (which uses a real
-// MockContextEventPublisher).
+// MockEventPublisher).
 type erroringPublisher struct{ err error }
 
-func (e *erroringPublisher) EnqueueCtx(_ context.Context, _ *domain.DomainEvent) error {
+func (e *erroringPublisher) Enqueue(_ context.Context, _ *domain.DomainEvent) error {
 	return e.err
 }
 
@@ -112,7 +112,7 @@ func TestSweepInboundDelegates_EnqueueError_Swallowed(t *testing.T) {
 	}
 
 	// Outer context carries an always-erroring publisher, so the sweep's
-	// EnqueueCtx call fails but the primary SoftDelete tx still succeeds.
+	// Enqueue call fails but the primary SoftDelete tx still succeeds.
 	badPub := &erroringPublisher{err: errors.New("outbox unreachable")}
 	ctx := port.WithEventPublisher(context.Background(), badPub)
 
@@ -121,10 +121,10 @@ func TestSweepInboundDelegates_EnqueueError_Swallowed(t *testing.T) {
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), nil,
 		// tx path uses a captured (real) publisher for the UserDeleted event.
-		&fixtures.FakeTxRunner{Publisher: fixtures.NewMockContextEventPublisher()},
+		&fixtures.FakeTxRunner{Publisher: fixtures.NewMockEventPublisher()},
 	)
 	require.NoError(t, svc.SoftDelete(ctx, tenantID, target),
-		"sweep EnqueueCtx error must be swallowed — the row is already cleared")
+		"sweep Enqueue error must be swallowed — the row is already cleared")
 }
 
 // ── LLD-v10 T-27: sweep swallows cache.Delete errors ─────────────────────────

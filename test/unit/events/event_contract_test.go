@@ -97,7 +97,7 @@ func TestSNSFilterRouting_WorkflowQueue_ExcludesProvisionedAndUpdated(t *testing
 func TestProvision_PublishesUserProvisioned_CorrectType(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		newFakeUserRepo(), fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(), nil,
@@ -120,7 +120,7 @@ func TestProvision_PublishesUserProvisioned_CorrectType(t *testing.T) {
 func TestProvision_UserProvisionedPayload_RequiredFields(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		newFakeUserRepo(), fixtures.NewFakeAvailabilityRepo(),
 		fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(), nil,
@@ -149,7 +149,7 @@ func TestUpdateUser_PatchDisplayName_PublishesUserUpdated_WithDisplayNameField(t
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
@@ -180,7 +180,7 @@ func TestPatchIdentity_Email_PublishesUserUpdated_WithEmailInPayload(t *testing.
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
@@ -211,7 +211,7 @@ func TestUpdateUser_NonEmailChange_NoEmailInPayload(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
@@ -240,7 +240,7 @@ func TestUpdateUser_MultipleFields_AllInChangedFields(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
@@ -279,7 +279,7 @@ func TestUpdateUser_IdenticalValues_NoEventEmitted(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
@@ -307,7 +307,7 @@ func TestSetAvailability_PublishesUserAvailabilityChanged(t *testing.T) {
 	userRepo := newFakeUserRepo()
 	userRepo.users[userID] = &domain.User{ID: userID, TenantID: tenantID, Status: domain.UserStatusActive}
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil,
 		&fixtures.FakeTxRunner{Publisher: pub})
 
@@ -332,7 +332,7 @@ func TestSetAvailability_OOO_PayloadIncludesOOOFields(t *testing.T) {
 	userRepo := newFakeUserRepo()
 	userRepo.users[userID] = &domain.User{ID: userID, TenantID: tenantID, Status: domain.UserStatusActive}
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil,
 		&fixtures.FakeTxRunner{Publisher: pub})
 
@@ -362,7 +362,7 @@ func TestSetAvailability_Available_PayloadHasNoOOOFields(t *testing.T) {
 	userRepo := newFakeUserRepo()
 	userRepo.users[userID] = &domain.User{ID: userID, TenantID: tenantID, Status: domain.UserStatusActive}
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil,
 		&fixtures.FakeTxRunner{Publisher: pub})
 
@@ -388,7 +388,7 @@ func TestSoftDelete_PublishesUserDeleted_WithRequiredPayloadFields(t *testing.T)
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
@@ -416,7 +416,7 @@ func TestSoftDelete_AlreadyDeleted_NoSecondUserDeletedEvent(t *testing.T) {
 	u.Status = domain.UserStatusDeleted
 	repo.users[userID] = u
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
@@ -432,7 +432,7 @@ func TestUpdateLLMPrefs_PublishesUserUpdated_WithPreferredModelField(t *testing.
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewPreferencesService(
 		fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(),
 		&fixtures.FakeTxRunner{Publisher: pub},
@@ -459,7 +459,7 @@ func TestReplaceNotifPrefs_PublishesUserUpdated_WithNotifPrefsField(t *testing.T
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewPreferencesService(
 		fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(),
 		&fixtures.FakeTxRunner{Publisher: pub},
@@ -486,7 +486,7 @@ func TestUpdateLLMPrefs_WritingTone_ChangedFieldsContainsTone(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewPreferencesService(
 		fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(),
 		&fixtures.FakeTxRunner{Publisher: pub},
@@ -513,7 +513,7 @@ func TestUserUpdated_EnvelopeFields_CorrectTenantAndUser(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
@@ -550,7 +550,7 @@ func TestSetAvailability_OOO_WithDelegate_PayloadIncludesDelegateID(t *testing.T
 	userRepo.users[userID] = &domain.User{ID: userID, TenantID: tenantID, Status: domain.UserStatusActive}
 	userRepo.users[delegateID] = &domain.User{ID: delegateID, TenantID: tenantID, Status: domain.UserStatusActive}
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil,
 		&fixtures.FakeTxRunner{Publisher: pub})
 
@@ -580,7 +580,7 @@ func TestUpdateUser_NoChanges_NoEventPublished(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
@@ -599,7 +599,7 @@ func TestPatchIdentity_Username_ChangedFieldsContainsUsername(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
@@ -624,7 +624,7 @@ func TestPatchIdentity_StatusDisabled_ChangedFieldsContainsStatus(t *testing.T) 
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})

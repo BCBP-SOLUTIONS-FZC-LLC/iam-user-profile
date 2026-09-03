@@ -51,7 +51,7 @@ func TestPatchIdentity_RecencyGuard_SkipsStale(t *testing.T) {
 	u.LastIdpSyncAt = &high
 
 	repo := newRecordingRepo(map[uuid.UUID]*domain.User{userID: u})
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo,
 		fixtures.NewFakeAvailabilityRepo(),
@@ -85,7 +85,7 @@ func TestPatchIdentity_RecencyGuard_AppliesNewer(t *testing.T) {
 	u.LastIdpSyncAt = &low
 
 	repo := newRecordingRepo(map[uuid.UUID]*domain.User{userID: u})
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo,
 		fixtures.NewFakeAvailabilityRepo(),
@@ -156,7 +156,7 @@ func TestPatchIdentity_RecencyGuard_ExactReplayIsSkip(t *testing.T) {
 	u.LastIdpSyncAt = &same
 
 	repo := newRecordingRepo(map[uuid.UUID]*domain.User{userID: u})
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo,
 		fixtures.NewFakeAvailabilityRepo(),
@@ -278,7 +278,7 @@ func TestPatchIdentity_StatusToDisabled_EmitsPerDelegatorEvent(t *testing.T) {
 	// Inject the publisher into the OUTER context so the post-commit sweep
 	// (which uses the outer ctx, not the tx ctx) sees it. In production the
 	// GUC bridge middleware wires this into every request context.
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	ctx := port.WithEventPublisher(context.Background(), pub)
 
 	svc := service.NewProvisioningService(
@@ -315,7 +315,7 @@ func TestSoftDelete_NoInboundDelegates_NoSweepEvents(t *testing.T) {
 	repo.users[target] = fixtures.NewUser(tenantID, target)
 
 	availRepo := fixtures.NewFakeAvailabilityRepo()
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	ctx := port.WithEventPublisher(context.Background(), pub)
 
 	svc := service.NewProvisioningService(

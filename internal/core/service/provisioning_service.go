@@ -154,7 +154,7 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserProvisionedEvent(txCtx, user))
+			return pub.Enqueue(txCtx, buildUserProvisionedEvent(txCtx, user))
 		}
 		return nil
 	})
@@ -298,7 +298,7 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 			}
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok && len(changedFields) > 0 {
-			if err := pub.EnqueueCtx(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields)); err != nil {
+			if err := pub.Enqueue(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields)); err != nil {
 				return err
 			}
 		}
@@ -376,7 +376,7 @@ func (s *ProvisioningService) sweepInboundDelegatesTx(txCtx context.Context, ten
 			TenantID: tenantID,
 			Status:   domain.AvailabilityAvailable,
 		})
-		if err := pub.EnqueueCtx(txCtx, evt); err != nil {
+		if err := pub.Enqueue(txCtx, evt); err != nil {
 			return affected, fmt.Errorf("enqueue availability event for delegator %s (%s): %w", uid, op, err)
 		}
 	}
@@ -424,7 +424,7 @@ func (s *ProvisioningService) SoftDelete(ctx context.Context, tenantID, userID u
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			if err := pub.EnqueueCtx(txCtx, buildUserDeletedEvent(txCtx, tenantID, userID)); err != nil {
+			if err := pub.Enqueue(txCtx, buildUserDeletedEvent(txCtx, tenantID, userID)); err != nil {
 				return err
 			}
 		}

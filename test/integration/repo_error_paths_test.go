@@ -9,10 +9,10 @@ import (
 
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -237,7 +237,7 @@ func TestUserRepository_SoftDelete_ChildDeleteBlocked(t *testing.T) {
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-func seedUserForPrefsError(ctx context.Context, t *testing.T, rawPool *pgxpool.Pool, tenantID, userID uuid.UUID) {
+func seedUserForPrefsError(ctx context.Context, t *testing.T, rawPool *dbseed.Pool, tenantID, userID uuid.UUID) {
 	t.Helper()
 	now := time.Now().UTC()
 	_, err := rawPool.Exec(ctx, `
@@ -247,7 +247,7 @@ func seedUserForPrefsError(ctx context.Context, t *testing.T, rawPool *pgxpool.P
 	require.NoError(t, err)
 }
 
-func seedUserForAvailError(ctx context.Context, t *testing.T, rawPool *pgxpool.Pool, tenantID, userID uuid.UUID) {
+func seedUserForAvailError(ctx context.Context, t *testing.T, rawPool *dbseed.Pool, tenantID, userID uuid.UUID) {
 	t.Helper()
 	now := time.Now().UTC()
 	_, err := rawPool.Exec(ctx, `

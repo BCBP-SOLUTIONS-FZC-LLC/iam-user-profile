@@ -4,9 +4,11 @@
 package metrics
 
 import (
-	"os"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
 )
 
 var (
@@ -69,97 +71,109 @@ var (
 	UnknownEventAcknowledged *prometheus.CounterVec
 )
 
-// Register registers all business metrics with the default Prometheus registry.
-// Call once at startup before the /metrics endpoint is served.
-// All counters carry a "version" label (BUILD_VERSION env var) so per-deploy
-// rates can be isolated during rolling updates.
-//
-// reg is optional (variadic so every existing zero-arg call site keeps
-// compiling unchanged) and defaults to prometheus.DefaultRegisterer — the
-// registry these collectors were always implicitly registered against.
-// cmd/server/main.go passes gincommon.MetricsRegisterer() so these
-// collectors are explicitly confirmed to land in the same registry as
-// platform-gincommon's own HTTP metrics, rather than assuming
-// prometheus.DefaultRegisterer and hoping gincommon agrees (gincommon
-// v1.3.0 added MetricsRegisterer specifically so callers don't have to
-// guess). cmd/reconciler/main.go and tests have no gin engine — nothing
-// ever calls ObservabilityMiddlewares there, so gincommon.MetricsRegisterer
-// would just resolve to prometheus.DefaultRegisterer anyway; they pass
-// nothing and get today's behavior unchanged.
-func Register(reg ...prometheus.Registerer) {
-	registerer := prometheus.DefaultRegisterer
-	if len(reg) > 0 && reg[0] != nil {
-		registerer = reg[0]
+// gincommonLabels returns a copy of gincommon's {service, version} const
+// labels so business collectors scrape on the same registry and labels as
+// HTTP metrics. Returns nil when ObservabilityMiddlewares has not run yet,
+// matching prometheus's "no const labels" zero value so unit tests that
+// never bootstrap gincommon still register cleanly.
+func gincommonLabels() prometheus.Labels {
+	labels := gincommon.MetricsConstLabels()
+	if len(labels) == 0 {
+		return nil
 	}
+	return labels
+}
 
-	version := os.Getenv("BUILD_VERSION")
-	if version == "" {
-		version = "dev"
-	}
+var registerOnce sync.Once
+
+// Register wires business metrics onto gincommon's Prometheus registerer
+// (same registry and {service, version} const labels as HTTP metrics).
+// Call once at startup AFTER ObservabilityMiddlewares has run and BEFORE
+// the /metrics endpoint is served. Idempotent.
+func Register() {
+	registerOnce.Do(registerMetrics)
+}
+
+func registerMetrics() {
+	labels := gincommonLabels()
+	registerer := gincommon.MetricsRegisterer()
 
 	UsersProvisioned = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "iam_users_provisioned_total",
-		Help: "Total number of user profiles successfully provisioned.",
-	}, []string{"version"})
+		Name:        "iam_users_provisioned_total",
+		Help:        "Total number of user profiles successfully provisioned.",
+		ConstLabels: labels,
+	}, []string{})
 
 	UsersDeleted = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "iam_users_deleted_total",
-		Help: "Total number of user profiles soft-deleted (GDPR erasure).",
-	}, []string{"version"})
+		Name:        "iam_users_deleted_total",
+		Help:        "Total number of user profiles soft-deleted (GDPR erasure).",
+		ConstLabels: labels,
+	}, []string{})
 
 	AvailabilityChanges = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "iam_availability_changes_total",
-		Help: "Total number of availability status changes, by new status.",
-	}, []string{"version", "status"})
+		Name:        "iam_availability_changes_total",
+		Help:        "Total number of availability status changes, by new status.",
+		ConstLabels: labels,
+	}, []string{"status"})
 
 	SignaturesUploaded = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "iam_signatures_uploaded_total",
-		Help: "Total number of approver signatures successfully uploaded and confirmed.",
-	}, []string{"version"})
+		Name:        "iam_signatures_uploaded_total",
+		Help:        "Total number of approver signatures successfully uploaded and confirmed.",
+		ConstLabels: labels,
+	}, []string{})
 
 	SignaturesDeleted = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "iam_signatures_deleted_total",
-		Help: "Total number of approver signatures deleted.",
-	}, []string{"version"})
+		Name:        "iam_signatures_deleted_total",
+		Help:        "Total number of approver signatures deleted.",
+		ConstLabels: labels,
+	}, []string{})
 
 	StaleIdpSyncSkipped = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "iam_stale_idp_sync_skipped_total",
-		Help: "IdP-sourced PATCH updates skipped because event_time <= last_idp_sync_at.",
-	}, []string{"version"})
+		Name:        "iam_stale_idp_sync_skipped_total",
+		Help:        "IdP-sourced PATCH updates skipped because event_time <= last_idp_sync_at.",
+		ConstLabels: labels,
+	}, []string{})
 
 	ProvisionalUsersStale = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "iam_provisional_users_stale",
-		Help: "Number of provisional users older than the freshness threshold.",
+		Name:        "iam_provisional_users_stale",
+		Help:        "Number of provisional users older than the freshness threshold.",
+		ConstLabels: labels,
 	})
 
 	SignatureErasurePending = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "iam_signature_erasure_pending",
-		Help: "Number of users with signature_erasure_pending = true, waiting for reconciler.",
+		Name:        "iam_signature_erasure_pending",
+		Help:        "Number of users with signature_erasure_pending = true, waiting for reconciler.",
+		ConstLabels: labels,
 	})
 
 	SignatureErasurePendingStale = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "iam_signature_erasure_pending_stale",
-		Help: "Number of users whose signature_erasure_pending has been true longer than the LLD §11.1 SLA. Non-zero indicates a stuck reconciler.",
+		Name:        "iam_signature_erasure_pending_stale",
+		Help:        "Number of users whose signature_erasure_pending has been true longer than the LLD §11.1 SLA. Non-zero indicates a stuck reconciler.",
+		ConstLabels: labels,
 	})
 
 	SignatureErasureFailed = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "iam_signature_erasure_failed_total",
-		Help: "Erasure reconciler attempts that failed. error_reason: list_error, delete_primary, delete_replica, clear_flag.",
-	}, []string{"version", "error_reason"})
+		Name:        "iam_signature_erasure_failed_total",
+		Help:        "Erasure reconciler attempts that failed. error_reason: list_error, delete_primary, delete_replica, clear_flag.",
+		ConstLabels: labels,
+	}, []string{"error_reason"})
 
 	RLSViolations = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "iam_rls_violations_total",
-		Help: "Row-level-security violations scraped from rls_violation_log, by violation_type.",
+		Name:        "iam_rls_violations_total",
+		Help:        "Row-level-security violations scraped from rls_violation_log, by violation_type.",
+		ConstLabels: labels,
 	}, []string{"violation_type"})
 
 	ProcessedEventsDuplicates = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "iam_processed_events_duplicates_total",
-		Help: "Inbound SQS messages skipped because event_id was already in processed_events.",
+		Name:        "iam_processed_events_duplicates_total",
+		Help:        "Inbound SQS messages skipped because event_id was already in processed_events.",
+		ConstLabels: labels,
 	}, []string{"consumer"})
 
 	UnknownEventAcknowledged = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "iam_unknown_event_acknowledged_total",
-		Help: "Inbound events with no handler registered — acknowledged without processing.",
+		Name:        "iam_unknown_event_acknowledged_total",
+		Help:        "Inbound events with no handler registered — acknowledged without processing.",
+		ConstLabels: labels,
 	}, []string{"event_type"})
 
 	registerer.MustRegister(
@@ -178,24 +192,19 @@ func Register(reg ...prometheus.Registerer) {
 		UnknownEventAcknowledged,
 	)
 
-	// Pre-initialise with the current version label so the first scrape shows
-	// the counter at 0 rather than missing entirely — avoids "no data" gaps
-	// in dashboards immediately after a deploy.
-	UsersProvisioned.WithLabelValues(version)
-	UsersDeleted.WithLabelValues(version)
-	SignaturesUploaded.WithLabelValues(version)
-	SignaturesDeleted.WithLabelValues(version)
-	StaleIdpSyncSkipped.WithLabelValues(version)
-	// Pre-initialise every error_reason so dashboards show 0 rather than "no data".
+	// Pre-initialise so the first scrape shows 0 rather than "no data".
+	UsersProvisioned.WithLabelValues()
+	UsersDeleted.WithLabelValues()
+	SignaturesUploaded.WithLabelValues()
+	SignaturesDeleted.WithLabelValues()
+	StaleIdpSyncSkipped.WithLabelValues()
 	for _, r := range []string{"list_error", "delete_primary", "delete_replica", "clear_flag"} {
-		SignatureErasureFailed.WithLabelValues(version, r)
+		SignatureErasureFailed.WithLabelValues(r)
 	}
-	// Pre-initialise both RLS labels so dashboards show zero rather than
-	// "no data" until the first violation is ever recorded.
 	RLSViolations.WithLabelValues("missing_or_invalid_guc")
 	RLSViolations.WithLabelValues("cross_tenant_access")
 	ProcessedEventsDuplicates.WithLabelValues("user_event_consumer")
 	for _, s := range []string{"available", "busy", "ooo"} {
-		AvailabilityChanges.WithLabelValues(version, s)
+		AvailabilityChanges.WithLabelValues(s)
 	}
 }

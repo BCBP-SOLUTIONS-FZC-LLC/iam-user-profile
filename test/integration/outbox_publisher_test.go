@@ -46,7 +46,7 @@ func TestOutboxPublisher_Enqueue_WritesRow(t *testing.T) {
 	// Enqueue inside a transaction.
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 	err = pool.WithTx(appCtx, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
-		return pub.Enqueue(ctx, tx, evt)
+		return pub.Enqueue(pgadapter.WithTx(ctx, tx), evt)
 	})
 	require.NoError(t, err)
 
@@ -74,7 +74,7 @@ func TestOutboxPublisher_Enqueue_RollsBackWithTx(t *testing.T) {
 
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 	_ = pool.WithTx(appCtx, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
-		_ = pub.Enqueue(ctx, tx, evt)
+		_ = pub.Enqueue(pgadapter.WithTx(ctx, tx), evt)
 		return errRollback // rollback the whole tx
 	})
 

@@ -64,22 +64,36 @@ func (r *ProcessedEventsRepository) MarkProcessedInTx(ctx context.Context, tx pg
 	return nil
 }
 
-// CleanupExpired deletes rows older than olderThan. Default TTL must be
-// strictly greater than the 7-day SQS main-queue lifetime (PE-1).
+// CleanupExpired deletes rows older than olderThan in LIMIT batches
+// (DefaultHousekeepingBatchLimit). Default TTL must be strictly greater
+// than the 7-day SQS main-queue lifetime (PE-1).
 func (r *ProcessedEventsRepository) CleanupExpired(ctx context.Context, olderThan time.Duration) (int64, error) {
-	var n int64
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx,
-			`DELETE FROM processed_events WHERE processed_at < now() - ($1::float8 * interval '1 second')`,
-			olderThan.Seconds(),
-		)
+	cutoff := time.Now().UTC().Add(-olderThan)
+	var total int64
+	for {
+		var batch int64
+		err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+			tag, err := tx.Exec(ctx, `
+				DELETE FROM processed_events
+				WHERE (event_id, consumer) IN (
+					SELECT event_id, consumer FROM processed_events
+					WHERE processed_at < $1
+					LIMIT $2
+				)`, cutoff, DefaultHousekeepingBatchLimit)
+			if err != nil {
+				return err
+			}
+			batch = tag.RowsAffected()
+			return nil
+		})
 		if err != nil {
-			return err
+			return total, err
 		}
-		n = tag.RowsAffected()
-		return nil
-	})
-	return n, err
+		total += batch
+		if batch < int64(DefaultHousekeepingBatchLimit) {
+			return total, nil
+		}
+	}
 }
 
 // DefaultProcessedEventsConsumer is the consumer key used by the sole inbound

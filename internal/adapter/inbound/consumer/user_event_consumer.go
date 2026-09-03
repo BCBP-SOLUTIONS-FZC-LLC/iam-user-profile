@@ -48,7 +48,7 @@ func New(client events.SQSClientLike, queueURL string, log Logger, idempotency p
 	consumerName := string(domain.ConsumerTenantLifecycle)
 	region := os.Getenv("AWS_REGION")
 	if region == "" {
-		region = "us-east-1"
+		region = "ap-south-1"
 	}
 	concurrency := 2
 	if n, err := strconv.Atoi(os.Getenv("SQS_CONCURRENCY")); err == nil && n > 0 {

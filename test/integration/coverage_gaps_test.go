@@ -328,11 +328,11 @@ func TestUserRepository_SoftDelete_UpdateError(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// ── db.go: TxRunner.RunInTx with non-nil event publisher → txBoundPublisher.EnqueueCtx ──
+// ── db.go: TxRunner.RunInTx with non-nil event publisher → EventPublisher.Enqueue ──
 
 // TestTxRunner_RunInTx_WithEventsPublisher covers the r.events != nil branch in
-// RunInTx (creates txBoundPublisher) and exercises txBoundPublisher.EnqueueCtx
-// (delegates to EventPublisher.Enqueue which inserts into outbox_events).
+// RunInTx (injects EventPublisher on ctx with WithTx) and exercises
+// EventPublisher.Enqueue which inserts into outbox_events.
 func TestTxRunner_RunInTx_WithEventsPublisher(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
@@ -350,7 +350,7 @@ func TestTxRunner_RunInTx_WithEventsPublisher(t *testing.T) {
 		if !ok {
 			t.Fatal("expected context event publisher from TxRunner")
 		}
-		return ctxPub.EnqueueCtx(txCtx, &domain.DomainEvent{
+		return ctxPub.Enqueue(txCtx, &domain.DomainEvent{
 			ID:       uuid.New().String(),
 			Type:     domain.EventUserProvisioned,
 			Subject:  userID.String(),

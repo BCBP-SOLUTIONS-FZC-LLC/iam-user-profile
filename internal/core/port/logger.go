@@ -1,12 +1,16 @@
 package port
 
-// Logger is the structured logging interface the core service layer uses
-// for degraded-path warnings (cache failures, missing tx-bound publishers,
-// stale-lock fallbacks, etc.). It matches gincommon's own port.Logger shape
-// (Warn(msg, fields)) — trimmed to the single method this layer currently
-// calls — so the same Zap-backed logger built once in main.go via
-// platform-gincommon's logger.NewLogger satisfies this interface directly,
-// with no adapter needed.
+// Logger is the structured logging port most of this service funnels
+// through: HTTP middleware (via platform-gincommon), core services, the
+// SQS consumer, outbound adapters, and the reconciler binary all end up
+// writing through the same sink. It matches platform-gincommon's own
+// port.Logger shape exactly (Debug/Info/Warn/Error(msg, fields)), so the
+// single Zap-backed logger built once via platform-gincommon's
+// logger.NewLogger (cmd/server/main.go, cmd/reconciler/main.go) satisfies
+// it directly — no adapter needed at the call site that builds it.
 type Logger interface {
+	Debug(msg string, fields map[string]interface{})
+	Info(msg string, fields map[string]interface{})
 	Warn(msg string, fields map[string]interface{})
+	Error(msg string, fields map[string]interface{})
 }

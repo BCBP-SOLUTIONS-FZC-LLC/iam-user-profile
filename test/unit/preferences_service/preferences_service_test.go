@@ -364,7 +364,7 @@ func TestGetNotifPrefs_CacheSetError_DoesNotFail(t *testing.T) {
 func TestUpdateLLMPrefs_PublishesEvent(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewPreferencesService(
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(),
@@ -409,7 +409,7 @@ func TestUpdateLLMPrefs_CacheDeleteError_Succeeds(t *testing.T) {
 func TestReplaceNotifPrefs_PublishesEvent(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewPreferencesService(
 		fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(),

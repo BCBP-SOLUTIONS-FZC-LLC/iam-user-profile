@@ -3,7 +3,6 @@ package http
 import (
 	"encoding/json"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -162,7 +161,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	}
 
 	if metrics.UsersProvisioned != nil {
-		metrics.UsersProvisioned.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
+		metrics.UsersProvisioned.WithLabelValues().Inc()
 	}
 
 	resp := toUserResponse(user, nil, true) // internal iam-system caller — full record
@@ -290,7 +289,7 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 	if result.Skipped {
 		c.Header("X-IdP-Sync-Skipped", "true")
 		if metrics.StaleIdpSyncSkipped != nil {
-			metrics.StaleIdpSyncSkipped.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
+			metrics.StaleIdpSyncSkipped.WithLabelValues().Inc()
 		}
 	}
 	c.JSON(http.StatusOK, toUserResponse(result.User, nil, true))
@@ -343,7 +342,7 @@ func (h *InternalHandler) DeleteUser(c *gin.Context) {
 		return
 	}
 	if metrics.UsersDeleted != nil {
-		metrics.UsersDeleted.WithLabelValues(os.Getenv("BUILD_VERSION")).Inc()
+		metrics.UsersDeleted.WithLabelValues().Inc()
 	}
 	// LLD §8.8.17: soft-delete returns 200 OK (idempotent — the deletion is a
 	// no-op on already-deleted users and still succeeds).

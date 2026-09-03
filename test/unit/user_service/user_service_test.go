@@ -417,7 +417,7 @@ func TestEnsureSelfProvisioned_PublishesUserProvisionedEvent(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(
 		newFakeUserRepo(),
 		fixtures.NewFakeAvailabilityRepo(),
@@ -636,7 +636,7 @@ func TestUpdateUser_PublishesUserUpdatedEvent(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},
@@ -661,7 +661,7 @@ func TestUpdateUser_NoChanges_NoEvent(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub},

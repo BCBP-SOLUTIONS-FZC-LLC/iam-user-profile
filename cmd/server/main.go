@@ -63,12 +63,11 @@ func main() {
 	// Register custom validators (username, phone, event_type) with Gin's engine.
 	httpadapter.RegisterValidators()
 
-	// Register business Prometheus counters before the /metrics route is served.
-	// gincommon.MetricsRegisterer() is safe to call here even though
-	// ObservabilityMiddlewares hasn't run yet — it falls back to
-	// prometheus.DefaultRegisterer until gincommon's own Init runs, which is
-	// exactly the registry these collectors were already implicitly using;
-	// this just makes that explicit instead of assumed.
+	// 2. Tracing — always install gincommon's TracerProvider so in-process
+	// spans get valid trace IDs even when OTEL_EXPORTER_OTLP_ENDPOINT is unset
+	// (dev). ObservabilityMiddlewares' EnsureInitTelemetry is then a no-op.
+	shutdownTracing := gincommon.InitTracingFromEnv()
+
 	serviceName := envOr("APP_NAME", "iam-user-profile")
 	buildVersion := envOr("BUILD_VERSION", "dev")
 	cfg := gincommon.Config{
@@ -76,25 +75,21 @@ func main() {
 		ServiceName:  serviceName,
 		BuildVersion: buildVersion,
 	}
+	// ObservabilityMiddlewares is gincommon's public metrics-init API. Call
+	// it here (before any collector registration) so business / events /
+	// pgcommon metrics land on gincommon.MetricsRegisterer with matching
+	// {service, version} const labels. NewRouter applies the same middleware
+	// slice to the Gin engine; metrics.Init is sync.Once.
+	_ = gincommon.ObservabilityMiddlewares(cfg)
+
+	metrics.Register()
+
+	// platform-events outbox/publish/consume metrics and platform-pgcommon
+	// query/pool metrics share gincommon's registerer so a single /metrics
+	// scrape serves HTTP + business + outbox + pg collectors together.
 	metricsReg := gincommon.MetricsRegisterer()
-	metrics.Register(metricsReg)
-	// Register platform-events' outbox/publish/consume metrics on the same
-	// registry as gincommon HTTP metrics and this service's business counters.
 	events.InitWithRegisterer(serviceName, buildVersion, metricsReg)
-
-	// pgmetrics.Init publishes pgcommon_* pool/query instruments on the same
-	// registry as gincommon HTTP metrics and platform-events outbox metrics.
 	pgmetrics.InitWithRegisterer(serviceName, buildVersion, metricsReg)
-
-	// 2. Tracing — only initialise when an explicit OTLP endpoint is configured.
-	//    The library defaults to localhost:4317 when the env var is empty, which
-	//    causes noisy export-timeout errors in dev where no collector is running.
-	var shutdownTracing func()
-	if otelEndpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"); otelEndpoint != "" {
-		shutdownTracing = gincommon.InitTracingFromEnv()
-	} else {
-		shutdownTracing = func() {}
-	}
 
 	// 3. Database — pgcommon.ConfigFromEnv reads DATABASE_URL/PG_* directly so
 	// pool sizing, PgBouncer mode, and DSN assembly have exactly one
@@ -121,6 +116,10 @@ func main() {
 	// Zap-backed sink as everything else, at the SlowQueryThreshold already
 	// resolved by ConfigFromEnv above.
 	pgCfg.Logger = pgadapter.NewLoggerAdapter(log)
+	// db.query spans export through the TracerProvider
+	// gincommon.InitTracingFromEnv installed above — same OTLP pipeline as
+	// HTTP spans from ObservabilityMiddlewares.
+	pgCfg.Tracer = pgadapter.NewOTelTracer(serviceName)
 	pool, err := pgcommon.NewPool(context.Background(), pgCfg)
 	if err != nil {
 		panic(fmt.Sprintf("connect to postgres: %v", err))
@@ -139,7 +138,10 @@ func main() {
 	// still wired with the same Logger as the app pool above, so slow
 	// cross-tenant queries are traced through the same structured logger
 	// instead of nowhere, and this pool gets a real Health() for /readyz.
-	sysPool, err := pgcommon.NewPool(context.Background(), pgadapter.SystemPoolConfig(sysDSN, log))
+	// Tracer is wired separately so db.query spans export through gincommon.
+	sysCfg := pgadapter.SystemPoolConfig(sysDSN, log)
+	sysCfg.Tracer = pgadapter.NewOTelTracer(serviceName)
+	sysPool, err := pgcommon.NewPool(context.Background(), sysCfg)
 	if err != nil {
 		panic(fmt.Sprintf("connect sysPool: %v", err))
 	}
@@ -167,7 +169,7 @@ func main() {
 
 	// 5. AWS
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
-		awsconfig.WithRegion(envOr("AWS_REGION", "us-east-1")),
+		awsconfig.WithRegion(envOr("AWS_REGION", "ap-south-1")),
 	)
 	if err != nil {
 		panic(fmt.Sprintf("load aws config: %v", err))
@@ -226,8 +228,9 @@ func main() {
 	if topicARN := os.Getenv("SNS_TOPIC_ARN"); topicARN != "" {
 		snsPublisher, err = events.NewSNSPublisher(events.SNSConfig{
 			TopicARN:    topicARN,
-			Region:      envOr("AWS_REGION", "us-east-1"),
+			Region:      envOr("AWS_REGION", "ap-south-1"),
 			EndpointURL: os.Getenv("AWS_ENDPOINT_URL"),
+			Logger:      log,
 		}, events.WithCodec(rawCodec))
 		if err != nil {
 			panic(fmt.Sprintf("create SNS publisher: %v", err))
@@ -523,7 +526,9 @@ func main() {
 	//   2. outbox.Stop    — its own DrainTimeout publishes committed events
 	//   3. cancelBg       — OOO sweep, model fetcher, exporters stop
 	//   4. SQS Stop       — wait for in-flight handlers
-	//   5. Close caches / flush tracing
+	//   5. Close caches
+	//   6. DrainAndClose pools — wait for in-flight WithConn/RunInTx
+	//   7. Flush tracing + logs
 
 	// 1. Stop accepting new requests; drain in-flight ones (30 s max).
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -553,6 +558,17 @@ func main() {
 	//    from in-flight requests have completed (HTTP server already shut down).
 	if err := cache.Close(); err != nil {
 		log.Error("valkey client close error", map[string]interface{}{"error": err.Error()})
+	}
+
+	// 6. DrainAndClose waits for in-flight WithConn/RunInTx callbacks then
+	//    force-closes — pgcommon's documented graceful path. defer Close()
+	//    above remains a safety net for panic/early-return and is idempotent
+	//    after DrainAndClose returns (must not run concurrently).
+	if err := pool.DrainAndClose(shutdownCtx); err != nil {
+		log.Error("app pool drain error", map[string]interface{}{"error": err.Error()})
+	}
+	if err := sysPool.DrainAndClose(shutdownCtx); err != nil {
+		log.Error("sysPool drain error", map[string]interface{}{"error": err.Error()})
 	}
 
 	// Flush OTel spans and buffered Zap logs — called AFTER the server has stopped
@@ -910,19 +926,33 @@ func runOOOSweep(ctx context.Context, availSvc *service.AvailabilityService, log
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// Activation runs before expiry each tick: a row whose ooo_from
+			// and ooo_until both already elapsed (e.g. after a long outage)
+			// is handled by ActivatePendingOOO's own missed-window branch,
+			// not SweepExpiredOOO — which only ever sees status='ooo' rows,
+			// so ordering here doesn't cause a row to be double-handled.
+			activated, activateErr := availSvc.ActivatePendingOOO(ctx)
+			if activateErr != nil {
+				log.Error("OOO activation sweep error", map[string]any{"error": activateErr.Error()})
+			} else {
+				log.Info("OOO activation sweep completed", map[string]any{"activated_count": activated})
+			}
+
 			n, err := availSvc.SweepExpiredOOO(ctx)
 			if err != nil {
 				log.Error("OOO sweep error", map[string]any{"error": err.Error(), "next_retry": backoff.String()})
+			} else {
+				log.Info("OOO sweep completed", map[string]any{"reset_count": n})
+			}
+
+			if err != nil || activateErr != nil {
 				if backoff < maxBackoff {
 					backoff = min(backoff*2, maxBackoff)
 					ticker.Reset(backoff)
 				}
-			} else {
-				if backoff != base {
-					backoff = base
-					ticker.Reset(backoff)
-				}
-				log.Info("OOO sweep completed", map[string]any{"reset_count": n})
+			} else if backoff != base {
+				backoff = base
+				ticker.Reset(backoff)
 			}
 		}
 	}

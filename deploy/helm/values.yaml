@@ -80,6 +80,8 @@ env:
   OUTBOX_PUBLISH_CONCURRENCY: "4"
   OUTBOX_PUBLISH_TIMEOUT: "10s"
   OUTBOX_STARTUP_JITTER: "2s"
+  OUTBOX_CLAIM_LEASE_DURATION: "10m"
+  PROCESSED_EVENTS_TTL_DAYS: "8"   # PE-1: strictly > 7-day SQS main-queue lifetime
   OOO_SWEEP_INTERVAL_SECONDS: "60"
   SQS_QUEUE_URL: ""           # Inbound SQS consumer queue; leave blank for idle consumer (MVP)
   PG_SLOW_QUERY_THRESHOLD: "200ms"

@@ -154,7 +154,7 @@ Step 2 MUST come before step 3. The outbox Runner respects the ctx passed to `St
 | `OUTBOX_PUBLISH_TIMEOUT` | (platform default) | Per-message SNS publish timeout |
 | `OUTBOX_STARTUP_JITTER` | `0` | Random delay before first outbox poll |
 | `OUTBOX_CLAIM_LEASE_DURATION` | (platform default) | LLD v10 explicit env var — lease duration for the outbox claim (how long a claimed batch is invisible to other pollers before it can be re-claimed) |
-| `PROCESSED_EVENTS_TTL_DAYS` | `7` | Days to retain processed SQS event IDs (LLD v10 explicit env var; was previously a hard-coded constant) |
+| `PROCESSED_EVENTS_TTL_DAYS` | `8` | Days to retain processed SQS event IDs (PE-1: strictly > 7-day SQS main-queue lifetime) |
 | `CACHE_TTL_SECONDS` | `300` | Base cache TTL in seconds (LLD v10 explicit env var; actual TTL = base ± 30 s jitter) |
 | `OOO_SWEEP_INTERVAL_SECONDS` | `60` | CronJob interval for OOO expiry reset |
 | `SIGNATURE_ERASURE_RECONCILE_BATCH` | (platform default) | LLD v10 — max `users` rows the reconciler processes per tick |

@@ -3,14 +3,15 @@ package eventbus
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"go.opentelemetry.io/otel/trace"
 
+	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
-	"github.com/jackc/pgx/v5"
 )
 
 // Validator validates an event payload against its registered JSON Schema
@@ -46,7 +47,7 @@ func (p *Publisher) WithLogger(log Logger) *Publisher {
 	return p
 }
 
-func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.DomainEvent) error {
+func (p *Publisher) Enqueue(ctx context.Context, event *domain.DomainEvent) error {
 	raw, err := json.Marshal(event.Data)
 	if err != nil {
 		return fmt.Errorf("marshal event payload: %w", err)
@@ -83,6 +84,10 @@ func (p *Publisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.Domain
 		if envBytes, err := json.Marshal(env); err == nil {
 			p.log.Debug("outbox.Enqueue", map[string]interface{}{"type": event.Type, "envelope": string(envBytes)})
 		}
+	}
+	tx, ok := pgadapter.TxFromContext(ctx)
+	if !ok {
+		return errors.New("event enqueue requires an open RunInTx transaction")
 	}
 	if err := outbox.Enqueue(ctx, tx, env); err != nil {
 		if p.log != nil {

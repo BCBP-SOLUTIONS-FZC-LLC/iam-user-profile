@@ -65,8 +65,16 @@ func TestDSNFromEnv_MissingUserAndDBName_ReturnsEmpty(t *testing.T) {
 
 func TestMigrationDSNFromEnv_ExplicitURL(t *testing.T) {
 	t.Setenv("MIGRATION_DATABASE_URL", "postgres://migrator:pass@dbhost:5432/mydb?sslmode=disable")
+	t.Setenv("PG_STATEMENT_TIMEOUT", "")
 	dsn := pgadapter.MigrationDSNFromEnv()
 	assert.Equal(t, "postgres://migrator:pass@dbhost:5432/mydb?sslmode=disable", dsn)
+}
+
+func TestMigrationDSNFromEnv_AppliesStatementTimeout(t *testing.T) {
+	t.Setenv("MIGRATION_DATABASE_URL", "postgres://migrator:pass@dbhost:5432/mydb?sslmode=disable")
+	t.Setenv("PG_STATEMENT_TIMEOUT", "5s")
+	dsn := pgadapter.MigrationDSNFromEnv()
+	assert.Contains(t, dsn, "statement_timeout%3D5000")
 }
 
 func TestMigrationDSNFromEnv_FallsBackToDSNFromEnv(t *testing.T) {
@@ -77,8 +85,28 @@ func TestMigrationDSNFromEnv_FallsBackToDSNFromEnv(t *testing.T) {
 }
 
 func TestSystemPoolConfig_ForcesPGBouncerMode(t *testing.T) {
+	t.Setenv("PG_BOUNCER_MODE", "false")
+	t.Setenv("PG_MAX_CONNS", "20")
+	t.Setenv("PG_SLOW_QUERY_THRESHOLD", "200ms")
+	t.Setenv("PG_STATEMENT_TIMEOUT", "")
+
 	cfg := pgadapter.SystemPoolConfig("postgres://sys@host/db", nil)
 	assert.Equal(t, "postgres://sys@host/db", cfg.DSN)
 	assert.True(t, cfg.PGBouncerMode, "sysPool must force PGBouncerMode:true — zero-value false breaks PgBouncer txn pooling")
 	assert.Nil(t, cfg.GUCProvider, "sysPool must not inject tenant GUCs")
+	assert.Nil(t, cfg.Tracer, "Tracer is wired by the call site, not SystemPoolConfig")
+	assert.Nil(t, cfg.Logger, "nil log must leave Logger unset")
+	assert.Equal(t, int32(20), cfg.MaxConns, "sysPool inherits pool sizing from ConfigFromEnv")
+}
+
+func TestSystemPoolConfig_AppliesStatementTimeout(t *testing.T) {
+	t.Setenv("PG_STATEMENT_TIMEOUT", "5s")
+	cfg := pgadapter.SystemPoolConfig("postgres://sys@host/db?sslmode=disable", nil)
+	assert.Contains(t, cfg.DSN, "statement_timeout%3D5000")
+}
+
+func TestApplyStatementTimeout_Idempotent(t *testing.T) {
+	t.Setenv("PG_STATEMENT_TIMEOUT", "5s")
+	once := pgadapter.ApplyStatementTimeout("postgres://u@h/db?sslmode=disable")
+	assert.Equal(t, once, pgadapter.ApplyStatementTimeout(once))
 }

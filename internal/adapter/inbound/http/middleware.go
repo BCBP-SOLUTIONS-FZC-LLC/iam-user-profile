@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
@@ -185,12 +186,30 @@ func handleError(c *gin.Context, err error, log HandlerLogger) {
 		c.AbortWithStatusJSON(status, newErrorResponse(c, de.Code, de.Message, nil))
 		return
 	}
+	// Raw PgError that wrapConnErr missed (tests / future missed wrap).
+	// Classes 08/53/57/58 are availability failures → 503 without importing
+	// pgconn (pgcommon helpers + SQLSTATE text), matching org-membership.
+	if pgcommon.IsConnectionException(err) || pgcommon.IsInsufficientResources(err) || isOperatorOrSystemErrorSQLState(err) {
+		log.Error("database unavailable", errorLogFields(c, err, "dependency_unavailable", http.StatusServiceUnavailable))
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, newErrorResponse(c, "dependency_unavailable", "database unavailable", nil))
+		return
+	}
 	log.Error("unhandled error", errorLogFields(c, err, "internal_error", http.StatusInternalServerError))
 	msg := "an unexpected error occurred"
 	if appEnv := os.Getenv("APP_ENV"); appEnv == "dev" || appEnv == "development" || appEnv == "local" {
 		msg = err.Error()
 	}
 	c.AbortWithStatusJSON(http.StatusInternalServerError, newErrorResponse(c, "internal_error", msg, nil))
+}
+
+// isOperatorOrSystemErrorSQLState reports SQLSTATE class 57/58 without
+// importing pgconn — pgcommon v1.3.0 covers 08/53 but not these two.
+func isOperatorOrSystemErrorSQLState(err error) bool {
+	if !pgcommon.IsPgError(err) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLSTATE 57") || strings.Contains(msg, "SQLSTATE 58")
 }
 
 // errorLogFields builds a structured field set for the error-logging path.

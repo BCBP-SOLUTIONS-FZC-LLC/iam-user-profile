@@ -366,7 +366,7 @@ func TestSoftDelete_UserNotFound(t *testing.T) {
 func TestProvision_PublishesEvent(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		newFakeUserRepo(),
 		fixtures.NewFakeAvailabilityRepo(),
@@ -415,7 +415,7 @@ func TestPatchIdentity_PublishesEvent(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo,
 		fixtures.NewFakeAvailabilityRepo(),
@@ -468,7 +468,7 @@ func TestSoftDelete_PublishesEvent(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo,
 		fixtures.NewFakeAvailabilityRepo(),
@@ -640,7 +640,7 @@ func TestSoftDelete_AlreadyDeleted_NoSecondEvent(t *testing.T) {
 	u.Status = domain.UserStatusDeleted
 	repo.users[userID] = u
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
 		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})

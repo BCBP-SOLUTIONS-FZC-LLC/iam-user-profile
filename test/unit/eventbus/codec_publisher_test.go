@@ -12,6 +12,7 @@ import (
 	"time"
 
 	eventbus "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
+	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -262,7 +263,7 @@ func TestPublisher_Enqueue_Success(t *testing.T) {
 		},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.NoError(t, err)
 	assert.Contains(t, tx.execSQL, "outbox_events",
@@ -279,7 +280,7 @@ func TestPublisher_Enqueue_ValidationError(t *testing.T) {
 		Data:     domain.UserProvisionedPayload{},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "validate event",
@@ -303,7 +304,7 @@ func TestPublisher_Enqueue_TxExecError(t *testing.T) {
 		},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.Error(t, err, "Enqueue must propagate tx.Exec errors")
 }
@@ -340,7 +341,7 @@ func TestPublisher_WithLogger_Enqueue_Success_LogsDebug(t *testing.T) {
 		},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.NoError(t, err)
 	assert.Equal(t, "outbox.Enqueue", log.debugMsg, "success must log a Debug trace")
@@ -364,7 +365,7 @@ func TestPublisher_WithLogger_Enqueue_TxExecError_LogsError(t *testing.T) {
 		},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.Error(t, err)
 	assert.Equal(t, "outbox.Enqueue failed", log.errorMsg, "tx.Exec failure must log an Error trace")
@@ -387,7 +388,7 @@ func TestPublisher_NoLogger_Enqueue_DoesNotPanic(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() {
-		_ = pub.Enqueue(context.Background(), tx, event)
+		_ = pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 	})
 }
 
@@ -402,7 +403,7 @@ func TestPublisher_Enqueue_UnmarshalablePayload_Error(t *testing.T) {
 		Data: make(chan struct{}),
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.Error(t, err, "unmarshalable payload must return a json.Marshal error")
 	// tx.Exec must NOT have been called since marshal failed before insertEnvelope.
@@ -424,7 +425,7 @@ func TestPublisher_Enqueue_OversizedEnvelope_Error(t *testing.T) {
 		Data: map[string]string{"large": largeStr},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.Error(t, err, "oversized envelope must be rejected before Exec")
 	assert.Contains(t, err.Error(), "exceeds",
@@ -450,7 +451,7 @@ func TestPublisher_Enqueue_WithOptionalFields_NoError(t *testing.T) {
 		},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.NoError(t, err)
 	assert.Contains(t, tx.execSQL, "outbox_events")
@@ -470,7 +471,7 @@ func TestPublisher_Enqueue_TwoCalls_BothInsert(t *testing.T) {
 				DeletedAt: validTime(),
 			},
 		}
-		err := pub.Enqueue(context.Background(), tx, event)
+		err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 		require.NoError(t, err, "call %d must succeed", i+1)
 		assert.Contains(t, tx.execSQL, "outbox_events", "call %d must INSERT into outbox_events", i+1)
 	}
@@ -492,7 +493,7 @@ func TestPublisher_Enqueue_WithOtelSpan_PopulatesTraceIDs(t *testing.T) {
 		Data:     domain.UserProvisionedPayload{UserID: uuid.New(), Email: "test@example.com", Source: domain.UserSourceLocal},
 	}
 
-	err := pub.Enqueue(ctx, tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(ctx, tx), event)
 	require.NoError(t, err)
 	// The span context is valid → WithTraceID and WithCorrelationID opts are set
 	assert.Contains(t, tx.execSQL, "outbox_events")

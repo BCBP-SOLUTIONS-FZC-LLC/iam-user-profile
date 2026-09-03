@@ -3,15 +3,19 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
-	"github.com/jackc/pgx/v5"
 )
 
-// OutboxPublisher enqueues domain events into the transactional outbox within
-// the caller's active transaction.
+// OutboxPublisher is a test-only helper that enqueues domain events into
+// the transactional outbox on the transaction attached to ctx (via WithTx /
+// TxRunner) WITHOUT JSON Schema validation. Production composition MUST use
+// eventbus.Publisher (SchemaValidator → outbox.Enqueue) — this type exists
+// only so integration tests can exercise the outbox path without compiling
+// every eventschema asset.
 type OutboxPublisher struct {
 	source string
 }
@@ -20,7 +24,11 @@ func NewOutboxPublisher(source string) *OutboxPublisher {
 	return &OutboxPublisher{source: source}
 }
 
-func (p *OutboxPublisher) Enqueue(ctx context.Context, tx pgx.Tx, event *domain.DomainEvent) error {
+func (p *OutboxPublisher) Enqueue(ctx context.Context, event *domain.DomainEvent) error {
+	tx, ok := TxFromContext(ctx)
+	if !ok {
+		return errors.New("event enqueue requires an open RunInTx transaction")
+	}
 	payload, err := json.Marshal(event.Data)
 	if err != nil {
 		return err

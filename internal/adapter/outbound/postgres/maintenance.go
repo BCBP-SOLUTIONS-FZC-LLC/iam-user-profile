@@ -8,6 +8,11 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// DefaultHousekeepingBatchLimit bounds each DELETE so a large backlog of
+// expired processed_events / rls_violation_log rows cannot hold a lock for
+// the full table scan — matching iam-org-membership's batched prune.
+const DefaultHousekeepingBatchLimit = 1000
+
 // MaintenanceSweeper deletes old rows from unbounded housekeeping tables and
 // exports cluster-wide compliance metrics. Both operations run cross-tenant.
 //
@@ -36,25 +41,78 @@ func (s *MaintenanceSweeper) WithSysPool(sysPool *pgcommon.Pool) *MaintenanceSwe
 }
 
 // CleanOldRows removes rows older than the given TTLs from housekeeping tables
-// and returns the number of rows deleted from each table.
+// and returns the number of rows deleted from each table. Deletes run in
+// batches of DefaultHousekeepingBatchLimit (org-membership PE-1 pattern) so
+// a large backlog cannot hold locks for an unbounded DELETE.
 func (s *MaintenanceSweeper) CleanOldRows(ctx context.Context, processedEventsTTL, rlsLogTTL time.Duration) (peDel, rlsDel int64, err error) {
-	err = withPool(ctx, s.pool, func(tx pgx.Tx) error {
-		now := time.Now().UTC()
+	now := time.Now().UTC()
+	peCutoff := now.Add(-processedEventsTTL)
+	rlsCutoff := now.Add(-rlsLogTTL)
 
-		tag, e := tx.Exec(ctx, `DELETE FROM processed_events WHERE processed_at < $1`, now.Add(-processedEventsTTL))
-		if e != nil {
-			return e
-		}
-		peDel = tag.RowsAffected()
-
-		tag, e = tx.Exec(ctx, `DELETE FROM rls_violation_log WHERE occurred_at < $1`, now.Add(-rlsLogTTL))
-		if e != nil {
-			return e
-		}
-		rlsDel = tag.RowsAffected()
-		return nil
-	})
+	peDel, err = s.pruneProcessedEvents(ctx, peCutoff, DefaultHousekeepingBatchLimit)
+	if err != nil {
+		return peDel, 0, err
+	}
+	rlsDel, err = s.pruneRLSViolationLog(ctx, rlsCutoff, DefaultHousekeepingBatchLimit)
 	return peDel, rlsDel, err
+}
+
+// pruneProcessedEvents deletes expired processed_events rows in LIMIT batches
+// until a short batch is returned (matching iam-org-membership PruneProcessedEvents).
+func (s *MaintenanceSweeper) pruneProcessedEvents(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
+	var total int64
+	for {
+		var batch int64
+		err := withPool(ctx, s.pool, func(tx pgx.Tx) error {
+			tag, e := tx.Exec(ctx, `
+				DELETE FROM processed_events
+				WHERE (event_id, consumer) IN (
+					SELECT event_id, consumer FROM processed_events
+					WHERE processed_at < $1
+					LIMIT $2
+				)`, cutoff, limit)
+			if e != nil {
+				return e
+			}
+			batch = tag.RowsAffected()
+			return nil
+		})
+		if err != nil {
+			return total, err
+		}
+		total += batch
+		if batch < int64(limit) {
+			return total, nil
+		}
+	}
+}
+
+func (s *MaintenanceSweeper) pruneRLSViolationLog(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
+	var total int64
+	for {
+		var batch int64
+		err := withPool(ctx, s.pool, func(tx pgx.Tx) error {
+			tag, e := tx.Exec(ctx, `
+				DELETE FROM rls_violation_log
+				WHERE id IN (
+					SELECT id FROM rls_violation_log
+					WHERE occurred_at < $1
+					LIMIT $2
+				)`, cutoff, limit)
+			if e != nil {
+				return e
+			}
+			batch = tag.RowsAffected()
+			return nil
+		})
+		if err != nil {
+			return total, err
+		}
+		total += batch
+		if batch < int64(limit) {
+			return total, nil
+		}
+	}
 }
 
 // CountProvisionalStale returns the number of provisional users whose
