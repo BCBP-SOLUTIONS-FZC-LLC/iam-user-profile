@@ -150,7 +150,7 @@ iam-user-profile/
 │       └── outbound/
 │           ├── postgres/              # Repository implementations + golang-migrate migrations + MaintenanceSweeper
 │           ├── valkey/                # Cache (go-redis/v9)
-│           ├── eventbus/              # SchemaValidator → Publisher (transactional outbox, plain JSON); GlueCodec/NoopCodec used later, at SNS-publish time via events.WithCodec
+│           ├── eventbus/              # ValidatingCodec (aka SchemaValidator) → Publisher (transactional outbox, plain JSON); GlueCodec/NoopCodec used later, at SNS-publish time via events.WithCodec
 │           ├── s3/                    # Signature object store (aws-sdk-go-v2)
 │           └── metrics/               # Custom Prometheus counters (iam_users_*, iam_signatures_*, …)
 ├── pkg/requestctx/                    # Typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}
@@ -965,6 +965,10 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `VALKEY_URL` | `rediss://localhost:6379` | — | Valkey / Redis connection string. **Must use `rediss://` scheme in `production` and `staging`** — plaintext URL causes startup failure in those environments. |
 | `SNS_TOPIC_ARN` | `arn:aws:sns:...` | — | SNS topic for `iam-user-events` |
 | `SQS_QUEUE_URL` | `https://sqs...` | — | SQS queue URL (empty = consumer idle at MVP) |
+| `SQS_CONCURRENCY` | `2` | `2` | Concurrent message handler goroutines |
+| `SQS_MAX_MESSAGES` | `10` | `10` | Messages per `ReceiveMessage` poll |
+| `SQS_WAIT_SECONDS` | `20` | `20` | Long-poll wait time |
+| `SQS_VISIBILITY_TIMEOUT` | `30s` | `30s` | Message visibility timeout while a handler runs |
 | `AWS_REGION` | `ap-south-1` | `ap-south-1` | AWS region |
 | `AWS_ACCESS_KEY_ID` | `localstack` | — | AWS credentials (use IRSA in production — reference IAM policy, Terraform snippet, and setup guide live under [`deploy/iam/`](deploy/iam/)) |
 | `AWS_SECRET_ACCESS_KEY` | `localstack` | — | AWS credentials |

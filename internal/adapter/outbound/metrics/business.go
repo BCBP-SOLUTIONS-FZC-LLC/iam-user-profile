@@ -174,7 +174,7 @@ func registerMetrics() {
 		Name:        "iam_unknown_event_acknowledged_total",
 		Help:        "Inbound events with no handler registered — acknowledged without processing.",
 		ConstLabels: labels,
-	}, []string{"event_type"})
+	}, []string{"consumer", "event_type"})
 
 	registerer.MustRegister(
 		UsersProvisioned,

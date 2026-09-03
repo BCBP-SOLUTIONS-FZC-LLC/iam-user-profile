@@ -155,7 +155,7 @@ func TestRegister_ConsumerMetrics_AreUsable(t *testing.T) {
 		metrics.ProcessedEventsDuplicates.WithLabelValues("user_event_consumer").Inc()
 	})
 	assert.NotPanics(t, func() {
-		metrics.UnknownEventAcknowledged.WithLabelValues("SomeUnhandledEvent").Inc()
+		metrics.UnknownEventAcknowledged.WithLabelValues("user_event_consumer", "SomeUnhandledEvent").Inc()
 	})
 }
 

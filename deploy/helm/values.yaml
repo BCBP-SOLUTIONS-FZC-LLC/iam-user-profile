@@ -86,6 +86,10 @@ env:
   PROCESSED_EVENTS_TTL_DAYS: "8"   # PE-1: strictly > 7-day SQS main-queue lifetime
   OOO_SWEEP_INTERVAL_SECONDS: "60"
   SQS_QUEUE_URL: ""           # Inbound SQS consumer queue; leave blank for idle consumer (MVP)
+  SQS_CONCURRENCY: "2"
+  SQS_MAX_MESSAGES: "10"
+  SQS_WAIT_SECONDS: "20"
+  SQS_VISIBILITY_TIMEOUT: "30s"
   PG_SLOW_QUERY_THRESHOLD: "200ms"
   PG_STATEMENT_TIMEOUT: "5s"    # Server-side query timeout; prevents hung queries from draining the pool
   AWS_REGION: "ap-south-1"

@@ -13,7 +13,7 @@ import (
 // OutboxPublisher is a test-only helper that enqueues domain events into
 // the transactional outbox on the transaction attached to ctx (via WithTx /
 // TxRunner) WITHOUT JSON Schema validation. Production composition MUST use
-// eventbus.Publisher (SchemaValidator → outbox.Enqueue) — this type exists
+// eventbus.Publisher (ValidatingCodec → outbox.Enqueue) — this type exists
 // only so integration tests can exercise the outbox path without compiling
 // every eventschema asset.
 type OutboxPublisher struct {

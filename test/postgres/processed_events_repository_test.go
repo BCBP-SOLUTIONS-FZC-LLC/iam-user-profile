@@ -5,7 +5,6 @@ package postgres_test
 import (
 	"context"
 	"testing"
-	"time"
 
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -19,7 +18,7 @@ func TestProcessedEventsRepository_IsProcessed_MarkProcessed_Roundtrip(t *testin
 	pool, _ := setupTestDB(t)
 	ctx := context.Background()
 	repo := pgadapter.NewProcessedEventsRepository(pool)
-	consumer := string(domain.ConsumerTenantLifecycle)
+	consumer := domain.ConsumerTenantLifecycle
 
 	eventID := uuid.New().String()
 
@@ -38,7 +37,7 @@ func TestProcessedEventsRepository_MarkProcessed_IsIdempotent(t *testing.T) {
 	pool, _ := setupTestDB(t)
 	ctx := context.Background()
 	repo := pgadapter.NewProcessedEventsRepository(pool)
-	consumer := string(domain.ConsumerTenantLifecycle)
+	consumer := domain.ConsumerTenantLifecycle
 
 	eventID := uuid.New().String()
 
@@ -54,7 +53,7 @@ func TestProcessedEventsRepository_DifferentEventIDs_AreIndependent(t *testing.T
 	pool, _ := setupTestDB(t)
 	ctx := context.Background()
 	repo := pgadapter.NewProcessedEventsRepository(pool)
-	consumer := string(domain.ConsumerTenantLifecycle)
+	consumer := domain.ConsumerTenantLifecycle
 
 	seen, unseen := uuid.New().String(), uuid.New().String()
 	require.NoError(t, repo.MarkProcessed(ctx, consumer, seen))
@@ -62,34 +61,6 @@ func TestProcessedEventsRepository_DifferentEventIDs_AreIndependent(t *testing.T
 	processed, err := repo.IsProcessed(ctx, consumer, unseen)
 	require.NoError(t, err)
 	assert.False(t, processed, "marking one event id must not affect another")
-}
-
-func TestProcessedEventsRepository_CleanupExpired(t *testing.T) {
-	pool, _ := setupTestDB(t)
-	ctx := context.Background()
-	repo := pgadapter.NewProcessedEventsRepository(pool)
-	consumer := string(domain.ConsumerTenantLifecycle)
-
-	fresh := uuid.New().String()
-	require.NoError(t, repo.MarkProcessed(ctx, consumer, fresh))
-
-	// A generous TTL must not prune a row processed moments ago.
-	n, err := repo.CleanupExpired(ctx, time.Hour)
-	require.NoError(t, err)
-	assert.Zero(t, n, "a fresh row must not be pruned by a 1h TTL")
-
-	processed, err := repo.IsProcessed(ctx, consumer, fresh)
-	require.NoError(t, err)
-	assert.True(t, processed, "CleanupExpired with a generous TTL must leave the row in place")
-
-	// A zero TTL treats every already-processed row as expired.
-	n, err = repo.CleanupExpired(ctx, 0)
-	require.NoError(t, err)
-	assert.Equal(t, int64(1), n)
-
-	processed, err = repo.IsProcessed(ctx, consumer, fresh)
-	require.NoError(t, err)
-	assert.False(t, processed, "CleanupExpired with a zero TTL must remove the row")
 }
 
 func TestDefaultProcessedEventsConsumer(t *testing.T) {
@@ -102,18 +73,13 @@ func TestDefaultProcessedEventsConsumer(t *testing.T) {
 func TestProcessedEventsRepository_CancelledCtx_QueryErrors(t *testing.T) {
 	pool, rawPool := setupTestDB(t)
 	repo := pgadapter.NewProcessedEventsRepository(pool)
-	consumer := string(domain.ConsumerTenantLifecycle)
+	consumer := domain.ConsumerTenantLifecycle
 
 	cancelledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	t.Run("IsProcessed", func(t *testing.T) {
 		_, err := repo.IsProcessed(cancelledCtx, consumer, uuid.New().String())
-		require.Error(t, err)
-	})
-
-	t.Run("CleanupExpired", func(t *testing.T) {
-		_, err := repo.CleanupExpired(cancelledCtx, time.Hour)
 		require.Error(t, err)
 	})
 

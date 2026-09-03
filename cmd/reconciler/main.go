@@ -18,6 +18,7 @@ import (
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"go.opentelemetry.io/otel"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
@@ -30,13 +31,8 @@ import (
 )
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
 	// Same Zap-backed logger the main server builds via platform-gincommon,
-	// so reconciler logs land in the same sink/format as everything else —
-	// this binary has no gin engine to wire ObservabilityMiddlewares into,
-	// but logger.NewLogger has no such dependency.
+	// so reconciler logs land in the same sink/format as everything else.
 	log, err := logger.NewLogger(envOr("APP_ENV", "dev"))
 	if err != nil {
 		die("failed to init logger: %v", err)
@@ -46,6 +42,24 @@ func main() {
 	shutdownTracing := gincommon.InitTracingFromEnv()
 	defer shutdownTracing()
 	defer func() { _ = gincommon.Shutdown(log) }()
+
+	serviceName := envOr("APP_NAME", "iam-user-profile-reconciler")
+	// Prime gincommon's metrics-init API so Register() picks up
+	// {service, version} const labels, matching cmd/server and
+	// iam-realm-provisioner's reconciler. There is no /metrics listener
+	// on this CronJob; the collectors still have to exist because the
+	// job increments them.
+	_ = gincommon.ObservabilityMiddlewares(gincommon.Config{
+		Logger:       log,
+		ServiceName:  serviceName,
+		BuildVersion: envOr("BUILD_VERSION", "dev"),
+	})
+	metrics.Register()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	ctx, jobSpan := otel.Tracer(serviceName).Start(ctx, "reconciler.signature-erasure")
+	defer jobSpan.End()
 
 	batchSize, _ := strconv.Atoi(envOr("SIGNATURE_ERASURE_RECONCILE_BATCH", "100"))
 	if batchSize <= 0 {
@@ -67,10 +81,10 @@ func main() {
 	pgCfg.DSN = pgadapter.DSNFromEnv()
 	pgCfg.GUCProvider = pgcommon.GUCSetFromContext
 	pgCfg.Logger = pgadapter.NewLoggerAdapter(log)
-	serviceName := envOr("APP_NAME", "iam-user-profile")
 	// Same TracerProvider as cmd/server so db.query spans from this job
 	// export through gincommon's OTLP pipeline when the collector is set.
-	pgCfg.Tracer = pgadapter.NewOTelTracer(serviceName)
+	queryTracer := pgadapter.NewOTelTracer(serviceName)
+	pgCfg.Tracer = queryTracer
 	pool, err := pgcommon.NewPool(ctx, pgCfg)
 	if err != nil {
 		die("connect to postgres: %v", err)
@@ -109,7 +123,7 @@ func main() {
 	// sizing). Tracer is wired separately so db.query spans export
 	// through gincommon's TracerProvider.
 	sysCfg := pgadapter.SystemPoolConfig(pgadapter.SystemDSNFromEnv(), log)
-	sysCfg.Tracer = pgadapter.NewOTelTracer(serviceName)
+	sysCfg.Tracer = queryTracer
 	sysPool, err = pgcommon.NewPool(ctx, sysCfg)
 	if err != nil {
 		drainPools()
@@ -146,8 +160,6 @@ func main() {
 	}
 
 	users := pgadapter.NewUserRepository(pool).WithSysPool(sysPool)
-
-	metrics.Register()
 
 	svc := service.NewSignatureErasureService(users, store).WithLogger(log)
 	res, err := svc.Reconcile(ctx, batchSize)

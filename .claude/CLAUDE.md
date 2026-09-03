@@ -70,7 +70,8 @@ iam-user-profile/
 │   └── embed.go                       # `//go:embed asyncapi.yaml` → AsyncAPISpec []byte — GET /asyncapi(.yaml) serve this, not a disk read (the distroless final image never has the source tree)
 ├── cmd/
 │   ├── server/
-│   │   ├── main.go                    # composition root (wiring)
+│   │   ├── main.go                    # composition root — bootstrap, pool/AWS/repo setup, route registration, graceful shutdown
+│   │   ├── wiring.go                  # codec/publisher construction helpers factored out of main.go: buildGlueCodec (SNS-publish-time codec), buildSNSPublisher, noopPublisher
 │   │   └── swagger_info.go            # swaggo metadata (@title, @version, security definitions)
 │   └── reconciler/                    # signature-erasure reconciler (K8s CronJob entry point; LLD v10)
 │       └── main.go                    # scans users.signature_erasure_pending, deletes S3 versions, clears flag
@@ -92,8 +93,9 @@ iam-user-profile/
 │   │   │   ├── object_store.go        # S3 signature put/presign
 │   │   │   ├── event_publisher.go
 │   │   │   ├── event_publisher_context.go
-│   │   │   ├── idempotency.go         # IdempotencyStore — backs processed_events for inbound SQS handling
-│   │   │   └── logger.go              # Logger — Warn(msg, fields); satisfied directly by the gincommon-backed logger built in main.go
+│   │   │   ├── processed_events.go    # ProcessedEventsStore{IsProcessed, MarkProcessed} — consumer dedup ledger (IDEMP-2/PE-1); replaced idempotency.go
+│   │   │   ├── tx_runner.go           # TxRunner — runs fn inside a DB transaction, binds RLS GUC + tx-bound EventPublisher into ctx
+│   │   │   └── logger.go              # Logger{Debug,Info,Warn,Error(msg, fields)} — matches platform-gincommon's own Logger shape, satisfied directly by the gincommon-backed logger built in main.go; eventbus and consumer packages now take this type directly instead of each declaring their own duplicate local Logger interface
 │   │   └── service/                   # use cases
 │   │       ├── user_service.go
 │   │       ├── availability_service.go
@@ -105,7 +107,7 @@ iam-user-profile/
 │   │       ├── helpers.go
 │   │       └── logging.go
 │   ├── eventschema/                   # JSON Schemas (draft-07) the four domain event payloads validate against
-│   │   ├── schemas.go                 # embeds + loads the JSON files below; consumed by eventbus.SchemaValidator
+│   │   ├── schemas.go                 # embeds the JSON files below + ByEventType map (event type → schema bytes); consumed by eventbus.ValidatingCodec
 │   │   ├── user_provisioned.json
 │   │   ├── user_updated.json
 │   │   ├── user_availability_changed.json
@@ -130,20 +132,21 @@ iam-user-profile/
 │       │   │   ├── validation.go          # respondValidationErrors, checkRateLimit, checkPresignRateLimit
 │       │   │   ├── asyncapi_test.go       # AsyncAPI handler tests
 │       │   │   └── ratelimit_test.go      # presign rate-limit tests (white-box, package http)
-│       │   └── consumer/              # SQS consumer — TenantOffboarded -> ScrubTenant (GAP-02); other event types no-op
-│       │       └── user_event_consumer.go
+│       │   └── consumer/              # SQS consumer — TenantOffboarded -> ScrubTenant (GAP-02); other event types acked via dedup.go's ackUnknown
+│       │       ├── user_event_consumer.go # UserEventConsumer{Handle} — dispatches by envelope type; New() wires the platform-events SQS consumer from eventcfg.SQSConfigEnv
+│       │       └── dedup.go           # skipDuplicate/ackUnknown/markProcessedInTx — shared processed_events dedup helpers used by every consumer handler
 │       └── outbound/
 │           ├── eventbus/              # event publishing: validate → outbox.Enqueue; wire-format (Glue) encoding happens later, at SNS-publish time
 │           │   ├── codec.go           # GlueCodec (18-byte header), NoopCodec — both implement platform-events' events.Codec directly, used via events.WithCodec at SNS-publish time
-│           │   ├── validator.go       # SchemaValidator — validates payload against JSON Schema before it is enqueued; no wire-format codec involved
-│           │   └── publisher.go       # Publisher (implements port.EventPublisher)
+│           │   ├── validating_codec.go # ValidatingCodec (aka SchemaValidator) — validates payload against JSON Schema before it is enqueued, then delegates to inner (always NoopCodec at enqueue time); fail-closed on an unregistered event type
+│           │   └── publisher.go       # Publisher (implements port.EventPublisher) — takes an events.Codec (the enqueue-time ValidatingCodec), not a bespoke Validator interface
 │           ├── postgres/              # repository impls + migrations/
 │           │   ├── user_repository.go
 │           │   ├── availability_repository.go
 │           │   ├── preferences_repository.go
-│           │   ├── processed_events_repository.go # IdempotencyStore impl (SQS consumer dedup)
+│           │   ├── processed_events_repository.go # ProcessedEventsStore impl (SQS consumer dedup) — IsProcessed/MarkProcessed/MarkProcessedInTx only; periodic cleanup is MaintenanceSweeper's job, not this repository's
 │           │   ├── outbox_publisher.go    # legacy EventPublisher impl (kept; superseded by eventbus/)
-│           │   ├── db.go                  # DSNFromEnv, MigrationDSNFromEnv, SystemDSNFromEnv, TxRunner, withPool
+│           │   ├── db.go                  # DSNFromEnv, MigrationDSNFromEnv, SystemDSNFromEnv, TxRunner (implements port.TxRunner), withPool
 │           │   ├── logger_adapter.go      # adapts Logger to pgmigrate.Runner's logging interface
 │           │   ├── maintenance.go         # MaintenanceSweeper (housekeeping DELETEs + CountProvisionalStale for compliance gauge)
 │           │   ├── migrate.go
@@ -219,7 +222,8 @@ require (
 
 ## Key Files to Know
 
-- **`cmd/server/main.go`** — wiring, pool setup (`pool` + BYPASSRLS `sysPool` from `SYSTEM_DATABASE_URL`), middleware config (incl. `RequireJSONContentType`), graceful shutdown (HTTP → outbox.Stop → cancelBg → SQS → cache close). Background workers: `runOOOSweep`, `runMaintenanceSweep`, `runRLSViolationExporter`, `runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`. Also: `validateRequiredEnv`, `startModelFetcher`.
+- **`cmd/server/main.go`** — wiring, pool setup (`pool` + BYPASSRLS `sysPool` from `SYSTEM_DATABASE_URL`), middleware config (incl. `RequireJSONContentType`), graceful shutdown (HTTP → outbox.Stop → cancelBg → SQS → cache close). Background workers: `runOOOSweep`, `runMaintenanceSweep`, `runRLSViolationExporter`, `runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`. Also: `validateRequiredEnv`, `startModelFetcher`. Builds two distinct `events.Codec`s: `enqueueCodec` (`eventbus.NewValidatingCodec(eventbus.NoopCodec{})`, schema-validation-only, passed to `eventbus.New` for the outbox `Publisher`) and `snsCodec` (`buildGlueCodec`, real Glue wire encoding, passed to `buildSNSPublisher` for the SNS-publish-time codec) — never confuse the two.
+- **`cmd/server/wiring.go`** — `buildGlueCodec` (constructs `GlueCodec` pre-fetching schema version IDs, or `events.NoopCodec{}` when `GLUE_REGISTRY_NAME` is empty) and `buildSNSPublisher` (wraps `events.NewSNSPublisher` with `events.WithCodec`, or a `noopPublisher` when `SNS_TOPIC_ARN` is empty) — factored out of `main.go` so the composition root stays readable.
 - **`cmd/server/swagger_info.go`** — swaggo `@title`/`@version`/security definition annotations; entry point for `make swag`.
 - **`internal/core/domain/*.go`** — entities, value objects, `DomainError`; no external deps. Includes `domain.GlueSchemaName(eventType)` — an explicit `switch` mapping dot-notation event types (`user.provisioned`, `user.updated`, `user.availability.changed`, `user.deleted`) to their PascalCase Glue registry names (`UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted`) per LLD §7.3.1.
 - **`internal/core/service/validator.go`** — all field-level validation functions (`ValidateDisplayName` ≤200, `ValidateJobTitle`, `ValidatePhone`, `ValidateTimezone`, `ValidateLocale`, `ValidateLLMTone`, `ValidateCredentials`, `ValidateContextDocuments` ≤10×≤1000 chars, `ValidateTemplates` ≤20×≤500 chars, `ValidateAvailabilityStatus`, `ValidateNotificationChannel(s)`, `ValidateUrgencyThreshold`, `ValidateSignatureContentType`, `ValidateUserSource`, `ValidateUserStatus`, `ValidateNote`, `ValidateOOOWindow`).
@@ -234,10 +238,12 @@ require (
 - **`internal/adapter/outbound/postgres/availability_repository.go`** — implements `port.AvailabilityRepository.ClearInboundDelegates` (LLD v10): on soft-delete AND on status→disabled, clears every row where `delegate_id = $userID` so a deactivated user is never anyone's delegate.
 - **`api/asyncapi.yaml`** — AsyncAPI 3.0 contract for `iam-user-events`: channel, all four outbound message types, Glue wire-format trait, per-event payload schemas — plus, separately, the one event this service *consumes* (`TenantOffboarded` on `iam.tenant.events`, produced by the Realm Provisioner). Every message and operation carries a `components.tags` entry, `published` or `consumed`, so the two directions are never ambiguous in the spec itself.
 - **`api/embed.go`** — `//go:embed asyncapi.yaml` → `AsyncAPISpec []byte`. `GET /asyncapi`/`GET /asyncapi.yaml` serve this compiled-in value; they used to `os.ReadFile` the file at runtime, which 500'd in the real deployed pod because the Dockerfile's distroless final stage copies only the compiled binaries, never the source tree.
-- **`internal/adapter/outbound/eventbus/codec.go`** — `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup keyed by `domain.GlueSchemaName(eventType)` — PascalCase registry names per LLD §7.3.1) and `NoopCodec` (dev/test) both implement platform-events' `events.Codec` directly (no local `Codec` interface). Injected via `events.WithCodec` into the SNS publisher in `cmd/server/main.go` — used only at SNS-publish time, never at outbox-enqueue time.
-- **`internal/adapter/outbound/eventbus/validator.go`** — `SchemaValidator` validates the JSON payload against the registered JSON Schema before it is enqueued. Returns an error for any unregistered event type (fail-closed). All 4 domain event types must be registered in `NewSchemaValidator`. It does not wrap or delegate to a wire-format codec — wire-format encoding happens later, at SNS-publish time.
-- **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; JSON-marshals payload → `Validator.Validate` → `outbox.Enqueue` (platform-events v1.3.1+; PgBouncer-safe JSONB since `OutboxRecord.Payload` became `json.RawMessage`). Always stores plain JSON — no wire-format encoding at this stage.
+- **`internal/adapter/outbound/eventbus/codec.go`** — `GlueCodec` (prepends 18-byte Glue header, pre-fetches schema version IDs at startup keyed by `domain.GlueSchemaName(eventType)` — PascalCase registry names per LLD §7.3.1) and `NoopCodec` (dev/test) both implement platform-events' `events.Codec` directly (no local `Codec` interface). Injected via `events.WithCodec` into the SNS publisher (`cmd/server/wiring.go`'s `buildSNSPublisher`) — used only at SNS-publish time, never at outbox-enqueue time.
+- **`internal/adapter/outbound/eventbus/validating_codec.go`** — `ValidatingCodec` (type-aliased as `SchemaValidator` for the pre-existing name) validates the JSON payload against the registered JSON Schema, then delegates to `inner` (always `NoopCodec{}` at enqueue time — this is a schema check, not a wire-format encode). Returns an error for any unregistered event type (fail-closed). All 4 domain event types are registered via `eventschema.ByEventType`, compiled once at construction. `NewSchemaValidator()` is sugar for `NewValidatingCodec(NoopCodec{})` — the production enqueue-time constructor.
+- **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; takes an `events.Codec` (not a bespoke `Validator` interface — removed), calls `codec.Encode` purely to validate (the returned encoded bytes are discarded, `_, _, err := codec.Encode(...)`), marshals the *original* plain-JSON payload into the envelope, and calls `outbox.Enqueue`. Always stores plain JSON — no wire-format encoding at this stage. **The codec passed to `eventbus.New` here must be the enqueue-time `ValidatingCodec`, never the real `GlueCodec`** — see `main.go`'s `enqueueCodec`/`snsCodec` split.
 - **`internal/adapter/outbound/postgres/outbox_publisher.go`** — legacy `EventPublisher` impl; superseded by `eventbus/publisher.go` (kept for reference).
+- **`internal/adapter/inbound/consumer/dedup.go`** — `skipDuplicate` (pre-check against `port.ProcessedEventsStore.IsProcessed`, increments `ProcessedEventsDuplicates` on a hit), `ackUnknown` (forward-compat path for an event type with no wired handler: logs, increments `UnknownEventAcknowledged{consumer, event_type}`, marks processed — unconditionally, no dedup pre-check, since there's no business logic to duplicate), `markProcessedInTx` (runs `dedup.MarkProcessed` inside the caller's `port.TxRunner`). Shared by every inbound SQS consumer handler in this package.
+- **`internal/adapter/inbound/consumer/user_event_consumer.go`** — `UserEventConsumer{scrubber, dedup, tx, log}` with a `Handle(ctx, env) error` method (implements `events.Handler` via the method value). Non-`TenantOffboarded` types go through `dedup.go`'s `ackUnknown`; `TenantOffboarded` goes through `skipDuplicate` → `handleTenantOffboarded` (dispatches to `ProvisioningService.ScrubTenant`) → `markProcessedInTx`. `New(client, sqsEnv, log, dedup, tx, scrubber)` builds the platform-events SQS consumer from `eventcfg.SQSConfigEnv` (queue URL/region/concurrency/visibility timeout all env-driven via `config.LoadSQS()`, not hardcoded) — an empty `QueueURL` returns an `idleConsumer`.
 - **`internal/adapter/outbound/valkey/cache.go`** — cache implementation (go-redis/v9).
 - **`pkg/requestctx/context.go`** — typed `RequestContext{UserID, TenantID uuid.UUID; Roles []string; ClientIP, UserAgent string}`, `HasRole()`, `IsAdmin()`.
 - **`docs/swagger/`** — generated API spec (checked in); regenerate with `make swag`.

@@ -97,13 +97,6 @@ func setupOutboxPGBouncerTestDB(t *testing.T) (simplePool *pgcommon.Pool, rawPoo
 	return simplePool, rawPool
 }
 
-// noopValidator is a permissive eventbus.Validator test double — this test
-// exercises the outbox INSERT path under PgBouncer simple protocol, not
-// schema validation, so it accepts every payload unconditionally.
-type noopValidator struct{}
-
-func (noopValidator) Validate(_ context.Context, _ string, _ json.RawMessage) error { return nil }
-
 // TestEventbusPublisher_Enqueue_UnderPGBouncerSimpleProtocol is a regression test
 // for the SQLSTATE 22P02 failure that platform-events' outbox.Enqueue hits under
 // PgBouncer transaction pooling: passing a plain []byte payload to pgx in
@@ -117,7 +110,7 @@ func TestEventbusPublisher_Enqueue_UnderPGBouncerSimpleProtocol(t *testing.T) {
 	simplePool, rawPool := setupOutboxPGBouncerTestDB(t)
 	ctx := context.Background()
 
-	pub := eventbusadapter.New("iam-user-profile-test", noopValidator{})
+	pub := eventbusadapter.New("iam-user-profile-test", eventbusadapter.NoopCodec{})
 
 	userID := uuid.New()
 	tenantID := uuid.New()
