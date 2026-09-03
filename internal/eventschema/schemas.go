@@ -13,3 +13,6 @@ var UserDeleted []byte
 
 //go:embed user_availability_changed.json
 var UserAvailabilityChanged []byte
+
+//go:embed tenant_offboarded.json
+var TenantOffboarded []byte
