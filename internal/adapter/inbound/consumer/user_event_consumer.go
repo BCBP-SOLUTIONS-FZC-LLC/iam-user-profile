@@ -8,7 +8,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
@@ -40,7 +39,7 @@ type Logger interface {
 //
 // When queueURL is empty the returned consumer idles until the context is
 // cancelled — suitable for dev/test environments without a live SQS queue.
-func New(client events.SQSClientLike, queueURL string, log Logger, idempotency port.IdempotencyStore, tenantScrubber *service.ProvisioningService) (events.Consumer, error) {
+func New(client events.SQSClientLike, queueURL string, log Logger, idempotency port.IdempotencyStore, tenantScrubber *service.ProvisioningService, codec events.Codec) (events.Consumer, error) {
 	if queueURL == "" {
 		return &idleConsumer{log: log}, nil
 	}
@@ -112,7 +111,7 @@ func New(client events.SQSClientLike, queueURL string, log Logger, idempotency p
 		},
 		client,
 		handler,
-		events.WithConsumerCodec(eventbus.GlueDecodeCodec{}),
+		events.WithConsumerCodec(codec),
 		events.WithConcurrency(concurrency),
 	)
 }

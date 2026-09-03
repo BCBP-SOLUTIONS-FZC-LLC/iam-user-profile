@@ -36,6 +36,12 @@ components:
   eventschema:
     in: internal/eventschema
 
+  # Embedded AsyncAPI spec (api/embed.go). Served by the asyncapi HTTP handler;
+  # must live outside internal/ so it can be embedded at compile time and served
+  # from the distroless final image without the source tree being present.
+  api_spec:
+    in: api
+
   # Cross-cutting Prometheus counters/histograms. Not a business adapter —
   # instrumentation is imported by both handlers and the composition root.
   observability:
@@ -92,8 +98,8 @@ deps:
   observability:
     anyVendorDeps: true
 
-  # inbound adapters: service + port + domain + requestctx + observability
-  # (never business outbound adapters; observability is cross-cutting)
+  # inbound adapters: service + port + domain + requestctx + observability + api_spec
+  # (never business outbound adapters; observability and api_spec are cross-cutting)
   adapters_inbound:
     mayDependOn:
       - service
@@ -101,6 +107,7 @@ deps:
       - domain
       - requestctx
       - observability
+      - api_spec
 
   # outbound adapters: port + domain + eventschema + observability
   # (never service, never inbound)
@@ -120,6 +127,7 @@ deps:
       - requestctx
       - eventschema
       - observability
+      - api_spec
       - adapters_inbound
       - adapters_outbound
       - docs_swagger

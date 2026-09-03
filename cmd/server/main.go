@@ -378,7 +378,7 @@ func main() {
 		}
 	}
 	processedEventsRepo := pgadapter.NewProcessedEventsRepository(pool)
-	sqsConsumer, err := consumer.New(sqsClient, sqsQueueURL, log, processedEventsRepo, provSvc)
+	sqsConsumer, err := consumer.New(sqsClient, sqsQueueURL, log, processedEventsRepo, provSvc, eventbusadapter.GlueDecodeCodec{})
 	if err != nil {
 		panic(fmt.Sprintf("create SQS consumer: %v", err))
 	}
