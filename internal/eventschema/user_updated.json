@@ -42,6 +42,14 @@
     "email": {
       "type": "string",
       "format": "email"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "active",
+        "disabled",
+        "deleted"
+      ]
     }
   }
 }

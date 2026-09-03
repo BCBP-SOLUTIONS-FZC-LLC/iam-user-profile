@@ -120,6 +120,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   counterpart fix, which independently defers `DelegationStarted` and the
   `SetAvailability` call itself until `starts_at` is reached.
 
+### Fixed — Inbound-delegate sweep published a hardcoded `available` status (Bug 2, cross-service with `iam-delegation`)
+
+- **When a delegate was disabled or soft-deleted, the `UserAvailabilityChanged`
+  event published for each affected delegator hardcoded `status: "available"`**
+  instead of reading the delegator's actual row — an OOO delegator whose
+  delegate got disabled was reported as `available` with no `ooo_from`/
+  `ooo_until`, even though they were still genuinely OOO and their `delegate_id`
+  pointer had simply been cleared. Root cause: `sweepInboundDelegatesTx`
+  built the event from a synthetic `domain.Availability{Status:
+  AvailabilityAvailable}` rather than the row `ClearInboundDelegates` had
+  just updated. Fixed by changing `ClearInboundDelegates`'s `UPDATE ...
+  RETURNING` to return each affected delegator's full, actual availability
+  (status/ooo_from/ooo_until/note, delegate_id now nil) instead of bare
+  `user_id`s — `port.AvailabilityRepository.ClearInboundDelegates` now
+  returns `[]*domain.Availability`, not `[]uuid.UUID` — and building the
+  event directly from that real data. Affects both call sites that share
+  `sweepInboundDelegatesTx`: `PatchIdentity` (status→disabled) and
+  `SoftDelete`.
+- **`UserUpdatedPayload` gained an optional `status` field** — previously
+  `changed_fields` could say status changed but never what it changed *to*,
+  which left any consumer needing to react to a specific status value (e.g.
+  "disabled") with no way to do so from this event alone. Populated
+  conditionally, mirroring the existing `email` field's pattern. Additive
+  and backward-compatible (`additionalProperties: true` on
+  `UserUpdatedPayload` in both `api/asyncapi.yaml` and
+  `internal/eventschema/user_updated.json`). See `iam-delegation`'s
+  `CHANGELOG.md`/`ARCHITECTURE.md` for the Delegation Service side of Bug 2,
+  which consumes this new field to end delegations for a disabled delegate.
+
 ### Changed — Metrics moved to a dedicated port
 
 - **`/metrics` no longer shares the API's gin router/port (`APP_PORT`, 8080)** — it now serves

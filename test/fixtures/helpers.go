@@ -108,17 +108,19 @@ func (r *FakeAvailabilityRepo) ResetExpiredOOOAtomic(
 }
 
 // ClearInboundDelegates clears any delegate pointer in the fake's in-memory
-// store that points at targetUserID within tenantID, and returns the list of
-// affected user IDs. Used by tests that exercise the GDPR / disable delegate
-// sweep — most tests can rely on this stub returning nil, nil.
-func (r *FakeAvailabilityRepo) ClearInboundDelegates(_ context.Context, tenantID, targetUserID uuid.UUID) ([]uuid.UUID, error) {
-	var affected []uuid.UUID
-	for uid, a := range r.Avails {
+// store that points at targetUserID within tenantID, and returns each
+// affected delegator's actual (post-clear) availability row — mirroring the
+// production RETURNING clause — so callers under test build events from
+// real status/ooo_from/ooo_until data, not a synthetic 'available' one
+// (Bug 2). Most tests can rely on this stub returning nil, nil.
+func (r *FakeAvailabilityRepo) ClearInboundDelegates(_ context.Context, tenantID, targetUserID uuid.UUID) ([]*domain.Availability, error) {
+	var affected []*domain.Availability
+	for _, a := range r.Avails {
 		if a.TenantID != tenantID || a.DelegateID == nil || *a.DelegateID != targetUserID {
 			continue
 		}
 		a.DelegateID = nil
-		affected = append(affected, uid)
+		affected = append(affected, a)
 	}
 	return affected, nil
 }

@@ -512,7 +512,7 @@ func (r *errFindAvailRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availab
 func (r *errFindAvailRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, *domain.Availability) error) (int, error) {
 	return 0, nil
 }
-func (r *errFindAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
+func (r *errFindAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]*domain.Availability, error) {
 	return nil, nil
 }
 
@@ -534,7 +534,7 @@ func (r *failingAvailRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availab
 func (r *failingAvailRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, *domain.Availability) error) (int, error) {
 	return 0, nil
 }
-func (r *failingAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
+func (r *failingAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]*domain.Availability, error) {
 	return nil, nil
 }
 

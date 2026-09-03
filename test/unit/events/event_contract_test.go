@@ -641,6 +641,11 @@ func TestPatchIdentity_StatusDisabled_ChangedFieldsContainsStatus(t *testing.T) 
 	require.True(t, ok)
 	assert.Contains(t, payload.ChangedFields, domain.FieldStatus,
 		"changed_fields must contain status when user was disabled via PatchIdentity")
+	// Bug 2 contract gap: changed_fields alone only says status changed, not
+	// what it changed TO. A consumer (e.g. the Delegation Service reacting
+	// to a delegate being disabled) needs the new value itself.
+	require.NotNil(t, payload.Status, "payload.Status must carry the new value when status is in changed_fields")
+	assert.Equal(t, domain.UserStatusDisabled, *payload.Status)
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────

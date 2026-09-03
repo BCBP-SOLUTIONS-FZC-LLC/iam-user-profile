@@ -55,7 +55,7 @@ type errClearAvailRepo struct {
 	err error
 }
 
-func (r *errClearAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
+func (r *errClearAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]*domain.Availability, error) {
 	return nil, r.err
 }
 

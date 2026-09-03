@@ -122,6 +122,13 @@ type UserUpdatedPayload struct {
 	UserID        UserID   `json:"user_id"        validate:"required"`
 	ChangedFields []string `json:"changed_fields" validate:"dive,oneof=display_name job_title timezone locale phone credentials email username signature_key signature_image_hash signature_version_id preferred_model writing_tone templates context_documents notification_preferences status"`
 	Email         *string  `json:"email,omitempty" validate:"omitempty,email"`
+	// Status is the user's new status, populated only when "status" is in
+	// ChangedFields — mirrors Email's conditional-population pattern. Added
+	// for Bug 2: without the new value itself, a consumer (e.g. the
+	// Delegation Service reacting to a delegate being disabled) cannot tell
+	// what the status changed TO from ChangedFields alone, and status is not
+	// otherwise queryable from this event.
+	Status *UserStatus `json:"status,omitempty" validate:"omitempty,oneof=active disabled deleted"`
 }
 
 type UserAvailabilityChangedPayload struct {

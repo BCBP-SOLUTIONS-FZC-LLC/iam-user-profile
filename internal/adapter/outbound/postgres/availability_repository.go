@@ -332,13 +332,17 @@ func (w *pgxTxWrapper) QueryRow(ctx context.Context, sql string, args ...any) re
 }
 
 // ClearInboundDelegates clears every delegate_id pointer that targets
-// targetUserID within tenantID and returns the list of affected user_ids so
-// the caller (§8.7 / §8.8.16) can emit UserAvailabilityChanged per delegator
-// and invalidate their caches. The write uses the current tenant's RLS
-// context — the sweep runs on the caller's connection, so tenant scoping is
-// enforced by the policy in addition to the WHERE clause.
-func (r *AvailabilityRepository) ClearInboundDelegates(ctx context.Context, tenantID, targetUserID uuid.UUID) ([]uuid.UUID, error) {
-	var affected []uuid.UUID
+// targetUserID within tenantID and returns the affected delegators' actual,
+// post-clear availability rows (status/ooo_from/ooo_until/note as they
+// already stood — clearing the delegate pointer does not itself change the
+// delegator's own status) so the caller (§8.7 / §8.8.16) can emit an
+// accurate UserAvailabilityChanged per delegator instead of a synthetic
+// "available" one (Bug 2), and invalidate their caches. The write uses the
+// current tenant's RLS context — the sweep runs on the caller's connection,
+// so tenant scoping is enforced by the policy in addition to the WHERE
+// clause.
+func (r *AvailabilityRepository) ClearInboundDelegates(ctx context.Context, tenantID, targetUserID uuid.UUID) ([]*domain.Availability, error) {
+	var affected []*domain.Availability
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		var innerErr error
 		affected, innerErr = queryAndDrain(
@@ -347,11 +351,11 @@ func (r *AvailabilityRepository) ClearInboundDelegates(ctx context.Context, tena
 					UPDATE user_availability
 					SET delegate_id = NULL
 					WHERE tenant_id = $1 AND delegate_id = $2
-					RETURNING user_id`,
+					RETURNING user_id, status, ooo_from, ooo_until, note`,
 					tenantID, targetUserID,
 				)
 			},
-			scanUUIDRows,
+			scanClearedDelegateRows(tenantID),
 		)
 		return innerErr
 	})

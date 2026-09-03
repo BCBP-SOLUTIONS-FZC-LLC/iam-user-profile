@@ -352,12 +352,16 @@ func (s *ProvisioningService) sweepInboundDelegatesTx(txCtx context.Context, ten
 	if s.avail == nil {
 		return nil, nil
 	}
-	affected, err := s.avail.ClearInboundDelegates(txCtx, tenantID, targetUserID)
+	cleared, err := s.avail.ClearInboundDelegates(txCtx, tenantID, targetUserID)
 	if err != nil {
 		return nil, fmt.Errorf("clear inbound delegates (%s): %w", op, err)
 	}
-	if len(affected) == 0 {
+	if len(cleared) == 0 {
 		return nil, nil
+	}
+	affected := make([]uuid.UUID, len(cleared))
+	for i, a := range cleared {
+		affected[i] = a.UserID
 	}
 
 	// Emit UserAvailabilityChanged for each affected delegator so downstream
@@ -370,14 +374,16 @@ func (s *ProvisioningService) sweepInboundDelegatesTx(txCtx context.Context, ten
 		logCtx(txCtx, s.log).Warn("inbound delegate sweep: no tx-bound publisher — events dropped", "op", op, "count", len(affected))
 		return affected, nil
 	}
-	for _, uid := range affected {
-		evt := buildUserAvailabilityChangedEvent(txCtx, &domain.Availability{
-			UserID:   uid,
-			TenantID: tenantID,
-			Status:   domain.AvailabilityAvailable,
-		})
+	for _, a := range cleared {
+		// Bug 2 fix: build the event from the delegator's actual availability
+		// row (a.Status/OOOFrom/OOOUntil, as ClearInboundDelegates returned
+		// it) instead of a synthetic 'available' status — clearing the
+		// inbound delegate pointer does not change the delegator's own OOO
+		// state, so an OOO delegator whose delegate got disabled must still
+		// be reported as OOO, not silently flipped to 'available'.
+		evt := buildUserAvailabilityChangedEvent(txCtx, a)
 		if err := pub.Enqueue(txCtx, evt); err != nil {
-			return affected, fmt.Errorf("enqueue availability event for delegator %s (%s): %w", uid, op, err)
+			return affected, fmt.Errorf("enqueue availability event for delegator %s (%s): %w", a.UserID, op, err)
 		}
 	}
 	return affected, nil

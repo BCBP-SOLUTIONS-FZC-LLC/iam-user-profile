@@ -23,9 +23,13 @@ type AvailabilityRepository interface {
 	ResetExpiredOOOAtomic(ctx context.Context, enqueueFn func(ctx context.Context, avail *domain.Availability) error) (int, error)
 	// ClearInboundDelegates sets delegate_id = NULL on every user_availability
 	// row whose delegate_id points at targetUserID within tenantID, and returns
-	// the list of affected user_ids so callers can emit UserAvailabilityChanged
-	// events and invalidate their caches. LLD §8.7 J1 / §8.8.16 K1.
-	ClearInboundDelegates(ctx context.Context, tenantID, targetUserID uuid.UUID) ([]uuid.UUID, error)
+	// each affected delegator's actual, post-clear availability row (status,
+	// ooo_from, ooo_until, note as they already stood — clearing the delegate
+	// pointer does not itself change the delegator's own status) so callers
+	// build an accurate UserAvailabilityChanged event per delegator — not a
+	// synthetic 'available' one, which was Bug 2 — and invalidate their
+	// caches. LLD §8.7 J1 / §8.8.16 K1.
+	ClearInboundDelegates(ctx context.Context, tenantID, targetUserID uuid.UUID) ([]*domain.Availability, error)
 }
 
 // OOOActivator is the forward-sweep counterpart to AvailabilityRepository's

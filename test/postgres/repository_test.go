@@ -265,8 +265,26 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 	// T-65: Sweep returns exactly the two delegators that pointed at target.
 	affected, err := availRepo.ClearInboundDelegates(ctxWithGUC, tenantID, target)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []uuid.UUID{delegatorA, delegatorB}, affected,
+	affectedIDs := make([]uuid.UUID, len(affected))
+	for i, a := range affected {
+		affectedIDs[i] = a.UserID
+	}
+	assert.ElementsMatch(t, []uuid.UUID{delegatorA, delegatorB}, affectedIDs,
 		"ClearInboundDelegates must return every user_id whose delegate_id was cleared")
+
+	// Bug 2 regression: both delegators were seeded 'ooo' (with ooo_from/
+	// ooo_until) — ClearInboundDelegates must return their ACTUAL status,
+	// not a synthetic 'available', so downstream events aren't built from
+	// fabricated data.
+	for _, a := range affected {
+		assert.Equal(t, domain.AvailabilityOOO, a.Status,
+			"delegator %s's returned status must reflect its actual row, not a hardcoded 'available' (Bug 2)", a.UserID)
+		require.NotNil(t, a.OOOFrom)
+		require.NotNil(t, a.OOOUntil)
+		assert.WithinDuration(t, now, *a.OOOFrom, time.Second)
+		assert.WithinDuration(t, now.Add(24*time.Hour), *a.OOOUntil, time.Second)
+		assert.Nil(t, a.DelegateID, "returned row must reflect the just-cleared delegate_id")
+	}
 
 	// T-66: unrelated delegator's pointer is untouched.
 	var stillDelegating uuid.UUID

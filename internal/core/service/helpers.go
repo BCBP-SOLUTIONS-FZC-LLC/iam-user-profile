@@ -95,6 +95,9 @@ func buildUserUpdatedEvent(ctx context.Context, u *domain.User, changedFields []
 	if slices.Contains(changedFields, domain.FieldEmail) {
 		payload.Email = u.Email
 	}
+	if slices.Contains(changedFields, domain.FieldStatus) {
+		payload.Status = &u.Status
+	}
 	return &domain.DomainEvent{
 		ID:         uuid.New().String(),
 		Type:       domain.EventUserUpdated,

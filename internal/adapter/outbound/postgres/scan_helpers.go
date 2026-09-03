@@ -78,6 +78,29 @@ func scanUUIDRows(rows scanRows) ([]uuid.UUID, error) {
 	return out, rows.Err()
 }
 
+// scanClearedDelegateRows drains a ClearInboundDelegates
+// UPDATE ... RETURNING user_id, status, ooo_from, ooo_until, note result into
+// full domain.Availability values (Bug 2 fix: the caller needs the
+// delegator's actual, current status to build an accurate
+// UserAvailabilityChanged event — not a synthetic 'available' one).
+// tenantID is the caller's known tenant (not itself a RETURNING column,
+// since ClearInboundDelegates already scopes the UPDATE to a single tenant).
+// DelegateID is left nil: this row's delegate_id was just cleared.
+func scanClearedDelegateRows(tenantID uuid.UUID) func(scanRows) ([]*domain.Availability, error) {
+	return func(rows scanRows) ([]*domain.Availability, error) {
+		defer rows.Close()
+		var out []*domain.Availability
+		for rows.Next() {
+			a := &domain.Availability{TenantID: tenantID}
+			if err := rows.Scan(&a.UserID, &a.Status, &a.OOOFrom, &a.OOOUntil, &a.Note); err != nil {
+				return nil, err
+			}
+			out = append(out, a)
+		}
+		return out, rows.Err()
+	}
+}
+
 // scanViolationCountRows drains RLSViolationCounts's GROUP BY result.
 func scanViolationCountRows(rows scanRows) (map[string]int64, error) {
 	defer rows.Close()
