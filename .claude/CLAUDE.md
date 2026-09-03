@@ -147,7 +147,7 @@ iam-user-profile/
 │           │   ├── logger_adapter.go      # adapts Logger to pgmigrate.Runner's logging interface
 │           │   ├── maintenance.go         # MaintenanceSweeper (housekeeping DELETEs + CountProvisionalStale for compliance gauge)
 │           │   ├── migrate.go
-│           │   └── migrations/            # 000001_schema.up.sql / .down.sql (single consolidated migration)
+│           │   └── migrations/            # 000001_schema.up.sql/.down.sql (consolidated base) + 000002_ooo_activation_sweep_index (forward-OOO-activation partial index)
 │           ├── valkey/                # cache impl (go-redis/v9)
 │           │   └── cache.go
 │           ├── s3/                    # signature object store (aws-sdk-go-v2)

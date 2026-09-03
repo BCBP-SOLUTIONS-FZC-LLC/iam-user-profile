@@ -148,6 +148,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `internal/eventschema/user_updated.json`). See `iam-delegation`'s
   `CHANGELOG.md`/`ARCHITECTURE.md` for the Delegation Service side of Bug 2,
   which consumes this new field to end delegations for a disabled delegate.
+- **Bug 2a follow-up (no further changes needed on this side):** the wider
+  "nobody handles the work" scenario (Sharmila OOO, Priya disabled, no valid
+  handler) traced to four sub-gaps across three services. The two attributed
+  to this service — the incorrect availability status above, and the
+  Delegation Service never ending the affected grant — are both closed by
+  this fix and `iam-delegation`'s DLG-D26/DLG-D27 (a new
+  `DelegationEscalationRequested` event notifying tenant_admin/tenant_owner).
+  The remaining gap — Workflow Service has no fallback when a delegate
+  becomes unavailable during an active OOO window — is a separate
+  repo/team this session has no code access to; it is documented as a known
+  cross-team dependency in `iam-delegation`'s LLD §11.5b, not addressed here.
+
+### Test — Cross-service contract guard (`ValidateOOOWindow` requires `ooo_until` whenever `status=ooo`)
+
+- Found during a production-readiness review that `iam-delegation`'s internal call for creating
+  an **open-ended** delegation (no `ends_at`, a first-class case — DLG-4 Extend and its
+  review-cron exist only to serve open-ended delegations) sent `status: "ooo"` with no
+  `ooo_until` at all. `ValidateOOOWindow` (unchanged — this service's contract was always
+  correct) unconditionally rejects that combination with 422 on **both** the public and internal
+  `PUT .../availability` routes (one shared handler, `availability_handler.go`), so every
+  open-ended delegation create was silently failing in production. Confirmed live (not by
+  inspection) with a new test,
+  `TestPutAvailability_OOO_NoUntil_IamSystemCaller_ReproducesOpenEndedDelegationCreateFailure`,
+  which drives the real handler — not a fake — with an `iam-system`-role request shaped exactly
+  like `iam-delegation`'s actual HTTP client output, and observes the real 422 before any fix
+  existed. The fix landed entirely on `iam-delegation`'s side (see its matching CHANGELOG entry,
+  DLG-D29) — this test now stays as a permanent guard on this service's own validation contract,
+  not a marker expected to flip.
 
 ### Changed — Metrics moved to a dedicated port
 

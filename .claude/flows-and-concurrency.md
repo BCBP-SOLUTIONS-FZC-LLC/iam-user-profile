@@ -26,8 +26,8 @@
 
 Whenever a user becomes non-usable as a delegate — soft-delete (endpoint 17) **and** status → `disabled` (via PATCH) — the service calls `sweepInboundDelegatesTx` **inside** the same `RunInTx` block that owns the users UPDATE. Everything commits atomically:
 
-1. `availabilityRepo.ClearInboundDelegates(txCtx, tenantID, userID)` — UPDATEs every `user_availability` row where `delegate_id = userID` to `NULL` (partial index `idx_user_avail_delegate` scopes the scan) and returns the affected user IDs via `RETURNING`.
-2. For each affected delegator, `pub.EnqueueCtx(txCtx, UserAvailabilityChanged)` — enqueued via the **tx-bound publisher** so events commit atomically with the write.
+1. `availabilityRepo.ClearInboundDelegates(txCtx, tenantID, userID)` — UPDATEs every `user_availability` row where `delegate_id = userID` to `NULL` (partial index `idx_user_avail_delegate` scopes the scan) and returns each affected delegator's **full, actual availability row** (`status`/`ooo_from`/`ooo_until`/`note`, `delegate_id` now nil) via `RETURNING user_id, status, ooo_from, ooo_until, note` — `[]*domain.Availability`, not bare user IDs (`port.AvailabilityRepository.ClearInboundDelegates`'s return type, changed from `[]uuid.UUID`).
+2. For each affected delegator, `pub.EnqueueCtx(txCtx, UserAvailabilityChanged)` built directly from that returned row — enqueued via the **tx-bound publisher** so events commit atomically with the write. **Bug fix (Bug 2):** this used to build the event from a synthetic `domain.Availability{Status: available}` regardless of the delegator's real status — an OOO delegator whose delegate got disabled was wrongly reported as `available` with no `ooo_from`/`ooo_until`. Fixed by reading the actual row (step 1's widened `RETURNING`) instead of hardcoding it.
 3. Only after the tx commits: `invalidateDelegatorCaches(ctx, ...)` deletes `up:user:{tenant}:{delegator}` and `up:llmctx:{tenant}:{delegator}` for each affected delegator. Post-commit is deliberate — cache invalidation before commit could cache stale reads.
 
 A crash between the primary write and the sweep is impossible: they're the same transaction. The old design ran the sweep post-commit with the parent `ctx` (no tx-bound publisher), silently dropping events.
@@ -44,24 +44,27 @@ When user requests `GET /api/v1/users/:id` (self) before Event Consumer has run:
 
 1. **User** → Delegation Service (`iam-delegation`) `POST /delegations`.
 2. **Delegation Service (pre-flight):** Validate delegate active + same tenant (fails fast → 422).
-3. **Delegation Service** → User Profile `PUT /internal/users/:id/availability` with OOO details.
-4. **User Profile:** Re-validate delegate (defense-in-depth); fail 422 if race detected.
+3. **Delegation Service** → User Profile `PUT /internal/users/:id/availability` with OOO details — **skipped entirely if `starts_at` is genuinely in the future** (DLG-D25 cross-service future-OOO bug fix): Delegation Service creates the row `scheduled` instead and its own `delegation-activation` cron makes this call later, once `starts_at` is reached.
+4. **User Profile:** Re-validate delegate (defense-in-depth); fail 422 if race detected. **`SetAvailability` also guards on its own side**: even when called immediately, if the request's `ooo_from` is in the future (more than clock-skew tolerance), the row keeps the caller's *current* status — the OOO window fields are persisted, but `status` only flips to `ooo` once User Profile's own forward sweep (`ActivatePendingOOO`, see below) reaches `ooo_from`. Belt-and-suspenders with step 3: this guard holds regardless of what any caller sends.
 5. **User Profile:** `RunInTx{ UPSERT user_availability; Enqueue user.availability.changed }`.
 6. **Delegation Service (only if step 5 succeeded):** `RunInTx{ INSERT delegations; Enqueue DelegationStarted }`.
 
 **Order matters:** User Profile is called *before* the Delegation Service commits its delegation row. This guarantees no `DelegationStarted` without a matching `user_availability` record.
 
+**Delegate disabled while a delegation is active (Bug 2/2a):** `PatchIdentity(status=disabled)` runs the inbound-delegate sweep above (clears the pointer, publishes an accurate `UserAvailabilityChanged`) — but ending the now-orphaned `delegations` row is Delegation Service's job, not User Profile's: it consumes this service's `UserUpdated{status:disabled}` event on `iam.user.events` (a second SNS subscription onto its `delegation-cascade-q`, filtered `EventType=user.updated`) and calls `EndForDisabledDelegate`, which ends the delegation (`ended_reason=delegate_disabled`) and emits `DelegationEscalationRequested` to `tenant_admin`/`tenant_owner`. See `iam-delegation`'s LLD §11.5a/§11.5b for the full cascade — this service's only role is publishing the `status` field on `UserUpdated` (added for this reason; `changed_fields` alone can't say what status changed *to*).
+
 ## OOO expiry sweep (background, runOOOSweep)
 
-`runOOOSweep` runs on `OOO_SWEEP_INTERVAL_SECONDS` (default 60 s) in a background goroutine started by `main.go`. **Requires the `sysPool` (BYPASSRLS) — set `SYSTEM_DATABASE_URL` in production** or the sweep degrades to a no-op with an error log per tick.
+`runOOOSweep` runs on `OOO_SWEEP_INTERVAL_SECONDS` (default 60 s) in a background goroutine started by `main.go`. **Requires the `sysPool` (BYPASSRLS) — set `SYSTEM_DATABASE_URL` in production** or the sweep degrades to a no-op with an error log per tick. Each tick calls **both** sweeps below, in order — activation first, then expiry — every tick, not on separate schedules.
 
-1. `availSvc.SweepExpiredOOO(ctx)` calls `repo.ResetExpiredOOOAtomic(ctx, enqueueFn)`, which:
+1. `availSvc.ActivatePendingOOO(ctx)` calls `repo.ActivatePendingOOOAtomic(ctx, enqueueFn)` first (cross-service future-OOO bug fix, DLG-D25) — the forward direction, activating a row whose `ooo_from` has been reached but whose `status` isn't `ooo` yet (deferred there by `SetAvailability`'s future-`ooo_from` guard above). A single `UPDATE ... RETURNING` handles two outcomes: if `ooo_until` is still ahead (or unset), it activates (`status → ooo`); if `ooo_until` has *also* already elapsed (the service was down through the whole window), it clears the stale scheduling fields instead of activating a window that's already closed. Type-asserted via the optional `port.OOOActivator` capability interface, not a required method on `AvailabilityRepository` — avoids touching the many hand-rolled test fakes that implement only the core interface; no-ops with a log if the injected repo doesn't implement it (the real `*postgres.AvailabilityRepository` always does).
+2. `availSvc.SweepExpiredOOO(ctx)` calls `repo.ResetExpiredOOOAtomic(ctx, enqueueFn)` second — the expiry direction:
    - Uses `sysPool.Query` to SELECT expired candidates cross-tenant.
    - Opens a per-row `sysPool.BeginTx`, UPDATEs the row with a CAS predicate that re-checks expiry (so a concurrent user PUT flipping back to `available` doesn't double-emit), then invokes `enqueueFn(ctx, tx, &Availability{})` — publisher enqueues the event on the same transaction, commits together.
-2. Each row is processed independently — one failing publish does not block the others.
-3. Returns the count of successfully reset rows plus the first error (if any).
+3. Each row (in either sweep) is processed independently — one failing publish does not block the others.
+4. Both return the count of successfully processed rows plus the first error (if any); `runOOOSweep` aggregates both errors for its shared exponential backoff (up to 10 min on repeated failures of either sweep).
 
-**Event envelope fields emitted:** `id` (UUID), `type` = `"user.availability.changed"`, `time`, `specversion` = `"1"`, `actor` (system), `tenant_id`, `subject` (user_id).
+**Event envelope fields emitted (both sweeps):** `id` (UUID), `type` = `"user.availability.changed"`, `time`, `specversion` = `"1"`, `actor` (system), `tenant_id`, `subject` (user_id). New migration `000002_ooo_activation_sweep_index` (`CREATE INDEX CONCURRENTLY user_availability_ooo_activation_idx ON user_availability (ooo_from) WHERE status <> 'ooo' AND ooo_from IS NOT NULL`) keeps the activation sweep's candidate SELECT cheap, mirroring `idx_user_avail_ooo`'s role for expiry.
 
 ## GDPR soft-delete (Endpoint 17, 8.7)
 
