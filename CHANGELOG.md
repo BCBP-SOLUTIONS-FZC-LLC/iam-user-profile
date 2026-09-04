@@ -8,6 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — schema-gov extract drift (missing consumed-event schema file)
+
+- **`internal/eventschema/tenant_offboarded.json` was missing**, failing CI's
+  `schema-gov extract --check`. `schema-gov` extracts a schema file for every message in
+  `api/asyncapi.yaml` — published or consumed, no filter — so this service's *consumed*-only
+  `TenantOffboardedPayload` (produced by `iam-realm-provisioner`) needed a file too.
+- **Widened `TenantOffboardedPayload` in `api/asyncapi.yaml`** to match the real owner's fields
+  (`tenant_id`, `realm`, `export_s3_key`, `offboarded_at` — was `tenant_id` only) before
+  generating the file, since `schema-registry.yml`'s `register` step pushes every file in
+  `internal/eventschema/` to the shared `iam-events` Glue registry unconditionally — an
+  as-extracted stub would have pushed an incomplete, competing definition of a schema this
+  service doesn't own. Kept `additionalProperties: true` per `schema-gov validate`'s Pass 5
+  open-schema guard (platform-wide rule, no `false` allowed) — `iam-realm-provisioner`'s own
+  `asyncapi.yaml` currently uses `false` there, which is a bug on their side, not replicated
+  here.
+- **No Go code changes** — `tenant_offboarded.json` is not `go:embed`'d; `eventschema.ByEventType`
+  only covers this service's own four published events. See LLD rev 0.48.
+
 ### Fixed — go-arch-lint cross-adapter dependency violations
 
 - **`.go-arch-lint.yml` had drifted from the actual package layout** and CI's `go-arch-lint` job

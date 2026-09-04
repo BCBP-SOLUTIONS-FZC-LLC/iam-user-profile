@@ -25,6 +25,22 @@ etc.) are snake_case to satisfy `schema-gov validate`'s Pass 7 coverage rule
 (CHANGELOG.md). That is a source-file convention only and does not dictate the
 registered Glue schema name.
 
+**A fifth file, `tenant_offboarded.json`, also lives in `internal/eventschema/` — it is not
+one of "the four" above.** `TenantOffboarded` is a *consumed* event (produced by the Realm
+Provisioner); this service never publishes it, never embeds its schema via `//go:embed`, and
+never validates against it at runtime — `eventschema.ByEventType` (`schemas.go`) only covers
+the four published events. The file exists solely because `schema-gov extract` (LLD rev 0.48)
+derives a schema file for every message in `api/asyncapi.yaml`, published or consumed alike,
+with no filter — and `schema-gov register` then loads *every* file in `--schema-dir`
+unconditionally, so this file also gets pushed to the shared `iam-events` Glue registry on
+every `schema-registry.yml` run. It is kept deliberately structurally equivalent to
+`iam-realm-provisioner`'s own `TenantOffboardedPayload` so that push is always an
+UNCHANGED/compatible no-op against the real owner's registration, never a competing
+definition. **If you ever see `TenantOffboarded [NEW VERSION]` in a `schema-registry.yml` run
+against this repo, stop and investigate** — it means this file has drifted from the real
+owner's shape (or the owner's shape changed and this file wasn't updated to match) before
+being registered.
+
 ## Pre-deploy checklist
 
 Run this once, in the target AWS account, before every promotion to a new

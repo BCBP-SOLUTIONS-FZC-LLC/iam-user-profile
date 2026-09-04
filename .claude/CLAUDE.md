@@ -106,12 +106,13 @@ iam-user-profile/
 │   │       ├── validator.go           # ValidateDisplayName, ValidatePhone, ValidateTone, etc.
 │   │       ├── helpers.go
 │   │       └── logging.go
-│   ├── eventschema/                   # JSON Schemas (draft-07) the four domain event payloads validate against
-│   │   ├── schemas.go                 # embeds the JSON files below + ByEventType map (event type → schema bytes); consumed by eventbus.ValidatingCodec
+│   ├── eventschema/                   # JSON Schemas (draft-07), one per api/asyncapi.yaml message (published + consumed) — derived via `schema-gov extract`, CI-enforced (`schema-gov extract --check`, validate-test.yml)
+│   │   ├── schemas.go                 # embeds the four *published*-event JSON files below + ByEventType map (event type → schema bytes); consumed by eventbus.ValidatingCodec. tenant_offboarded.json is NOT embedded here — it's a schema-gov governance artifact for the one *consumed* message (TenantOffboarded); this service never validates its own inbound payload against it
 │   │   ├── user_provisioned.json
 │   │   ├── user_updated.json
 │   │   ├── user_availability_changed.json
-│   │   └── user_deleted.json
+│   │   ├── user_deleted.json
+│   │   └── tenant_offboarded.json     # consumed-message schema, present for schema-gov parity only — not go:embed'd. Kept structurally in sync with iam-realm-provisioner's own TenantOffboardedPayload (the real owner) so `schema-gov register`'s next run treats it as an unchanged no-op against the shared `iam-events` Glue registry, not a competing definition — see api/asyncapi.yaml's TenantOffboardedPayload description for the additionalProperties:true rationale (schema-gov's Pass 5 open-schema guard forbids `false` platform-wide; iam-realm-provisioner's own asyncapi.yaml has drifted to `false`, which is their bug, not matched here)
 │   ├── glueformat/                    # AWS Glue Schema Registry wire-format header (prepend/strip) — shared by eventbus.GlueCodec (encode) and consumer's DecodeCodec (decode) so adapters_inbound never imports adapters_outbound (go-arch-lint)
 │   │   └── glueformat.go
 │   └── adapter/

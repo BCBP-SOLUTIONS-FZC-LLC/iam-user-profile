@@ -1576,16 +1576,32 @@ components:
       type: object
       required:
         - tenant_id
+        - realm
+        - export_s3_key
+        - offboarded_at
       additionalProperties: true
       description: |
         Canonical schema owned by the Realm Provisioner (tenant-offboarding-workflow.md).
-        Documented here only as this service's consumer-side contract (LLD §7.1, §8.7a) —
-        verify against the upstream spec before relying on fields beyond tenant_id.
+        Documented here as this service's consumer-side contract (LLD §7.1, §8.7a) — required
+        fields/properties match the upstream iam-realm-provisioner asyncapi.yaml definition
+        (which, as of this writing, has drifted to `additionalProperties: false` there — that
+        violates this platform's own open-schema guard, so this copy deliberately keeps
+        `additionalProperties: true` per `schema-gov validate`'s Pass 5, rather than
+        replicating that drift). Kept in sync so `schema-gov register` treats this service's
+        local copy as an unchanged/compatible no-op against the real owner's registered
+        version in the shared `iam-events` Glue registry, rather than pushing a competing
+        definition. This service's own scrub logic only reads tenant_id.
       properties:
         tenant_id:
           type: string
           format: uuid
           description: The tenant to scrub. Drives the batched scrub loop in LLD §8.7a.
+        realm:
+          type: string
+          description: Keycloak realm name. Not read by this service — present for schema parity with the upstream definition.
+        export_s3_key:
+          type: string
+          description: S3 object key of the pre-deletion tenant data export. Not read by this service — present for schema parity with the upstream definition.
         offboarded_at:
           type: string
           format: date-time
