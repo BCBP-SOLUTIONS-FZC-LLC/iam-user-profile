@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/jackc/pgx/v5"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -112,6 +111,8 @@ func findRepoRoot() string {
 
 type nopLogger struct{}
 
+func (nopLogger) Debug(msg string, fields map[string]any) {}
+func (nopLogger) Info(msg string, fields map[string]any)  {}
 func (nopLogger) Warn(msg string, fields map[string]any)  {}
 func (nopLogger) Error(msg string, fields map[string]any) {}
 
@@ -508,10 +509,10 @@ func (r *errFindAvailRepo) Upsert(_ context.Context, _ *domain.Availability, _ *
 func (r *errFindAvailRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
 	return nil, nil
 }
-func (r *errFindAvailRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, pgx.Tx, *domain.Availability) error) (int, error) {
+func (r *errFindAvailRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, *domain.Availability) error) (int, error) {
 	return 0, nil
 }
-func (r *errFindAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
+func (r *errFindAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]*domain.Availability, error) {
 	return nil, nil
 }
 
@@ -530,10 +531,10 @@ func (r *failingAvailRepo) Upsert(_ context.Context, _ *domain.Availability, _ *
 func (r *failingAvailRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
 	return nil, nil
 }
-func (r *failingAvailRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, pgx.Tx, *domain.Availability) error) (int, error) {
+func (r *failingAvailRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, *domain.Availability) error) (int, error) {
 	return 0, nil
 }
-func (r *failingAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
+func (r *failingAvailRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]*domain.Availability, error) {
 	return nil, nil
 }
 

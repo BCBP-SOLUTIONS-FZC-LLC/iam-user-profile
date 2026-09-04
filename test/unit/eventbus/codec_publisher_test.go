@@ -12,6 +12,7 @@ import (
 	"time"
 
 	eventbus "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
+	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -38,20 +39,14 @@ func (m *mockTx) Exec(_ context.Context, sql string, args ...any) (pgconn.Comman
 	return pgconn.CommandTag{}, m.execErr
 }
 
-// ── noopValidator ─────────────────────────────────────────────────────────────
-// noopValidator is a permissive eventbus.Validator test double for Publisher
-// tests that don't care about schema content.
-type noopValidator struct{}
+// ── failingCodec ──────────────────────────────────────────────────────────────
+type failingCodec struct{ err error }
 
-func (noopValidator) Validate(_ context.Context, _ string, _ json.RawMessage) error { return nil }
-
-// ── failingValidator ──────────────────────────────────────────────────────────
-// failingValidator is a Validator that always returns an error from Validate.
-// It is used to exercise the validation-error path in Publisher.Enqueue.
-type failingValidator struct{}
-
-func (failingValidator) Validate(_ context.Context, _ string, _ json.RawMessage) error {
-	return fmt.Errorf("validation failure")
+func (f failingCodec) Encode(context.Context, string, json.RawMessage) ([]byte, string, error) {
+	return nil, "", f.err
+}
+func (f failingCodec) Decode(context.Context, string, []byte) (json.RawMessage, error) {
+	return nil, f.err
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -240,14 +235,14 @@ func TestSchemaValidator_Validate_UserAvailabilityChanged_ValidPayload(t *testin
 
 // EB-14: New returns a non-nil Publisher.
 func TestPublisher_New_NotNil(t *testing.T) {
-	pub := eventbus.New("test-service", noopValidator{})
+	pub := eventbus.New("test-service", eventbus.NoopCodec{})
 
 	assert.NotNil(t, pub, "New must return a non-nil Publisher")
 }
 
 // EB-15: Enqueue inserts into the outbox_events table on the happy path.
 func TestPublisher_Enqueue_Success(t *testing.T) {
-	pub := eventbus.New("test-service", noopValidator{})
+	pub := eventbus.New("test-service", eventbus.NoopCodec{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -262,7 +257,7 @@ func TestPublisher_Enqueue_Success(t *testing.T) {
 		},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.NoError(t, err)
 	assert.Contains(t, tx.execSQL, "outbox_events",
@@ -271,7 +266,7 @@ func TestPublisher_Enqueue_Success(t *testing.T) {
 
 // EB-16: Enqueue returns an error when the validator fails.
 func TestPublisher_Enqueue_ValidationError(t *testing.T) {
-	pub := eventbus.New("test-service", failingValidator{})
+	pub := eventbus.New("test-service", failingCodec{err: fmt.Errorf("validation failure")})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -279,7 +274,7 @@ func TestPublisher_Enqueue_ValidationError(t *testing.T) {
 		Data:     domain.UserProvisionedPayload{},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "validate event",
@@ -290,7 +285,7 @@ func TestPublisher_Enqueue_ValidationError(t *testing.T) {
 
 // EB-17: Enqueue propagates the tx.Exec error back to the caller.
 func TestPublisher_Enqueue_TxExecError(t *testing.T) {
-	pub := eventbus.New("test-service", noopValidator{})
+	pub := eventbus.New("test-service", eventbus.NoopCodec{})
 	tx := &mockTx{execErr: fmt.Errorf("tx exec failed")}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -303,7 +298,7 @@ func TestPublisher_Enqueue_TxExecError(t *testing.T) {
 		},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.Error(t, err, "Enqueue must propagate tx.Exec errors")
 }
@@ -325,7 +320,7 @@ func (f *fakeLogger) Error(msg string, _ map[string]any) { f.errorMsg = msg }
 // emits a Debug trace, not an Error one.
 func TestPublisher_WithLogger_Enqueue_Success_LogsDebug(t *testing.T) {
 	log := &fakeLogger{}
-	pub := eventbus.New("test-service", noopValidator{}).WithLogger(log)
+	pub := eventbus.New("test-service", eventbus.NoopCodec{}).WithLogger(log)
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -340,7 +335,7 @@ func TestPublisher_WithLogger_Enqueue_Success_LogsDebug(t *testing.T) {
 		},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.NoError(t, err)
 	assert.Equal(t, "outbox.Enqueue", log.debugMsg, "success must log a Debug trace")
@@ -351,7 +346,7 @@ func TestPublisher_WithLogger_Enqueue_Success_LogsDebug(t *testing.T) {
 // Enqueue (tx.Exec error) logs through Error when a Logger is attached.
 func TestPublisher_WithLogger_Enqueue_TxExecError_LogsError(t *testing.T) {
 	log := &fakeLogger{}
-	pub := eventbus.New("test-service", noopValidator{}).WithLogger(log)
+	pub := eventbus.New("test-service", eventbus.NoopCodec{}).WithLogger(log)
 	tx := &mockTx{execErr: fmt.Errorf("tx exec failed")}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -364,7 +359,7 @@ func TestPublisher_WithLogger_Enqueue_TxExecError_LogsError(t *testing.T) {
 		},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.Error(t, err)
 	assert.Equal(t, "outbox.Enqueue failed", log.errorMsg, "tx.Exec failure must log an Error trace")
@@ -373,7 +368,7 @@ func TestPublisher_WithLogger_Enqueue_TxExecError_LogsError(t *testing.T) {
 // TestPublisher_NoLogger_Enqueue_DoesNotPanic verifies Enqueue is safe to
 // call without ever attaching a Logger (the pre-existing, most common path).
 func TestPublisher_NoLogger_Enqueue_DoesNotPanic(t *testing.T) {
-	pub := eventbus.New("test-service", noopValidator{})
+	pub := eventbus.New("test-service", eventbus.NoopCodec{})
 	tx := &mockTx{execErr: fmt.Errorf("tx exec failed")}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -387,13 +382,13 @@ func TestPublisher_NoLogger_Enqueue_DoesNotPanic(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() {
-		_ = pub.Enqueue(context.Background(), tx, event)
+		_ = pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 	})
 }
 
 // EB-18: Enqueue returns an error when the event payload cannot be marshaled to JSON.
 func TestPublisher_Enqueue_UnmarshalablePayload_Error(t *testing.T) {
-	pub := eventbus.New("test-service", noopValidator{})
+	pub := eventbus.New("test-service", eventbus.NoopCodec{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -402,7 +397,7 @@ func TestPublisher_Enqueue_UnmarshalablePayload_Error(t *testing.T) {
 		Data: make(chan struct{}),
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.Error(t, err, "unmarshalable payload must return a json.Marshal error")
 	// tx.Exec must NOT have been called since marshal failed before insertEnvelope.
@@ -412,7 +407,7 @@ func TestPublisher_Enqueue_UnmarshalablePayload_Error(t *testing.T) {
 // EB-19: Enqueue returns an error when the envelope exceeds 240 KB (SNS hard limit).
 // outbox.Enqueue enforces a 240 KB guard before the INSERT.
 func TestPublisher_Enqueue_OversizedEnvelope_Error(t *testing.T) {
-	pub := eventbus.New("test-service", noopValidator{})
+	pub := eventbus.New("test-service", eventbus.NoopCodec{})
 	tx := &mockTx{}
 
 	// 250 KB string embedded in Data ensures the marshaled envelope exceeds 240 KB.
@@ -424,7 +419,7 @@ func TestPublisher_Enqueue_OversizedEnvelope_Error(t *testing.T) {
 		Data: map[string]string{"large": largeStr},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.Error(t, err, "oversized envelope must be rejected before Exec")
 	assert.Contains(t, err.Error(), "exceeds",
@@ -435,7 +430,7 @@ func TestPublisher_Enqueue_OversizedEnvelope_Error(t *testing.T) {
 
 // EB-20: Enqueue with optional IPAddress and UserAgent does not panic.
 func TestPublisher_Enqueue_WithOptionalFields_NoError(t *testing.T) {
-	pub := eventbus.New("test-service", noopValidator{})
+	pub := eventbus.New("test-service", eventbus.NoopCodec{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:      domain.EventUserUpdated,
@@ -450,7 +445,7 @@ func TestPublisher_Enqueue_WithOptionalFields_NoError(t *testing.T) {
 		},
 	}
 
-	err := pub.Enqueue(context.Background(), tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 
 	require.NoError(t, err)
 	assert.Contains(t, tx.execSQL, "outbox_events")
@@ -458,7 +453,7 @@ func TestPublisher_Enqueue_WithOptionalFields_NoError(t *testing.T) {
 
 // EB-21: Two sequential Enqueue calls on independent mockTx values each INSERT once.
 func TestPublisher_Enqueue_TwoCalls_BothInsert(t *testing.T) {
-	pub := eventbus.New("test-service", noopValidator{})
+	pub := eventbus.New("test-service", eventbus.NoopCodec{})
 
 	for i := 0; i < 2; i++ {
 		tx := &mockTx{}
@@ -470,7 +465,7 @@ func TestPublisher_Enqueue_TwoCalls_BothInsert(t *testing.T) {
 				DeletedAt: validTime(),
 			},
 		}
-		err := pub.Enqueue(context.Background(), tx, event)
+		err := pub.Enqueue(pgadapter.WithTx(context.Background(), tx), event)
 		require.NoError(t, err, "call %d must succeed", i+1)
 		assert.Contains(t, tx.execSQL, "outbox_events", "call %d must INSERT into outbox_events", i+1)
 	}
@@ -484,7 +479,7 @@ func TestPublisher_Enqueue_WithOtelSpan_PopulatesTraceIDs(t *testing.T) {
 	ctx, span := tracer.Start(context.Background(), "test-operation")
 	defer span.End()
 
-	pub := eventbus.New("test-service", noopValidator{})
+	pub := eventbus.New("test-service", eventbus.NoopCodec{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -492,7 +487,7 @@ func TestPublisher_Enqueue_WithOtelSpan_PopulatesTraceIDs(t *testing.T) {
 		Data:     domain.UserProvisionedPayload{UserID: uuid.New(), Email: "test@example.com", Source: domain.UserSourceLocal},
 	}
 
-	err := pub.Enqueue(ctx, tx, event)
+	err := pub.Enqueue(pgadapter.WithTx(ctx, tx), event)
 	require.NoError(t, err)
 	// The span context is valid → WithTraceID and WithCorrelationID opts are set
 	assert.Contains(t, tx.execSQL, "outbox_events")

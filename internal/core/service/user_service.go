@@ -289,7 +289,7 @@ func (s *UserService) UpdateUser(ctx context.Context, tenantID, userID uuid.UUID
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok && len(changedFields) > 0 {
-			return pub.EnqueueCtx(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields))
+			return pub.Enqueue(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields))
 		}
 		return nil
 	})
@@ -375,7 +375,7 @@ func (s *UserService) GetUserForSignatureUpdate(ctx context.Context, tenantID, u
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, []string{domain.FieldSignatureKey, domain.FieldSignatureImageHash, domain.FieldSignatureVersionID}))
+			return pub.Enqueue(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, []string{domain.FieldSignatureKey, domain.FieldSignatureImageHash, domain.FieldSignatureVersionID}))
 		}
 		return nil
 	})
@@ -415,7 +415,7 @@ func (s *UserService) ClearSignature(ctx context.Context, tenantID, userID uuid.
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, []string{domain.FieldSignatureKey, domain.FieldSignatureImageHash}))
+			return pub.Enqueue(txCtx, buildUserFieldsUpdatedEvent(txCtx, tenantID, userID, []string{domain.FieldSignatureKey, domain.FieldSignatureImageHash}))
 		}
 		return nil
 	})
@@ -496,7 +496,7 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserProvisionedEvent(txCtx, newUser))
+			return pub.Enqueue(txCtx, buildUserProvisionedEvent(txCtx, newUser))
 		}
 		return nil
 	})

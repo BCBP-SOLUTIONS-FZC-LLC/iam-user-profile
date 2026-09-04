@@ -7,7 +7,6 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 type SetAvailabilityInput struct {
@@ -103,9 +102,26 @@ func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, use
 	if _, err := s.users.FindByID(ctx, tenantID, userID); err != nil {
 		return nil, err
 	}
+	effectiveStatus := input.Status
 	if input.Status == domain.AvailabilityOOO {
 		if err := s.validateOOOWindow(input.OOOFrom, input.OOOUntil); err != nil {
 			return nil, err
+		}
+		// Future-dated OOO must not activate immediately (cross-service bug
+		// fix, LLD §8.6a): a delegation created ahead of its starts_at would
+		// otherwise show the user as OOO — and route work to their delegate
+		// — before the actual leave begins. Persist the window and defer
+		// activation to the forward sweep (ActivatePendingOOO), which flips
+		// status to ooo once ooo_from is reached. Enforced here regardless
+		// of what the caller (e.g. the Delegation Service) requests as
+		// status, so a caller need not itself wait for starts_at before
+		// calling this endpoint.
+		if input.OOOFrom.After(time.Now().UTC()) {
+			current, err := s.avail.FindByUserID(ctx, tenantID, userID)
+			if err != nil {
+				return nil, err
+			}
+			effectiveStatus = current.Status
 		}
 	}
 	if input.DelegateID != nil {
@@ -120,7 +136,7 @@ func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, use
 	avail := &domain.Availability{
 		UserID:     userID,
 		TenantID:   tenantID,
-		Status:     input.Status,
+		Status:     effectiveStatus,
 		OOOFrom:    input.OOOFrom,
 		OOOUntil:   input.OOOUntil,
 		DelegateID: input.DelegateID,
@@ -132,7 +148,7 @@ func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, use
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.EnqueueCtx(txCtx, buildUserAvailabilityChangedEvent(txCtx, avail))
+			return pub.Enqueue(txCtx, buildUserAvailabilityChangedEvent(txCtx, avail))
 		}
 		return nil
 	})
@@ -178,8 +194,8 @@ func (s *AvailabilityService) SweepExpiredOOO(ctx context.Context) (int64, error
 	// the commits; running it inside the tx callback would let a cache failure
 	// roll back the DB reset (undesirable — cache is a soft dependency).
 	var reset []*domain.Availability
-	count, err := s.avail.ResetExpiredOOOAtomic(ctx, func(txCtx context.Context, tx pgx.Tx, a *domain.Availability) error {
-		if enqErr := s.pub.Enqueue(txCtx, tx, buildUserAvailabilityChangedEvent(txCtx, a)); enqErr != nil {
+	count, err := s.avail.ResetExpiredOOOAtomic(ctx, func(txCtx context.Context, a *domain.Availability) error {
+		if enqErr := s.pub.Enqueue(txCtx, buildUserAvailabilityChangedEvent(txCtx, a)); enqErr != nil {
 			return enqErr
 		}
 		reset = append(reset, a)
@@ -194,6 +210,53 @@ func (s *AvailabilityService) SweepExpiredOOO(ctx context.Context) (int64, error
 			s.cache.LLMContextKey(a.TenantID, a.UserID),
 		); delErr != nil {
 			logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "ooo_sweep",
+				"tenant_id", a.TenantID, "user_id", a.UserID, "error", delErr.Error())
+		}
+	}
+	return int64(count), err
+}
+
+// ActivatePendingOOO flips every scheduled-but-not-yet-active OOO row whose
+// ooo_from has been reached to status=ooo (or, if ooo_until also already
+// elapsed before the row was ever activated, clears the stale scheduling
+// fields instead), emitting a UserAvailabilityChanged event atomically with
+// each UPDATE — the forward-sweep half of the cross-service future-OOO bug
+// fix (LLD §8.6a), counterpart to SweepExpiredOOO's expiry-direction sweep.
+//
+// s.avail must implement port.OOOActivator (the real repository always
+// does); if it doesn't — a test double that only implements the core
+// interface — this is a no-op, logged so the gap is visible.
+func (s *AvailabilityService) ActivatePendingOOO(ctx context.Context) (int64, error) {
+	activator, ok := s.avail.(port.OOOActivator)
+	if !ok {
+		logCtx(ctx, s.log).Warn("OOO activation sweep skipped — repository does not implement OOOActivator")
+		return 0, nil
+	}
+	if s.pub == nil {
+		logCtx(ctx, s.log).Warn("OOO activation sweep skipped — no event publisher configured")
+		return 0, nil
+	}
+
+	// Collect activated users during the atomic pass so cache invalidation runs
+	// after the commits; running it inside the tx callback would let a cache
+	// failure roll back the DB update (undesirable — cache is a soft dependency).
+	var activated []*domain.Availability
+	count, err := activator.ActivatePendingOOOAtomic(ctx, func(txCtx context.Context, a *domain.Availability) error {
+		if enqErr := s.pub.Enqueue(txCtx, buildUserAvailabilityChangedEvent(txCtx, a)); enqErr != nil {
+			return enqErr
+		}
+		activated = append(activated, a)
+		return nil
+	})
+
+	// Best-effort cache invalidation for successfully updated users. cache.Delete
+	// failures do not roll back the sweep — the short TTL will self-heal.
+	for _, a := range activated {
+		if delErr := s.cache.Delete(ctx,
+			s.cache.UserKey(a.TenantID, a.UserID),
+			s.cache.LLMContextKey(a.TenantID, a.UserID),
+		); delErr != nil {
+			logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "ooo_activation_sweep",
 				"tenant_id", a.TenantID, "user_id", a.UserID, "error", delErr.Error())
 		}
 	}

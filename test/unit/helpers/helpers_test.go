@@ -90,7 +90,7 @@ func TestActorFromContext_ValidRC_ReturnsUserID(t *testing.T) {
 	t.Parallel()
 	tenantID, callerID, targetID := uuid.New(), uuid.New(), uuid.New()
 	repo := &minimalUserRepo{user: fixtures.NewUser(tenantID, targetID)}
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(),
 		&fixtures.FakeTxRunner{Publisher: pub},
@@ -120,7 +120,7 @@ func TestActorFromContext_IamSystemRole_ReturnsActorSystem(t *testing.T) {
 	t.Parallel()
 	tenantID, callerID, targetID := uuid.New(), uuid.New(), uuid.New()
 	repo := &minimalUserRepo{user: fixtures.NewUser(tenantID, targetID)}
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(),
 		&fixtures.FakeTxRunner{Publisher: pub},
@@ -151,7 +151,7 @@ func TestActorFromContext_NoRC_FallsBackToActorSystem(t *testing.T) {
 	t.Parallel()
 	tenantID, targetID := uuid.New(), uuid.New()
 	repo := &minimalUserRepo{user: fixtures.NewUser(tenantID, targetID)}
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(
 		repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(),
 		&fixtures.FakeTxRunner{Publisher: pub},

@@ -12,12 +12,13 @@ import (
 	"context"
 	"fmt"
 	"os"
-
 	"strconv"
+	"sync"
 	"time"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"go.opentelemetry.io/otel"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
@@ -30,18 +31,35 @@ import (
 )
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
 	// Same Zap-backed logger the main server builds via platform-gincommon,
-	// so reconciler logs land in the same sink/format as everything else —
-	// this binary has no gin engine to wire ObservabilityMiddlewares into,
-	// but logger.NewLogger has no such dependency.
+	// so reconciler logs land in the same sink/format as everything else.
 	log, err := logger.NewLogger(envOr("APP_ENV", "dev"))
 	if err != nil {
 		die("failed to init logger: %v", err)
 	}
+	// Same TracerProvider as cmd/server so spans from this job export through
+	// gincommon's OTLP pipeline when the collector is set.
+	shutdownTracing := gincommon.InitTracingFromEnv()
+	defer shutdownTracing()
 	defer func() { _ = gincommon.Shutdown(log) }()
+
+	serviceName := envOr("APP_NAME", "iam-user-profile-reconciler")
+	// Prime gincommon's metrics-init API so Register() picks up
+	// {service, version} const labels, matching cmd/server and
+	// iam-realm-provisioner's reconciler. There is no /metrics listener
+	// on this CronJob; the collectors still have to exist because the
+	// job increments them.
+	_ = gincommon.ObservabilityMiddlewares(gincommon.Config{
+		Logger:       log,
+		ServiceName:  serviceName,
+		BuildVersion: envOr("BUILD_VERSION", "dev"),
+	})
+	metrics.Register()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	ctx, jobSpan := otel.Tracer(serviceName).Start(ctx, "reconciler.signature-erasure")
+	defer jobSpan.End()
 
 	batchSize, _ := strconv.Atoi(envOr("SIGNATURE_ERASURE_RECONCILE_BATCH", "100"))
 	if batchSize <= 0 {
@@ -63,28 +81,58 @@ func main() {
 	pgCfg.DSN = pgadapter.DSNFromEnv()
 	pgCfg.GUCProvider = pgcommon.GUCSetFromContext
 	pgCfg.Logger = pgadapter.NewLoggerAdapter(log)
+	// Same TracerProvider as cmd/server so db.query spans from this job
+	// export through gincommon's OTLP pipeline when the collector is set.
+	queryTracer := pgadapter.NewOTelTracer(serviceName)
+	pgCfg.Tracer = queryTracer
 	pool, err := pgcommon.NewPool(ctx, pgCfg)
 	if err != nil {
 		die("connect to postgres: %v", err)
 	}
-	defer pool.Close()
+
+	// DrainAndClose is pgcommon's graceful path (wait for in-flight
+	// WithConn/RunInTx, then close). A CronJob is short-lived and
+	// os.Exit(1) on failure skips defers, so drain is also invoked
+	// explicitly on those paths. sync.Once keeps DrainAndClose and a
+	// later defer from running concurrently (pgcommon forbids that).
+	var sysPool *pgcommon.Pool
+	var drainOnce sync.Once
+	drainPools := func() {
+		drainOnce.Do(func() {
+			drainCtx, cancelDrain := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancelDrain()
+			if err := pool.DrainAndClose(drainCtx); err != nil {
+				log.Error("app pool drain error", map[string]interface{}{"error": err.Error()})
+			}
+			if sysPool != nil {
+				if err := sysPool.DrainAndClose(drainCtx); err != nil {
+					log.Error("sysPool drain error", map[string]interface{}{"error": err.Error()})
+				}
+			}
+		})
+	}
+	defer drainPools()
 
 	// LLD §4.4: reconciler enumerates users across every tenant, which
 	// requires BYPASSRLS. SYSTEM_DATABASE_URL must point to that privileged
 	// role in production. Falls back to DSNFromEnv() in dev; the list query
 	// will then be RLS-filtered and return 0 rows (safe no-op).
 	//
-	// *pgcommon.Pool (not a raw pgxpool.Pool), deliberately with no
-	// GUCProvider — same rationale as cmd/server/main.go's sysPool — wired
-	// with the same Logger as the main pool above.
-	sysPool, err := pgcommon.NewPool(ctx, pgadapter.SystemPoolConfig(pgadapter.SystemDSNFromEnv(), log))
+	// *pgcommon.Pool via SystemPoolConfig — same helper as cmd/server
+	// (no GUCProvider, PGBouncerMode forced true, ConfigFromEnv pool
+	// sizing). Tracer is wired separately so db.query spans export
+	// through gincommon's TracerProvider.
+	sysCfg := pgadapter.SystemPoolConfig(pgadapter.SystemDSNFromEnv(), log)
+	sysCfg.Tracer = queryTracer
+	sysPool, err = pgcommon.NewPool(ctx, sysCfg)
 	if err != nil {
+		drainPools()
 		die("connect sysPool: %v", err)
 	}
-	defer sysPool.Close()
 
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(envOr("AWS_REGION", "us-east-1")))
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(envOr("AWS_REGION", "ap-south-1")))
 	if err != nil {
+		drainPools()
 		die("load aws config: %v", err)
 	}
 	var s3Opts []func(*s3.Options)
@@ -103,6 +151,7 @@ func main() {
 		if replicaRegion := os.Getenv("S3_REPLICA_REGION"); replicaRegion != "" {
 			replicaCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(replicaRegion))
 			if err != nil {
+				drainPools()
 				die("load aws config for replica region: %v", err)
 			}
 			replicaClient = s3.NewFromConfig(replicaCfg, s3Opts...)
@@ -111,8 +160,6 @@ func main() {
 	}
 
 	users := pgadapter.NewUserRepository(pool).WithSysPool(sysPool)
-
-	metrics.Register()
 
 	svc := service.NewSignatureErasureService(users, store).WithLogger(log)
 	res, err := svc.Reconcile(ctx, batchSize)
@@ -127,10 +174,9 @@ func main() {
 		}
 	}
 	if metrics.SignatureErasureFailed != nil {
-		version := envOr("BUILD_VERSION", "dev")
 		for reason, count := range res.FailuresByReason {
 			if count > 0 {
-				metrics.SignatureErasureFailed.WithLabelValues(version, reason).Add(float64(count))
+				metrics.SignatureErasureFailed.WithLabelValues(reason).Add(float64(count))
 			}
 		}
 	}
@@ -142,6 +188,7 @@ func main() {
 		// Non-fatal: individual row failures do not fail the CronJob.
 		log.Warn("signature erasure reconcile encountered errors", map[string]interface{}{"error": err.Error()})
 	}
+	drainPools()
 }
 
 func envOr(key, def string) string {

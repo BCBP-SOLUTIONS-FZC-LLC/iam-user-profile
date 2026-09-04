@@ -134,6 +134,84 @@ func TestSetAvailability_OOO_ValidWindow(t *testing.T) {
 	assert.Equal(t, domain.AvailabilityOOO, a.Status)
 }
 
+// ── Future-dated OOO deferral (cross-service bug fix, LLD §8.6a) ─────────────
+// A delegation created ahead of its starts_at must not show the user as OOO
+// (or route work to their delegate) before the actual leave begins. See
+// activate_pending_ooo_test.go for the forward-sweep side of this fix.
+
+func TestSetAvailability_OOO_FutureStart_DoesNotActivateImmediately(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	delegateID := uuid.New()
+	userRepo.users[delegateID] = &domain.User{ID: delegateID, TenantID: tenantID, Status: domain.UserStatusActive}
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	svc := newSvc(availRepo, userRepo)
+
+	from := time.Now().UTC().Add(7 * 24 * time.Hour) // starts_at a week out
+	until := from.Add(48 * time.Hour)
+	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:     domain.AvailabilityOOO,
+		OOOFrom:    &from,
+		OOOUntil:   &until,
+		DelegateID: &delegateID,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityAvailable, a.Status,
+		"a future-dated OOO must not flip the displayed status to ooo immediately")
+	require.NotNil(t, a.OOOFrom)
+	assert.True(t, a.OOOFrom.Equal(from), "the scheduled window must still be persisted for the activation sweep")
+	require.NotNil(t, a.OOOUntil)
+	assert.True(t, a.OOOUntil.Equal(until))
+	require.NotNil(t, a.DelegateID)
+	assert.Equal(t, delegateID, *a.DelegateID, "the delegate pointer must still be persisted ahead of activation")
+}
+
+func TestSetAvailability_OOO_FutureStart_PreservesCurrentBusyStatus(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	// Current status is 'busy', not the zero-value default 'available' —
+	// the deferral must preserve whatever the current status actually is.
+	availRepo.Avails[userID] = &domain.Availability{
+		UserID: userID, TenantID: tenantID, Status: domain.AvailabilityBusy,
+	}
+	svc := newSvc(availRepo, userRepo)
+
+	from := time.Now().UTC().Add(7 * 24 * time.Hour)
+	until := from.Add(48 * time.Hour)
+	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:   domain.AvailabilityOOO,
+		OOOFrom:  &from,
+		OOOUntil: &until,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityBusy, a.Status,
+		"a future-dated OOO must preserve the user's actual current status, not force 'available'")
+}
+
+func TestSetAvailability_OOO_PastStart_ActivatesImmediately(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
+	seedUser(userRepo, tenantID, userID)
+	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
+
+	from := time.Now().UTC().Add(-1 * time.Hour) // starts_at already passed
+	until := from.Add(48 * time.Hour)
+	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
+		Status:   domain.AvailabilityOOO,
+		OOOFrom:  &from,
+		OOOUntil: &until,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.AvailabilityOOO, a.Status,
+		"a past-dated ooo_from must activate immediately, not defer")
+}
+
 func TestSetAvailability_OOO_InvalidWindow(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
@@ -263,7 +341,7 @@ func TestSetAvailability_PublishesAvailabilityChangedEvent(t *testing.T) {
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
 
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{

@@ -101,7 +101,7 @@ Step 2 MUST come before step 3. The outbox Runner respects the ctx passed to `St
 ## Signature erasure reconciler (LLD v10)
 
 - Deployed as a Kubernetes CronJob (`deploy/helm/templates/signature-erasure-cronjob.yaml`), schedule **every 5 minutes**.
-- Binary: `cmd/reconciler/main.go`; consumes `signature_erasure_service.go`.
+- Binary: `cmd/reconciler/main.go`; consumes `signature_erasure_service.go`. Defaults `APP_NAME` to `iam-user-profile-reconciler` (distinct from `cmd/server`'s `iam-user-profile`) so the two binaries' metrics/traces carry different `service` labels instead of colliding under one name; calls `gincommon.ObservabilityMiddlewares` + `metrics.Register()` at startup even though this binary has no gin engine/`/metrics` endpoint of its own (the collectors still need to exist because the job increments them), and wraps the reconcile run in its own OTel span (`reconciler.signature-erasure`).
 - Uses the **sysPool** (`SYSTEM_DATABASE_URL`, BYPASSRLS role) for the cross-tenant `ListSignatureErasurePending` / `ClearSignatureErasurePending` queries. Falls back to the app DSN with a warning in dev; production must set `SYSTEM_DATABASE_URL` or the reconciler is a silent no-op under RLS.
 - **Cross-region CRR erasure (LLD §8.7 K2):** when `S3_REPLICA_BUCKET` is set, `ObjectStore.DeleteAllVersions` sweeps both primary and replica buckets before clearing the flag. Failures on the replica are wrapped with a `"replica bucket %q:"` prefix so the reconciler classifies by `error_reason=delete_replica`.
 - Required IAM SIDs on the signature bucket (see `deploy/iam/policy.json`):
@@ -139,7 +139,11 @@ Step 2 MUST come before step 3. The outbox Runner respects the ctx passed to `St
 | `PG_SLOW_QUERY_THRESHOLD` | `200ms` | Slow-query log threshold |
 | `VALKEY_URL` | `localhost:6379` | Redis connection string |
 | `SNS_TOPIC_ARN` | — | `iam-user-events` topic ARN |
-| `SQS_QUEUE_URL` | — | Not used at MVP (leave empty — consumer idles with a single WARN log on startup) |
+| `SQS_QUEUE_URL` | — | Inbound `TenantOffboarded` consumer queue; leave empty and the consumer idles with a single INFO log on startup (dev/test) |
+| `SQS_CONCURRENCY` | `2` | Concurrent message handler goroutines (`eventcfg.LoadSQS`, `platform-events`) |
+| `SQS_MAX_MESSAGES` | `10` | Messages per `ReceiveMessage` poll |
+| `SQS_WAIT_SECONDS` | `20` | Long-poll wait time |
+| `SQS_VISIBILITY_TIMEOUT` | `30s` | Message visibility timeout while a handler runs |
 | `OTEL_SERVICE_NAME` | — | Service name for OTel |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `localhost:4317` | OTLP gRPC endpoint |
 | `OTEL_EXPORTER_OTLP_INSECURE` | `true` if `APP_ENV=dev`, else `false` | |
@@ -154,7 +158,7 @@ Step 2 MUST come before step 3. The outbox Runner respects the ctx passed to `St
 | `OUTBOX_PUBLISH_TIMEOUT` | (platform default) | Per-message SNS publish timeout |
 | `OUTBOX_STARTUP_JITTER` | `0` | Random delay before first outbox poll |
 | `OUTBOX_CLAIM_LEASE_DURATION` | (platform default) | LLD v10 explicit env var — lease duration for the outbox claim (how long a claimed batch is invisible to other pollers before it can be re-claimed) |
-| `PROCESSED_EVENTS_TTL_DAYS` | `7` | Days to retain processed SQS event IDs (LLD v10 explicit env var; was previously a hard-coded constant) |
+| `PROCESSED_EVENTS_TTL_DAYS` | `8` | Days to retain processed SQS event IDs (PE-1: strictly > 7-day SQS main-queue lifetime) |
 | `CACHE_TTL_SECONDS` | `300` | Base cache TTL in seconds (LLD v10 explicit env var; actual TTL = base ± 30 s jitter) |
 | `OOO_SWEEP_INTERVAL_SECONDS` | `60` | CronJob interval for OOO expiry reset |
 | `SIGNATURE_ERASURE_RECONCILE_BATCH` | (platform default) | LLD v10 — max `users` rows the reconciler processes per tick |

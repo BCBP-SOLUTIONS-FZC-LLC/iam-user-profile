@@ -3,7 +3,6 @@ package provisioning_service_test
 import (
 	"context"
 	"errors"
-	"github.com/jackc/pgx/v5"
 	"testing"
 	"time"
 
@@ -174,10 +173,10 @@ func (r *errorAvailUpsertRepo) Upsert(_ context.Context, _ *domain.Availability,
 func (r *errorAvailUpsertRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Availability, error) {
 	return nil, nil
 }
-func (r *errorAvailUpsertRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, pgx.Tx, *domain.Availability) error) (int, error) {
+func (r *errorAvailUpsertRepo) ResetExpiredOOOAtomic(_ context.Context, _ func(context.Context, *domain.Availability) error) (int, error) {
 	return 0, nil
 }
-func (r *errorAvailUpsertRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
+func (r *errorAvailUpsertRepo) ClearInboundDelegates(_ context.Context, _, _ uuid.UUID) ([]*domain.Availability, error) {
 	return nil, nil
 }
 

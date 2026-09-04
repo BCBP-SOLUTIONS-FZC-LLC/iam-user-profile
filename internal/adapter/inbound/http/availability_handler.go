@@ -2,7 +2,6 @@ package http
 
 import (
 	"net/http"
-	"os"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -126,7 +125,7 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 		return
 	}
 	if metrics.AvailabilityChanges != nil {
-		metrics.AvailabilityChanges.WithLabelValues(os.Getenv("BUILD_VERSION"), string(input.Status)).Inc()
+		metrics.AvailabilityChanges.WithLabelValues(string(input.Status)).Inc()
 	}
 	c.JSON(http.StatusOK, toAvailabilityResponse(avail))
 }

@@ -5,7 +5,6 @@
 package metrics_test
 
 import (
-	"os"
 	"testing"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
@@ -48,60 +47,34 @@ func TestRegister_CountersAreIncrementable(t *testing.T) {
 	}
 
 	assert.NotPanics(t, func() {
-		metrics.UsersProvisioned.WithLabelValues("test").Inc()
+		metrics.UsersProvisioned.WithLabelValues().Inc()
 	}, "UsersProvisioned.Inc must not panic")
 
 	assert.NotPanics(t, func() {
-		metrics.UsersDeleted.WithLabelValues("test").Inc()
+		metrics.UsersDeleted.WithLabelValues().Inc()
 	}, "UsersDeleted.Inc must not panic")
 
 	assert.NotPanics(t, func() {
-		metrics.AvailabilityChanges.WithLabelValues("test", "ooo").Inc()
+		metrics.AvailabilityChanges.WithLabelValues("ooo").Inc()
 	}, "AvailabilityChanges.Inc must not panic")
 
 	assert.NotPanics(t, func() {
-		metrics.SignaturesUploaded.WithLabelValues("test").Inc()
+		metrics.SignaturesUploaded.WithLabelValues().Inc()
 	}, "SignaturesUploaded.Inc must not panic")
 
 	assert.NotPanics(t, func() {
-		metrics.SignaturesDeleted.WithLabelValues("test").Inc()
+		metrics.SignaturesDeleted.WithLabelValues().Inc()
 	}, "SignaturesDeleted.Inc must not panic")
 }
 
 // TestRegister_CalledTwice_DoesNotPanic verifies that calling Register() twice
-// in the same process does not cause an unrecovered panic to escape.  The
-// function is expected to recover internally (via our outer guard) and leave
-// the vars in their assigned state.
+// in the same process does not cause an unrecovered panic to escape. Register
+// is idempotent via sync.Once.
 func TestRegister_CalledTwice_DoesNotPanic(t *testing.T) {
 	assert.NotPanics(t, func() {
-		defer func() { recover() }() //nolint:errcheck
 		metrics.Register()
-		// Second call would panic without recovery — guarded above.
-		func() {
-			defer func() { recover() }() //nolint:errcheck
-			metrics.Register()
-		}()
+		metrics.Register()
 	})
-}
-
-// TestRegister_DevVersion_WhenBuildVersionUnset covers the `version = "dev"` branch
-// inside Register() that runs only when BUILD_VERSION env var is not set.
-// make exports BUILD_VERSION, so we explicitly unset it for this test.
-func TestRegister_DevVersion_WhenBuildVersionUnset(t *testing.T) {
-	orig := os.Getenv("BUILD_VERSION")
-	_ = os.Unsetenv("BUILD_VERSION")
-	defer func() {
-		if orig != "" {
-			_ = os.Setenv("BUILD_VERSION", orig)
-		}
-	}()
-
-	func() {
-		defer func() { recover() }() //nolint:errcheck
-		metrics.Register()           // version = "dev" branch executes here
-	}()
-	// Verify vars are set regardless.
-	assert.NotNil(t, metrics.UsersProvisioned)
 }
 
 // ── LLD v10 §11.2 metrics ────────────────────────────────────────────────────
@@ -136,7 +109,7 @@ func TestRegister_LLDv10_MetricsAreUsable(t *testing.T) {
 		t.Skip("metrics not initialised — duplicate-registration race")
 	}
 	assert.NotPanics(t, func() {
-		metrics.StaleIdpSyncSkipped.WithLabelValues("test").Inc()
+		metrics.StaleIdpSyncSkipped.WithLabelValues().Inc()
 	})
 	assert.NotPanics(t, func() {
 		metrics.ProvisionalUsersStale.Set(5)
@@ -148,7 +121,7 @@ func TestRegister_LLDv10_MetricsAreUsable(t *testing.T) {
 		metrics.SignatureErasurePendingStale.Set(1)
 	})
 	assert.NotPanics(t, func() {
-		metrics.SignatureErasureFailed.WithLabelValues("test", "delete_primary").Inc()
+		metrics.SignatureErasureFailed.WithLabelValues("delete_primary").Inc()
 	})
 	assert.NotPanics(t, func() {
 		metrics.RLSViolations.WithLabelValues("cross_tenant_access").Inc()
@@ -182,7 +155,7 @@ func TestRegister_ConsumerMetrics_AreUsable(t *testing.T) {
 		metrics.ProcessedEventsDuplicates.WithLabelValues("user_event_consumer").Inc()
 	})
 	assert.NotPanics(t, func() {
-		metrics.UnknownEventAcknowledged.WithLabelValues("SomeUnhandledEvent").Inc()
+		metrics.UnknownEventAcknowledged.WithLabelValues("user_event_consumer", "SomeUnhandledEvent").Inc()
 	})
 }
 
@@ -202,7 +175,7 @@ func TestRegister_AvailabilityChanges_AllValidStatuses(t *testing.T) {
 	for _, s := range statuses {
 		status := s
 		assert.NotPanics(t, func() {
-			metrics.AvailabilityChanges.WithLabelValues("dev", status).Add(0)
+			metrics.AvailabilityChanges.WithLabelValues(status).Add(0)
 		}, "AvailabilityChanges must accept status label %q", status)
 	}
 }

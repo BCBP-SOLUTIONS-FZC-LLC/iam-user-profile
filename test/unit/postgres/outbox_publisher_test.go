@@ -19,7 +19,7 @@ func TestOutboxPublisher_Enqueue_UnmarshalablePayload(t *testing.T) {
 		Type: domain.EventUserProvisioned,
 		Data: make(chan struct{}), // chan cannot be JSON-marshaled
 	}
-	// tx is nil; we fail before using it because json.Marshal returns an error first.
-	err := pub.Enqueue(context.Background(), nil, evt)
+	// Attach a (nil) tx so we get past TxFromContext and hit json.Marshal.
+	err := pub.Enqueue(pgadapter.WithTx(context.Background(), nil), evt)
 	require.Error(t, err, "unmarshalable payload must return a json.Marshal error")
 }

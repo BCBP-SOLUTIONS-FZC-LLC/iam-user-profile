@@ -25,10 +25,9 @@ import (
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -36,11 +35,11 @@ import (
 // sysPoolFrom wraps rawPool's own DSN in a *pgcommon.Pool (no GUCProvider,
 // so it sees across every tenant, matching production sysPool wiring) for
 // tests that need to pass a sysPool into the *WithSysPool constructors.
-// rawPool itself stays a *pgxpool.Pool — these tests use it directly for
+// rawPool itself stays a *dbseed.Pool — these tests use it directly for
 // out-of-band setup/verification SQL throughout this file.
-func sysPoolFrom(t *testing.T, ctx context.Context, rawPool *pgxpool.Pool) *pgcommon.Pool {
+func sysPoolFrom(t *testing.T, ctx context.Context, rawPool *dbseed.Pool) *pgcommon.Pool {
 	t.Helper()
-	sysPool, err := pgcommon.NewPool(ctx, pgcommon.Config{DSN: rawPool.Config().ConnString()})
+	sysPool, err := pgcommon.NewPool(ctx, pgadapter.SystemPoolConfig(rawPool.Config().ConnString(), nil))
 	require.NoError(t, err)
 	t.Cleanup(sysPool.Close)
 	return sysPool
@@ -266,8 +265,26 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 	// T-65: Sweep returns exactly the two delegators that pointed at target.
 	affected, err := availRepo.ClearInboundDelegates(ctxWithGUC, tenantID, target)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []uuid.UUID{delegatorA, delegatorB}, affected,
+	affectedIDs := make([]uuid.UUID, len(affected))
+	for i, a := range affected {
+		affectedIDs[i] = a.UserID
+	}
+	assert.ElementsMatch(t, []uuid.UUID{delegatorA, delegatorB}, affectedIDs,
 		"ClearInboundDelegates must return every user_id whose delegate_id was cleared")
+
+	// Bug 2 regression: both delegators were seeded 'ooo' (with ooo_from/
+	// ooo_until) — ClearInboundDelegates must return their ACTUAL status,
+	// not a synthetic 'available', so downstream events aren't built from
+	// fabricated data.
+	for _, a := range affected {
+		assert.Equal(t, domain.AvailabilityOOO, a.Status,
+			"delegator %s's returned status must reflect its actual row, not a hardcoded 'available' (Bug 2)", a.UserID)
+		require.NotNil(t, a.OOOFrom)
+		require.NotNil(t, a.OOOUntil)
+		assert.WithinDuration(t, now, *a.OOOFrom, time.Second)
+		assert.WithinDuration(t, now.Add(24*time.Hour), *a.OOOUntil, time.Second)
+		assert.Nil(t, a.DelegateID, "returned row must reflect the just-cleared delegate_id")
+	}
 
 	// T-66: unrelated delegator's pointer is untouched.
 	var stillDelegating uuid.UUID
@@ -368,7 +385,7 @@ func TestAvailabilityRepository_ResetExpiredOOOAtomic_NoSysPool_ReturnsError(t *
 
 	// Build the repo via the non-sysPool constructor so the guard fires.
 	availRepo := pgadapter.NewAvailabilityRepository(pool)
-	count, err := availRepo.ResetExpiredOOOAtomic(ctx, func(context.Context, pgx.Tx, *domain.Availability) error {
+	count, err := availRepo.ResetExpiredOOOAtomic(ctx, func(context.Context, *domain.Availability) error {
 		return nil
 	})
 	require.Error(t, err)
@@ -401,7 +418,7 @@ func TestAvailabilityRepository_ResetExpiredOOOAtomic_EnqueueError_KeepsRowOOO(t
 	// enqueueFn returns an error → the per-row tx rolls back → the row must
 	// remain OOO for the next sweep tick.
 	enqErr := fmt.Errorf("outbox insert failed")
-	count, sweepErr := availRepo.ResetExpiredOOOAtomic(ctx, func(context.Context, pgx.Tx, *domain.Availability) error {
+	count, sweepErr := availRepo.ResetExpiredOOOAtomic(ctx, func(context.Context, *domain.Availability) error {
 		return enqErr
 	})
 	require.Error(t, sweepErr)
@@ -455,7 +472,7 @@ func TestAvailabilityRepository_ResetExpiredOOOAtomic_ConcurrentUpdate_SilentSki
 	// commits immediately.
 	var enqueued []uuid.UUID
 	flipped := false
-	enqueueFn := func(cbCtx context.Context, tx pgx.Tx, a *domain.Availability) error {
+	enqueueFn := func(cbCtx context.Context, a *domain.Availability) error {
 		enqueued = append(enqueued, a.UserID)
 		if !flipped {
 			_, err := rawPool.Exec(cbCtx, `
@@ -512,7 +529,7 @@ func TestPostgres_CancelledCtx_QueryErrors(t *testing.T) {
 		require.Error(t, err)
 	})
 	t.Run("ResetExpiredOOOAtomic", func(t *testing.T) {
-		_, err := availRepo.ResetExpiredOOOAtomic(cancelledCtx, func(context.Context, pgx.Tx, *domain.Availability) error {
+		_, err := availRepo.ResetExpiredOOOAtomic(cancelledCtx, func(context.Context, *domain.Availability) error {
 			return nil
 		})
 		require.Error(t, err)
@@ -568,7 +585,7 @@ func TestAvailabilityRepository_ResetExpiredOOOAtomic(t *testing.T) {
 	// T-70: sweep resets exactly the expired row and calls enqueueFn for it.
 	var enqueued []uuid.UUID
 	count, err := availRepo.ResetExpiredOOOAtomic(ctx,
-		func(_ context.Context, _ pgx.Tx, a *domain.Availability) error {
+		func(_ context.Context, a *domain.Availability) error {
 			enqueued = append(enqueued, a.UserID)
 			return nil
 		})

@@ -1445,6 +1445,25 @@ components:
           description: |
             New email value. Present only when the email address changed.
             AuthZ Enrichment Service subscribes to receive this field.
+        status:
+          type: string
+          enum:
+            - active
+            - disabled
+            - deleted
+          x-enum-descriptions:
+            active: "User can authenticate and be assigned work."
+            disabled: "User cannot authenticate; existing assignments/delegations pointing at them must be wound down by consumers."
+            deleted: "Soft-deleted (GDPR); also see the separate user.deleted event, which fires from the same PatchUser/DELETE flow."
+          description: |
+            New account status value. Present only when "status" is in
+            changed_fields — without it, a consumer cannot tell what the
+            status changed TO (changed_fields alone only says THAT it
+            changed). The Delegation Service subscribes to this field to
+            end active/scheduled delegations where the disabled user is the
+            delegate (end_reason=delegate_disabled) — "disabled" is not the
+            same signal as tenant-membership removal (MembershipRevoked on
+            iam.membership.events), which this service does not emit.
 
     UserAvailabilityChangedPayload:
       type: object

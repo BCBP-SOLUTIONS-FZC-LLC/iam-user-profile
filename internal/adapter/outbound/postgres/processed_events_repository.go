@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
@@ -11,14 +10,14 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// ProcessedEventsRepository implements port.IdempotencyStore against the
+// ProcessedEventsRepository implements port.ProcessedEventsStore against the
 // processed_events table (created by migration 000001). event_id is stored
 // as text, not uuid — matching every other IAM consumer's ledger shape.
 type ProcessedEventsRepository struct {
 	pool *pgcommon.Pool
 }
 
-var _ port.IdempotencyStore = (*ProcessedEventsRepository)(nil)
+var _ port.ProcessedEventsStore = (*ProcessedEventsRepository)(nil)
 
 // NewProcessedEventsRepository builds a ProcessedEventsRepository.
 func NewProcessedEventsRepository(pool *pgcommon.Pool) *ProcessedEventsRepository {
@@ -26,13 +25,14 @@ func NewProcessedEventsRepository(pool *pgcommon.Pool) *ProcessedEventsRepositor
 }
 
 // IsProcessed reports whether eventID has already been recorded as
-// successfully processed by consumer.
-func (r *ProcessedEventsRepository) IsProcessed(ctx context.Context, consumer, eventID string) (bool, error) {
+// processed for consumer. A standalone read outside any caller transaction
+// — matching iam-realm-provisioner's ProcessedEventsRepository.IsProcessed.
+func (r *ProcessedEventsRepository) IsProcessed(ctx context.Context, consumer domain.ProcessedEventsConsumer, eventID string) (bool, error) {
 	var exists bool
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx,
 			`SELECT EXISTS (SELECT 1 FROM processed_events WHERE event_id = $1 AND consumer = $2)`,
-			eventID, consumer,
+			eventID, string(consumer),
 		).Scan(&exists)
 	})
 	if err != nil {
@@ -41,45 +41,27 @@ func (r *ProcessedEventsRepository) IsProcessed(ctx context.Context, consumer, e
 	return exists, nil
 }
 
-// MarkProcessed records eventID as processed by consumer. It goes through
-// withPool, so when the caller is already inside a TxRunner.RunInTx block
-// the dedup insert joins that transaction.
-func (r *ProcessedEventsRepository) MarkProcessed(ctx context.Context, consumer, eventID string) error {
+// MarkProcessed records eventID as processed for consumer, idempotently.
+// It goes through withPool, so when the caller is already inside a
+// TxRunner.RunInTx block the dedup insert joins that transaction.
+func (r *ProcessedEventsRepository) MarkProcessed(ctx context.Context, consumer domain.ProcessedEventsConsumer, eventID string) error {
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		return r.MarkProcessedInTx(ctx, tx, consumer, eventID)
 	})
 }
 
-// MarkProcessedInTx records eventID as processed by consumer inside tx.
-func (r *ProcessedEventsRepository) MarkProcessedInTx(ctx context.Context, tx pgx.Tx, consumer, eventID string) error {
+// MarkProcessedInTx records eventID as processed for consumer inside tx.
+func (r *ProcessedEventsRepository) MarkProcessedInTx(ctx context.Context, tx pgx.Tx, consumer domain.ProcessedEventsConsumer, eventID string) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO processed_events (event_id, consumer, processed_at)
 		VALUES ($1, $2, now())
 		ON CONFLICT (event_id, consumer) DO NOTHING`,
-		eventID, consumer,
+		eventID, string(consumer),
 	)
 	if err != nil {
 		return fmt.Errorf("mark processed_events: %w", err)
 	}
 	return nil
-}
-
-// CleanupExpired deletes rows older than olderThan. Default TTL must be
-// strictly greater than the 7-day SQS main-queue lifetime (PE-1).
-func (r *ProcessedEventsRepository) CleanupExpired(ctx context.Context, olderThan time.Duration) (int64, error) {
-	var n int64
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx,
-			`DELETE FROM processed_events WHERE processed_at < now() - ($1::float8 * interval '1 second')`,
-			olderThan.Seconds(),
-		)
-		if err != nil {
-			return err
-		}
-		n = tag.RowsAffected()
-		return nil
-	})
-	return n, err
 }
 
 // DefaultProcessedEventsConsumer is the consumer key used by the sole inbound

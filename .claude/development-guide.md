@@ -30,9 +30,9 @@
 - **New notification type:** Add `event_type` string to open vocabulary; validated against an allow-list (no CHECK constraint — allows new types without migration).
 - **LLM array field limits:** **`ValidateContextDocuments`** (≤ 10 items × ≤ 1000 chars) and **`ValidateTemplates`** (≤ 20 items × ≤ 500 chars) enforce LLD array limits. Both are called in `preferences_handler.go` `PutLLMPrefs`. DB-level `CHECK` constraints (`chk_context_documents_max_10`, `chk_templates_max_20`, etc.) are in `000001_schema.up.sql` as defense-in-depth.
 - **New data field on user:** Add column to `users` table migration → domain entity → DTOs → endpoint response → tests.
-- **New outbound event type:** Add struct to `internal/core/domain/events.go` → build in service → enqueue in transaction via `port.EventPublisher` → register the schema name in `internal/adapter/outbound/eventbus/codec.go` and in `NewSchemaValidator` (`internal/adapter/outbound/eventbus/validator.go`) → add message + payload schema to `api/asyncapi.yaml` → run `make extract-schemas` and commit the resulting `internal/eventschema/*.json` → update the event table in [api-and-events.md](api-and-events.md#events).
+- **New outbound event type:** Add struct to `internal/core/domain/events.go` → build in service → enqueue in transaction via `port.EventPublisher` → add the schema JSON file and register it in `eventschema.ByEventType` (`internal/eventschema/schemas.go`) — both the enqueue-time `ValidatingCodec` and the SNS-time `GlueCodec`'s pre-fetch list (`cmd/server/main.go`'s `schemaNames`) derive from this one map, so there's no second registration step in `codec.go` anymore → add message + payload schema to `api/asyncapi.yaml` → run `make extract-schemas` and commit the resulting `internal/eventschema/*.json` → update the event table in [api-and-events.md](api-and-events.md#events).
 - **Replace logger/tracer:** Implement `port.Logger`/`port.Tracer` in `internal/adapter/outbound/`, inject via `Config`.
-- **Add another queue subscription:** Implement handler in `adapter/inbound/consumer/`, wire in `main.go`, add idempotency via `processed_events (id, consumer)`.
+- **Add another queue subscription:** Implement handler in `adapter/inbound/consumer/`, wire in `main.go`, add idempotency via `processed_events (id, consumer)` — reuse `dedup.go`'s `skipDuplicate`/`ackUnknown`/`markProcessedInTx` helpers and a new `domain.ProcessedEventsConsumer` value rather than duplicating the check-then-act pattern per consumer.
 
 # Development Workflow
 
@@ -50,7 +50,9 @@
 
 **Optimistic lock conflict (409):** Concurrent edit detected; client must re-read current `record_version` and retry.
 
-**OOO not expiring:** Check `runOOOSweep` background goroutine is running and `OOO_SWEEP_INTERVAL_SECONDS` is set; check `rls_violation_log` for GUC injection errors. `SweepExpiredOOO` calls `ResetExpiredOOO` (RETURNING clause) then enqueues `user.availability.changed` per expired row.
+**OOO not expiring:** Check `runOOOSweep` background goroutine is running and `OOO_SWEEP_INTERVAL_SECONDS` is set; check `rls_violation_log` for GUC injection errors. `SweepExpiredOOO` calls `ResetExpiredOOOAtomic` (RETURNING clause) then enqueues `user.availability.changed` per expired row.
+
+**OOO not activating (a `PUT .../availability` or a delegation with a future `ooo_from`/`starts_at` never flips to `ooo` once that time arrives):** cross-service future-OOO bug fix, DLG-D25 — check the same `runOOOSweep` goroutine (it runs `ActivatePendingOOO` before `SweepExpiredOOO` every tick, not a separate schedule) and `sysPool`/`SYSTEM_DATABASE_URL`, same as above. `ActivatePendingOOO` calls `ActivatePendingOOOAtomic`, gated behind the optional `port.OOOActivator` type assertion — if a repository substitute doesn't implement it, this silently no-ops with a log line rather than erroring, which is the usual cause in a misconfigured test/staging wiring. Also check migration `000002_ooo_activation_sweep_index` actually applied — its partial index is what keeps the candidate SELECT from a full scan.
 
 **Cross-tenant access alert:** Check `rls_violation_log` for the specific `row_tenant_id` and `app_tenant_id` (1% sample, so actual count ≈ 100×). Indicates either a service bug or an attack.
 

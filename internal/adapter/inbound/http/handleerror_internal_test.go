@@ -18,6 +18,8 @@ import (
 
 type nopLogger struct{}
 
+func (nopLogger) Debug(string, map[string]any) {}
+func (nopLogger) Info(string, map[string]any)  {}
 func (nopLogger) Warn(string, map[string]any)  {}
 func (nopLogger) Error(string, map[string]any) {}
 

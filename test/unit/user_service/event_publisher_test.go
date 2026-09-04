@@ -116,7 +116,7 @@ type mockContextPublisher struct {
 	calls int
 }
 
-func (m *mockContextPublisher) EnqueueCtx(_ context.Context, _ *domain.DomainEvent) error {
+func (m *mockContextPublisher) Enqueue(_ context.Context, _ *domain.DomainEvent) error {
 	m.calls++
 	return nil
 }
@@ -127,15 +127,15 @@ type captureContextPublisher struct {
 	last *domain.DomainEvent
 }
 
-func (c *captureContextPublisher) EnqueueCtx(_ context.Context, e *domain.DomainEvent) error {
+func (c *captureContextPublisher) Enqueue(_ context.Context, e *domain.DomainEvent) error {
 	c.last = e
 	return nil
 }
 
-// publisherInjectingTxRunner runs fn in a context that carries a ContextEventPublisher,
+// publisherInjectingTxRunner runs fn in a context that carries a EventPublisher,
 // exercising the EventPublisherFromContext branch in UpdateUser.
 type publisherInjectingTxRunner struct {
-	pub port.ContextEventPublisher
+	pub port.EventPublisher
 }
 
 func (r *publisherInjectingTxRunner) RunInTx(ctx context.Context, fn func(context.Context) error) error {

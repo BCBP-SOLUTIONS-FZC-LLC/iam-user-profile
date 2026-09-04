@@ -95,7 +95,7 @@ Glue; without it the script logs and continues, and the app must run with
    mapping.
 3. Add the JSON schema file to `internal/eventschema/` using the snake_case
    filename convention (e.g. `user_approver_promoted.json`).
-4. Update `defaultSchemaEntries` in `eventbus/validator.go`.
+4. Register the schema in `eventschema.ByEventType` (`internal/eventschema/schemas.go`) — both the enqueue-time `ValidatingCodec` and `cmd/server/main.go`'s Glue pre-fetch `schemaNames` list derive from this one map, so there's no separate registration step in `eventbus/`.
 5. Update `scripts/init-localstack.sh` with the new `register_schema` call.
 6. Run `make schema-validate` locally.
 7. Merge, then run `make schema-register` in every environment before the

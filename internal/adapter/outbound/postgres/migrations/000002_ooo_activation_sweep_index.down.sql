@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS public.user_availability_ooo_activation_idx;

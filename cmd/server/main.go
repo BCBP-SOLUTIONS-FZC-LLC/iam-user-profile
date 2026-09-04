@@ -31,9 +31,10 @@ import (
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
 	valkeyAdapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/valkey"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 
+	eventcfg "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/config"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
@@ -63,12 +64,11 @@ func main() {
 	// Register custom validators (username, phone, event_type) with Gin's engine.
 	httpadapter.RegisterValidators()
 
-	// Register business Prometheus counters before the /metrics route is served.
-	// gincommon.MetricsRegisterer() is safe to call here even though
-	// ObservabilityMiddlewares hasn't run yet — it falls back to
-	// prometheus.DefaultRegisterer until gincommon's own Init runs, which is
-	// exactly the registry these collectors were already implicitly using;
-	// this just makes that explicit instead of assumed.
+	// 2. Tracing — always install gincommon's TracerProvider so in-process
+	// spans get valid trace IDs even when OTEL_EXPORTER_OTLP_ENDPOINT is unset
+	// (dev). ObservabilityMiddlewares' EnsureInitTelemetry is then a no-op.
+	shutdownTracing := gincommon.InitTracingFromEnv()
+
 	serviceName := envOr("APP_NAME", "iam-user-profile")
 	buildVersion := envOr("BUILD_VERSION", "dev")
 	cfg := gincommon.Config{
@@ -76,25 +76,21 @@ func main() {
 		ServiceName:  serviceName,
 		BuildVersion: buildVersion,
 	}
+	// ObservabilityMiddlewares is gincommon's public metrics-init API. Call
+	// it here (before any collector registration) so business / events /
+	// pgcommon metrics land on gincommon.MetricsRegisterer with matching
+	// {service, version} const labels. NewRouter applies the same middleware
+	// slice to the Gin engine; metrics.Init is sync.Once.
+	_ = gincommon.ObservabilityMiddlewares(cfg)
+
+	metrics.Register()
+
+	// platform-events outbox/publish/consume metrics and platform-pgcommon
+	// query/pool metrics share gincommon's registerer so a single /metrics
+	// scrape serves HTTP + business + outbox + pg collectors together.
 	metricsReg := gincommon.MetricsRegisterer()
-	metrics.Register(metricsReg)
-	// Register platform-events' outbox/publish/consume metrics on the same
-	// registry as gincommon HTTP metrics and this service's business counters.
 	events.InitWithRegisterer(serviceName, buildVersion, metricsReg)
-
-	// pgmetrics.Init publishes pgcommon_* pool/query instruments on the same
-	// registry as gincommon HTTP metrics and platform-events outbox metrics.
 	pgmetrics.InitWithRegisterer(serviceName, buildVersion, metricsReg)
-
-	// 2. Tracing — only initialise when an explicit OTLP endpoint is configured.
-	//    The library defaults to localhost:4317 when the env var is empty, which
-	//    causes noisy export-timeout errors in dev where no collector is running.
-	var shutdownTracing func()
-	if otelEndpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"); otelEndpoint != "" {
-		shutdownTracing = gincommon.InitTracingFromEnv()
-	} else {
-		shutdownTracing = func() {}
-	}
 
 	// 3. Database — pgcommon.ConfigFromEnv reads DATABASE_URL/PG_* directly so
 	// pool sizing, PgBouncer mode, and DSN assembly have exactly one
@@ -121,6 +117,12 @@ func main() {
 	// Zap-backed sink as everything else, at the SlowQueryThreshold already
 	// resolved by ConfigFromEnv above.
 	pgCfg.Logger = pgadapter.NewLoggerAdapter(log)
+	// db.query spans export through the TracerProvider
+	// gincommon.InitTracingFromEnv installed above — same OTLP pipeline as
+	// HTTP spans from ObservabilityMiddlewares. Shared across app + sys
+	// pools so both use one instrumentation scope, matching realm-provisioner.
+	queryTracer := pgadapter.NewOTelTracer(serviceName)
+	pgCfg.Tracer = queryTracer
 	pool, err := pgcommon.NewPool(context.Background(), pgCfg)
 	if err != nil {
 		panic(fmt.Sprintf("connect to postgres: %v", err))
@@ -139,7 +141,10 @@ func main() {
 	// still wired with the same Logger as the app pool above, so slow
 	// cross-tenant queries are traced through the same structured logger
 	// instead of nowhere, and this pool gets a real Health() for /readyz.
-	sysPool, err := pgcommon.NewPool(context.Background(), pgadapter.SystemPoolConfig(sysDSN, log))
+	// Tracer is wired separately so db.query spans export through gincommon.
+	sysCfg := pgadapter.SystemPoolConfig(sysDSN, log)
+	sysCfg.Tracer = queryTracer
+	sysPool, err := pgcommon.NewPool(context.Background(), sysCfg)
 	if err != nil {
 		panic(fmt.Sprintf("connect sysPool: %v", err))
 	}
@@ -167,7 +172,7 @@ func main() {
 
 	// 5. AWS
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
-		awsconfig.WithRegion(envOr("AWS_REGION", "us-east-1")),
+		awsconfig.WithRegion(envOr("AWS_REGION", "ap-south-1")),
 	)
 	if err != nil {
 		panic(fmt.Sprintf("load aws config: %v", err))
@@ -185,113 +190,29 @@ func main() {
 	sqsClient := sqs.NewFromConfig(awsCfg, sqsOpts...)
 	glueClient := glue.NewFromConfig(awsCfg, glueOpts...)
 
-	// Build the event codec. When GLUE_REGISTRY_NAME is set, use the Glue Schema
-	// Registry wire format (production). Fall back to a noop codec in dev/test
-	// environments where no registry is configured. This codec is used only at
-	// SNS-publish time (via events.WithCodec below) — the transactional outbox
-	// always stores plain JSON, so this choice has no bearing on PG_BOUNCER_MODE.
-	var rawCodec events.Codec = eventbusadapter.NoopCodec{}
-	if registryName := os.Getenv("GLUE_REGISTRY_NAME"); registryName != "" {
-		glueSchemas := []string{
-			domain.EventUserProvisioned,
-			domain.EventUserUpdated,
-			domain.EventUserAvailabilityChanged,
-			domain.EventUserDeleted,
-		}
-		gc, err := eventbusadapter.NewGlueCodec(ctx, glueClient, registryName, glueSchemas)
-		if err != nil {
-			panic(fmt.Sprintf("init glue codec: %v", err))
-		}
-		gc.WithLogger(log)
-		// Refresh schema version IDs every 5 minutes so schema updates in the
-		// Glue registry take effect without a pod restart.
-		gc.StartRefresher(ctx, 5*time.Minute)
-		rawCodec = gc
-	}
-	// SchemaValidator validates every event payload against its embedded JSON Schema
-	// before it is written to the outbox — malformed events are rejected at the
-	// outbox boundary, not discovered by downstream consumers.
-	validator, err := eventbusadapter.NewSchemaValidator()
+	enqueueCodec, err := eventbusadapter.NewValidatingCodec(eventbusadapter.NoopCodec{})
 	if err != nil {
-		panic(fmt.Sprintf("init event validator: %v", err))
+		panic(fmt.Sprintf("init validating codec: %v", err))
 	}
-	outboxPublisher := eventbusadapter.New("iam-user-profile", validator).WithLogger(log)
+	outboxPublisher := eventbusadapter.New("iam-user-profile", enqueueCodec).WithLogger(log)
 	txRunner := pgadapter.NewTxRunner(pool, outboxPublisher)
 
-	// 6. Events publisher + outbox runner
-	// Use a noop publisher when SNS_TOPIC_ARN is unset (dev/test).
-	// validateRequiredEnv allows it to be empty in dev mode, but NewSNSPublisher
-	// returns an error on an empty TopicARN — so guard the call explicitly.
-	var snsPublisher events.Publisher
-	if topicARN := os.Getenv("SNS_TOPIC_ARN"); topicARN != "" {
-		snsPublisher, err = events.NewSNSPublisher(events.SNSConfig{
-			TopicARN:    topicARN,
-			Region:      envOr("AWS_REGION", "us-east-1"),
-			EndpointURL: os.Getenv("AWS_ENDPOINT_URL"),
-		}, events.WithCodec(rawCodec))
-		if err != nil {
-			panic(fmt.Sprintf("create SNS publisher: %v", err))
-		}
-	} else {
-		snsPublisher = noopPublisher{}
+	schemaNames := make([]string, 0, len(eventschemaByType()))
+	for name := range eventschemaByType() {
+		schemaNames = append(schemaNames, name)
+	}
+	snsCodec, err := buildGlueCodec(ctx, glueClient, os.Getenv("GLUE_REGISTRY_NAME"), schemaNames, log)
+	if err != nil {
+		panic(fmt.Sprintf("init glue codec: %v", err))
+	}
+	snsPublisher, err := buildSNSPublisher(snsCodec, log)
+	if err != nil {
+		panic(fmt.Sprintf("build sns publisher: %v", err))
 	}
 
-	outboxPollInterval := 500 * time.Millisecond
-	if s := os.Getenv("OUTBOX_POLL_INTERVAL"); s != "" {
-		if d, err := time.ParseDuration(s); err == nil && d > 0 {
-			outboxPollInterval = d
-		}
-	}
-	outboxBatchSize := 50
-	if n, err := strconv.Atoi(os.Getenv("OUTBOX_BATCH_SIZE")); err == nil && n > 0 {
-		outboxBatchSize = n
-	}
-	outboxMaxAttempts := 5
-	if n, err := strconv.Atoi(os.Getenv("OUTBOX_MAX_ATTEMPTS")); err == nil && n > 0 {
-		outboxMaxAttempts = n
-	}
-	outboxDrainTimeout := 30 * time.Second
-	if s := os.Getenv("OUTBOX_DRAIN_TIMEOUT"); s != "" {
-		if d, err := time.ParseDuration(s); err == nil && d > 0 {
-			outboxDrainTimeout = d
-		}
-	}
-	outboxPublishConcurrency := 4
-	if n, err := strconv.Atoi(os.Getenv("OUTBOX_PUBLISH_CONCURRENCY")); err == nil && n > 0 {
-		outboxPublishConcurrency = n
-	}
-	outboxPublishTimeout := 10 * time.Second
-	if s := os.Getenv("OUTBOX_PUBLISH_TIMEOUT"); s != "" {
-		if d, err := time.ParseDuration(s); err == nil && d > 0 {
-			outboxPublishTimeout = d
-		}
-	}
-	outboxStartupJitter := 2 * time.Second
-	if s := os.Getenv("OUTBOX_STARTUP_JITTER"); s != "" {
-		if d, err := time.ParseDuration(s); err == nil && d > 0 {
-			outboxStartupJitter = d
-		}
-	}
-	outboxClaimLeaseDuration := 10 * time.Minute // LLD §12 default; must match runner's re-claim window
-	if s := os.Getenv("OUTBOX_CLAIM_LEASE_DURATION"); s != "" {
-		if d, err := time.ParseDuration(s); err == nil && d > 0 {
-			outboxClaimLeaseDuration = d
-		}
-	}
-
-	outboxRunner, err := outbox.NewRunner(outbox.Config{
-		Pool:               pool,
-		Publisher:          snsPublisher,
-		Logger:             log,
-		PollInterval:       outboxPollInterval,
-		BatchSize:          outboxBatchSize,
-		MaxAttempts:        outboxMaxAttempts,
-		DrainTimeout:       outboxDrainTimeout,
-		PublishConcurrency: outboxPublishConcurrency,
-		PublishTimeout:     outboxPublishTimeout,
-		StartupJitter:      outboxStartupJitter,
-		ClaimLeaseDuration: outboxClaimLeaseDuration,
-	})
+	outboxEnv := eventcfg.LoadOutbox()
+	eventcfg.LogWarningsTo(log, outboxEnv.Warnings)
+	outboxRunner, err := outbox.NewRunner(eventcfg.RunnerConfigFromEnv(outboxEnv, pool, snsPublisher, log))
 	if err != nil {
 		panic(fmt.Sprintf("create outbox runner: %v", err))
 	}
@@ -378,7 +299,12 @@ func main() {
 		}
 	}
 	processedEventsRepo := pgadapter.NewProcessedEventsRepository(pool)
-	sqsConsumer, err := consumer.New(sqsClient, sqsQueueURL, log, processedEventsRepo, provSvc, eventbusadapter.GlueDecodeCodec{})
+	sqsEnv := eventcfg.LoadSQS()
+	eventcfg.LogWarningsTo(log, sqsEnv.Warnings)
+	// Probe may have cleared the URL; keep that override so a missing
+	// LocalStack queue idles instead of spinning.
+	sqsEnv.QueueURL = sqsQueueURL
+	sqsConsumer, err := consumer.New(sqsClient, sqsEnv, log, processedEventsRepo, txRunner, provSvc)
 	if err != nil {
 		panic(fmt.Sprintf("create SQS consumer: %v", err))
 	}
@@ -445,11 +371,13 @@ func main() {
 			return nil
 		}),
 		// sysPool is a separate physical connection (BYPASSRLS role) from the
-		// app pool above — ping it directly so /readyz notices if that
-		// specific role's credentials or connectivity break, rather than
-		// waiting for the next cross-tenant sweep/reconciler run to fail.
+		// app pool above — Health (not Ping) so /readyz uses pgcommon's
+		// pool-stats check, matching the app pool and iam-realm-provisioner.
 		SysPostgres: pingerFunc(func(ctx context.Context) error {
-			return sysPool.Ping(ctx)
+			if hs := sysPool.Health(ctx); !hs.Healthy {
+				return errors.New("sys database not healthy")
+			}
+			return nil
 		}),
 		Cache: cache,
 		Outbox: pingerFunc(func(context.Context) error {
@@ -523,7 +451,9 @@ func main() {
 	//   2. outbox.Stop    — its own DrainTimeout publishes committed events
 	//   3. cancelBg       — OOO sweep, model fetcher, exporters stop
 	//   4. SQS Stop       — wait for in-flight handlers
-	//   5. Close caches / flush tracing
+	//   5. Close caches
+	//   6. DrainAndClose pools — wait for in-flight WithConn/RunInTx
+	//   7. Flush tracing + logs
 
 	// 1. Stop accepting new requests; drain in-flight ones (30 s max).
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -555,6 +485,17 @@ func main() {
 		log.Error("valkey client close error", map[string]interface{}{"error": err.Error()})
 	}
 
+	// 6. DrainAndClose waits for in-flight WithConn/RunInTx callbacks then
+	//    force-closes — pgcommon's documented graceful path. defer Close()
+	//    above remains a safety net for panic/early-return and is idempotent
+	//    after DrainAndClose returns (must not run concurrently).
+	if err := pool.DrainAndClose(shutdownCtx); err != nil {
+		log.Error("app pool drain error", map[string]interface{}{"error": err.Error()})
+	}
+	if err := sysPool.DrainAndClose(shutdownCtx); err != nil {
+		log.Error("sysPool drain error", map[string]interface{}{"error": err.Error()})
+	}
+
 	// Flush OTel spans and buffered Zap logs — called AFTER the server has stopped
 	// accepting requests so all span data from in-flight requests is already queued.
 	shutdownTracing()
@@ -571,17 +512,6 @@ func main() {
 type pingerFunc func(ctx context.Context) error
 
 func (f pingerFunc) Health(ctx context.Context) error { return f(ctx) }
-
-// noopPublisher silently discards published events. Used when SNS_TOPIC_ARN is
-// unset (dev/test environments where no broker is running).
-type noopPublisher struct{}
-
-func (noopPublisher) Publish(_ context.Context, _ events.Envelope[json.RawMessage]) error {
-	return nil
-}
-func (noopPublisher) PublishBatch(_ context.Context, _ []events.Envelope[json.RawMessage]) error {
-	return nil
-}
 
 // ragHTTPClient is a properly bounded HTTP client for the RAG service model-list
 // endpoint. http.DefaultClient has no IdleConnTimeout, allowing stalled TCP
@@ -602,7 +532,7 @@ func envOr(key, def string) string {
 	return def
 }
 
-func startModelFetcher(ctx context.Context, log consumer.Logger) func() []string {
+func startModelFetcher(ctx context.Context, log port.Logger) func() []string {
 	ragURL := envOr("RAG_SERVICE_URL", "http://localhost:8081")
 
 	pollInterval := 5 * time.Minute
@@ -750,7 +680,7 @@ func validateRequiredEnv(appEnv string) {
 	}
 }
 
-func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, runner *outbox.Runner, processedEventsTTL time.Duration, log consumer.Logger) {
+func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, runner *outbox.Runner, processedEventsTTL time.Duration, log port.Logger) {
 	const (
 		interval         = 24 * time.Hour
 		rlsLogTTL        = 30 * 24 * time.Hour
@@ -787,7 +717,7 @@ func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSwee
 // The counter is monotone (never decreases), so alerts use rate()/increase()
 // over the same window and get a stable signal even across pod restarts —
 // the audit table is the source of truth, not the counter's in-memory value.
-func runRLSViolationExporter(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log consumer.Logger) {
+func runRLSViolationExporter(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log port.Logger) {
 	const window = 5 * time.Minute
 	ticker := time.NewTicker(window)
 	defer ticker.Stop()
@@ -817,7 +747,7 @@ func runRLSViolationExporter(ctx context.Context, sweeper *pgadapter.Maintenance
 // that never received an identity backfill (a symptom of a broken Event
 // Consumer or Keycloak webhook loop). Threshold: 15 minutes old, matching the
 // PrometheusRule window.
-func runProvisionalStaleExporter(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log consumer.Logger) {
+func runProvisionalStaleExporter(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log port.Logger) {
 	const (
 		interval  = 5 * time.Minute
 		threshold = 15 * time.Minute
@@ -859,7 +789,7 @@ func runProvisionalStaleExporter(ctx context.Context, sweeper *pgadapter.Mainten
 //
 // stale threshold defaults to 15 min — anything pending longer than one
 // reconciler cycle should be considered stuck and paged on.
-func runSignatureErasurePendingExporter(ctx context.Context, users *pgadapter.UserRepository, log consumer.Logger) {
+func runSignatureErasurePendingExporter(ctx context.Context, users *pgadapter.UserRepository, log port.Logger) {
 	const (
 		interval       = 5 * time.Minute
 		staleThreshold = 15 * time.Minute
@@ -893,7 +823,7 @@ func runSignatureErasurePendingExporter(ctx context.Context, users *pgadapter.Us
 	}
 }
 
-func runOOOSweep(ctx context.Context, availSvc *service.AvailabilityService, log consumer.Logger) {
+func runOOOSweep(ctx context.Context, availSvc *service.AvailabilityService, log port.Logger) {
 	interval, _ := strconv.Atoi(envOr("OOO_SWEEP_INTERVAL_SECONDS", "60"))
 	if interval <= 0 {
 		interval = 60 // guard: time.NewTicker panics on non-positive duration
@@ -910,19 +840,33 @@ func runOOOSweep(ctx context.Context, availSvc *service.AvailabilityService, log
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// Activation runs before expiry each tick: a row whose ooo_from
+			// and ooo_until both already elapsed (e.g. after a long outage)
+			// is handled by ActivatePendingOOO's own missed-window branch,
+			// not SweepExpiredOOO — which only ever sees status='ooo' rows,
+			// so ordering here doesn't cause a row to be double-handled.
+			activated, activateErr := availSvc.ActivatePendingOOO(ctx)
+			if activateErr != nil {
+				log.Error("OOO activation sweep error", map[string]any{"error": activateErr.Error()})
+			} else {
+				log.Info("OOO activation sweep completed", map[string]any{"activated_count": activated})
+			}
+
 			n, err := availSvc.SweepExpiredOOO(ctx)
 			if err != nil {
 				log.Error("OOO sweep error", map[string]any{"error": err.Error(), "next_retry": backoff.String()})
+			} else {
+				log.Info("OOO sweep completed", map[string]any{"reset_count": n})
+			}
+
+			if err != nil || activateErr != nil {
 				if backoff < maxBackoff {
 					backoff = min(backoff*2, maxBackoff)
 					ticker.Reset(backoff)
 				}
-			} else {
-				if backoff != base {
-					backoff = base
-					ticker.Reset(backoff)
-				}
-				log.Info("OOO sweep completed", map[string]any{"reset_count": n})
+			} else if backoff != base {
+				backoff = base
+				ticker.Reset(backoff)
 			}
 		}
 	}

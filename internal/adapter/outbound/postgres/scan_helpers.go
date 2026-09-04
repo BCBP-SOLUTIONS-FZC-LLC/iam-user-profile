@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -77,6 +78,29 @@ func scanUUIDRows(rows scanRows) ([]uuid.UUID, error) {
 	return out, rows.Err()
 }
 
+// scanClearedDelegateRows drains a ClearInboundDelegates
+// UPDATE ... RETURNING user_id, status, ooo_from, ooo_until, note result into
+// full domain.Availability values (Bug 2 fix: the caller needs the
+// delegator's actual, current status to build an accurate
+// UserAvailabilityChanged event — not a synthetic 'available' one).
+// tenantID is the caller's known tenant (not itself a RETURNING column,
+// since ClearInboundDelegates already scopes the UPDATE to a single tenant).
+// DelegateID is left nil: this row's delegate_id was just cleared.
+func scanClearedDelegateRows(tenantID uuid.UUID) func(scanRows) ([]*domain.Availability, error) {
+	return func(rows scanRows) ([]*domain.Availability, error) {
+		defer rows.Close()
+		var out []*domain.Availability
+		for rows.Next() {
+			a := &domain.Availability{TenantID: tenantID}
+			if err := rows.Scan(&a.UserID, &a.Status, &a.OOOFrom, &a.OOOUntil, &a.Note); err != nil {
+				return nil, err
+			}
+			out = append(out, a)
+		}
+		return out, rows.Err()
+	}
+}
+
 // scanViolationCountRows drains RLSViolationCounts's GROUP BY result.
 func scanViolationCountRows(rows scanRows) (map[string]int64, error) {
 	defer rows.Close()
@@ -112,8 +136,8 @@ type resetOneRow interface {
 }
 
 // runInTxFunc runs fn inside a transaction and commits on a nil return,
-// rolls back on non-nil — matching pgcommon.Pool.WithTx's contract exactly
-// (production wiring is r.sysPool.WithTx). Function-typed, not a full
+// rolls back on non-nil — matching withPool / pgcommon.RunInTx's contract
+// (production wiring attaches the tx via WithTx). Function-typed, not a full
 // interface, so production wiring is a simple closure and tests inject
 // their own fake without an adapter type.
 type runInTxFunc func(ctx context.Context, fn func(ctx context.Context, tx resetOneRowTx) error) error
@@ -184,4 +208,61 @@ func scanCandidatePairs(rows scanRows) ([]candidatePair, error) {
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// activationPayload is the subset of domain.Availability that
+// activateOnePendingRow needs to build and hand to enqueueFn. Unlike
+// availabilityPayload (always 'available' after a reset), the resulting
+// status here varies per row — either 'ooo' (activated) or the row's prior
+// status (a missed window was cleared instead) — so it must be scanned back
+// from the UPDATE ... RETURNING rather than assumed by the caller.
+type activationPayload struct {
+	UserID, TenantID uuid.UUID
+	Status           domain.AvailabilityStatus
+}
+
+// activateOnTxFn matches the caller-provided enqueue callback shape used
+// inside activateOnePendingRow's per-row transaction. Mirrors enqueueOnTxFn.
+type activateOnTxFn func(ctx context.Context, tx resetOneRowTx, a *activationPayload) error
+
+// activateOnePendingRow runs one iteration of the ActivatePendingOOOAtomic
+// per-row loop — the activation-sweep counterpart to resetOneExpiredRow,
+// kept as a separate function (rather than generalizing resetOneExpiredRow
+// to a variable column count) so the well-covered reset path is untouched.
+//
+// Returns (true, nil) if the row was activated or cleared and committed;
+// (false, nil) if the row no longer matches (pgx.ErrNoRows on the
+// UPDATE ... RETURNING — e.g. a concurrent user PUT already changed it);
+// (false, err) on any other failure path.
+func activateOnePendingRow(
+	ctx context.Context,
+	runInTx runInTxFunc,
+	updateSQL string,
+	cand candidatePair,
+	enqueueFn activateOnTxFn,
+) (bool, error) {
+	var updated bool
+	err := runInTx(ctx, func(ctx context.Context, tx resetOneRowTx) error {
+		a := &activationPayload{}
+		if err := tx.QueryRow(ctx, updateSQL, cand.UserID, cand.TenantID).
+			Scan(&a.UserID, &a.TenantID, &a.Status); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				// Row no longer matches (concurrent update); nothing to do —
+				// commit the (empty) transaction rather than error.
+				return nil
+			}
+			return err
+		}
+		if err := enqueueFn(ctx, tx, a); err != nil {
+			return err
+		}
+		updated = true
+		return nil
+	})
+	if err != nil {
+		// Guard against a post-fn commit failure: fn may have already set
+		// updated = true before WithTx's own Commit call failed.
+		updated = false
+	}
+	return updated, err
 }

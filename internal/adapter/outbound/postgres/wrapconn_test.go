@@ -8,48 +8,70 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/puddle/v2"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
-func TestWrapConnErr_NilError_ReturnsNil(t *testing.T) {
-	assert.Nil(t, wrapConnErr(nil))
+// wrapConnErr remaps SQLSTATE class 08/53/57/58 (availability failures)
+// to domain.ErrDependencyUnavailable. Other PgErrors (e.g. 23505 unique_violation)
+// still pass through so the service layer can classify them.
+func TestWrapConnErr_AvailabilitySQLStateMapsToDependencyUnavailable(t *testing.T) {
+	for _, code := range []string{"08006", "53300", "57P01", "58030"} {
+		t.Run(code, func(t *testing.T) {
+			pgErr := &pgconn.PgError{Code: code}
+			got := wrapConnErr(pgErr)
+			assert.ErrorIs(t, got, domain.ErrDependencyUnavailable)
+		})
+	}
 }
 
-func TestWrapConnErr_DomainError_PassesThrough(t *testing.T) {
+func TestWrapConnErr_ConstraintPgErrorPassesThroughUnchanged(t *testing.T) {
+	pgErr := &pgconn.PgError{Code: "23505"}
+	got := wrapConnErr(pgErr)
+	assert.Same(t, pgErr, got, "non-availability PgError must pass through, not get remapped")
+}
+
+func TestWrapConnErr_DomainErrorPassesThroughUnchanged(t *testing.T) {
 	de := domain.NewError(domain.ErrUserNotFound, "not found")
-	result := wrapConnErr(de)
-	assert.Equal(t, de, result)
+	got := wrapConnErr(de)
+	assert.Same(t, error(de), got)
 }
 
-func TestWrapConnErr_PgError_PassesThrough(t *testing.T) {
-	pgErr := &pgconn.PgError{Code: "23505", Message: "unique violation"}
-	result := wrapConnErr(pgErr)
-	assert.Equal(t, pgErr, result)
+func TestWrapConnErr_PgxNoRowsPassesThroughUnchanged(t *testing.T) {
+	got := wrapConnErr(pgx.ErrNoRows)
+	assert.ErrorIs(t, got, pgx.ErrNoRows)
 }
 
-func TestWrapConnErr_ErrNoRows_PassesThrough(t *testing.T) {
-	result := wrapConnErr(pgx.ErrNoRows)
-	assert.Equal(t, pgx.ErrNoRows, result)
+// CRITICAL: an unrecognized plain Go error — the shape a caller's own
+// RunInTx/withPool callback returns for its own business reasons — must
+// pass through completely unchanged, not get silently reclassified as
+// ErrDependencyUnavailable.
+func TestWrapConnErr_UnrecognizedGenericErrorPassesThroughUnchanged(t *testing.T) {
+	businessErr := errors.New("dial tcp: connection refused")
+
+	got := wrapConnErr(businessErr)
+
+	assert.Same(t, businessErr, got)
+	assert.ErrorIs(t, got, businessErr)
 }
 
-func TestWrapConnErr_ContextCanceled_PassesThrough(t *testing.T) {
-	result := wrapConnErr(context.Canceled)
-	assert.Equal(t, context.Canceled, result)
+func TestWrapConnErr_ClosedPoolMapsToDependencyUnavailable(t *testing.T) {
+	got := wrapConnErr(puddle.ErrClosedPool)
+	assert.ErrorIs(t, got, domain.ErrDependencyUnavailable)
 }
 
-func TestWrapConnErr_ContextDeadlineExceeded_PassesThrough(t *testing.T) {
-	result := wrapConnErr(context.DeadlineExceeded)
-	assert.Equal(t, context.DeadlineExceeded, result)
+func TestWrapConnErr_ContextCanceledPassesThroughUnchanged(t *testing.T) {
+	got := wrapConnErr(context.Canceled)
+	assert.ErrorIs(t, got, context.Canceled)
 }
 
-func TestWrapConnErr_UnknownError_WrapsDependencyUnavailable(t *testing.T) {
-	plain := errors.New("connection reset by peer")
-	result := wrapConnErr(plain)
-	require.Error(t, result)
-	var de *domain.DomainError
-	require.True(t, errors.As(result, &de))
-	assert.Equal(t, "dependency_unavailable", de.Code)
+func TestWrapConnErr_DeadlineExceededPassesThroughUnchanged(t *testing.T) {
+	got := wrapConnErr(context.DeadlineExceeded)
+	assert.ErrorIs(t, got, context.DeadlineExceeded)
+}
+
+func TestWrapConnErr_NilPassesThrough(t *testing.T) {
+	assert.NoError(t, wrapConnErr(nil))
 }
 
 func TestTxFromContext_NoTx_ReturnsFalse(t *testing.T) {
@@ -58,8 +80,6 @@ func TestTxFromContext_NoTx_ReturnsFalse(t *testing.T) {
 }
 
 func TestWithTx_VerifyKeyIsolation(t *testing.T) {
-	// TxFromContext returns (nil, false) when no tx is stored
-	// This confirms the key correctly isolates the value.
 	_, ok := TxFromContext(context.Background())
 	assert.False(t, ok, "empty context should not have a tx")
 }

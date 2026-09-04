@@ -14,10 +14,10 @@ import (
 
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,11 +26,11 @@ import (
 // sysPoolFrom wraps rawPool's own DSN in a *pgcommon.Pool (no GUCProvider,
 // so it sees across every tenant, matching production sysPool wiring) for
 // tests in this package that need to pass a sysPool into the *WithSysPool
-// constructors. rawPool itself stays a *pgxpool.Pool — used directly for
+// constructors. rawPool itself stays a *dbseed.Pool — used directly for
 // out-of-band setup/verification SQL throughout this package.
-func sysPoolFrom(t *testing.T, ctx context.Context, rawPool *pgxpool.Pool) *pgcommon.Pool {
+func sysPoolFrom(t *testing.T, ctx context.Context, rawPool *dbseed.Pool) *pgcommon.Pool {
 	t.Helper()
-	sysPool, err := pgcommon.NewPool(ctx, pgcommon.Config{DSN: rawPool.Config().ConnString()})
+	sysPool, err := pgcommon.NewPool(ctx, pgadapter.SystemPoolConfig(rawPool.Config().ConnString(), nil))
 	require.NoError(t, err)
 	t.Cleanup(sysPool.Close)
 	return sysPool
@@ -88,14 +88,16 @@ func TestUserRepository_CountSignatureErasurePendingStale_WithSysPool(t *testing
 	// single connection acquired from the pool.
 	backdate := func(sql string, args ...any) {
 		t.Helper()
-		conn, err := rawPool.Acquire(ctx)
-		require.NoError(t, err)
-		defer conn.Release()
-		_, err = conn.Exec(ctx, `SET session_replication_role = replica`)
-		require.NoError(t, err)
-		_, err = conn.Exec(ctx, sql, args...)
-		require.NoError(t, err)
-		_, err = conn.Exec(ctx, `SET session_replication_role = origin`)
+		err := rawPool.WithConn(ctx, func(ctx context.Context, conn *pgxpool.Conn) error {
+			if _, err := conn.Exec(ctx, `SET session_replication_role = replica`); err != nil {
+				return err
+			}
+			if _, err := conn.Exec(ctx, sql, args...); err != nil {
+				return err
+			}
+			_, err := conn.Exec(ctx, `SET session_replication_role = origin`)
+			return err
+		})
 		require.NoError(t, err)
 	}
 
@@ -177,7 +179,7 @@ func TestAvailabilityRepository_ResetExpiredOOOAtomic_BeginTxError(t *testing.T)
 	brokenSys.Close()
 
 	repo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, brokenSys)
-	_, err = repo.ResetExpiredOOOAtomic(ctx, func(context.Context, pgx.Tx, *domain.Availability) error { return nil })
+	_, err = repo.ResetExpiredOOOAtomic(ctx, func(context.Context, *domain.Availability) error { return nil })
 	require.Error(t, err, "ResetExpiredOOOAtomic with a closed sysPool must fail")
 }
 

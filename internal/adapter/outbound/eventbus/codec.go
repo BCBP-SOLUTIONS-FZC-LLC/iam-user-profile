@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/aws/aws-sdk-go-v2/service/glue"
 	gluetypes "github.com/aws/aws-sdk-go-v2/service/glue/types"
@@ -32,16 +32,6 @@ const (
 // which codec is configured; wire-format encoding (e.g. the Glue header) is
 // applied transiently by the SNS publisher immediately before publish.
 
-// Logger is the structured logging interface eventbus adapters use.
-// Matches platform-gincommon's port.Logger shape so the same Zap-backed
-// logger built in main.go satisfies it directly.
-type Logger interface {
-	Debug(msg string, fields map[string]interface{})
-	Info(msg string, fields map[string]interface{})
-	Warn(msg string, fields map[string]interface{})
-	Error(msg string, fields map[string]interface{})
-}
-
 // GlueCodec prepends the AWS Glue Schema Registry wire-format header to each payload:
 //
 //	[0x03][0x00][16-byte schema version UUID (big-endian)]
@@ -54,16 +44,15 @@ type GlueCodec struct {
 	registryName string
 	mu           sync.RWMutex
 	versionCache map[string]string // schemaName → schema version UUID string
-	log          Logger            // optional — see WithLogger
+	log          port.Logger       // optional — see WithLogger
 }
 
 var _ events.Codec = (*GlueCodec)(nil)
 
 // WithLogger attaches log so StartRefresher's background refresh-failure
 // warnings route through the same Zap-backed sink as the rest of the
-// service. Optional — nil is a valid value (the default), in which case
-// those warnings fall back to slog.Default().
-func (g *GlueCodec) WithLogger(log Logger) *GlueCodec {
+// service. Optional — nil skips the refresh warning (tests).
+func (g *GlueCodec) WithLogger(log port.Logger) *GlueCodec {
 	g.log = log
 	return g
 }
@@ -188,10 +177,10 @@ func (g *GlueCodec) StartRefresher(ctx context.Context, interval time.Duration) 
 					} else if g.log != nil {
 						g.log.Warn("glue schema version refresh failed — using cached ID",
 							map[string]interface{}{"schema": name, "error": err.Error()})
-					} else {
-						slog.Warn("glue schema version refresh failed — using cached ID",
-							"schema", name, "error", err.Error())
 					}
+					// No slog.Default() fallback — production always calls
+					// WithLogger(log) with the gincommon Zap sink; tests that
+					// omit WithLogger simply skip the refresh warning.
 				}
 			}
 		}

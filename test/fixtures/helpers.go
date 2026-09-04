@@ -11,7 +11,6 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 // StrPtr returns a pointer to the given string value. Convenience helper for
@@ -101,7 +100,7 @@ func (r *FakeAvailabilityRepo) ResetExpiredOOO(_ context.Context) ([]*domain.Ava
 // (a list to return) and provide an enqueueFn that inspects the callback args.
 func (r *FakeAvailabilityRepo) ResetExpiredOOOAtomic(
 	ctx context.Context,
-	enqueueFn func(ctx context.Context, tx pgx.Tx, avail *domain.Availability) error,
+	enqueueFn func(ctx context.Context, avail *domain.Availability) error,
 ) (int, error) {
 	// The fake has no expired-row store; return 0. Concrete tests that need
 	// non-empty behaviour can wrap this fake or extend it.
@@ -109,17 +108,19 @@ func (r *FakeAvailabilityRepo) ResetExpiredOOOAtomic(
 }
 
 // ClearInboundDelegates clears any delegate pointer in the fake's in-memory
-// store that points at targetUserID within tenantID, and returns the list of
-// affected user IDs. Used by tests that exercise the GDPR / disable delegate
-// sweep — most tests can rely on this stub returning nil, nil.
-func (r *FakeAvailabilityRepo) ClearInboundDelegates(_ context.Context, tenantID, targetUserID uuid.UUID) ([]uuid.UUID, error) {
-	var affected []uuid.UUID
-	for uid, a := range r.Avails {
+// store that points at targetUserID within tenantID, and returns each
+// affected delegator's actual (post-clear) availability row — mirroring the
+// production RETURNING clause — so callers under test build events from
+// real status/ooo_from/ooo_until data, not a synthetic 'available' one
+// (Bug 2). Most tests can rely on this stub returning nil, nil.
+func (r *FakeAvailabilityRepo) ClearInboundDelegates(_ context.Context, tenantID, targetUserID uuid.UUID) ([]*domain.Availability, error) {
+	var affected []*domain.Availability
+	for _, a := range r.Avails {
 		if a.TenantID != tenantID || a.DelegateID == nil || *a.DelegateID != targetUserID {
 			continue
 		}
 		a.DelegateID = nil
-		affected = append(affected, uid)
+		affected = append(affected, a)
 	}
 	return affected, nil
 }
@@ -170,7 +171,7 @@ func (r *FakePreferencesRepo) ReplaceNotifPrefs(_ context.Context, _, userID uui
 // injected into the transaction context so services can call
 // port.EventPublisherFromContext — enabling unit tests to verify event publishing.
 type FakeTxRunner struct {
-	Publisher *MockContextEventPublisher
+	Publisher *MockEventPublisher
 }
 
 func (f *FakeTxRunner) RunInTx(ctx context.Context, fn func(context.Context) error) error {
@@ -180,25 +181,25 @@ func (f *FakeTxRunner) RunInTx(ctx context.Context, fn func(context.Context) err
 	return fn(ctx)
 }
 
-// ── Mock ContextEventPublisher ────────────────────────────────────────────────
+// ── Mock EventPublisher ────────────────────────────────────────────────
 
-// MockContextEventPublisher captures domain events published inside RunInTx.
+// MockEventPublisher captures domain events published inside RunInTx.
 // Inject it via FakeTxRunner.Publisher to verify event publishing in unit tests:
 //
-//	pub := fixtures.NewMockContextEventPublisher()
+//	pub := fixtures.NewMockEventPublisher()
 //	svc := service.NewUserService(repo, ..., &fixtures.FakeTxRunner{Publisher: pub})
 //	// after svc.UpdateUser(...)
 //	assert.Len(t, pub.Events(), 1)
-type MockContextEventPublisher struct {
+type MockEventPublisher struct {
 	mu     sync.Mutex
 	events []*domain.DomainEvent
 }
 
-func NewMockContextEventPublisher() *MockContextEventPublisher {
-	return &MockContextEventPublisher{}
+func NewMockEventPublisher() *MockEventPublisher {
+	return &MockEventPublisher{}
 }
 
-func (m *MockContextEventPublisher) EnqueueCtx(_ context.Context, event *domain.DomainEvent) error {
+func (m *MockEventPublisher) Enqueue(_ context.Context, event *domain.DomainEvent) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.events = append(m.events, event)
@@ -206,7 +207,7 @@ func (m *MockContextEventPublisher) EnqueueCtx(_ context.Context, event *domain.
 }
 
 // Events returns a snapshot of all captured events. Safe for concurrent use.
-func (m *MockContextEventPublisher) Events() []*domain.DomainEvent {
+func (m *MockEventPublisher) Events() []*domain.DomainEvent {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]*domain.DomainEvent, len(m.events))
@@ -215,21 +216,10 @@ func (m *MockContextEventPublisher) Events() []*domain.DomainEvent {
 }
 
 // Reset clears all captured events.
-func (m *MockContextEventPublisher) Reset() {
+func (m *MockEventPublisher) Reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.events = m.events[:0]
-}
-
-// ── Mock EventPublisher ───────────────────────────────────────────────────────
-
-type MockEventPublisher struct {
-	Events []*domain.DomainEvent
-}
-
-func (m *MockEventPublisher) Enqueue(_ context.Context, _ interface{}, event *domain.DomainEvent) error {
-	m.Events = append(m.Events, event)
-	return nil
 }
 
 // ── Mock Cache ───────────────────────────────────────────────────────────────

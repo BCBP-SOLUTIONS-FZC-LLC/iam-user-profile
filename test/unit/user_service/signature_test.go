@@ -112,7 +112,7 @@ func TestGetUserForSignatureUpdate_PublishesEvent(t *testing.T) {
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub})
 
 	_, _, err := svc.GetUserForSignatureUpdate(context.Background(), tenantID, userID,
@@ -153,7 +153,7 @@ func TestClearSignature_PublishesEvent(t *testing.T) {
 	u.SignatureKey = "existing-key"
 	repo.users[userID] = u
 
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewUserService(repo, fixtures.NewFakeAvailabilityRepo(), nil, fixtures.NewMockCache(), &fixtures.FakeTxRunner{Publisher: pub})
 
 	err := svc.ClearSignature(context.Background(), tenantID, userID)

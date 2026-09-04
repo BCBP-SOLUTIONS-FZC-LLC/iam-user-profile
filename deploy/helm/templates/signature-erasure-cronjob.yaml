@@ -35,13 +35,13 @@ spec:
             app.kubernetes.io/component: signature-erasure-reconciler
         spec:
           restartPolicy: Never
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           serviceAccountName: {{ if .Values.serviceAccount.create }}{{ include "iam-user-profile.fullname" . }}{{ else }}default{{ end }}
           securityContext:
-            runAsNonRoot: true
-            runAsUser: 65532
-            runAsGroup: 65532
-            seccompProfile:
-              type: RuntimeDefault
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
           containers:
             - name: reconciler
               image: "{{ .Values.image.repository }}:{{ include "iam-user-profile.imageTag" . }}"
@@ -50,11 +50,7 @@ spec:
               # reconciler is a sibling binary at /reconciler in the same image.
               command: ["/reconciler"]
               securityContext:
-                allowPrivilegeEscalation: false
-                readOnlyRootFilesystem: true
-                capabilities:
-                  drop:
-                    - ALL
+                {{- toYaml .Values.securityContext | nindent 16 }}
               env:
                 - name: BUILD_VERSION
                   value: {{ include "iam-user-profile.imageTag" . | quote }}
@@ -82,4 +78,18 @@ spec:
                 {{- end }}
               resources:
                 {{- toYaml (.Values.signatureErasure.resources | default .Values.resources) | nindent 16 }}
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
 {{- end }}

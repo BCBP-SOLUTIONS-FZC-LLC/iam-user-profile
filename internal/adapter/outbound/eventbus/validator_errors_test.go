@@ -17,7 +17,7 @@ func TestNewSchemaValidatorFromEntries_BadJSON(t *testing.T) {
 	entries := []schemaEntry{
 		{name: "user.test", src: []byte(`{not valid json`)},
 	}
-	_, err := newSchemaValidatorFromEntries(entries)
+	err := newSchemaValidatorFromEntries(entries)
 	require.Error(t, err, "malformed JSON schema bytes must return error")
 	assert.Contains(t, err.Error(), "user.test", "error must name the failing schema")
 }
@@ -30,7 +30,7 @@ func TestNewSchemaValidatorFromEntries_DuplicateURL(t *testing.T) {
 		{name: "user.test", src: validSchema},
 		{name: "user.test", src: validSchema}, // duplicate name → same URL → AddResource fails
 	}
-	_, err := newSchemaValidatorFromEntries(entries)
+	err := newSchemaValidatorFromEntries(entries)
 	require.Error(t, err, "duplicate schema name must return error from AddResource")
 	assert.Contains(t, err.Error(), "user.test")
 }
@@ -43,7 +43,7 @@ func TestNewSchemaValidatorFromEntries_InvalidSchema(t *testing.T) {
 	entries := []schemaEntry{
 		{name: "user.test", src: invalidSchema},
 	}
-	_, err := newSchemaValidatorFromEntries(entries)
+	err := newSchemaValidatorFromEntries(entries)
 	require.Error(t, err, "schema with unresolvable $ref must fail at Compile")
 	assert.Contains(t, err.Error(), "user.test")
 }

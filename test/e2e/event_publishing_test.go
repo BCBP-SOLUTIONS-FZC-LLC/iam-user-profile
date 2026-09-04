@@ -13,6 +13,7 @@ import (
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
@@ -20,7 +21,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -253,7 +253,7 @@ func TestE2E_EventPublishing_OutboxSubjectAndActor(t *testing.T) {
 
 // queryOutboxByType queries outbox_events for unpublished rows with the given
 // event_type (superuser pool, bypasses RLS) and returns each row's payload bytes.
-func queryOutboxByType(ctx context.Context, t *testing.T, rawPool *pgxpool.Pool, eventType string) [][]byte {
+func queryOutboxByType(ctx context.Context, t *testing.T, rawPool *dbseed.Pool, eventType string) [][]byte {
 	t.Helper()
 	rows, err := rawPool.Query(ctx,
 		`SELECT payload FROM outbox_events WHERE event_type = $1 AND published_at IS NULL ORDER BY created_at`,

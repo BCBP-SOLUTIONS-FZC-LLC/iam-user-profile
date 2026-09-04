@@ -12,9 +12,9 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -39,7 +39,7 @@ func withGUC(ctx context.Context, rc *requestctx.RequestContext) context.Context
 // setupTestDB returns two pools:
 //   - rawPool  : connects as postgres (superuser) — used for seed inserts; bypasses RLS naturally.
 //   - pool     : connects as user_profile_app (no BYPASSRLS) — RLS enforced; used by repositories.
-func setupTestDB(t *testing.T) (*pgcommon.Pool, *pgxpool.Pool) {
+func setupTestDB(t *testing.T) (*pgcommon.Pool, *dbseed.Pool) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping postgres integration test in short mode")
@@ -66,7 +66,7 @@ func setupTestDB(t *testing.T) (*pgcommon.Pool, *pgxpool.Pool) {
 	require.NoError(t, err)
 
 	// rawPool = postgres superuser (bypasses RLS by default — used only for seeding).
-	rawPool, err := pgxpool.New(ctx, superDSN)
+	rawPool, err := dbseed.New(ctx, superDSN)
 	require.NoError(t, err)
 	t.Cleanup(rawPool.Close)
 
@@ -205,7 +205,7 @@ func TestRLSOnAvailability_CrossTenantPUT(t *testing.T) {
 	userRepo := pgadapter.NewUserRepository(pool)
 	availRepo := pgadapter.NewAvailabilityRepository(pool)
 	cache := &noopCache{}
-	publisher := eventbusadapter.New("iam-user-profile", noopValidator{})
+	publisher := eventbusadapter.New("iam-user-profile", eventbusadapter.NoopCodec{})
 	txRunner := pgadapter.NewTxRunner(pool, publisher)
 	svc := service.NewAvailabilityService(availRepo, userRepo, cache, nil, txRunner)
 

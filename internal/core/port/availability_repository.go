@@ -5,7 +5,6 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 type AvailabilityRepository interface {
@@ -17,14 +16,44 @@ type AvailabilityRepository interface {
 	// them loses events. Prefer ResetExpiredOOOAtomic.
 	ResetExpiredOOO(ctx context.Context) ([]*domain.Availability, error)
 	// ResetExpiredOOOAtomic implements the LLD §8.9 transactional-outbox contract.
-	// For each expired row it opens a per-row transaction, UPDATEs conditionally
-	// (compare-and-swap on the expiry predicate), invokes enqueueFn to insert an
-	// outbox_events row in the same transaction, then commits atomically.
+	// For each expired row it opens a per-row transaction (tx attached to ctx via
+	// WithTx), UPDATEs conditionally, invokes enqueueFn so EventPublisher.Enqueue
+	// can write outbox_events on that same tx, then commits atomically.
 	// Returns the number of successfully reset users and the first error encountered.
-	ResetExpiredOOOAtomic(ctx context.Context, enqueueFn func(ctx context.Context, tx pgx.Tx, avail *domain.Availability) error) (int, error)
+	ResetExpiredOOOAtomic(ctx context.Context, enqueueFn func(ctx context.Context, avail *domain.Availability) error) (int, error)
 	// ClearInboundDelegates sets delegate_id = NULL on every user_availability
 	// row whose delegate_id points at targetUserID within tenantID, and returns
-	// the list of affected user_ids so callers can emit UserAvailabilityChanged
-	// events and invalidate their caches. LLD §8.7 J1 / §8.8.16 K1.
-	ClearInboundDelegates(ctx context.Context, tenantID, targetUserID uuid.UUID) ([]uuid.UUID, error)
+	// each affected delegator's actual, post-clear availability row (status,
+	// ooo_from, ooo_until, note as they already stood — clearing the delegate
+	// pointer does not itself change the delegator's own status) so callers
+	// build an accurate UserAvailabilityChanged event per delegator — not a
+	// synthetic 'available' one, which was Bug 2 — and invalidate their
+	// caches. LLD §8.7 J1 / §8.8.16 K1.
+	ClearInboundDelegates(ctx context.Context, tenantID, targetUserID uuid.UUID) ([]*domain.Availability, error)
+}
+
+// OOOActivator is the forward-sweep counterpart to AvailabilityRepository's
+// ResetExpiredOOOAtomic: it activates rows whose ooo_from has been reached
+// (cross-service future-OOO bug fix — a delegation created ahead of its
+// starts_at must not show the user as OOO, or route work to their delegate,
+// before the actual leave begins).
+//
+// Kept as a separate, optional interface rather than a new required method
+// on AvailabilityRepository so the many hand-rolled test fakes across this
+// codebase that implement only the core interface do not each need a stub
+// addition — AvailabilityService.ActivatePendingOOO type-asserts for it and
+// no-ops (with a log) when the injected repository doesn't implement it.
+// The real *postgres.AvailabilityRepository always does.
+type OOOActivator interface {
+	// ActivatePendingOOOAtomic implements the forward half of the LLD §8.6a
+	// transactional-outbox contract. For each row whose ooo_from has been
+	// reached but whose status is not yet 'ooo', it opens a per-row
+	// transaction (tx attached to ctx via WithTx) and either activates the
+	// window (status -> ooo) or, if ooo_until has also already elapsed
+	// before the row was ever activated, clears the stale scheduling fields
+	// instead of activating a window that has already closed — then invokes
+	// enqueueFn so EventPublisher.Enqueue can write outbox_events on that
+	// same tx, committing atomically. Returns the number of successfully
+	// updated rows and the first error encountered.
+	ActivatePendingOOOAtomic(ctx context.Context, enqueueFn func(ctx context.Context, avail *domain.Availability) error) (int, error)
 }

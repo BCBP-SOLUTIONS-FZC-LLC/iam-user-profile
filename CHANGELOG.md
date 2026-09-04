@@ -10,22 +10,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added — Multi-consumer idempotency store, inbound Glue decoding, consumer metrics
 
-- **`port.IdempotencyStore` generalized from a single hardcoded consumer to an
-  explicit `consumer` parameter.** `IsProcessed`/`MarkProcessed` now take
-  `(ctx, consumer, eventID string)` instead of `(ctx, eventID uuid.UUID)` —
-  `event_id` was always stored as `text`, so the UUID typing was never
+- **`port.IdempotencyStore` replaced by `port.ProcessedEventsStore`, generalized from a single
+  hardcoded consumer to an explicit `consumer` parameter.** `IsProcessed`/`MarkProcessed` now take
+  `(ctx, consumer domain.ProcessedEventsConsumer, eventID string)` instead of
+  `(ctx, eventID uuid.UUID)` — `event_id` was always stored as `text`, so the UUID typing was never
   load-bearing. New `domain.ProcessedEventsConsumer` string type with
   `ConsumerTenantLifecycle = "user_event_consumer"` (the legacy wire value,
   kept so existing `processed_events` rows stay valid across deploys) and a
-  `postgres.DefaultProcessedEventsConsumer()` accessor.
+  `postgres.DefaultProcessedEventsConsumer()` accessor. New `internal/core/port/tx_runner.go`
+  formalizes the `TxRunner` interface `postgres.TxRunner` already implemented informally.
 - **New `MarkProcessedInTx(ctx, tx, consumer, eventID)`** — records the
   dedup row inside a caller-supplied transaction, so a future handler that
   needs to commit its dedup marker atomically with a business write (the
   `iam-org-membership` EVT-14 pattern) can join an existing tx instead of
-  opening its own. `MarkProcessed` is now a thin wrapper over it.
-- **New `CleanupExpired(ctx, olderThan)`** on `ProcessedEventsRepository` —
-  deletes `processed_events` rows older than the given TTL and returns the
-  count deleted, for a future retention sweep (PE-1).
+  opening its own. `MarkProcessed` is now a thin wrapper over it. A new
+  `internal/adapter/inbound/consumer/dedup.go` extracts this alongside `skipDuplicate`/`ackUnknown`
+  as shared helpers so a future second consumer doesn't reimplement the check-then-act,
+  mark-last pattern; `user_event_consumer.go` was restructured from a free function into a
+  `UserEventConsumer{scrubber, dedup, tx, log}` struct with a `Handle` method built on top of them.
 - **New `eventbus.GlueDecodeCodec`** — a decode-only `events.Codec` with no
   Glue client, registry name, or schema names; stripping the 18-byte Glue
   wire header is fully self-describing. Wired into the SQS consumer via
@@ -36,7 +38,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the new codec now share a `stripGlueHeader` helper.
 - **Two new Prometheus counters**: `iam_processed_events_duplicates_total{consumer}`
   (incremented when the idempotency pre-check finds an already-processed
-  event — IDEMP-4) and `iam_unknown_event_acknowledged_total{event_type}`
+  event — IDEMP-4) and `iam_unknown_event_acknowledged_total{consumer, event_type}`
   (incremented when an inbound event has no registered handler and is
   acknowledged without processing, previously logged at `Warn` with no
   metric — the log level for this case is now `Info`, since an
@@ -63,7 +65,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   metrics and `pgcommon_*` pool/query instruments land on the same registry
   as gincommon and this service's own business counters instead of an
   implicit/separate one.
-- `cmd/reconciler/main.go` now calls `gincommon.Shutdown(log)` on exit.
+- `cmd/reconciler/main.go` now calls `gincommon.Shutdown(log)` on exit. It also defaults `APP_NAME`
+  to `iam-user-profile-reconciler` (was `iam-user-profile`, colliding with `cmd/server`'s own
+  default) and wraps its run in an OTel span, matching `iam-realm-provisioner`'s reconciler
+  convention.
+- **`eventbus.Validator` interface and `SchemaValidator` type (`validator.go`) replaced by
+  `validating_codec.go`'s `ValidatingCodec`** (type-aliased as `SchemaValidator` so the name stays
+  valid in prose/docs). It implements `events.Codec` directly and wraps `inner` (always `NoopCodec`
+  at enqueue time), so `eventbus.Publisher.Enqueue` now calls `codec.Encode` purely for its
+  validation side effect and discards the returned bytes — the *original* payload is what gets
+  marshaled into the envelope. `cmd/server/main.go`'s codec/publisher construction was factored into
+  a new `cmd/server/wiring.go` (`buildGlueCodec`, `buildSNSPublisher`); the enqueue-time codec
+  (`ValidatingCodec`→`NoopCodec`) and the SNS-publish-time codec (real `GlueCodec` when
+  `GLUE_REGISTRY_NAME` is set) are built and passed separately — never to be swapped. New
+  `eventschema.ByEventType` map is the single source both codecs' schema lists derive from, so
+  adding a new event type no longer needs a second registration step in `eventbus/`.
+- **`consumer.New` now takes `eventcfg.SQSConfigEnv`** (`platform-events/pkg/config.LoadSQS()`)
+  instead of a bare queue-URL string with hand-parsed `SQS_CONCURRENCY` — `SQS_MAX_MESSAGES`/
+  `SQS_WAIT_SECONDS`/`SQS_VISIBILITY_TIMEOUT` are now also env-driven (previously hardcoded
+  `MaxMessages: 10, WaitSeconds: 20`, no visibility-timeout override). Added to `.env-example` and
+  `deploy/helm/values.yaml`'s `env:` block.
 
 ### Changed — Migrations consolidated to a single file
 
@@ -91,6 +112,91 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   repo still described Org & Membership as the OOO-with-delegation coordinator. No schema/API/event
   *behavior* changed — this service's own endpoint #18 semantics are identical regardless of which
   service calls it; this was a documentation-only correction.
+
+### Fixed — Future-dated OOO no longer activates immediately (cross-service, with `iam-delegation`)
+
+- **`PUT /internal/users/:id/availability` with an `ooo_from` genuinely in the
+  future used to flip `status` to `ooo` immediately** — a caller (notably
+  the Delegation Service creating a delegation with a future `starts_at`)
+  would see the delegator marked OOO, and its delegate start receiving
+  routed work, before the leave actually began. `SetAvailability` now keeps
+  the caller's *current* status when `ooo_from` is more than clock-skew
+  tolerance in the future, persisting the OOO window fields (`ooo_from`,
+  `ooo_until`, `delegate_id`, `note`) without flipping `status` yet. A new
+  `ActivatePendingOOOAtomic` sweep, run every tick alongside the existing
+  `SweepExpiredOOO` (`runOOOSweep` in `cmd/server/main.go`), flips
+  `status → ooo` in a single `UPDATE` once `ooo_from` is reached — the same
+  statement also handles the case where the service was down through an
+  entire OOO window (`ooo_until` already past by the time the row is
+  picked up): it clears the stale scheduling fields instead of activating
+  a window that already ended. Exposed to the core layer as an optional
+  `port.OOOActivator` capability interface (not a new required method on
+  `AvailabilityRepository`, to avoid touching every hand-rolled test fake
+  that implements it) — `AvailabilityService.ActivatePendingOOO` type-
+  asserts for it and no-ops if the repository doesn't implement it. New
+  migration `000002_ooo_activation_sweep_index` adds a partial index on
+  `(ooo_from) WHERE status <> 'ooo' AND ooo_from IS NOT NULL`. This service
+  now defers the status flip regardless of what any caller requests — see
+  `iam-delegation`'s `CHANGELOG.md`/`ARCHITECTURE.md` (DLG-D25) for the
+  counterpart fix, which independently defers `DelegationStarted` and the
+  `SetAvailability` call itself until `starts_at` is reached.
+
+### Fixed — Inbound-delegate sweep published a hardcoded `available` status (Bug 2, cross-service with `iam-delegation`)
+
+- **When a delegate was disabled or soft-deleted, the `UserAvailabilityChanged`
+  event published for each affected delegator hardcoded `status: "available"`**
+  instead of reading the delegator's actual row — an OOO delegator whose
+  delegate got disabled was reported as `available` with no `ooo_from`/
+  `ooo_until`, even though they were still genuinely OOO and their `delegate_id`
+  pointer had simply been cleared. Root cause: `sweepInboundDelegatesTx`
+  built the event from a synthetic `domain.Availability{Status:
+  AvailabilityAvailable}` rather than the row `ClearInboundDelegates` had
+  just updated. Fixed by changing `ClearInboundDelegates`'s `UPDATE ...
+  RETURNING` to return each affected delegator's full, actual availability
+  (status/ooo_from/ooo_until/note, delegate_id now nil) instead of bare
+  `user_id`s — `port.AvailabilityRepository.ClearInboundDelegates` now
+  returns `[]*domain.Availability`, not `[]uuid.UUID` — and building the
+  event directly from that real data. Affects both call sites that share
+  `sweepInboundDelegatesTx`: `PatchIdentity` (status→disabled) and
+  `SoftDelete`.
+- **`UserUpdatedPayload` gained an optional `status` field** — previously
+  `changed_fields` could say status changed but never what it changed *to*,
+  which left any consumer needing to react to a specific status value (e.g.
+  "disabled") with no way to do so from this event alone. Populated
+  conditionally, mirroring the existing `email` field's pattern. Additive
+  and backward-compatible (`additionalProperties: true` on
+  `UserUpdatedPayload` in both `api/asyncapi.yaml` and
+  `internal/eventschema/user_updated.json`). See `iam-delegation`'s
+  `CHANGELOG.md`/`ARCHITECTURE.md` for the Delegation Service side of Bug 2,
+  which consumes this new field to end delegations for a disabled delegate.
+- **Bug 2a follow-up (no further changes needed on this side):** the wider
+  "nobody handles the work" scenario (Sharmila OOO, Priya disabled, no valid
+  handler) traced to four sub-gaps across three services. The two attributed
+  to this service — the incorrect availability status above, and the
+  Delegation Service never ending the affected grant — are both closed by
+  this fix and `iam-delegation`'s DLG-D26/DLG-D27 (a new
+  `DelegationEscalationRequested` event notifying tenant_admin/tenant_owner).
+  The remaining gap — Workflow Service has no fallback when a delegate
+  becomes unavailable during an active OOO window — is a separate
+  repo/team this session has no code access to; it is documented as a known
+  cross-team dependency in `iam-delegation`'s LLD §11.5b, not addressed here.
+
+### Test — Cross-service contract guard (`ValidateOOOWindow` requires `ooo_until` whenever `status=ooo`)
+
+- Found during a production-readiness review that `iam-delegation`'s internal call for creating
+  an **open-ended** delegation (no `ends_at`, a first-class case — DLG-4 Extend and its
+  review-cron exist only to serve open-ended delegations) sent `status: "ooo"` with no
+  `ooo_until` at all. `ValidateOOOWindow` (unchanged — this service's contract was always
+  correct) unconditionally rejects that combination with 422 on **both** the public and internal
+  `PUT .../availability` routes (one shared handler, `availability_handler.go`), so every
+  open-ended delegation create was silently failing in production. Confirmed live (not by
+  inspection) with a new test,
+  `TestPutAvailability_OOO_NoUntil_IamSystemCaller_ReproducesOpenEndedDelegationCreateFailure`,
+  which drives the real handler — not a fake — with an `iam-system`-role request shaped exactly
+  like `iam-delegation`'s actual HTTP client output, and observes the real 422 before any fix
+  existed. The fix landed entirely on `iam-delegation`'s side (see its matching CHANGELOG entry,
+  DLG-D29) — this test now stays as a permanent guard on this service's own validation contract,
+  not a marker expected to flip.
 
 ### Changed — Metrics moved to a dedicated port
 

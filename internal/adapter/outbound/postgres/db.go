@@ -5,13 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/puddle/v2"
 )
 
 // DSNFromEnv builds a PostgreSQL connection URL for the application pool by
@@ -44,9 +45,13 @@ func DSNFromEnv() string {
 // (e.g. "5s", "500ms"). This has no pgcommon equivalent — pgcommon.Config has
 // no statement-timeout field — so it remains a small extension layered on
 // top of the pgcommon-built DSN rather than a full DSN builder. Ignored when
-// dsn is empty or PG_STATEMENT_TIMEOUT is unset.
+// dsn is empty, PG_STATEMENT_TIMEOUT is unset, or statement_timeout is
+// already present (idempotent).
 func ApplyStatementTimeout(dsn string) string {
 	if dsn == "" {
+		return dsn
+	}
+	if strings.Contains(dsn, "statement_timeout") {
 		return dsn
 	}
 	if t := os.Getenv("PG_STATEMENT_TIMEOUT"); t != "" {
@@ -58,19 +63,32 @@ func ApplyStatementTimeout(dsn string) string {
 	return dsn
 }
 
-// SystemPoolConfig returns pgcommon.Config for the BYPASSRLS system pool (LLD §4.4).
-// The system pool deliberately has no GUCProvider — cross-tenant reconciler/sweep
-// queries run under a BYPASSRLS role — but still connects through PgBouncer in
-// production, so PGBouncerMode is forced true unconditionally (SimpleProtocol +
-// MinConns:0). The Go zero-value false would leave the pool on extended protocol
-// and default MinConns to 2, breaking transaction-pooling deployments even when
-// the main app pool correctly reads PG_BOUNCER_MODE via ConfigFromEnv.
+// SystemPoolConfig returns pgcommon.Config for the BYPASSRLS system pool
+// (LLD §4.4), matching iam-org-membership. The system pool deliberately has
+// no GUCProvider — cross-tenant reconciler/sweep queries run under a
+// BYPASSRLS role — but still connects through PgBouncer in production, so
+// PGBouncerMode is forced true unconditionally (SimpleProtocol + MinConns:0).
+// A bare pgcommon.Config{DSN, Logger} literal would leave PGBouncerMode at
+// the Go zero-value false and drop ConfigFromEnv pool sizing, breaking
+// transaction-pooling deployments even when the app pool correctly reads
+// PG_BOUNCER_MODE.
+//
+// Pool sizing, lifetimes, and SlowQueryThreshold are copied from
+// ConfigFromEnv so sysPool and the app pool share one env-driven source
+// of truth. Tracer is left unset — call sites wire NewOTelTracer so
+// db.query spans export through gincommon's TracerProvider.
 func SystemPoolConfig(dsn string, log Logger) pgcommon.Config {
-	return pgcommon.Config{
-		DSN:           dsn,
-		PGBouncerMode: true,
-		Logger:        NewLoggerAdapter(log),
+	cfg, _ := pgcommon.ConfigFromEnv()
+	cfg.DSN = ApplyStatementTimeout(dsn)
+	cfg.GUCProvider = nil
+	cfg.PGBouncerMode = true
+	cfg.Tracer = nil
+	if log != nil {
+		cfg.Logger = NewLoggerAdapter(log)
+	} else {
+		cfg.Logger = nil
 	}
+	return cfg
 }
 
 // SystemDSNFromEnv returns the DSN to use for privileged cross-tenant reads
@@ -95,7 +113,7 @@ func SystemDSNFromEnv() string {
 // falls back to DSNFromEnv() when not set (safe for direct-Postgres setups).
 func MigrationDSNFromEnv() string {
 	if dsn := os.Getenv("MIGRATION_DATABASE_URL"); dsn != "" {
-		return dsn
+		return ApplyStatementTimeout(dsn)
 	}
 	return DSNFromEnv()
 }
@@ -112,42 +130,51 @@ func NewTxRunner(pool *pgcommon.Pool, events port.EventPublisher) *TxRunner {
 	return &TxRunner{pool: pool, events: events}
 }
 
+// writeRetryOpts is pgcommon's documented high-throughput OLTP preset.
+// Deadlock (40P01) and serialization failure (40001) retry with exponential
+// backoff + jitter. Nested withPool joins (already inside a tx) do not
+// retry — the outer TxRunner owns the attempt.
+var writeRetryOpts = pgcommon.RetryOptions{
+	MaxAttempts:    3,
+	InitialWait:    10 * time.Millisecond,
+	MaxWait:        500 * time.Millisecond,
+	Multiplier:     2.0,
+	JitterFraction: 0.25,
+}
+
+// RunInTx runs fn inside a transaction, injects the event publisher into
+// the ctx (tx is attached via WithTx so Enqueue reads it from context), and
+// maps low-level connection errors into
+// domain.ErrDependencyUnavailable (503) so handlers get a consistent 5xx
+// shape. SQL-level errors (unique violation, FK, check) bubble up
+// unchanged for service-layer classification. Contended writes retry via
+// pgcommon.RunInTxWithRetryOpts on deadlock / serialization failure.
 func (r *TxRunner) RunInTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	return wrapConnErr(pgcommon.RunInTx(ctx, r.pool, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
-		txCtx := withTx(ctx, tx)
+	return wrapConnErr(pgcommon.RunInTxWithRetryOpts(ctx, r.pool, pgx.TxOptions{}, writeRetryOpts, func(ctx context.Context, tx pgx.Tx) error {
+		txCtx := WithTx(ctx, tx)
 		if r.events != nil {
-			// Inject a ContextEventPublisher that uses the active transaction so
-			// services can enqueue events atomically without importing this package.
-			txCtx = port.WithEventPublisher(txCtx, &txBoundPublisher{pub: r.events, tx: tx})
+			txCtx = port.WithEventPublisher(txCtx, r.events)
 		}
 		return fn(txCtx)
 	}))
 }
 
-// txBoundPublisher adapts port.EventPublisher (requires pgx.Tx) to
-// port.ContextEventPublisher (used by service layer via context lookup).
-type txBoundPublisher struct {
-	pub port.EventPublisher
-	tx  pgx.Tx
-}
-
-func (p *txBoundPublisher) EnqueueCtx(ctx context.Context, event *domain.DomainEvent) error {
-	return p.pub.Enqueue(ctx, p.tx, event)
-}
-
-// txKey stores an active pgx.Tx in context so repository methods can join it.
-type txKey struct{}
-
-func withTx(ctx context.Context, tx pgx.Tx) context.Context {
+// WithTx stores the active pgx.Tx in ctx so repository withPool joins and
+// EventPublisher.Enqueue write the outbox on the same transaction.
+func WithTx(ctx context.Context, tx pgx.Tx) context.Context {
 	return context.WithValue(ctx, txKey{}, tx)
 }
+
+type txKey struct{}
 
 func TxFromContext(ctx context.Context) (pgx.Tx, bool) {
 	tx, ok := ctx.Value(txKey{}).(pgx.Tx)
 	return tx, ok
 }
 
-// withPool runs fn inside a transaction, joining an existing one if present in ctx.
+// withPool runs fn inside a transaction, joining an existing one if present
+// in ctx. Used by repository helpers so a read outside a service tx still
+// binds RLS via pgcommon.RunInTx's checkout hook.
 func withPool(ctx context.Context, pool *pgcommon.Pool, fn func(pgx.Tx) error) error {
 	if tx, ok := TxFromContext(ctx); ok {
 		return wrapConnErr(fn(tx))
@@ -157,10 +184,26 @@ func withPool(ctx context.Context, pool *pgcommon.Pool, fn func(pgx.Tx) error) e
 	}))
 }
 
-// wrapConnErr converts non-protocol database errors to dependency_unavailable.
-// Errors that reach this function without a *pgconn.PgError wrapper are connectivity
-// failures (network unreachable, pool exhausted, TLS handshake) rather than SQL errors
-// returned by the server, so 503 is the correct HTTP classification for callers.
+// wrapConnErr converts non-protocol database errors into
+// ErrDependencyUnavailable. SQL-protocol errors (*pgconn.PgError) that are
+// not connectivity/resource classes pass through so the service layer can
+// distinguish an integrity violation from a network outage.
+//
+// SQLSTATE class 08 (connection exception), 53 (insufficient resources),
+// 57 (operator intervention) and 58 (system error) are remapped to
+// domain.ErrDependencyUnavailable here so HTTP handleError never needs to
+// inspect a raw *pgconn.PgError — those classes are availability failures
+// (503). puddle.ErrClosedPool (surfaced by pgxpool.Pool.BeginTx/Acquire on a
+// closed pool — pgcommon's own equivalent sentinel is unexported outside
+// that module, so puddle's is the one this package can actually check) is
+// the other positively-identifiable connectivity failure.
+//
+// Everything else — including a plain Go error a caller's own RunInTx/
+// withPool callback returns for its own business reasons — passes through
+// completely unchanged. Defaulting unrecognized errors to
+// ErrDependencyUnavailable (as this used to) silently discarded the
+// caller's real error under a misleading "database unavailable" 503 —
+// the bug fixed in iam-realm-provisioner / iam-org-membership.
 func wrapConnErr(err error) error {
 	if err == nil {
 		return nil
@@ -169,15 +212,20 @@ func wrapConnErr(err error) error {
 	if errors.As(err, &de) {
 		return err
 	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		return err // server responded with a SQL error — not a connectivity failure
+	if pgcommon.IsConnectionException(err) || pgcommon.IsInsufficientResources(err) || isOperatorOrSystemErrorSQLState(err) || errors.Is(err, puddle.ErrClosedPool) {
+		return domain.NewError(domain.ErrDependencyUnavailable, "database unavailable")
 	}
-	if errors.Is(err, pgx.ErrNoRows) {
-		return err
+	return err
+}
+
+// isOperatorOrSystemErrorSQLState reports whether err is a Postgres error
+// in SQLSTATE class 57 or 58. pgcommon v1.3.0 has dedicated helpers for
+// 08/53 but not these two; we classify via the pgconn Error() text
+// ("… (SQLSTATE 57P01)") so callers never import pgconn.
+func isOperatorOrSystemErrorSQLState(err error) bool {
+	if !pgcommon.IsPgError(err) {
+		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err // request-level cancellation, not a dependency outage
-	}
-	return domain.NewError(domain.ErrDependencyUnavailable, "database unavailable")
+	msg := err.Error()
+	return strings.Contains(msg, "SQLSTATE 57") || strings.Contains(msg, "SQLSTATE 58")
 }

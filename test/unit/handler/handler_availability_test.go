@@ -283,8 +283,101 @@ func TestPutAvailability_Available_Returns200(t *testing.T) {
 	assert.Equal(t, "available", resp["status"])
 }
 
-// HDL-UA-26: PutAvailability — set status "ooo" with valid window returns 200.
+// HDL-UA-26: PutAvailability — set status "ooo" with a window starting now
+// (or in the past) activates immediately and returns 200.
 func TestPutAvailability_OOO_Returns200(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	r, h := makeAvailRouter(repo)
+	r.Use(withRC(userID, tenantID, "tenant_user"))
+	r.PUT("/users/:id/availability", h.PutAvailability)
+
+	from := time.Now().UTC()
+	until := from.Add(7 * 24 * time.Hour)
+	body := jsonBody(map[string]any{
+		"status":    "ooo",
+		"ooo_from":  from.Format(time.RFC3339),
+		"ooo_until": until.Format(time.RFC3339),
+		"note":      "Annual leave",
+	})
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPut,
+		"/users/"+userID.String()+"/availability", body)
+	req.Header.Set("Content-Type", "application/json")
+	w := doRequest(r, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	var resp map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal(t, "ooo", resp["status"])
+}
+
+// CONTRACT GUARD: this call — status="ooo" with no ooo_until at all — must
+// always be rejected. Originally written to reproduce a confirmed
+// cross-service bug: Delegation Service's internal call for an open-ended
+// delegation (EndsAt == nil, DEL-8/DLG-4's "extend only applies to
+// open-ended delegations" — a first-class, heavily-featured case, not an
+// edge case) used to omit ooo_until entirely
+// (internal/adapter/outbound/userprofile/http_client.go's
+// `if req.OOOUntil != nil { body["ooo_until"] = ... }`, exactly reproduced
+// here by never setting the key in the request body map), which this
+// service's real ValidateOOOWindow unconditionally rejects — every
+// open-ended delegation create failed in production while iam-delegation's
+// own unit tests (backed by a fake UserProfileClient with no such
+// validation) passed. The caller role is "iam-system", mirroring the
+// internal route Delegation Service actually calls
+// (PUT /internal/users/:id/availability, same handler as the public route).
+//
+// FIXED on iam-delegation's side, not here: this service's contract
+// (ooo_until required whenever status=ooo) was always correct and is
+// unchanged — iam-delegation's Create now sends the delegation's own
+// review_due_at as ooo_until for open-ended delegations instead of nil
+// (DelegationService.Create, delegation_service.go). This test therefore
+// stays a permanent guard on this service's own validation contract, not a
+// marker expected to flip — if it ever starts asserting 200, this
+// service's contract has silently weakened, which is itself worth
+// investigating.
+func TestPutAvailability_OOO_NoUntil_IamSystemCaller_ReproducesOpenEndedDelegationCreateFailure(t *testing.T) {
+	t.Parallel()
+	tenantID, userID, delegateID := uuid.New(), uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	r, h := makeAvailRouter(repo)
+	r.Use(withRC(uuid.Nil, tenantID, "iam-system"))
+	r.PUT("/users/:id/availability", h.PutAvailability)
+
+	from := time.Now().UTC()
+	body := jsonBody(map[string]any{
+		"status":      "ooo",
+		"ooo_from":    from.Format(time.RFC3339),
+		"delegate_id": delegateID.String(),
+		"note":        "annual leave",
+		// deliberately no "ooo_until" key — matches the real HTTP client's
+		// omission for an open-ended (EndsAt == nil) delegation.
+	})
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPut,
+		"/users/"+userID.String()+"/availability", body)
+	req.Header.Set("Content-Type", "application/json")
+	w := doRequest(r, req)
+
+	var resp map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	t.Logf("status=%d body=%v", w.Code, resp)
+
+	require.NotEqual(t, http.StatusOK, w.Code,
+		"status=ooo with no ooo_until must always be rejected — this is what used to "+
+			"reach User Profile for an open-ended delegation before iam-delegation's "+
+			"Create was fixed to send review_due_at instead of nil.")
+}
+
+// HDL-UA-26b: PutAvailability — a future-dated window (starts_at ahead of
+// now, e.g. a delegation created ahead of its start date) must NOT activate
+// immediately (cross-service bug fix, LLD §8.6a): the response still shows
+// the user's current status, not ooo, until the forward sweep activates it.
+func TestPutAvailability_OOO_FutureStart_Returns200WithCurrentStatus(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
@@ -310,7 +403,10 @@ func TestPutAvailability_OOO_Returns200(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "ooo", resp["status"])
+	assert.Equal(t, "available", resp["status"],
+		"a future-dated OOO must not flip the displayed status to ooo immediately")
+	assert.Equal(t, from.Format(time.RFC3339), resp["ooo_from"],
+		"the scheduled window must still be persisted for the activation sweep")
 }
 
 // HDL-UA-27: PutAvailability — invalid UUID returns 400.

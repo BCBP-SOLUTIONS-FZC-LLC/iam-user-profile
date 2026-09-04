@@ -19,10 +19,13 @@ type recordingLogger struct {
 	fields map[string]interface{}
 }
 
+func (r *recordingLogger) Debug(string, map[string]interface{}) {}
+func (r *recordingLogger) Info(string, map[string]interface{})  {}
 func (r *recordingLogger) Warn(msg string, fields map[string]interface{}) {
 	r.msg = msg
 	r.fields = fields
 }
+func (r *recordingLogger) Error(string, map[string]interface{}) {}
 
 // Covers the "no log injected" branch — logCtx falls back to slog.Default()
 // so services built without WithLogger (most unit tests) behave exactly as

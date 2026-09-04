@@ -18,22 +18,22 @@ The service is organised in concentric Clean Architecture layers. Inner layers h
 ```mermaid
 graph TD
     subgraph cmd["Composition Roots  —  cmd/"]
-        main["server/main.go\nwire all dependencies · pool setup\ngraceful shutdown · router registration"]
+        main["server/main.go + server/wiring.go\nwire all dependencies (wiring.go: buildGlueCodec · buildSNSPublisher)\napp pool + sysPool (BYPASSRLS from SYSTEM_DATABASE_URL)\nrouter registration + RequireJSONContentType middleware\nbackground workers: runOOOSweep · runMaintenanceSweep\nrunRLSViolationExporter · runProvisionalStaleExporter\nrunSignatureErasurePendingExporter\ngraceful shutdown order: HTTP → outbox.Stop → cancelBg → SQS → cache"]
         swagger_info["server/swagger_info.go\nSwaggo API metadata annotations"]
-        reconciler["reconciler/main.go\nsignature-erasure reconciler binary\n(CronJob every 5 min — walks users where\nsignature_erasure_pending = true, calls\nDeleteAllVersions, clears the flag)"]
+        reconciler["reconciler/main.go\nsignature-erasure reconciler binary\n(CronJob every 5 min — sibling of cmd/server/)\nsysPool + optional S3 replica client\nwalks users where signature_erasure_pending = true,\ncalls DeleteAllVersions on PRIMARY + REPLICA, clears the flag\nclassifies failures by error_reason label"]
     end
 
     subgraph adapters_in["Inbound Adapters  —  internal/adapter/inbound/"]
         http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — respondValidationErrors · checkRateLimit · checkPresignRateLimit\nerrors.go — mustRC · unwrapDomainError\ndto.go — ErrorResponse · ValidationError · request/response DTOs"]
-        consumer["consumer/\nUserEventConsumer\n(TenantOffboarded -> ScrubTenant)"]
+        consumer["consumer/\nUserEventConsumer{Handle}\n(TenantOffboarded -> ScrubTenant)\ndedup.go — skipDuplicate · ackUnknown · markProcessedInTx"]
     end
 
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
-        postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository · OutboxPublisher (legacy)\nTxRunner · MaintenanceSweeper\nmigrations/ (golang-migrate SQL)"]
+        postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository · OutboxPublisher (legacy)\nTxRunner · MaintenanceSweeper\nWithSysPool() on each cross-tenant repo\nSystemDSNFromEnv() (LLD §4.4)\nmigrations/ 000001-000031 (golang-migrate SQL)"]
         valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only) · RateLimitIncr"]
-        eventbus["eventbus/\nPublisher (port.EventPublisher) · SchemaValidator\n(fail-closed: unknown schema → error)\nGlueCodec · NoopCodec (events.Codec, wired via events.WithCodec\nat SNS-publish time — not used by Publisher)"]
-        s3["s3/\nObjectStore — PresignPut · PresignGet\nComputeHash · Delete"]
-        metrics["metrics/\nbusiness.go — iam_users_provisioned_total\niam_users_deleted_total · iam_availability_changes_total\niam_signatures_uploaded_total · iam_signatures_deleted_total"]
+        eventbus["eventbus/\nPublisher (port.EventPublisher, takes events.Codec) · ValidatingCodec (aka SchemaValidator)\nGlueCodec · NoopCodec (events.Codec, wired via events.WithCodec\nat SNS-publish time — the real Glue pair, distinct from Publisher's enqueue-time codec)"]
+        s3["s3/\nObjectStore — PresignPut · PresignGet · ComputeHash · Delete\nDeleteAllVersions (paginated, primary + replica)\nWithReplica(client, bucket) — LLD §8.7 K2 CRR erasure"]
+        metrics["metrics/\nbusiness.go — 11 series:\niam_users_provisioned_total · iam_users_deleted_total\niam_availability_changes_total\niam_signatures_uploaded_total · iam_signatures_deleted_total\niam_stale_idp_sync_skipped_total\niam_provisional_users_stale (gauge)\niam_signature_erasure_pending (gauge)\niam_signature_erasure_pending_stale (gauge)\niam_signature_erasure_failed_total{error_reason}\niam_rls_violations_total{violation_type}"]
     end
 
     subgraph eventschema_grp["Generated Schemas  —  internal/eventschema/"]
@@ -42,12 +42,19 @@ graph TD
 
     subgraph core["Core  —  internal/core/"]
         service["service/\nUserService · AvailabilityService\nPreferencesService · LLMContextService\nProvisioningService\nvalidator.go — ValidateDisplayName · ValidatePhone\nValidateTimezone · ValidateLocale · ValidateCredentials\nValidateOOOWindow · ValidateLLMTone\nValidateContextDocuments · ValidateTemplates\n(+ ~10 more — see validator.go)"]
-        port["port/\nUserRepository · AvailabilityRepository\nPreferencesRepository · Cache\nObjectStore · EventPublisher"]
+        port["port/\nUserRepository · AvailabilityRepository\nPreferencesRepository · Cache\nObjectStore · EventPublisher\nProcessedEventsStore{IsProcessed,MarkProcessed} · TxRunner"]
         domain["domain/\nUser · Availability · LLMPreferences\nNotificationPreference · LLMContext\nDomainEvent · DomainError\nUserStatus · AvailabilityStatus\nUserProvisioned · UserUpdated\nUserAvailabilityChanged · UserDeleted"]
     end
 
     subgraph pkg["Shared Packages  —  pkg/"]
         requestctx["requestctx/\nRequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}\nWithContext · FromContext · HasRole · IsAdmin"]
+    end
+
+    subgraph tests["Tests  —  test/"]
+        unit["unit/\nvalidator · user_service\navailability_service · preferences_service\nprovisioning_service · llm_context_service\ndomain · port · helpers · requestctx"]
+        postgres_t["postgres/\nRLS policy enforcement (testcontainers)"]
+        integration["integration/\ncross-layer tests"]
+        fixtures["fixtures/\nFakeAvailabilityRepo · MockCache · FailingMockCache\nFakeTxRunner · MockContextEventPublisher\nNewUser · NewRequestContext"]
     end
 
     main        --> http_h
@@ -64,15 +71,23 @@ graph TD
     http_h      --> port
     http_h      --> requestctx
     http_h      --> metrics
+    consumer    --> service
     service     --> port
     service     --> domain
     service     --> requestctx
     postgres    --> port
+    postgres    --> domain
     valkey      --> port
     eventbus    --> port
     eventbus    --> eventschema
     s3          --> port
     port        --> domain
+    unit        -.->|"imports"| service
+    unit        -.->|"imports"| domain
+    postgres_t  -.->|"imports"| postgres
+    integration -.->|"imports"| http_h
+    unit        -.-> fixtures
+    integration -.-> fixtures
 ```
 
 **Rule:** `domain` ← `port` ← `service` ← `adapter` ← `cmd`. `core/service` may also import `pkg/requestctx` (allowed by `.go-arch-lint.yml`). Nothing in `core/` imports `adapter/`. Tests import service and domain packages but are not part of the production dependency chain. Enforced in CI by `go-arch-lint`.
@@ -266,42 +281,57 @@ sequenceDiagram
     participant SVC as service (e.g. UserService)
     participant TX as pgcommon.RunInTx
     participant DB as PostgreSQL
-    participant PUB as eventbus.Publisher
+    participant Validator as eventbus.ValidatingCodec (aka SchemaValidator)
     participant OB as outbox_events table
     participant Cache as Valkey
     participant Runner as OutboxRunner
     participant SNS as AWS SNS
 
     H ->>+ SVC: UpdateUser(ctx, tenantID, userID, input)
+    Note over SVC: load entity from DB<br/>apply field changes<br/>validate domain rules (e.g. IANA timezone)
+
     SVC ->>+ TX: RunInTx(ctx, func)
+
+    TX ->>+ DB: BEGIN
+    DB -->> TX: tx started
+
     TX ->>+ DB: UPDATE users SET ... WHERE id=$1 AND record_version=$2
-    alt record_version mismatch
-        DB -->> TX: 0 rows affected
-        TX -->> H: 409 version_conflict
+    alt record_version mismatch (0 rows affected)
+        DB -->> TX: 0 rows
+        TX -->> SVC: ErrVersionConflict
+        SVC -->> H: 409 version_conflict
     else update succeeds
         DB -->>- TX: 1 row updated
-        TX ->>+ PUB: Enqueue(ctx, tx, DomainEvent)
-        Note over PUB: json.Marshal(payload)<br/>validator.Validate(ctx, eventType, payload) — plain JSON, no wire-format encoding here<br/>events.NewEnvelope(...)
-        PUB ->>+ OB: insertEnvelope — INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)
-        OB -->>- PUB: inserted (same transaction)
-        PUB -->>- TX: nil
+
+        TX ->>+ Validator: codec.Encode(ctx, event.Type, jsonPayload) — validation only, bytes discarded
+        Note over Validator: validates payload against registered JSON Schema (fail-closed).<br/>On invalid/unknown type → error → whole TX rolls back.<br/>No wire-format encoding here — Glue encoding (if GLUE_REGISTRY_NAME set)<br/>happens later, at SNS-publish time, via events.WithCodec.
+        Validator -->>- TX: nil
+
+        TX ->>+ OB: INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)
+        Note over OB: envelope written as json.RawMessage (PgBouncer-safe JSONB — see publisher.go)
+        OB -->>- TX: inserted
+
         TX ->>+ DB: COMMIT
-        DB -->>- TX: both rows durable
+        DB -->>- TX: committed
     end
-    TX -->>- SVC: nil
+
+    TX -->>- SVC: nil (success)
+
     SVC ->>+ Cache: DEL up:user:{tenant}:{user}
-    Cache -->>- SVC: ok (best-effort)
+    Note over Cache: best-effort — short TTL self-heals on cache miss
+    Cache -->>- SVC: ok
+
     SVC -->>- H: updated entity
 
-    loop every 500ms
-        Runner ->>+ OB: SELECT ... WHERE published_at IS NULL LIMIT 50 FOR UPDATE SKIP LOCKED
-        OB -->>- Runner: batch
-        Note over Runner,SNS: platform-events' SNS publisher applies the configured events.Codec<br/>(GlueCodec if GLUE_REGISTRY_NAME set, NoopCodec otherwise) here — immediately<br/>before publish, never touching outbox_events.payload
-        Runner ->>+ SNS: Publish(topicARN, event JSON)
-        SNS -->>- Runner: MessageID
-        Runner ->>+ OB: UPDATE SET published_at = now()
-        OB -->>- Runner: marked published
-    end
+    Note over Runner: polls outbox_events every 500ms
+    Runner ->>+ OB: SELECT ... WHERE published_at IS NULL LIMIT 50
+    OB -->>- Runner: unpublished events
+
+    Runner ->>+ SNS: Publish(topicARN, event JSON)
+    SNS -->>- Runner: MessageID
+
+    Runner ->>+ OB: UPDATE outbox_events SET published_at=now() WHERE id=...
+    OB -->>- Runner: marked published
 ```
 
 ---
@@ -528,44 +558,75 @@ Events are published via a **transactional outbox** — the event row is written
 sequenceDiagram
     participant SVC as core/service
     participant TX as pgcommon.RunInTx
-    participant Validator as eventbus.SchemaValidator
+    participant DB as PostgreSQL (business table)
     participant OB as outbox_events table
+    participant Validator as eventbus.ValidatingCodec (aka SchemaValidator)
     participant Runner as OutboxRunner (goroutine)
     participant Codec as GlueCodec (prod) · NoopCodec (dev) — events.Codec via events.WithCodec
     participant SNS as AWS SNS  iam-user-events
     participant SQS as AWS SQS (subscriber)
     participant Consumer as Downstream Consumer
 
-    SVC ->>+ TX: RunInTx(ctx, func)
-    TX ->>+ OB: UPDATE / INSERT business row — same transaction
-    OB -->>- TX: row affected
-    SVC ->> Validator: Validate(ctx, event.Type, jsonPayload)
-    Note over Validator: validate payload against JSON Schema (fail-closed — unknown type → error)<br/>no wire-format encoding here — payload stays plain JSON
-    Validator -->> SVC: nil (or error — event never enqueued)
-    TX ->>+ OB: INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)\n— plain JSON, same transaction as business UPDATE
-    OB -->>- TX: inserted
-    TX ->>+ OB: COMMIT — both rows durable
-    OB -->>- TX: committed
-    TX -->>- SVC: nil
+    Note over SVC,OB: Phase 1 — Atomic write + event enqueue (same transaction)
 
-    loop every 500ms
-        Runner ->>+ OB: SELECT ... WHERE published_at IS NULL LIMIT 50\nFOR UPDATE SKIP LOCKED
-        OB -->>- Runner: batch
-        Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher
-        Note over Codec: GlueCodec: prepend 18-byte Glue header [0x03][0x00][16-byte schema version UUID]<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)
-        Codec -->> Runner: (encoded bytes, schemaID)
-        Runner ->>+ SNS: Publish(TopicArn, Message, MessageAttributes{event_type})
-        SNS -->>- Runner: MessageID
-        Runner ->>+ OB: UPDATE SET published_at = now()
-        OB -->>- Runner: marked published
+    SVC ->>+ TX: RunInTx(ctx, func(txCtx))
+    TX ->>+ DB: UPDATE / INSERT business row
+    DB -->>- TX: row affected
+
+    TX ->>+ SVC: pub.EnqueueCtx(txCtx, domainEvent)
+    SVC ->> Validator: codec.Encode(ctx, event.Type, jsonPayload)\n(Publisher discards the returned bytes — Encode is called for its\nvalidation side effect only; inner is always NoopCodec here)
+    Note over Validator: validates jsonPayload against the event's\nregistered JSON Schema (draft-07) BEFORE the outbox INSERT — fail-closed:\nan invalid payload or unregistered event type returns an error here\nand nothing is written to the outbox (whole TX rolls back).\nNo wire-format encoding happens here — the outbox always stores plain JSON\n(the *original* payload is marshaled into the envelope, not Encode's return value).
+    alt schema validation fails
+        Validator -->> SVC: error
+        SVC -->>- TX: error
+        TX ->> DB: ROLLBACK (business row change discarded too)
+    else validation passes
+        Validator -->> SVC: nil
+        SVC ->>+ OB: INSERT outbox_events(\n  id           UUID v7,\n  event_type   VARCHAR,\n  payload      JSONB  — plain JSON envelope + metadata,\n  tenant_id    UUID,\n  trace_id     TEXT,\n  created_at   TIMESTAMPTZ  NOW(),\n  scheduled_at TIMESTAMPTZ  NOW()\n)
+        OB -->>- SVC: inserted
+
+        TX ->>+ DB: COMMIT
+        DB -->>- TX: committed — both rows durable
+        TX -->>- SVC: nil
     end
 
-    SNS ->>+ SQS: fan-out (filtered by event_type)
+    Note over Runner,Consumer: Phase 2 — Outbox polling and SNS publish (at-least-once)
+
+    loop every 500ms (OUTBOX_POLL_INTERVAL)
+        Runner ->>+ OB: SELECT * FROM outbox_events\nWHERE published_at IS NULL\nORDER BY created_at\nLIMIT 50 FOR UPDATE SKIP LOCKED
+        OB -->>- Runner: unpublished events batch
+
+        alt batch empty
+            Runner ->> Runner: sleep OUTBOX_POLL_INTERVAL
+        else events to publish
+
+            loop for each event
+                Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher, via events.WithCodec
+                Note over Codec: GlueCodec: prepend 18-byte Glue header\n[0x03][0x00][16-byte schema version UUID (big-endian)]\nschemaVersionID fetched from GLUE_REGISTRY_NAME at startup.\nSchema names are PascalCase (UserProvisioned, UserUpdated,\nUserAvailabilityChanged, UserDeleted) — mapped from the\ndot-lowercase event_type via domain.GlueSchemaName().\nNoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)\nApplied transiently before publish — never written back to outbox_events.
+                Codec -->> Runner: (encoded bytes, schemaID)
+                Runner ->>+ SNS: Publish(\n  TopicArn: iam-user-events,\n  Message: JSON envelope,\n  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}\n)
+                SNS -->>- Runner: MessageID
+
+                Runner ->>+ OB: UPDATE outbox_events\nSET published_at = now()\nWHERE id = $1
+                OB -->>- Runner: marked published
+
+                alt publish fails (network / SNS unavailable)
+                    Runner ->> OB: increment attempts\nretry up to OUTBOX_MAX_ATTEMPTS (5)
+                    Note over Runner: exponential backoff with jitter\nafter max attempts → dead-letter alert
+                end
+            end
+        end
+    end
+
+    SNS ->>+ SQS: fan-out to three queues (filtered by EventType MessageAttribute)\nuser-audit-q: all events\nuser-authz-q: user.updated · user.availability.changed · user.deleted\nuser-wf-q: user.availability.changed · user.deleted
     SQS -->>- Consumer: SQS message
 
-    Consumer ->>+ OB: INSERT processed_events(id, consumer) ON CONFLICT DO NOTHING
-    Note over Consumer: idempotency guard — UUID v7 id is the dedup key
+    Consumer ->>+ DB: INSERT processed_events(id, consumer, processed_at)\nON CONFLICT DO NOTHING
+    Note over Consumer: idempotency guard — UUID v7 id is the dedup key\nprocessed_events prevents double-processing on redelivery
+    DB -->>- Consumer: idempotency checked
+
     Consumer ->>+ SQS: DeleteMessage (ACK)
+    SQS -->>- Consumer: deleted
 ```
 
 **Published event types:**
@@ -740,7 +801,7 @@ if _, ok := pgcommon.GUCSetFromContext(ctx); !ok {
 
 > **Note:** `pgcommon.HasGUC` does not exist. The correct idiom is `pgcommon.GUCSetFromContext(ctx)` which returns `(GUCSet, bool)` — the boolean is `false` when no GUCSet was placed on the context.
 
-Intentional exception: `AvailabilityRepository.ResetExpiredOOO` uses `sysPool` (`*pgxpool.Pool`, not `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — it deliberately bypasses RLS. This is the **only** sanctioned bypass in the codebase. All other repository methods must go through the GUC-injecting `pgcommon.Pool`. The service-layer method `SweepExpiredOOO` wraps this repo call and emits a `user.availability.changed` event for each expired row; `runOOOSweep` in `main.go` calls `availSvc.SweepExpiredOOO(ctx)`.
+Intentional exception: `AvailabilityRepository.ResetExpiredOOO`/`ResetExpiredOOOAtomic` and their forward-direction counterpart `ActivatePendingOOOAtomic` (cross-service future-OOO bug fix — activates a row once `ooo_from` is reached, deferred there by `SetAvailability`'s future-`ooo_from` guard) use `sysPool` (`*pgxpool.Pool`, not `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — they deliberately bypass RLS. This is the **only** sanctioned bypass in the codebase. All other repository methods must go through the GUC-injecting `pgcommon.Pool`. The service-layer methods `SweepExpiredOOO`/`ActivatePendingOOO` wrap these repo calls and emit a `user.availability.changed` event per affected row; `runOOOSweep` in `main.go` calls both — `availSvc.ActivatePendingOOO(ctx)` then `availSvc.SweepExpiredOOO(ctx)` — on the same ticker each tick. `ActivatePendingOOOAtomic`'s single `UPDATE` also handles the "missed window" edge case (the service was down through an entire OOO window) by clearing the stale scheduling fields instead of activating a window that's already closed — see `000002_ooo_activation_sweep_index` and `port.OOOActivator`.
 
 **Migration 000024 — hardened RLS violation logging.** The `rls_check_tenant` trigger function was rewritten as `STRICT` with an explicit `search_path` (locks lookups to `pg_catalog` and prevents object-shadowing attacks) and now distinguishes two violation types when writing to `rls_violation_log`:
 
@@ -822,10 +883,10 @@ The `outbox_events` table is the durability backstop for all three options — e
 | Presigned URL not cached | Approver service must fetch a fresh URL per render — TTL 300 s |
 | Optimistic lock version is monotonic | DB trigger increments `record_version`; application never sets it directly |
 | `payload.tenant_id` never present in events | `domain/events.go` comment + AsyncAPI `components/schemas` note; `envelope.tenant_id` is authoritative — payload structs intentionally omit it to eliminate mismatch risk |
-| GUC context required for tenant-scoped repository calls | All code paths outside `GUCBridgeMiddleware` (SQS consumer, cron) must check `pgcommon.GUCSetFromContext(ctx)` before calling tenant-scoped repos; `ResetExpiredOOO` is the only sanctioned bypass (uses `sysPool`) |
+| GUC context required for tenant-scoped repository calls | All code paths outside `GUCBridgeMiddleware` (SQS consumer, cron) must check `pgcommon.GUCSetFromContext(ctx)` before calling tenant-scoped repos; `ResetExpiredOOO`/`ActivatePendingOOOAtomic` are the only sanctioned bypasses (both use `sysPool`) |
 | Batch rate limiting is per caller, not per process | `perUserLimiter` in `user_handler.go` — `get(userID)` returns an independent `*rate.Limiter` per `x-user-id`; idle entries are evicted after 1 hour when the map exceeds 10 000 entries. User A exhausting their bucket has zero effect on user B |
 | Events are informational, not authorization grants | Consumers must re-read authoritative state from User Profile (or their own storage) before making decision-critical access-control changes; event payloads are at-least-once, point-in-time snapshots |
-| SchemaValidator is fail-closed | `SchemaValidator.Validate` returns an error for any event type not registered at startup — the event is never enqueued. Prevents silent publishing of schema-less events. |
+| ValidatingCodec (aka SchemaValidator) is fail-closed | `ValidatingCodec.Encode` returns an error for any event type not registered in `eventschema.ByEventType` at startup — the event is never enqueued. Prevents silent publishing of schema-less events. |
 | SoftDelete is idempotent | `ProvisioningService.SoftDelete` returns `nil` when the user is not found — Keycloak may retry `user.deleted` events after the row is already gone; treating not-found as success prevents event-processing loops. |
 | Soft-deleted users are visible via FindByID and FindManyByIDs | `user_repository.go` — no `status != 'deleted'` filter; callers receive `status: "deleted"` rows (LLD §5.4) |
 | `touch_row()` only bumps `record_version` when data actually changes | `WHEN (OLD.* IS DISTINCT FROM NEW.*)` guard on the trigger — no-op UPDATE leaves `record_version` unchanged; prevents spurious event publishing on idempotent writes |
@@ -874,7 +935,7 @@ Pod AWS access (SNS/SQS/S3/Glue) is via the ServiceAccount's IRSA annotation (`e
 
 ### Migration safety
 
-Rolling deploy. `migrate.Runner` appends `lock_timeout=30s` to the migration DSN to avoid long lock waits during deploys. Because this service has never been deployed, the entire schema is one consolidated `000001_schema.up.sql`/`.down.sql` (see Row-Level Security below and `.claude/database.md`) rather than an incremental migration history — there is no rolling-upgrade compatibility constraint to satisfy yet. Future changes should follow CONTRIBUTING's "Adding a new repository migration" checklist once a real deployment exists: new indexes on tenant tables via `CREATE INDEX CONCURRENTLY` (a plain `CREATE INDEX` takes an `AccessExclusiveLock` and stalls writes), and column drops split across two releases (deprecate-then-drop) to stay compatible with a rolling deploy of 3–10 replicas.
+Rolling deploy. `migrate.Runner` appends `lock_timeout=30s` to the migration DSN to avoid long lock waits during deploys. Because this service has never been deployed, the base schema was consolidated into one file, `000001_schema.up.sql`/`.down.sql` (see Row-Level Security below and `.claude/database.md`) rather than an incremental migration history — there is no rolling-upgrade compatibility constraint to satisfy yet. A second migration, `000002_ooo_activation_sweep_index` (the cross-service future-OOO bug fix's forward activation sweep — `CREATE INDEX CONCURRENTLY user_availability_ooo_activation_idx`), was added on top of that consolidated base rather than folded back into `000001`, since a partial index addition doesn't need the "still-undeployed, so squash it" treatment a full-schema consolidation does. Future changes should follow CONTRIBUTING's "Adding a new repository migration" checklist: new indexes on tenant tables via `CREATE INDEX CONCURRENTLY` (a plain `CREATE INDEX` takes an `AccessExclusiveLock` and stalls writes), and column drops split across two releases (deprecate-then-drop) to stay compatible with a rolling deploy of 3–10 replicas once a real deployment exists.
 
 ---
 
@@ -1057,7 +1118,7 @@ STRIDE analysis of `iam-user-profile`. Threats marked **External** are dependenc
 | **Information Disclosure** | Presigned S3 URL intercepted | Signature workflow | URL TTL 300 s; URL not persisted in DB or cache; HTTPS enforced at the S3 bucket level |
 | **Denial of Service** | Outbox runner goroutine starves API handlers under CPU spike | In-process runner | `OUTBOX_BATCH_SIZE` caps per-cycle work; HPA scales replicas on RPS; escalation: extract runner to a separate worker deployment |
 | **Denial of Service** | Valkey unavailability cascades to DB overload | Cache layer | Cache failure is non-fatal; all reads fall through to PostgreSQL; short TTL self-heals on recovery |
-| **Elevation of Privilege** | Non-HTTP code path (SQS consumer, cron) calls tenant-scoped repo without GUC context | Background workers | `pgcommon.GUCSetFromContext` guardrail check before any tenant-scoped repo call; `ResetExpiredOOO` (repo) is the only sanctioned bypass (uses `sysPool`); service-layer `SweepExpiredOOO` wraps it |
+| **Elevation of Privilege** | Non-HTTP code path (SQS consumer, cron) calls tenant-scoped repo without GUC context | Background workers | `pgcommon.GUCSetFromContext` guardrail check before any tenant-scoped repo call; `ResetExpiredOOO`/`ActivatePendingOOOAtomic` (repo) are the only sanctioned bypasses (both use `sysPool`); service-layer `SweepExpiredOOO`/`ActivatePendingOOO` wrap them |
 | **Elevation of Privilege** | Consumer treats event payload as authorization grant | Downstream consumers | Consumer contract (see § above): events are informational; consumers must re-read authoritative state before decision-critical access changes |
 
 **Out of scope (platform controls):**

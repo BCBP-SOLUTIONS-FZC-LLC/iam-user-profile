@@ -51,7 +51,7 @@ func TestPatchIdentity_RecencyGuard_SkipsStale(t *testing.T) {
 	u.LastIdpSyncAt = &high
 
 	repo := newRecordingRepo(map[uuid.UUID]*domain.User{userID: u})
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo,
 		fixtures.NewFakeAvailabilityRepo(),
@@ -85,7 +85,7 @@ func TestPatchIdentity_RecencyGuard_AppliesNewer(t *testing.T) {
 	u.LastIdpSyncAt = &low
 
 	repo := newRecordingRepo(map[uuid.UUID]*domain.User{userID: u})
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo,
 		fixtures.NewFakeAvailabilityRepo(),
@@ -156,7 +156,7 @@ func TestPatchIdentity_RecencyGuard_ExactReplayIsSkip(t *testing.T) {
 	u.LastIdpSyncAt = &same
 
 	repo := newRecordingRepo(map[uuid.UUID]*domain.User{userID: u})
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewProvisioningService(
 		repo,
 		fixtures.NewFakeAvailabilityRepo(),
@@ -278,7 +278,7 @@ func TestPatchIdentity_StatusToDisabled_EmitsPerDelegatorEvent(t *testing.T) {
 	// Inject the publisher into the OUTER context so the post-commit sweep
 	// (which uses the outer ctx, not the tx ctx) sees it. In production the
 	// GUC bridge middleware wires this into every request context.
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	ctx := port.WithEventPublisher(context.Background(), pub)
 
 	svc := service.NewProvisioningService(
@@ -296,12 +296,95 @@ func TestPatchIdentity_StatusToDisabled_EmitsPerDelegatorEvent(t *testing.T) {
 
 	// One UserUpdated (status change) + one UserAvailabilityChanged (delegator sweep).
 	types := map[string]int{}
+	var sweepEvent *domain.DomainEvent
 	for _, e := range pub.Events() {
 		types[e.Type]++
+		if e.Type == domain.EventUserAvailabilityChanged {
+			sweepEvent = e
+		}
 	}
 	assert.Equal(t, 1, types[domain.EventUserUpdated])
-	assert.Equal(t, 1, types[domain.EventUserAvailabilityChanged],
+	require.Equal(t, 1, types[domain.EventUserAvailabilityChanged],
 		"sweep must emit UserAvailabilityChanged for each affected delegator")
+
+	// Bug 2 regression: the sweep event must carry the delegator's ACTUAL
+	// availability status (seeded 'ooo' above) — not a synthetic 'available'
+	// built without reading the row. An OOO delegator whose delegate was
+	// just disabled is still OOO; only their delegate pointer changed.
+	require.NotNil(t, sweepEvent)
+	payload, ok := sweepEvent.Data.(domain.UserAvailabilityChangedPayload)
+	require.True(t, ok, "expected UserAvailabilityChangedPayload, got %T", sweepEvent.Data)
+	assert.Equal(t, domain.AvailabilityOOO, payload.Status,
+		"delegator's event must report their real status, not a hardcoded 'available' (Bug 2)")
+	assert.Nil(t, payload.DelegateUserID, "delegate pointer must be cleared in the event")
+}
+
+// ── Bug 2 regression: sweep event reflects actual availability, not a
+// hardcoded 'available' ─────────────────────────────────────────────────────
+
+// TestPatchIdentity_StatusToDisabled_SweepEventReflectsActualOOOWindow
+// exercises the exact scenario from the bug report: Sharmila is OOO with a
+// delegate (Priya); when Priya is disabled, the sweep must clear Priya as
+// Sharmila's delegate but the emitted UserAvailabilityChanged for Sharmila
+// must still say status=ooo with her real ooo_from/ooo_until — not
+// status=available with no window, which would incorrectly tell downstream
+// consumers (Workflow, dashboards) that Sharmila has returned.
+func TestPatchIdentity_StatusToDisabled_SweepEventReflectsActualOOOWindow(t *testing.T) {
+	t.Parallel()
+	tenantID := uuid.New()
+	priya := uuid.New() // the delegate being disabled
+	sharmila := uuid.New()
+	oooFrom := time.Date(2026, 9, 9, 0, 0, 0, 0, time.UTC)
+	oooUntil := time.Date(2026, 9, 13, 0, 0, 0, 0, time.UTC)
+
+	repo := newFakeUserRepo()
+	repo.users[priya] = fixtures.NewUser(tenantID, priya)
+
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	availRepo.Avails[sharmila] = &domain.Availability{
+		UserID: sharmila, TenantID: tenantID,
+		Status:     domain.AvailabilityOOO,
+		OOOFrom:    &oooFrom,
+		OOOUntil:   &oooUntil,
+		DelegateID: &priya,
+	}
+
+	pub := fixtures.NewMockEventPublisher()
+	ctx := port.WithEventPublisher(context.Background(), pub)
+
+	svc := service.NewProvisioningService(
+		repo, availRepo,
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	disabled := domain.UserStatusDisabled
+	_, err := svc.PatchIdentity(ctx, service.PatchIdentityInput{
+		UserID: priya, TenantID: tenantID, Status: &disabled,
+	})
+	require.NoError(t, err)
+
+	assert.Nil(t, availRepo.Avails[sharmila].DelegateID, "Priya must be cleared as Sharmila's delegate")
+	assert.Equal(t, domain.AvailabilityOOO, availRepo.Avails[sharmila].Status,
+		"Sharmila's own status must be untouched by clearing her delegate")
+
+	var sweepEvent *domain.DomainEvent
+	for _, e := range pub.Events() {
+		if e.Type == domain.EventUserAvailabilityChanged {
+			sweepEvent = e
+		}
+	}
+	require.NotNil(t, sweepEvent, "sweep must emit UserAvailabilityChanged for Sharmila")
+	assert.Equal(t, sharmila, sweepEvent.UserID)
+	payload, ok := sweepEvent.Data.(domain.UserAvailabilityChangedPayload)
+	require.True(t, ok, "expected UserAvailabilityChangedPayload, got %T", sweepEvent.Data)
+	assert.Equal(t, domain.AvailabilityOOO, payload.Status, "must be 'ooo', not the bug's hardcoded 'available'")
+	require.NotNil(t, payload.OooFrom)
+	require.NotNil(t, payload.OooUntil)
+	assert.True(t, oooFrom.Equal(*payload.OooFrom))
+	assert.True(t, oooUntil.Equal(*payload.OooUntil))
+	assert.Nil(t, payload.DelegateUserID)
 }
 
 // ── LLD-v10 T-08: empty sweep is a no-op (no dangling delegators) ────────────
@@ -315,7 +398,7 @@ func TestSoftDelete_NoInboundDelegates_NoSweepEvents(t *testing.T) {
 	repo.users[target] = fixtures.NewUser(tenantID, target)
 
 	availRepo := fixtures.NewFakeAvailabilityRepo()
-	pub := fixtures.NewMockContextEventPublisher()
+	pub := fixtures.NewMockEventPublisher()
 	ctx := port.WithEventPublisher(context.Background(), pub)
 
 	svc := service.NewProvisioningService(

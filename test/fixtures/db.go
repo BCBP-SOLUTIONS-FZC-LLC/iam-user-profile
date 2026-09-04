@@ -8,10 +8,10 @@ import (
 	"time"
 
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
 	pgmigrate "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/migrate"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -21,11 +21,11 @@ const AppRolePassword = "apppassword123"
 
 // NewTestDB starts a throwaway Postgres 17 container and returns:
 //   - pool      : pgcommon.Pool authenticated as user_profile_app (RLS enforced)
-//   - rawPool   : pgxpool.Pool authenticated as postgres superuser (bypasses RLS; for seeding)
+//   - rawPool   : dbseed.Pool (pgcommon-backed superuser) for seeding / asserts
 //   - cleanup   : terminates the container
 //
 // The test is skipped automatically when testing.Short() is true.
-func NewTestDB(ctx context.Context, t *testing.T) (pool *pgcommon.Pool, rawPool *pgxpool.Pool, cleanup func()) {
+func NewTestDB(ctx context.Context, t *testing.T) (pool *pgcommon.Pool, rawPool *dbseed.Pool, cleanup func()) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping integration test: -short flag is set (Docker not required)")
@@ -52,7 +52,7 @@ func NewTestDB(ctx context.Context, t *testing.T) (pool *pgcommon.Pool, rawPool 
 		t.Fatalf("NewTestDB: connection string: %v", err)
 	}
 
-	rawPool, err = pgxpool.New(ctx, superDSN)
+	rawPool, err = dbseed.New(ctx, superDSN)
 	if err != nil {
 		_ = pgContainer.Terminate(ctx)
 		t.Fatalf("NewTestDB: raw pool: %v", err)

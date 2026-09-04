@@ -28,6 +28,8 @@ func init() { gin.SetMode(gin.TestMode) }
 // noopLog satisfies HandlerLogger for tests that don't care about log output.
 type noopLog struct{}
 
+func (noopLog) Debug(string, map[string]any) {}
+func (noopLog) Info(string, map[string]any)  {}
 func (noopLog) Warn(string, map[string]any)  {}
 func (noopLog) Error(string, map[string]any) {}
 

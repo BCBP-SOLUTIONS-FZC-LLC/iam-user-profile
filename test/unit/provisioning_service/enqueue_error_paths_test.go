@@ -2,10 +2,10 @@ package provisioning_service_test
 
 // Coverage-closing tests for the remaining error branches in
 // provisioning_service.go:
-//   • PatchIdentity: pub.EnqueueCtx(userUpdated) failure → tx aborts
+//   • PatchIdentity: pub.Enqueue(userUpdated) failure → tx aborts
 //   • PatchIdentity: sweepInboundDelegatesTx failure → tx aborts
-//   • SoftDelete:   pub.EnqueueCtx(userDeleted)  failure → tx aborts
-//   • sweepInboundDelegatesTx: per-delegator EnqueueCtx error → tx aborts
+//   • SoftDelete:   pub.Enqueue(userDeleted)  failure → tx aborts
+//   • sweepInboundDelegatesTx: per-delegator Enqueue error → tx aborts
 //   • invalidateDelegatorCaches: empty-slice early return
 //
 // Uses a txPublishingRunner that injects an always-failing publisher into
@@ -26,11 +26,11 @@ import (
 )
 
 // txPublishingRunner is a FakeTxRunner variant that injects a caller-supplied
-// port.ContextEventPublisher into the tx context. Used to force EnqueueCtx
-// errors on the tx-bound path (fixtures.MockContextEventPublisher always
+// port.EventPublisher into the tx context. Used to force Enqueue
+// errors on the tx-bound path (fixtures.MockEventPublisher always
 // succeeds — we need a publisher that fails).
 type txPublishingRunner struct {
-	pub port.ContextEventPublisher
+	pub port.EventPublisher
 }
 
 func (r *txPublishingRunner) RunInTx(ctx context.Context, fn func(context.Context) error) error {
@@ -39,7 +39,7 @@ func (r *txPublishingRunner) RunInTx(ctx context.Context, fn func(context.Contex
 
 type failingCtxPublisher struct{ err error }
 
-func (p *failingCtxPublisher) EnqueueCtx(_ context.Context, _ *domain.DomainEvent) error {
+func (p *failingCtxPublisher) Enqueue(_ context.Context, _ *domain.DomainEvent) error {
 	return p.err
 }
 
@@ -82,7 +82,7 @@ func TestSoftDelete_EnqueueUserDeletedFails_TxAborts(t *testing.T) {
 	assert.Contains(t, err.Error(), "outbox down")
 }
 
-// sweepInboundDelegatesTx: EnqueueCtx for a delegator fails → returns wrapped
+// sweepInboundDelegatesTx: Enqueue for a delegator fails → returns wrapped
 // error containing "enqueue availability event for delegator".
 func TestSoftDelete_SweepEnqueueFails_TxAborts(t *testing.T) {
 	t.Parallel()
@@ -120,7 +120,7 @@ func TestSoftDelete_SweepEnqueueFails_TxAborts(t *testing.T) {
 // otherwise be masked by a broader failure.
 type selectiveFailingPub struct{ failEventType string }
 
-func (p *selectiveFailingPub) EnqueueCtx(_ context.Context, e *domain.DomainEvent) error {
+func (p *selectiveFailingPub) Enqueue(_ context.Context, e *domain.DomainEvent) error {
 	if e != nil && e.Type == p.failEventType {
 		return errors.New("selective failure for " + p.failEventType)
 	}

@@ -137,7 +137,7 @@ func (r *AvailabilityRepository) ResetExpiredOOO(ctx context.Context) ([]*domain
 	}
 
 	var result []*domain.Availability
-	err := r.pool.WithTx(ctx, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, q)
 		if err != nil {
 			return err
@@ -159,17 +159,17 @@ func (r *AvailabilityRepository) ResetExpiredOOO(ctx context.Context) ([]*domain
 // sysPool with the same rationale; RLS is not needed because the sweep is a
 // system-level operation with no per-tenant identity in context.
 //
-// enqueueFn receives the pgx.Tx that owns the UPDATE so it can INSERT into
-// outbox_events in the same transaction. If enqueueFn returns an error, the
-// transaction rolls back — the row remains OOO and will be retried on the
-// next sweep tick.
+// enqueueFn receives a ctx with the per-row tx attached via WithTx so
+// EventPublisher.Enqueue can INSERT into outbox_events on the same
+// transaction. If enqueueFn returns an error, the transaction rolls back —
+// the row remains OOO and will be retried on the next sweep tick.
 //
 // Returns the number of successfully reset users and the first error encountered
 // (either from the candidate query, an UPDATE, or an enqueueFn callback). One
 // failing row does not abort processing of the remaining candidates.
 func (r *AvailabilityRepository) ResetExpiredOOOAtomic(
 	ctx context.Context,
-	enqueueFn func(ctx context.Context, tx pgx.Tx, avail *domain.Availability) error,
+	enqueueFn func(ctx context.Context, avail *domain.Availability) error,
 ) (int, error) {
 	if r.sysPool == nil {
 		return 0, errors.New("availability_repository: sysPool required for atomic OOO sweep")
@@ -204,14 +204,8 @@ func (r *AvailabilityRepository) ResetExpiredOOOAtomic(
 		RETURNING user_id, tenant_id`
 
 	runInTx := r.newRunInTxFn()
-	// Adapt the caller-supplied enqueueFn (which speaks pgx.Tx) so
-	// resetOneExpiredRow can invoke it via its own resetOneRowTx handle.
-	// The production runInTx above always hands back a *pgxTxWrapper — the
-	// unconditional type assertion is a static invariant, not a runtime
-	// check. Tests that supply a fake runInTx invoke resetOneExpiredRow
-	// directly and never reach this adapter.
-	adaptedEnqueue := func(ctx context.Context, tx resetOneRowTx, a *availabilityPayload) error {
-		return enqueueFn(ctx, tx.(*pgxTxWrapper).inner, &domain.Availability{
+	adaptedEnqueue := func(ctx context.Context, _ resetOneRowTx, a *availabilityPayload) error {
+		return enqueueFn(ctx, &domain.Availability{
 			UserID: a.UserID, TenantID: a.TenantID,
 			Status: domain.AvailabilityAvailable,
 		})
@@ -235,15 +229,96 @@ func (r *AvailabilityRepository) ResetExpiredOOOAtomic(
 // newRunInTxFn returns the per-row transaction runner used by
 // ResetExpiredOOOAtomic. Extracted as a method so tests can exercise the
 // failure branches without racing an in-flight pool close. The default
-// closure calls r.sysPool.WithTx, which owns the full begin/commit-or-
-// rollback lifecycle — *pgcommon.Pool has no BeginTx that could hand back a
-// tx for the caller to commit/rollback manually across two separate calls.
+// closure routes through withPool and attaches the tx to ctx via WithTx so
+// EventPublisher.Enqueue joins the same transaction.
 func (r *AvailabilityRepository) newRunInTxFn() runInTxFunc {
 	return func(ctx context.Context, fn func(context.Context, resetOneRowTx) error) error {
-		return r.sysPool.WithTx(ctx, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
-			return fn(ctx, &pgxTxWrapper{inner: tx})
+		return withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+			return fn(WithTx(ctx, tx), &pgxTxWrapper{inner: tx})
 		})
 	}
+}
+
+// ActivatePendingOOOAtomic implements port.OOOActivator — the forward half
+// of LLD §8.6a's OOO window management (cross-service future-OOO bug fix):
+// for each row whose ooo_from has been reached but whose status is not yet
+// 'ooo', it opens an independent transaction and either activates the
+// window (status -> ooo) or, if ooo_until also already elapsed before the
+// row was ever activated (e.g. a long service outage spanned the whole
+// window), clears the stale scheduling fields back to their prior status
+// instead of activating a window that has already closed. Either way it
+// calls enqueueFn to enqueue the availability-changed event inside the same
+// transaction and commits atomically — a crash between the UPDATE and the
+// event enqueue is impossible.
+//
+// The candidate SELECT and each per-row transaction run on the privileged
+// sysPool for the same cross-tenant reason as ResetExpiredOOOAtomic.
+func (r *AvailabilityRepository) ActivatePendingOOOAtomic(
+	ctx context.Context,
+	enqueueFn func(ctx context.Context, avail *domain.Availability) error,
+) (int, error) {
+	if r.sysPool == nil {
+		return 0, errors.New("availability_repository: sysPool required for atomic OOO activation sweep")
+	}
+
+	const selectCandidates = `
+		SELECT user_id, tenant_id
+		FROM user_availability
+		WHERE status <> 'ooo' AND ooo_from IS NOT NULL AND ooo_from <= now()`
+	var candidates []candidatePair
+	err := withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+		var innerErr error
+		candidates, innerErr = queryAndDrain(
+			func() (scanRows, error) { return tx.Query(ctx, selectCandidates) },
+			scanCandidatePairs,
+		)
+		return innerErr
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	// Re-check both conditions inside the UPDATE so a concurrent user PUT
+	// between the candidate SELECT and this UPDATE cannot double-activate or
+	// clear a row the caller has since changed. Two outcomes, both covered
+	// by the same statement:
+	//   - ooo_until still in the future (or unset): activate -> status='ooo',
+	//     window fields untouched.
+	//   - ooo_until has also already elapsed: the window was never activated
+	//     in time -- clear the stale scheduling fields and leave status as
+	//     it already is, rather than activating a window that has already
+	//     closed.
+	const updateOne = `
+		UPDATE user_availability
+		SET status = CASE WHEN ooo_until IS NULL OR ooo_until > now() THEN 'ooo' ELSE status END,
+		    ooo_from = CASE WHEN ooo_until IS NOT NULL AND ooo_until <= now() THEN NULL ELSE ooo_from END,
+		    ooo_until = CASE WHEN ooo_until IS NOT NULL AND ooo_until <= now() THEN NULL ELSE ooo_until END,
+		    delegate_id = CASE WHEN ooo_until IS NOT NULL AND ooo_until <= now() THEN NULL ELSE delegate_id END,
+		    note = CASE WHEN ooo_until IS NOT NULL AND ooo_until <= now() THEN '' ELSE note END
+		WHERE user_id = $1 AND tenant_id = $2
+		  AND status <> 'ooo' AND ooo_from IS NOT NULL AND ooo_from <= now()
+		RETURNING user_id, tenant_id, status`
+
+	runInTx := r.newRunInTxFn()
+	adaptedEnqueue := func(ctx context.Context, _ resetOneRowTx, a *activationPayload) error {
+		return enqueueFn(ctx, &domain.Availability{
+			UserID: a.UserID, TenantID: a.TenantID, Status: a.Status,
+		})
+	}
+	var (
+		count    int
+		firstErr error
+	)
+	for _, c := range candidates {
+		activated, txErr := activateOnePendingRow(ctx, runInTx, updateOne, c, adaptedEnqueue)
+		if txErr != nil && firstErr == nil {
+			firstErr = txErr
+		}
+		if activated {
+			count++
+		}
+	}
+	return count, firstErr
 }
 
 // pgxTxWrapper adapts pgx.Tx to the resetOneRowTx interface (just
@@ -257,13 +332,17 @@ func (w *pgxTxWrapper) QueryRow(ctx context.Context, sql string, args ...any) re
 }
 
 // ClearInboundDelegates clears every delegate_id pointer that targets
-// targetUserID within tenantID and returns the list of affected user_ids so
-// the caller (§8.7 / §8.8.16) can emit UserAvailabilityChanged per delegator
-// and invalidate their caches. The write uses the current tenant's RLS
-// context — the sweep runs on the caller's connection, so tenant scoping is
-// enforced by the policy in addition to the WHERE clause.
-func (r *AvailabilityRepository) ClearInboundDelegates(ctx context.Context, tenantID, targetUserID uuid.UUID) ([]uuid.UUID, error) {
-	var affected []uuid.UUID
+// targetUserID within tenantID and returns the affected delegators' actual,
+// post-clear availability rows (status/ooo_from/ooo_until/note as they
+// already stood — clearing the delegate pointer does not itself change the
+// delegator's own status) so the caller (§8.7 / §8.8.16) can emit an
+// accurate UserAvailabilityChanged per delegator instead of a synthetic
+// "available" one (Bug 2), and invalidate their caches. The write uses the
+// current tenant's RLS context — the sweep runs on the caller's connection,
+// so tenant scoping is enforced by the policy in addition to the WHERE
+// clause.
+func (r *AvailabilityRepository) ClearInboundDelegates(ctx context.Context, tenantID, targetUserID uuid.UUID) ([]*domain.Availability, error) {
+	var affected []*domain.Availability
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		var innerErr error
 		affected, innerErr = queryAndDrain(
@@ -272,11 +351,11 @@ func (r *AvailabilityRepository) ClearInboundDelegates(ctx context.Context, tena
 					UPDATE user_availability
 					SET delegate_id = NULL
 					WHERE tenant_id = $1 AND delegate_id = $2
-					RETURNING user_id`,
+					RETURNING user_id, status, ooo_from, ooo_until, note`,
 					tenantID, targetUserID,
 				)
 			},
-			scanUUIDRows,
+			scanClearedDelegateRows(tenantID),
 		)
 		return innerErr
 	})
