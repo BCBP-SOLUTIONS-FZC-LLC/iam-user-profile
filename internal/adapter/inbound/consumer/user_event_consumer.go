@@ -6,10 +6,10 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/glueformat"
 	eventcfg "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/config"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 )
@@ -92,7 +92,7 @@ func New(client events.SQSClientLike, sqsEnv eventcfg.SQSConfigEnv, log port.Log
 	}
 
 	handler := NewUserEventConsumer(scrubber, dedup, tx, log)
-	opts := append(eventcfg.SQSConsumerOptions(sqsEnv), events.WithConsumerCodec(eventbus.GlueDecodeCodec{}))
+	opts := append(eventcfg.SQSConsumerOptions(sqsEnv), events.WithConsumerCodec(glueformat.DecodeCodec{}))
 	return events.NewSQSConsumerWithClient(
 		eventcfg.SQSConfigFromEnv(sqsEnv, log),
 		client,

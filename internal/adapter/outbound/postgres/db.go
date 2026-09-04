@@ -159,17 +159,15 @@ func (r *TxRunner) RunInTx(ctx context.Context, fn func(ctx context.Context) err
 	}))
 }
 
-// WithTx stores the active pgx.Tx in ctx so repository withPool joins and
-// EventPublisher.Enqueue write the outbox on the same transaction.
+// WithTx re-exports port.WithTx for existing call sites in this package.
 func WithTx(ctx context.Context, tx pgx.Tx) context.Context {
-	return context.WithValue(ctx, txKey{}, tx)
+	return port.WithTx(ctx, tx)
 }
 
-type txKey struct{}
-
+// TxFromContext re-exports port.TxFromContext for existing call sites in
+// this package's tests. New code should call port.TxFromContext directly.
 func TxFromContext(ctx context.Context) (pgx.Tx, bool) {
-	tx, ok := ctx.Value(txKey{}).(pgx.Tx)
-	return tx, ok
+	return port.TxFromContext(ctx)
 }
 
 // withPool runs fn inside a transaction, joining an existing one if present

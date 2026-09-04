@@ -8,6 +8,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — go-arch-lint cross-adapter dependency violations
+
+- **`.go-arch-lint.yml` had drifted from the actual package layout** and CI's `go-arch-lint` job
+  started failing: `api/embed.go` was never registered as a component, and two real cross-adapter
+  import edges had crept in as the codebase grew (`adapters_inbound` importing `adapters_outbound`,
+  and one `adapters_outbound` member importing another — both forbidden by the archfile). Fixed as
+  code changes, not linter suppressions, mirroring the equivalent fix already shipped in
+  `iam-org-membership`.
+- **New `internal/glueformat` package** — the Glue wire-format header logic (`PrependHeader`/
+  `StripHeader`) extracted out of `eventbus/codec.go`, plus `glueformat.DecodeCodec` replacing
+  `eventbus.GlueDecodeCodec` (see the "Added" entry above). The inbound SQS consumer
+  (`user_event_consumer.go`) now depends on this no-internal-deps leaf package instead of the
+  outbound `eventbus` package.
+- **`internal/core/port/tx_runner.go` now owns `WithTx`/`TxFromContext`** (the `pgx.Tx` context
+  accessor), moved out of `internal/adapter/outbound/postgres/db.go` — `postgres.WithTx`/
+  `TxFromContext` remain as thin re-exports for existing call sites. `eventbus.Publisher.Enqueue`
+  now calls `port.TxFromContext` directly instead of importing the `postgres` package.
+- **New `apispec` component** (`in: api`) added to `.go-arch-lint.yml`, matching
+  `iam-org-membership`'s naming, so `internal/adapter/inbound/http/asyncapi.go`'s embed of
+  `api/embed.go` is a recognized dependency rather than an untracked import.
+- No schema/API/event *behavior* changed anywhere in this fix — only package locations. See LLD
+  rev 0.47.
+
 ### Changed — Event type names migrated to PascalCase (breaking wire-format change)
 
 - **`user.provisioned` → `UserProvisioned`, `user.updated` → `UserUpdated`, `user.availability.changed` → `UserAvailabilityChanged`, `user.deleted` → `UserDeleted`.**
@@ -78,6 +101,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `TenantOffboarded`) decode correctly regardless of this service's own
   publish-side `GLUE_REGISTRY_NAME` configuration. `GlueCodec.Decode` and
   the new codec now share a `stripGlueHeader` helper.
+  ***Moved** in a later pass — see "Fixed — go-arch-lint cross-adapter dependency violations"
+  below — to `internal/glueformat.DecodeCodec`; same behavior, new package.*
 - **Two new Prometheus counters**: `iam_processed_events_duplicates_total{consumer}`
   (incremented when the idempotency pre-check finds an already-processed
   event — IDEMP-4) and `iam_unknown_event_acknowledged_total{consumer, event_type}`

@@ -36,6 +36,19 @@ components:
   eventschema:
     in: internal/eventschema
 
+  # Embedded AsyncAPI spec asset (api/asyncapi.yaml, api/embed.go) — served
+  # directly by internal/adapter/inbound/http/asyncapi.go, not a synced
+  # duplicate.
+  apispec:
+    in: api
+
+  # AWS Glue Schema Registry wire-format header (prepend/strip). Shared by
+  # the outbound eventbus adapter (GlueCodec, publish-side encode) and the
+  # inbound SQS consumer (glueformat.DecodeCodec, decode-side) so neither
+  # adapter imports the other.
+  glueformat:
+    in: internal/glueformat
+
   # Cross-cutting Prometheus counters/histograms. Not a business adapter —
   # instrumentation is imported by both handlers and the composition root.
   observability:
@@ -88,11 +101,21 @@ deps:
   eventschema:
     anyVendorDeps: true
 
+  # apispec: pure embedded asset, no internal deps
+  apispec:
+    anyVendorDeps: true
+
+  # glueformat: pure wire-format helpers, no internal deps
+  glueformat:
+    anyVendorDeps: true
+
   # observability: instrumentation only
   observability:
     anyVendorDeps: true
 
-  # inbound adapters: service + port + domain + requestctx + observability
+  # inbound adapters: service + port + domain + requestctx + observability +
+  # apispec (asyncapi.go embeds and serves api/asyncapi.yaml directly) +
+  # glueformat (SQS consumer decode-side)
   # (never business outbound adapters; observability is cross-cutting)
   adapters_inbound:
     mayDependOn:
@@ -101,8 +124,11 @@ deps:
       - domain
       - requestctx
       - observability
+      - apispec
+      - glueformat
 
-  # outbound adapters: port + domain + eventschema + observability
+  # outbound adapters: port + domain + eventschema + observability +
+  # glueformat (eventbus GlueCodec encode-side)
   # (never service, never inbound)
   adapters_outbound:
     mayDependOn:
@@ -110,6 +136,7 @@ deps:
       - domain
       - eventschema
       - observability
+      - glueformat
 
   # composition root: wires everything together — may import all layers
   cmd:
