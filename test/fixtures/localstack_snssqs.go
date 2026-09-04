@@ -33,8 +33,8 @@ const (
 // each with its DLQ and SNS subscription filter policy:
 //
 //	user-audit-q   — all four event types (no filter)
-//	user-authz-q   — user.updated, user.availability.changed, user.deleted
-//	user-wf-q      — user.availability.changed, user.deleted
+//	user-authz-q   — UserUpdated, UserAvailabilityChanged, UserDeleted
+//	user-wf-q      — UserAvailabilityChanged, UserDeleted
 //
 // Use NewLocalStackSNSSQS to construct; the container is terminated on t.Cleanup.
 type LocalStackSNSSQS struct {
@@ -47,9 +47,9 @@ type LocalStackSNSSQS struct {
 	TopicARN string
 	// AuditQueueURL is the URL of user-audit-q (subscribed to all event types).
 	AuditQueueURL string
-	// AuthZQueueURL is the URL of user-authz-q (user.updated, user.availability.changed, user.deleted).
+	// AuthZQueueURL is the URL of user-authz-q (UserUpdated, UserAvailabilityChanged, UserDeleted).
 	AuthZQueueURL string
-	// WorkflowQueueURL is the URL of user-wf-q (user.availability.changed, user.deleted).
+	// WorkflowQueueURL is the URL of user-wf-q (UserAvailabilityChanged, UserDeleted).
 	WorkflowQueueURL string
 }
 
@@ -134,8 +134,8 @@ func NewLocalStackSNSSQS(ctx context.Context, t *testing.T) *LocalStackSNSSQS {
 	}
 	specs := []queueSpec{
 		{AuditQueueName, AuditDLQName, nil, &ls.AuditQueueURL},
-		{AuthZQueueName, AuthZDLQName, []string{"user.updated", "user.availability.changed", "user.deleted"}, &ls.AuthZQueueURL},
-		{WorkflowQueueName, WorkflowDLQName, []string{"user.availability.changed", "user.deleted"}, &ls.WorkflowQueueURL},
+		{AuthZQueueName, AuthZDLQName, []string{"UserUpdated", "UserAvailabilityChanged", "UserDeleted"}, &ls.AuthZQueueURL},
+		{WorkflowQueueName, WorkflowDLQName, []string{"UserAvailabilityChanged", "UserDeleted"}, &ls.WorkflowQueueURL},
 	}
 	for _, spec := range specs {
 		*spec.dest = createQueueWithDLQAndSubscribe(ctx, t, snsClient, sqsClient, topicARN, spec.name, spec.dlqName, spec.filterTypes)

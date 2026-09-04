@@ -8,18 +8,17 @@ any schema is missing — the pod will not accept traffic. This is intentional;
 publishing an event whose header points at a non-existent Glue schema
 version silently poisons every consumer downstream.
 
-The four expected schema names in the registry are **PascalCase per LLD §7.3.1**:
+The four expected schema names in the registry are **PascalCase**, matching the
+domain event type constant verbatim — no translation (`domain.GlueSchemaName`
+was removed; migrated from dot-notation while this service was still
+undeployed, LLD rev 0.46):
 
-| Domain event type | Registered Glue schema name |
-|---|---|
-| `user.provisioned` | `UserProvisioned` |
-| `user.updated` | `UserUpdated` |
-| `user.availability.changed` | `UserAvailabilityChanged` |
-| `user.deleted` | `UserDeleted` |
-
-The translation lives in `domain.GlueSchemaName`
-(`internal/core/domain/events.go`) — an explicit switch, not a mechanical
-transform, so a new event type will not silently register under a wrong name.
+| Registered Glue schema name |
+|---|
+| `UserProvisioned` |
+| `UserUpdated` |
+| `UserAvailabilityChanged` |
+| `UserDeleted` |
 
 Note: the **JSON filenames** in `internal/eventschema/` (`user_provisioned.json`,
 etc.) are snake_case to satisfy `schema-gov validate`'s Pass 7 coverage rule
@@ -67,9 +66,9 @@ Failure modes and fixes:
 `NewGlueCodec` returns an error of the form:
 
 ```
-prefetch glue schema "UserProvisioned" (event type "user.provisioned") in
-registry "iam-user-events": <underlying AWS error> — run `make schema-verify`
-to confirm the four expected schemas exist
+prefetch glue schema "UserProvisioned" in registry "iam-user-events":
+<underlying AWS error> — run `make schema-verify` to confirm the four
+expected schemas exist
 ```
 
 The pod exits before opening the HTTP port. Kubernetes will restart-loop it
@@ -89,16 +88,15 @@ Glue; without it the script logs and continues, and the app must run with
 
 ## Adding a new event type
 
-1. Add the payload struct and event-type constant to
-   `internal/core/domain/events.go`.
-2. Extend the `GlueSchemaName` switch with the new dot-notation → PascalCase
-   mapping.
-3. Add the JSON schema file to `internal/eventschema/` using the snake_case
+1. Add the payload struct and PascalCase event-type constant to
+   `internal/core/domain/events.go` — this constant IS the Glue schema name,
+   no separate translation to maintain.
+2. Add the JSON schema file to `internal/eventschema/` using the snake_case
    filename convention (e.g. `user_approver_promoted.json`).
-4. Register the schema in `eventschema.ByEventType` (`internal/eventschema/schemas.go`) — both the enqueue-time `ValidatingCodec` and `cmd/server/main.go`'s Glue pre-fetch `schemaNames` list derive from this one map, so there's no separate registration step in `eventbus/`.
-5. Update `scripts/init-localstack.sh` with the new `register_schema` call.
-6. Run `make schema-validate` locally.
-7. Merge, then run `make schema-register` in every environment before the
+3. Register the schema in `eventschema.ByEventType` (`internal/eventschema/schemas.go`) — both the enqueue-time `ValidatingCodec` and `cmd/server/main.go`'s Glue pre-fetch `schemaNames` list derive from this one map, so there's no separate registration step in `eventbus/`.
+4. Update `scripts/init-localstack.sh` with the new `register_schema` call.
+5. Run `make schema-validate` locally.
+6. Merge, then run `make schema-register` in every environment before the
    first pod that would publish the new event starts.
 
 ## IAM policy — required SIDs

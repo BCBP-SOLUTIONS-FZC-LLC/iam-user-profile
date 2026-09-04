@@ -5,7 +5,7 @@
 1. **Event Consumer** (after HMAC verify + dedupe of Keycloak webhook) calls `POST /internal/users` with Keycloak `sub`, tenant, email, username, SAML attributes.
 2. **User Profile:** `ON CONFLICT (id, tenant_id) DO UPDATE` — enriches lazily-created rows, clears `provisional=false` on enrichment (one-way flip), one-way `source` promotion (`local → federated`, never reversed). Overridden fields (`display_name_overridden`, `job_title_overridden`) gate the diff so replayed IdP events against locally-overridden fields are true no-ops. `WHERE users.deleted_at IS NULL` prevents resurrecting soft-deleted users.
 3. Seeds defaults: `user_llm_preferences`, `user_availability`.
-4. Enqueues `user.provisioned` in **same transaction**.
+4. Enqueues `UserProvisioned` in **same transaction**.
 5. On **subsequent** federated logins, Event Consumer calls `PATCH /internal/users/:id` to refresh SAML attributes (email always follows IdP; `display_name`/`job_title` respect per-field `_overridden` flags).
 6. **Response is `200 OK`** (LLD §8.8.15) — 200 whether the row was created or an existing enrichment returned. `POST` does not return 201 for this endpoint.
 
@@ -36,7 +36,7 @@ A crash between the primary write and the sweep is impossible: they're the same 
 
 When user requests `GET /api/v1/users/:id` (self) before Event Consumer has run:
 1. Handler creates minimal row from trusted identity headers (`id`, `tenant_id`, `email`) with `provisional=true`.
-2. Seeds defaults; enqueues `user.provisioned`.
+2. Seeds defaults; enqueues `UserProvisioned`.
 3. Event Consumer's later `POST /internal/users` enriches the row via `DO UPDATE` (and clears `provisional=false`).
 4. Request for someone else's not-yet-provisioned id returns `404` (lazy creation is self-only).
 
@@ -46,12 +46,12 @@ When user requests `GET /api/v1/users/:id` (self) before Event Consumer has run:
 2. **Delegation Service (pre-flight):** Validate delegate active + same tenant (fails fast → 422).
 3. **Delegation Service** → User Profile `PUT /internal/users/:id/availability` with OOO details — **skipped entirely if `starts_at` is genuinely in the future** (DLG-D25 cross-service future-OOO bug fix): Delegation Service creates the row `scheduled` instead and its own `delegation-activation` cron makes this call later, once `starts_at` is reached.
 4. **User Profile:** Re-validate delegate (defense-in-depth); fail 422 if race detected. **`SetAvailability` also guards on its own side**: even when called immediately, if the request's `ooo_from` is in the future (more than clock-skew tolerance), the row keeps the caller's *current* status — the OOO window fields are persisted, but `status` only flips to `ooo` once User Profile's own forward sweep (`ActivatePendingOOO`, see below) reaches `ooo_from`. Belt-and-suspenders with step 3: this guard holds regardless of what any caller sends.
-5. **User Profile:** `RunInTx{ UPSERT user_availability; Enqueue user.availability.changed }`.
+5. **User Profile:** `RunInTx{ UPSERT user_availability; Enqueue UserAvailabilityChanged }`.
 6. **Delegation Service (only if step 5 succeeded):** `RunInTx{ INSERT delegations; Enqueue DelegationStarted }`.
 
 **Order matters:** User Profile is called *before* the Delegation Service commits its delegation row. This guarantees no `DelegationStarted` without a matching `user_availability` record.
 
-**Delegate disabled while a delegation is active (Bug 2/2a):** `PatchIdentity(status=disabled)` runs the inbound-delegate sweep above (clears the pointer, publishes an accurate `UserAvailabilityChanged`) — but ending the now-orphaned `delegations` row is Delegation Service's job, not User Profile's: it consumes this service's `UserUpdated{status:disabled}` event on `iam.user.events` (a second SNS subscription onto its `delegation-cascade-q`, filtered `EventType=user.updated`) and calls `EndForDisabledDelegate`, which ends the delegation (`ended_reason=delegate_disabled`) and emits `DelegationEscalationRequested` to `tenant_admin`/`tenant_owner`. See `iam-delegation`'s LLD §11.5a/§11.5b for the full cascade — this service's only role is publishing the `status` field on `UserUpdated` (added for this reason; `changed_fields` alone can't say what status changed *to*).
+**Delegate disabled while a delegation is active (Bug 2/2a):** `PatchIdentity(status=disabled)` runs the inbound-delegate sweep above (clears the pointer, publishes an accurate `UserAvailabilityChanged`) — but ending the now-orphaned `delegations` row is Delegation Service's job, not User Profile's: it consumes this service's `UserUpdated{status:disabled}` event on `iam.user.events` (a second SNS subscription onto its `delegation-cascade-q`, filtered `EventType=UserUpdated`) and calls `EndForDisabledDelegate`, which ends the delegation (`ended_reason=delegate_disabled`) and emits `DelegationEscalationRequested` to `tenant_admin`/`tenant_owner`. See `iam-delegation`'s LLD §11.5a/§11.5b for the full cascade — this service's only role is publishing the `status` field on `UserUpdated` (added for this reason; `changed_fields` alone can't say what status changed *to*).
 
 ## OOO expiry sweep (background, runOOOSweep)
 
@@ -64,7 +64,7 @@ When user requests `GET /api/v1/users/:id` (self) before Event Consumer has run:
 3. Each row (in either sweep) is processed independently — one failing publish does not block the others.
 4. Both return the count of successfully processed rows plus the first error (if any); `runOOOSweep` aggregates both errors for its shared exponential backoff (up to 10 min on repeated failures of either sweep).
 
-**Event envelope fields emitted (both sweeps):** `id` (UUID), `type` = `"user.availability.changed"`, `time`, `specversion` = `"1"`, `actor` (system), `tenant_id`, `subject` (user_id). New migration `000002_ooo_activation_sweep_index` (`CREATE INDEX CONCURRENTLY user_availability_ooo_activation_idx ON user_availability (ooo_from) WHERE status <> 'ooo' AND ooo_from IS NOT NULL`) keeps the activation sweep's candidate SELECT cheap, mirroring `idx_user_avail_ooo`'s role for expiry.
+**Event envelope fields emitted (both sweeps):** `id` (UUID), `type` = `"UserAvailabilityChanged"`, `time`, `specversion` = `"1"`, `actor` (system), `tenant_id`, `subject` (user_id). New migration `000002_ooo_activation_sweep_index` (`CREATE INDEX CONCURRENTLY user_availability_ooo_activation_idx ON user_availability (ooo_from) WHERE status <> 'ooo' AND ooo_from IS NOT NULL`) keeps the activation sweep's candidate SELECT cheap, mirroring `idx_user_avail_ooo`'s role for expiry.
 
 ## GDPR soft-delete (Endpoint 17, 8.7)
 
@@ -74,8 +74,8 @@ Reached only after HLD §8.9 active-workflow reconciliation passes upstream. Ret
 2. `RunInTx{`
    - `UPDATE users SET status='deleted', deleted_at=now(), email='deleted+{id}@invalid', username=NULL, display_name='Deleted user', display_name_overridden=false, job_title=NULL, job_title_overridden=false, timezone='UTC', locale='en-US', credentials='{}', signature_erasure_pending=(signature_key IS NOT NULL), phone=NULL` — full PII scrub (see `user_repository.go:SoftDelete`; GDPR Art. 17). **`job_title` is scrubbed to `NULL` per LLD §8.7 (the column is nullable). `signature_key`/`signature_image_hash` are deliberately NOT nulled here (correction, LLD rev 0.31) — they are preserved while `signature_erasure_pending=true` so the reconciler knows which S3 object to version-erase, and only nulled later by `ClearSignatureErasurePending` on confirmed erasure; do not call S3 inline.**
    - `DELETE user_availability, user_llm_preferences, user_notification_preferences, user_emails` (explicit; triggers don't fire on soft-delete). Scoped by `(user_id, tenant_id)` because `user_id` is not globally unique — the composite `(id, tenant_id)` primary key allows the same `id` to exist in more than one tenant.
-   - `Enqueue user.deleted` via the tx-bound publisher.
-   - `sweepInboundDelegatesTx(txCtx, tenantID, userID, "soft_delete")` — clears every row where this user was someone else's delegate + enqueues `user.availability.changed` per affected delegator (LLD v10; see "Inbound-delegate sweep" above). ALL of this commits atomically.
+   - `Enqueue UserDeleted` via the tx-bound publisher.
+   - `sweepInboundDelegatesTx(txCtx, tenantID, userID, "soft_delete")` — clears every row where this user was someone else's delegate + enqueues `UserAvailabilityChanged` per affected delegator (LLD v10; see "Inbound-delegate sweep" above). ALL of this commits atomically.
    `}`
 3. Post-commit: `invalidateDelegatorCaches` for affected delegators; `DEL` all cache keys for the deleted user (`up:user`, `up:llmctx`, `up:sig`, `up:notif`).
 4. User `id` retained for audit FK; PII scrubbed.

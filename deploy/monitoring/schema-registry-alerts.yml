@@ -17,7 +17,7 @@
 #   registry    — value of GLUE_REGISTRY_NAME
 #
 # glue_schema_version additionally carries:
-#   schema — individual schema name (e.g. user.updated)
+#   schema — individual schema name (e.g. UserUpdated)
 #   status — "created" | "new_version" | "unchanged"
 
 groups:
@@ -41,7 +41,7 @@ groups:
             {{ $value | humanize }} breaking change(s) were blocked by the CI diff check
             in Glue registry {{ $labels.registry }} ({{ $labels.environment }}).
             A developer attempted an incompatible schema change. Registration was blocked.
-            Apply a versioned event type (e.g. user.updated.v2) and follow the migration
+            Apply a versioned event type (e.g. UserUpdated.v2) and follow the migration
             protocol in api/asyncapi.yaml § "Schema Evolution Rules".
 
       # ── Orphan accumulation ──────────────────────────────────────────────────

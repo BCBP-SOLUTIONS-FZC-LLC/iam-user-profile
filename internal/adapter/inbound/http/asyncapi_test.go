@@ -87,13 +87,13 @@ func TestSnsEventType_WithSNSBindings_ReturnsEventType(t *testing.T) {
 sns:
   messageAttributes:
     event_type:
-      value: "user.provisioned"
+      value: "UserProvisioned"
 `
 	var node yaml.Node
 	assert.NoError(t, yaml.Unmarshal([]byte(raw), &node))
 	// node is a DocumentNode; snsEventType expects MappingNode content.
 	result := snsEventType(&node)
-	assert.Equal(t, "user.provisioned", result)
+	assert.Equal(t, "UserProvisioned", result)
 }
 
 // ── walkYAML coverage ─────────────────────────────────────────────────────────

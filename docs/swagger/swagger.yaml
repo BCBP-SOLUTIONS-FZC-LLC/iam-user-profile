@@ -1549,7 +1549,7 @@ x-events:
       4_no_event_store: No event store / time-travel — arbitrary historical replay is not supported; consumers requiring durable event history should archive received events in their own store (e.g. S3 + Athena)
     seeAlso: api/asyncapi.yaml — full ordering, idempotency, DLQ, and replay guidance in the iam-user-events channel description
   events:
-    - type: user.provisioned
+    - type: UserProvisioned
       trigger: POST /internal/users — first-time user row creation
       payload:
         user_id: uuid
@@ -1562,7 +1562,7 @@ x-events:
           dlq: user-audit-q-dlq
           service: Audit Log Service
           filter: all event types
-    - type: user.updated
+    - type: UserUpdated
       trigger: "PATCH /users/{id} or PATCH /internal/users/{id} — any profile field changed"
       payload:
         user_id: uuid
@@ -1576,8 +1576,8 @@ x-events:
         - queue: user-authz-q
           dlq: user-authz-q-dlq
           service: AuthZ Enrichment
-          filter: "event_type IN [user.updated, user.availability.changed, user.deleted]"
-    - type: user.availability.changed
+          filter: "event_type IN [UserUpdated, UserAvailabilityChanged, UserDeleted]"
+    - type: UserAvailabilityChanged
       trigger: "PUT /users/{id}/availability — availability status or OOO window changed"
       payload:
         user_id: uuid
@@ -1593,12 +1593,12 @@ x-events:
         - queue: user-authz-q
           dlq: user-authz-q-dlq
           service: AuthZ Enrichment
-          filter: "event_type IN [user.updated, user.availability.changed, user.deleted]"
+          filter: "event_type IN [UserUpdated, UserAvailabilityChanged, UserDeleted]"
         - queue: user-wf-q
           dlq: user-wf-q-dlq
           service: Workflow Service
-          filter: "event_type IN [user.availability.changed, user.deleted]"
-    - type: user.deleted
+          filter: "event_type IN [UserAvailabilityChanged, UserDeleted]"
+    - type: UserDeleted
       trigger: "DELETE /internal/users/{id} — user soft-deleted"
       payload:
         user_id: uuid
@@ -1611,8 +1611,8 @@ x-events:
         - queue: user-authz-q
           dlq: user-authz-q-dlq
           service: AuthZ Enrichment
-          filter: "event_type IN [user.updated, user.availability.changed, user.deleted]"
+          filter: "event_type IN [UserUpdated, UserAvailabilityChanged, UserDeleted]"
         - queue: user-wf-q
           dlq: user-wf-q-dlq
           service: Workflow Service
-          filter: "event_type IN [user.availability.changed, user.deleted]"
+          filter: "event_type IN [UserAvailabilityChanged, UserDeleted]"

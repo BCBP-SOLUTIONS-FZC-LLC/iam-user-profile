@@ -22,10 +22,10 @@ const GlueRegistryName = "iam-events"
 // GlueEventSchemas lists the domain event schema names that must be registered
 // in the Glue registry. Order matches domain.Event* constants.
 var GlueEventSchemas = []string{
-	"user.provisioned",
-	"user.updated",
-	"user.availability.changed",
-	"user.deleted",
+	"UserProvisioned",
+	"UserUpdated",
+	"UserAvailabilityChanged",
+	"UserDeleted",
 }
 
 // LocalStackGlue holds a running LocalStack container pre-populated with the

@@ -74,8 +74,8 @@ encoding, or business meaning can change without any JSON Schema difference.
       The JSON Schema type stays `number` — structural diff cannot catch this.
 - [ ] **Semantic change acknowledged → `.v2` created** — If a field's meaning changed
       without a structural change, a new versioned event type has been created
-      (e.g. `user.updated.v2`) and the old type is marked deprecated in `asyncapi.yaml`
-      with `x-lifecycle: {status: deprecated, deprecated-by: user.updated.v2, retire-after: YYYY-MM-DD}`.
+      (e.g. `UserUpdated.v2`) and the old type is marked deprecated in `asyncapi.yaml`
+      with `x-lifecycle: {status: deprecated, deprecated-by: UserUpdated.v2, retire-after: YYYY-MM-DD}`.
 - [ ] **Description-only change confirmed** — Any `description` field edits in
       `asyncapi.yaml` are wording clarifications only (no change to valid range,
       units, nullability, or consumer-observable behaviour).

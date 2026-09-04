@@ -32,7 +32,7 @@ sequenceDiagram
 
             UserSVC -->>- AvailSVC: *domain.User (active)
 
-            AvailSVC ->>+ DB: RunInTx{\n  UPSERT user_availability (status=ooo, ...)\n  INSERT outbox_events(user.availability.changed)\n}
+            AvailSVC ->>+ DB: RunInTx{\n  UPSERT user_availability (status=ooo, ...)\n  INSERT outbox_events(UserAvailabilityChanged)\n}
             Note over DB: atomic — if either fails, both roll back
             DB -->>- AvailSVC: committed
 
@@ -59,7 +59,7 @@ sequenceDiagram
     ProvSVC ->> DB: UPDATE users SET status=deleted / disabled (+ PII scrub)
     ProvSVC ->> DB: sweepInboundDelegatesTx:<br/>UPDATE user_availability<br/>SET delegate_id = NULL<br/>WHERE tenant_id = $1 AND delegate_id = $target<br/>RETURNING user_id → affected[]
     loop for each delegator uid in affected[]
-        ProvSVC ->> OB: INSERT outbox_events(user.availability.changed for uid)<br/>via port.EventPublisherFromContext(txCtx)
+        ProvSVC ->> OB: INSERT outbox_events(UserAvailabilityChanged for uid)<br/>via port.EventPublisherFromContext(txCtx)
     end
     DB -->>- ProvSVC: committed
 

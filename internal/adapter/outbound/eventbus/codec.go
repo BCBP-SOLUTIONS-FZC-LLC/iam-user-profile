@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/aws/aws-sdk-go-v2/service/glue"
@@ -69,14 +68,10 @@ func NewGlueCodec(ctx context.Context, client *glue.Client, registryName string,
 	for _, name := range schemaNames {
 		id, err := c.fetchVersionID(ctx, name)
 		if err != nil {
-			// Surface both the event-type key AND the resolved Glue name so
-			// operators can immediately see whether the registry is missing
-			// the schema (rare) or whether GlueSchemaName is producing the
-			// wrong translation (much rarer — the mapping is deterministic).
 			return nil, fmt.Errorf(
-				"prefetch glue schema %q (event type %q) in registry %q: %w — "+
+				"prefetch glue schema %q in registry %q: %w — "+
 					"run `make schema-verify` to confirm the four expected schemas exist",
-				domain.GlueSchemaName(name), name, registryName, err,
+				name, registryName, err,
 			)
 		}
 		c.versionCache[name] = id
@@ -126,14 +121,12 @@ func (g *GlueCodec) versionID(ctx context.Context, schemaName string) (string, e
 }
 
 func (g *GlueCodec) fetchVersionID(ctx context.Context, schemaName string) (string, error) {
-	// Translate the domain event type (dot-notation, e.g. "user.provisioned")
-	// to the Glue registry schema name (PascalCase, "UserProvisioned") per
-	// LLD §7.3.1. The versionCache is still keyed by the dot-notation name
-	// callers pass in — only the AWS API boundary uses PascalCase.
-	glueName := domain.GlueSchemaName(schemaName)
+	// schemaName IS the Glue registry schema name — no translation. Event
+	// type constants (domain.EventUserProvisioned, etc.) are already
+	// PascalCase and used verbatim, same as iam-delegation's convention.
 	out, err := g.client.GetSchemaVersion(ctx, &glue.GetSchemaVersionInput{
 		SchemaId: &gluetypes.SchemaId{
-			SchemaName:   &glueName,
+			SchemaName:   &schemaName,
 			RegistryName: &g.registryName,
 		},
 		SchemaVersionNumber: &gluetypes.SchemaVersionNumber{
@@ -144,7 +137,7 @@ func (g *GlueCodec) fetchVersionID(ctx context.Context, schemaName string) (stri
 		return "", err
 	}
 	if out.SchemaVersionId == nil {
-		return "", fmt.Errorf("nil SchemaVersionId for schema %q (glue name %q) in registry %q", schemaName, glueName, g.registryName)
+		return "", fmt.Errorf("nil SchemaVersionId for schema %q in registry %q", schemaName, g.registryName)
 	}
 	return *out.SchemaVersionId, nil
 }

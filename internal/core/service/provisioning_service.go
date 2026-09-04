@@ -196,7 +196,7 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 
 	// Value-equality diff: only surface a field in changedFields when the
 	// incoming value actually differs from the stored value. Prevents
-	// user.updated events with false-change entries when an IdP webhook
+	// UserUpdated events with false-change entries when an IdP webhook
 	// replays identical attributes (LLD §8.8.16 already dedupes exact
 	// replays via last_idp_sync_at, but two distinct webhooks can still
 	// carry overlapping unchanged fields).
@@ -254,7 +254,7 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 		changedFields = append(changedFields, domain.FieldStatus)
 	}
 
-	// Skip the write entirely when nothing changed — avoids spurious user.updated
+	// Skip the write entirely when nothing changed — avoids spurious UserUpdated
 	// events with empty changed_fields that would confuse downstream consumers.
 	// A same-value email PATCH now short-circuits here (previously input.Email
 	// != nil forced the tx to run and UpsertPrimaryEmail to fire).

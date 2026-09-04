@@ -86,7 +86,7 @@ func TestNewGlueCodec_Success(t *testing.T) {
 	}
 	client := newMockGlueClient(transport)
 
-	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"UserProvisioned"})
 	require.NoError(t, err)
 	assert.NotNil(t, codec)
 	assert.Equal(t, 1, transport.getCallCount(), "should call GetSchemaVersion once per schema name")
@@ -98,7 +98,7 @@ func TestNewGlueCodec_MultipleSchemas(t *testing.T) {
 	}
 	client := newMockGlueClient(transport)
 
-	schemas := []string{"user.provisioned", "user.updated", "user.deleted", "user.availability.changed"}
+	schemas := []string{"UserProvisioned", "UserUpdated", "UserDeleted", "UserAvailabilityChanged"}
 	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", schemas)
 	require.NoError(t, err)
 	assert.NotNil(t, codec)
@@ -112,7 +112,7 @@ func TestNewGlueCodec_APIError_ReturnsError(t *testing.T) {
 	}
 	client := newMockGlueClient(transport)
 
-	_, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	_, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"UserProvisioned"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "prefetch glue schema")
 }
@@ -124,11 +124,11 @@ func TestGlueCodec_Encode_PrependGlueHeader(t *testing.T) {
 	transport := &mockGlueTransport{body: validSchemaVersionBody(versionID)}
 	client := newMockGlueClient(transport)
 
-	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"UserProvisioned"})
 	require.NoError(t, err)
 
 	payload := []byte(`{"user_id":"abc"}`)
-	encoded, returnedVersionID, err := codec.Encode(context.Background(), "user.provisioned", payload)
+	encoded, returnedVersionID, err := codec.Encode(context.Background(), "UserProvisioned", payload)
 	require.NoError(t, err)
 
 	// Verify 18-byte Glue header
@@ -154,7 +154,7 @@ func TestGlueCodec_Encode_CacheMiss_FetchesVersion(t *testing.T) {
 
 	// Encode unknown schema — triggers a live fetch (cache miss path)
 	payload := []byte(`{}`)
-	encoded, gotVersionID, err := codec.Encode(context.Background(), "user.updated", payload)
+	encoded, gotVersionID, err := codec.Encode(context.Background(), "UserUpdated", payload)
 	require.NoError(t, err)
 	assert.Len(t, encoded, 18+len(payload))
 	assert.Equal(t, versionID, gotVersionID)
@@ -187,7 +187,7 @@ func TestGlueCodec_Encode_InvalidUUIDFromAPI_ReturnsError(t *testing.T) {
 	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{})
 	require.NoError(t, err)
 
-	_, _, err = codec.Encode(context.Background(), "user.provisioned", []byte(`{}`))
+	_, _, err = codec.Encode(context.Background(), "UserProvisioned", []byte(`{}`))
 	require.Error(t, err)
 }
 
@@ -200,7 +200,7 @@ func TestGlueCodec_StartRefresher_RunsAndRefreshesCache(t *testing.T) {
 	transport.setBody(validSchemaVersionBody(versionID1))
 
 	client := newMockGlueClient(transport)
-	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"UserProvisioned"})
 	require.NoError(t, err)
 	callsAfterInit := transport.getCallCount()
 
@@ -222,7 +222,7 @@ func TestGlueCodec_StartRefresher_RunsAndRefreshesCache(t *testing.T) {
 func TestGlueCodec_StartRefresher_ExitsOnContextCancel(t *testing.T) {
 	transport := &mockGlueTransport{body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440000")}
 	client := newMockGlueClient(transport)
-	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"UserProvisioned"})
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -240,7 +240,7 @@ func TestGlueCodec_FetchVersionID_NilSchemaVersionId_ReturnsError(t *testing.T) 
 	}
 	client := newMockGlueClient(transport)
 	// NewGlueCodec with schemaName → triggers fetchVersionID → returns nil ID
-	_, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	_, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"UserProvisioned"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "prefetch glue schema")
 }
@@ -261,7 +261,7 @@ func buildGlueHeader(payload []byte) []byte {
 func TestGlueCodec_Decode_StripsHeader(t *testing.T) {
 	transport := &mockGlueTransport{body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440000")}
 	client := newMockGlueClient(transport)
-	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"UserProvisioned"})
 	require.NoError(t, err)
 
 	payload := []byte(`{"user_id":"abc"}`)
@@ -275,7 +275,7 @@ func TestGlueCodec_Decode_StripsHeader(t *testing.T) {
 func TestGlueCodec_Decode_TooShort_ReturnsError(t *testing.T) {
 	transport := &mockGlueTransport{body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440000")}
 	client := newMockGlueClient(transport)
-	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"UserProvisioned"})
 	require.NoError(t, err)
 
 	_, err = codec.Decode(context.Background(), "any-schema-id", []byte{0x03, 0x00, 0x01})
@@ -285,7 +285,7 @@ func TestGlueCodec_Decode_TooShort_ReturnsError(t *testing.T) {
 func TestGlueCodec_Decode_WrongVersionByte_ReturnsError(t *testing.T) {
 	transport := &mockGlueTransport{body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440000")}
 	client := newMockGlueClient(transport)
-	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"user.provisioned"})
+	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{"UserProvisioned"})
 	require.NoError(t, err)
 
 	encoded := buildGlueHeader([]byte(`{}`))

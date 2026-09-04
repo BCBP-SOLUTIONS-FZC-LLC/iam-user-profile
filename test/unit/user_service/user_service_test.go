@@ -431,7 +431,7 @@ func TestEnsureSelfProvisioned_PublishesUserProvisionedEvent(t *testing.T) {
 	require.NoError(t, err)
 
 	events := pub.Events()
-	require.Len(t, events, 1, "expected exactly one user.provisioned event")
+	require.Len(t, events, 1, "expected exactly one UserProvisioned event")
 	assert.Equal(t, domain.EventUserProvisioned, events[0].Type)
 	assert.Equal(t, userID, events[0].UserID)
 	assert.Equal(t, tenantID, events[0].TenantID)

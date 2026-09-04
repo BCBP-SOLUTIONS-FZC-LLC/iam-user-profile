@@ -21,7 +21,7 @@ func TestValidatingCodec_Encode_ValidPayloadPasses(t *testing.T) {
 	require.NoError(t, err)
 
 	payload := []byte(`{"user_id":"aabbccdd-0000-0000-0000-000000000001","email":"test@example.com","source":"local","created_at":"2024-01-01T00:00:00Z"}`)
-	out, _, err := c.Encode(context.Background(), "user.provisioned", payload)
+	out, _, err := c.Encode(context.Background(), "UserProvisioned", payload)
 	require.NoError(t, err)
 	assert.Equal(t, payload, out)
 }
@@ -31,16 +31,16 @@ func TestValidatingCodec_Encode_MissingRequiredFieldFailsClosed(t *testing.T) {
 	require.NoError(t, err)
 
 	payload := []byte(`{"user_id":"aabbccdd-0000-0000-0000-000000000001"}`)
-	_, _, err = c.Encode(context.Background(), "user.provisioned", payload)
+	_, _, err = c.Encode(context.Background(), "UserProvisioned", payload)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "user.provisioned")
+	assert.Contains(t, err.Error(), "UserProvisioned")
 }
 
 func TestValidatingCodec_Encode_MalformedJSONFailsClosed(t *testing.T) {
 	c, err := NewValidatingCodec(NoopCodec{})
 	require.NoError(t, err)
 
-	_, _, err = c.Encode(context.Background(), "user.provisioned", []byte(`not json`))
+	_, _, err = c.Encode(context.Background(), "UserProvisioned", []byte(`not json`))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not JSON")
 }

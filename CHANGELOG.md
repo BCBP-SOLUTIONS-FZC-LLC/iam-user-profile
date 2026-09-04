@@ -8,6 +8,48 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — Event type names migrated to PascalCase (breaking wire-format change)
+
+- **`user.provisioned` → `UserProvisioned`, `user.updated` → `UserUpdated`, `user.availability.changed` → `UserAvailabilityChanged`, `user.deleted` → `UserDeleted`.**
+  Closes a divergence from the HLD's own Event Catalog (§9.4), which has always specified
+  PascalCase for every event on the platform including this service's own four, and from every
+  sibling IAM service's actual convention (`iam-delegation`'s `DelegationStarted`,
+  `iam-realm-provisioner`'s `TenantOffboarded`) — all of which use the HLD's PascalCase name
+  verbatim, with no translation layer. This service was the only one that deviated, publishing a
+  different string as the wire-level `type`/SNS `EventType` value and translating it to PascalCase
+  only at the Glue API boundary. Undertaken now, while this service remains undeployed — this
+  becomes a breaking change requiring dual-publish/consumer-migration the moment a real deployment
+  or a real consumer exists.
+- **Removed `domain.GlueSchemaName(eventType)`** (`internal/core/domain/events.go`) — the event
+  type constant IS the Glue schema name now, no translation, matching `iam-delegation`'s
+  `domain.event.go` convention. `GlueCodec.fetchVersionID` (`internal/adapter/outbound/eventbus/codec.go`)
+  passes the event type directly to `SchemaId.SchemaName`.
+- **`internal/eventschema/schemas.go`'s `ByEventType` map** re-keyed to the PascalCase constants.
+- **`api/asyncapi.yaml`** updated throughout: `info.description`'s naming-convention text, all four
+  messages' `EventType` message-attribute `value:` fields, every SNS filter-policy list, the
+  `EventEnvelopeBase.type` enum and its `x-enum-descriptions` keys.
+- **`scripts/init-localstack.sh`** — SNS subscription filter policies for `user-authz-q`/`user-wf-q`.
+- **`scripts/patch-swagger-extensions.py`** — the `x-events` Swagger extension's per-event `type`
+  values and cross-referencing filter strings.
+- **Tests updated**: every literal event-type-string assertion across
+  `test/unit/eventbus/`, `test/unit/events/`, `test/unit/user_service/`, `test/e2e/`, and
+  `test/fixtures/` now uses the PascalCase form. `test/unit/domain/glue_schema_name_test.go` deleted
+  (tested the now-removed `GlueSchemaName` function).
+- **Docs**: LLD rev 0.46, `ARCHITECTURE.md` (including three mermaid diagrams — one of which
+  mistakenly conflated this service's own `UserUpdated` event with Keycloak's unrelated external
+  webhook naming during a first-pass mechanical find/replace; caught and corrected before commit),
+  `README.md`, `.claude/*.md`. No schema/API *payload* shape changed — only the `type` string and
+  the Glue schema name.
+- **Cross-service audit (follow-up):** checked every sibling IAM repo for a dependency on the old
+  wire value. `iam-delegation` hardcoded `domain.EventUserUpdated = "user.updated"` for its
+  delegate-disabled cascade (Bug 2/DLG-D26) — updated to `"UserUpdated"` in the same pass (that
+  repo's LLD rev 2.11), since its still-unprovisioned SNS subscription would otherwise have gone
+  live already broken. `iam-authz-enrichment` already hardcoded PascalCase in its own consumer and
+  `api/asyncapi.yaml` — that integration was silently broken *before* this migration (expecting a
+  value this service never sent) and is fixed as a side effect; no changes needed there.
+  `iam-org-membership`, `iam-realm-provisioner`, `iam-catalog-admin`, `iam-group-mapping`, and
+  `iam-tender-acl` have no dependency on any of these event types.
+
 ### Added — Multi-consumer idempotency store, inbound Glue decoding, consumer metrics
 
 - **`port.IdempotencyStore` replaced by `port.ProcessedEventsStore`, generalized from a single
