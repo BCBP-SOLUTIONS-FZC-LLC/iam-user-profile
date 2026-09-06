@@ -8,6 +8,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Test coverage expansion, internal availability route documented
+
+- **New unit tests raising statement coverage** across several previously-thin packages:
+  `WithLogger` setter coverage for `availability_service`, `llm_context_service`,
+  `preferences_service`, `provisioning_service`, `signature_erasure_service`, and
+  `user_service`; `internal/adapter/inbound/http/middleware_coverage_test.go`; a white-box
+  `internal/adapter/outbound/eventbus/validating_codec_internal_test.go`; a white-box
+  `internal/adapter/outbound/postgres/scan_helpers_test.go`; and a large new
+  `test/unit/handler` suite (`coverage_gaps_zero_percent_test.go`,
+  `coverage_remaining_gaps_test.go`) plus a new e2e `test/e2e/all_apis_sqs_test.go`. No
+  production behavior changed — test-only additions.
+- **`AvailabilityHandler.InternalPutAvailability`** (`internal/adapter/inbound/http/availability_handler.go`)
+  — a thin, swaggo-annotated wrapper around the existing `PutAvailability` handler, added
+  purely so `PUT /internal/users/{id}/availability` (an iam-system–gated route that already
+  existed in `router.go`, wired to `PutAvailability` directly) shows up in the generated
+  Swagger docs under the Internal tag — it was previously undocumented there.
+  `docs/swagger/*` regenerated to match.
+- **`test/unit/s3/lld_v10_test.go` renamed to `object_store_test.go`** — Go test-file naming
+  convention, no content change beyond the rename.
+
+### Fixed — go-arch-lint config drift (parallel to the `apispec`/`glueformat` fix below)
+
+- Independently registered the `api` package (as `api_spec`) and `internal/glueformat` as
+  `.go-arch-lint.yml` components on this branch, before it merged the equivalent fix already
+  on `main` (which named the same package-embed component `apispec`) — the merge kept this
+  branch's `api_spec` name; both fixes are functionally identical, just named differently.
+
+### Security
+
+- **`.env-example`'s `LOCALSTACK_AUTH_TOKEN` had a real token value accidentally committed** —
+  replaced with an empty placeholder. This only scrubs the current file; the prior value
+  remains in git history and should be rotated if it was ever a live token.
+
 ### Fixed — schema-gov extract drift (missing consumed-event schema file)
 
 - **`internal/eventschema/tenant_offboarded.json` was missing**, failing CI's

@@ -130,6 +130,29 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 	c.JSON(http.StatusOK, toAvailabilityResponse(avail))
 }
 
+// InternalPutAvailability is the iam-system–gated variant of PutAvailability.
+// It is mounted at /internal/users/:id/availability and is callable only by
+// services holding the iam-system role (e.g. Org & Membership for OOO delegation).
+//
+// @Summary      Set user availability (internal)
+// @Description  Identical behaviour to PUT /users/{id}/availability but callable by iam-system callers without the self-or-admin restriction (gated at the network layer by RequireSystemRole middleware).
+// @Tags         Internal
+// @Accept       json
+// @Produce      json
+// @Param        id       path      string                  true  "User UUID"  format(uuid)
+// @Param        request  body      PutAvailabilityRequest  true  "Availability payload"
+// @Success      200      {object}  AvailabilityResponse
+// @Failure      400      {object}  ErrorResponse
+// @Failure      409      {object}  ErrorResponse
+// @Failure      422      {object}  ErrorResponse  "input validation failed (ooo_window)"
+// @Failure      500      {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /internal/users/{id}/availability [put]
+func (h *AvailabilityHandler) InternalPutAvailability(c *gin.Context) {
+	h.PutAvailability(c)
+}
+
 func toAvailabilityResponse(a *domain.Availability) gin.H {
 	return gin.H{
 		"user_id":        a.UserID,

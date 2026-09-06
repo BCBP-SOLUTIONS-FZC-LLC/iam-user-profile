@@ -36,18 +36,17 @@ components:
   eventschema:
     in: internal/eventschema
 
-  # Embedded AsyncAPI spec asset (api/asyncapi.yaml, api/embed.go) — served
-  # directly by internal/adapter/inbound/http/asyncapi.go, not a synced
-  # duplicate.
-  apispec:
-    in: api
-
-  # AWS Glue Schema Registry wire-format header (prepend/strip). Shared by
-  # the outbound eventbus adapter (GlueCodec, publish-side encode) and the
-  # inbound SQS consumer (glueformat.DecodeCodec, decode-side) so neither
-  # adapter imports the other.
+  # AWS Glue Schema Registry wire-format helpers (18-byte header encode/decode).
+  # Shared by adapters_outbound (GlueCodec publish-side) and adapters_inbound
+  # (SQS consumer decode-side) so neither adapter group imports the other.
   glueformat:
     in: internal/glueformat
+
+  # Embedded AsyncAPI spec (api/embed.go). Served by the asyncapi HTTP handler;
+  # must live outside internal/ so it can be embedded at compile time and served
+  # from the distroless final image without the source tree being present.
+  api_spec:
+    in: api
 
   # Cross-cutting Prometheus counters/histograms. Not a business adapter —
   # instrumentation is imported by both handlers and the composition root.
@@ -101,11 +100,7 @@ deps:
   eventschema:
     anyVendorDeps: true
 
-  # apispec: pure embedded asset, no internal deps
-  apispec:
-    anyVendorDeps: true
-
-  # glueformat: pure wire-format helpers, no internal deps
+  # glueformat: wire-format helpers only, no internal deps beyond vendor
   glueformat:
     anyVendorDeps: true
 
@@ -113,10 +108,8 @@ deps:
   observability:
     anyVendorDeps: true
 
-  # inbound adapters: service + port + domain + requestctx + observability +
-  # apispec (asyncapi.go embeds and serves api/asyncapi.yaml directly) +
-  # glueformat (SQS consumer decode-side)
-  # (never business outbound adapters; observability is cross-cutting)
+  # inbound adapters: service + port + domain + requestctx + observability + api_spec + glueformat
+  # (never business outbound adapters; observability, api_spec, glueformat are cross-cutting)
   adapters_inbound:
     mayDependOn:
       - service
@@ -124,11 +117,10 @@ deps:
       - domain
       - requestctx
       - observability
-      - apispec
+      - api_spec
       - glueformat
 
-  # outbound adapters: port + domain + eventschema + observability +
-  # glueformat (eventbus GlueCodec encode-side)
+  # outbound adapters: port + domain + eventschema + observability + glueformat
   # (never service, never inbound)
   adapters_outbound:
     mayDependOn:
@@ -146,7 +138,9 @@ deps:
       - service
       - requestctx
       - eventschema
+      - glueformat
       - observability
+      - api_spec
       - adapters_inbound
       - adapters_outbound
       - docs_swagger
