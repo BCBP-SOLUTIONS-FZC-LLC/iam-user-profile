@@ -10,11 +10,14 @@ package postgres
 // the postgres adapter.
 
 import (
+	"context"
 	"errors"
 	"testing"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -262,6 +265,152 @@ func TestQueryAndDrain_Success_ReturnsDrained(t *testing.T) {
 	)
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
+}
+
+// ── scanClearedDelegateRows ─────────────────────────────────────────────────
+
+// TestScanClearedDelegateRows_ScanError covers scan_helpers.go:95.92,97.5.
+// When rows.Scan returns an error mid-loop, the function returns (nil, err).
+func TestScanClearedDelegateRows_ScanError(t *testing.T) {
+	tenantID := uuid.New()
+	scanErr := errors.New("column decode error")
+	m := &mockRows{
+		rows: []func(dest ...any){
+			func(...any) {}, // Scan on first row returns scanErr
+		},
+		scanErrOn: 1,
+		scanErr:   scanErr,
+	}
+	scanner := scanClearedDelegateRows(tenantID)
+	got, err := scanner(m)
+	require.ErrorIs(t, err, scanErr)
+	assert.Nil(t, got, "must return nil slice on Scan error")
+}
+
+// TestScanClearedDelegateRows_HappyPath verifies the success path.
+func TestScanClearedDelegateRows_HappyPath(t *testing.T) {
+	tenantID := uuid.New()
+	userID := uuid.New()
+	m := &mockRows{rows: []func(dest ...any){
+		func(dest ...any) {
+			*dest[0].(*uuid.UUID) = userID
+			// status, ooo_from, ooo_until, note are written as zero/nil by mockRows
+			// since we only test the scan path — the actual values don't matter here.
+		},
+	}}
+	scanner := scanClearedDelegateRows(tenantID)
+	got, err := scanner(m)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, userID, got[0].UserID)
+	assert.Equal(t, tenantID, got[0].TenantID)
+}
+
+// ── activateOnePendingRow ───────────────────────────────────────────────────
+
+// fakeActivateTx is a resetOneRowTx that returns injectable scan values for
+// activateOnePendingRow's three-column Scan(userID, tenantID, status).
+type fakeActivateTx struct {
+	scanErr    error
+	scanValues []any // filled into dest[0], dest[1], dest[2]
+}
+
+type fakeActivateRow struct{ tx *fakeActivateTx }
+
+func (r *fakeActivateRow) Scan(dest ...any) error {
+	if r.tx.scanErr != nil {
+		return r.tx.scanErr
+	}
+	for i, v := range r.tx.scanValues {
+		if i >= len(dest) {
+			break
+		}
+		switch d := dest[i].(type) {
+		case *uuid.UUID:
+			*d = v.(uuid.UUID)
+		case *domain.AvailabilityStatus:
+			*d = v.(domain.AvailabilityStatus)
+		}
+	}
+	return nil
+}
+
+func (tx *fakeActivateTx) QueryRow(context.Context, string, ...any) resetOneRow {
+	return &fakeActivateRow{tx: tx}
+}
+
+// fakeRunInTxActivate builds a runInTxFunc backed by any resetOneRowTx
+// implementation — unlike fakeRunInTx (reset_one_row_test.go) which is
+// tied to the concrete *fakeResetTx type.
+func fakeRunInTxActivate(tx resetOneRowTx) runInTxFunc {
+	return func(ctx context.Context, fn func(context.Context, resetOneRowTx) error) error {
+		return fn(ctx, tx)
+	}
+}
+
+// TestActivateOnePendingRow_EnqueueError_ReturnsFalse covers scan_helpers.go:248-253.
+// When enqueueFn returns an error, activateOnePendingRow returns (false, err).
+func TestActivateOnePendingRow_EnqueueError_ReturnsFalse(t *testing.T) {
+	uid, tid := uuid.New(), uuid.New()
+	tx := &fakeActivateTx{
+		scanValues: []any{uid, tid, domain.AvailabilityOOO},
+	}
+	enqErr := errors.New("enqueue failed")
+	updated, err := activateOnePendingRow(
+		context.Background(),
+		fakeRunInTxActivate(tx),
+		"UPDATE …",
+		candidatePair{UserID: uid, TenantID: tid},
+		func(_ context.Context, _ resetOneRowTx, a *activationPayload) error {
+			return enqErr
+		},
+	)
+	require.ErrorIs(t, err, enqErr)
+	assert.False(t, updated)
+}
+
+// TestActivateOnePendingRow_HappyPath covers scan_helpers.go:254 (updated = true).
+// When enqueueFn succeeds and commit succeeds, activateOnePendingRow returns (true, nil).
+func TestActivateOnePendingRow_HappyPath_ReturnsTrue(t *testing.T) {
+	uid, tid := uuid.New(), uuid.New()
+	tx := &fakeActivateTx{
+		scanValues: []any{uid, tid, domain.AvailabilityOOO},
+	}
+	var captured *activationPayload
+	updated, err := activateOnePendingRow(
+		context.Background(),
+		fakeRunInTxActivate(tx),
+		"UPDATE …",
+		candidatePair{UserID: uid, TenantID: tid},
+		func(_ context.Context, _ resetOneRowTx, a *activationPayload) error {
+			captured = a
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	assert.True(t, updated)
+	require.NotNil(t, captured)
+	assert.Equal(t, uid, captured.UserID)
+	assert.Equal(t, tid, captured.TenantID)
+	assert.Equal(t, domain.AvailabilityOOO, captured.Status)
+}
+
+// TestActivateOnePendingRow_ErrNoRows_ReturnsFalseNil verifies that ErrNoRows
+// (concurrent update) is treated as "nothing to do" — (false, nil).
+func TestActivateOnePendingRow_ErrNoRows_ReturnsFalseNil(t *testing.T) {
+	tx := &fakeActivateTx{scanErr: pgx.ErrNoRows}
+	updated, err := activateOnePendingRow(
+		context.Background(),
+		fakeRunInTxActivate(tx),
+		"UPDATE …",
+		candidatePair{},
+		func(context.Context, resetOneRowTx, *activationPayload) error {
+			t.Fatal("enqueue must NOT fire when concurrent update trips ErrNoRows")
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	assert.False(t, updated)
 }
 
 // ── compile-time assertion: the mock actually satisfies scanRows ────────────
