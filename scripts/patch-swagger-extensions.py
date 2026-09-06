@@ -70,7 +70,7 @@ X_EVENTS = {
     },
     "events": [
         {
-            "type": "user.provisioned",
+            "type": "UserProvisioned",
             "trigger": "POST /internal/users — first-time user row creation",
             "payload": {
                 "user_id": "uuid",
@@ -84,7 +84,7 @@ X_EVENTS = {
             ],
         },
         {
-            "type": "user.updated",
+            "type": "UserUpdated",
             "trigger": "PATCH /users/{id} or PATCH /internal/users/{id} — any profile field changed",
             "payload": {
                 "user_id": "uuid",
@@ -97,11 +97,11 @@ X_EVENTS = {
             },
             "consumers": [
                 {"queue": "user-audit-q", "dlq": "user-audit-q-dlq", "service": "Audit Log Service", "filter": "all event types"},
-                {"queue": "user-authz-q", "dlq": "user-authz-q-dlq", "service": "AuthZ Enrichment", "filter": "event_type IN [user.updated, user.availability.changed, user.deleted]"},
+                {"queue": "user-authz-q", "dlq": "user-authz-q-dlq", "service": "AuthZ Enrichment", "filter": "event_type IN [UserUpdated, UserAvailabilityChanged, UserDeleted]"},
             ],
         },
         {
-            "type": "user.availability.changed",
+            "type": "UserAvailabilityChanged",
             "trigger": "PUT /users/{id}/availability — availability status or OOO window changed",
             "payload": {
                 "user_id": "uuid",
@@ -112,12 +112,12 @@ X_EVENTS = {
             },
             "consumers": [
                 {"queue": "user-audit-q", "dlq": "user-audit-q-dlq", "service": "Audit Log Service", "filter": "all event types"},
-                {"queue": "user-authz-q", "dlq": "user-authz-q-dlq", "service": "AuthZ Enrichment", "filter": "event_type IN [user.updated, user.availability.changed, user.deleted]"},
-                {"queue": "user-wf-q", "dlq": "user-wf-q-dlq", "service": "Workflow Service", "filter": "event_type IN [user.availability.changed, user.deleted]"},
+                {"queue": "user-authz-q", "dlq": "user-authz-q-dlq", "service": "AuthZ Enrichment", "filter": "event_type IN [UserUpdated, UserAvailabilityChanged, UserDeleted]"},
+                {"queue": "user-wf-q", "dlq": "user-wf-q-dlq", "service": "Workflow Service", "filter": "event_type IN [UserAvailabilityChanged, UserDeleted]"},
             ],
         },
         {
-            "type": "user.deleted",
+            "type": "UserDeleted",
             "trigger": "DELETE /internal/users/{id} — user soft-deleted",
             "payload": {
                 "user_id": "uuid",
@@ -125,8 +125,8 @@ X_EVENTS = {
             },
             "consumers": [
                 {"queue": "user-audit-q", "dlq": "user-audit-q-dlq", "service": "Audit Log Service", "filter": "all event types"},
-                {"queue": "user-authz-q", "dlq": "user-authz-q-dlq", "service": "AuthZ Enrichment", "filter": "event_type IN [user.updated, user.availability.changed, user.deleted]"},
-                {"queue": "user-wf-q", "dlq": "user-wf-q-dlq", "service": "Workflow Service", "filter": "event_type IN [user.availability.changed, user.deleted]"},
+                {"queue": "user-authz-q", "dlq": "user-authz-q-dlq", "service": "AuthZ Enrichment", "filter": "event_type IN [UserUpdated, UserAvailabilityChanged, UserDeleted]"},
+                {"queue": "user-wf-q", "dlq": "user-wf-q-dlq", "service": "Workflow Service", "filter": "event_type IN [UserAvailabilityChanged, UserDeleted]"},
             ],
         },
     ],

@@ -2,43 +2,19 @@ package domain
 
 import "time"
 
+// The four published event types, PascalCase — matching the HLD's Event
+// Catalog (§9.4) verbatim, and every sibling IAM service's convention
+// (iam-delegation's DelegationStarted, iam-realm-provisioner's
+// TenantOffboarded, etc.). The constant value IS the Glue schema name — no
+// separate translation layer, same as iam-delegation's domain.event.go.
+// Migrated from dot-notation (user.provisioned, ...) while this service was
+// still undeployed; see CHANGELOG.md and LLD rev 0.46.
 const (
-	EventUserProvisioned         = "user.provisioned"
-	EventUserUpdated             = "user.updated"
-	EventUserAvailabilityChanged = "user.availability.changed"
-	EventUserDeleted             = "user.deleted"
+	EventUserProvisioned         = "UserProvisioned"
+	EventUserUpdated             = "UserUpdated"
+	EventUserAvailabilityChanged = "UserAvailabilityChanged"
+	EventUserDeleted             = "UserDeleted"
 )
-
-// GlueSchemaName maps a domain event type to the PascalCase schema name
-// registered in the AWS Glue Schema Registry per LLD §7.3.1 (registry layout
-// table). Domain code carries the dot-notation form because AsyncAPI and the
-// SNS `EventType` MessageAttribute use that shape; Glue holds the same schemas
-// under PascalCase names.
-//
-// The mapping is explicit (switch, not a mechanical transform) so a new event
-// type will not silently register under a wrong name — a caller that forgets
-// to extend this switch surfaces the miss at the first publish attempt, when
-// GlueCodec.fetchVersionID errors out.
-//
-// The snake_case JSON *filenames* in internal/eventschema/ (per CHANGELOG.md)
-// are a separate concern — they satisfy schema-gov validate's coverage rule
-// and do not dictate the registered Glue schema name.
-func GlueSchemaName(eventType string) string {
-	switch eventType {
-	case EventUserProvisioned:
-		return "UserProvisioned"
-	case EventUserUpdated:
-		return "UserUpdated"
-	case EventUserAvailabilityChanged:
-		return "UserAvailabilityChanged"
-	case EventUserDeleted:
-		return "UserDeleted"
-	default:
-		// Pass through unmapped types unchanged so synthetic test event types
-		// still work with mock registries.
-		return eventType
-	}
-}
 
 // ActorSystem is the actor value used for events emitted by background workers,
 // provisioning pipelines, or any operation without an authenticated human caller.
@@ -49,8 +25,8 @@ const ActorSystem = "iam-system"
 // to the SNS topic only. Constants are informational — used in documentation and tests.
 const (
 	QueueAuditLog = "user-audit-q" // Audit Log Service — all four event types
-	QueueAuthZ    = "user-authz-q" // AuthZ Enrichment — user.updated, user.availability.changed, user.deleted
-	QueueWorkflow = "user-wf-q"    // Workflow Service — user.availability.changed, user.deleted
+	QueueAuthZ    = "user-authz-q" // AuthZ Enrichment — UserUpdated, UserAvailabilityChanged, UserDeleted
+	QueueWorkflow = "user-wf-q"    // Workflow Service — UserAvailabilityChanged, UserDeleted
 )
 
 // ProcessedEventsConsumer is the frozen processed_events.consumer value for

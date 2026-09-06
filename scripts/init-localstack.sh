@@ -106,17 +106,17 @@ subscribe_queue() {
 #  Consumer          Queue           DLQ                   Filter (EventType MessageAttribute)
 #  ─────────────────────────────────────────────────────────────────────────────
 #  Audit Log         user-audit-q    user-audit-q-dlq      (all event types)
-#  AuthZ Enrichment  user-authz-q    user-authz-q-dlq      user.updated, user.availability.changed, user.deleted
-#  Workflow Service  user-wf-q       user-wf-q-dlq         user.availability.changed, user.deleted
+#  AuthZ Enrichment  user-authz-q    user-authz-q-dlq      UserUpdated, UserAvailabilityChanged, UserDeleted
+#  Workflow Service  user-wf-q       user-wf-q-dlq         UserAvailabilityChanged, UserDeleted
 
 echo "Creating fan-out queues..."
 subscribe_queue "user-audit-q" "user-audit-q-dlq" ""
 
 subscribe_queue "user-authz-q" "user-authz-q-dlq" \
-  '{"EventType":["user.updated","user.availability.changed","user.deleted"]}'
+  '{"EventType":["UserUpdated","UserAvailabilityChanged","UserDeleted"]}'
 
 subscribe_queue "user-wf-q" "user-wf-q-dlq" \
-  '{"EventType":["user.availability.changed","user.deleted"]}'
+  '{"EventType":["UserAvailabilityChanged","UserDeleted"]}'
 
 # ── Inbound queue: TenantOffboarded (GAP-02) ──────────────────────────────────
 # This service's OWN inbound consumer (SQS_QUEUE_URL, internal/adapter/inbound/

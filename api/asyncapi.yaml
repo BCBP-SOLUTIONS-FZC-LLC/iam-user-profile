@@ -13,11 +13,15 @@ info:
       bytes 2-17 : schema version UUID (big-endian)
 
     Glue registry : iam-user-events  (ap-south-1, JSON data format)
-    Schemas       : one per event type, named by the PascalCase Glue schema name
-                    (e.g. UserProvisioned) that domain.GlueSchemaName maps the
-                    dot-notation event type (e.g. user.provisioned) to — the
-                    dot-notation string is the envelope `type`/SNS `EventType`
-                    attribute value, not the Glue registry schema name
+    Schemas       : one per event type, named by the PascalCase event type string
+                    itself (e.g. UserProvisioned) — no translation layer. The
+                    same PascalCase string is the Glue registry schema name AND
+                    the envelope `type`/SNS `EventType` attribute value, matching
+                    every other IAM service's convention (iam-delegation's
+                    DelegationStarted, iam-realm-provisioner's TenantOffboarded,
+                    etc.) and the HLD's own Event Catalog (§9.4). Migrated from
+                    dot-notation (user.provisioned, ...) while this service was
+                    still undeployed — see CHANGELOG.md and LLD rev 0.46.
 
     Schema versioning: the authoritative schema version identifier is the 16-byte
     UUID in the Glue wire-format header (bytes 2–17). The same UUID is echoed into
@@ -57,10 +61,10 @@ info:
     Consumers do not need to handle oversized messages; they cannot arrive.
 
     Payload budget guidance (per event type):
-      • user.provisioned  — fields are small strings; size is not a concern.
-      • user.updated      — changed_fields is a bounded string array; size is not a concern.
-      • user.availability.changed — bounded; size is not a concern.
-      • user.deleted      — two fields (user_id + deleted_at); size is not a concern.
+      • UserProvisioned         — fields are small strings; size is not a concern.
+      • UserUpdated             — changed_fields is a bounded string array; size is not a concern.
+      • UserAvailabilityChanged — bounded; size is not a concern.
+      • UserDeleted             — two fields (user_id + deleted_at); size is not a concern.
 
     ── Schema Evolution Rules ───────────────────────────────────────────────────
     Backward-compatible changes (NEW Glue schema version UUID, SAME type):
@@ -69,7 +73,7 @@ info:
       • Making a required field optional.
       Effect: dataschema UUID in the envelope changes; type stays the same.
 
-    Breaking changes (MUST bump type to event.name.v2, e.g. user.updated.v2):
+    Breaking changes (MUST bump type to event.name.v2, e.g. UserUpdated.v2):
       • Removing or renaming a field.
       • Changing a field's type or format.
       • Narrowing an enum (removing a value).
@@ -139,7 +143,7 @@ info:
       When a "Pass B" annotation appears in CI output or the changelog, the PR author
       MUST confirm in the "Event Schema Semantic Evolution" checklist that the change is
       wording-only. If the field's observable meaning changed (units, scale, encoding,
-      nullability), create a versioned type (e.g. user.updated.v2) and mark the old type
+      nullability), create a versioned type (e.g. UserUpdated.v2) and mark the old type
       deprecated. Do not reuse an existing field name for a semantically different value.
     field-annotation-guidance: >-
       Annotate fields with semantic intent in their description or a companion x-unit
@@ -287,7 +291,7 @@ servers:
       SQS queue for the AuthZ Enrichment consumer.
       Queue: user-authz-q  |  DLQ: user-authz-q-dlq  (maxReceiveCount=5)
       Owned and managed by: AuthZ Enrichment Service
-      SNS subscription filter: EventType IN [user.updated, user.availability.changed, user.deleted]
+      SNS subscription filter: EventType IN [UserUpdated, UserAvailabilityChanged, UserDeleted]
         (AuthZ reacts to email changes, OOO/delegate changes, and deletions)
     security:
       - $ref: '#/components/securitySchemes/iamRole'
@@ -299,7 +303,7 @@ servers:
       SQS queue for the Workflow Service consumer.
       Queue: user-wf-q  |  DLQ: user-wf-q-dlq  (maxReceiveCount=5)
       Owned and managed by: Workflow Service
-      SNS subscription filter: EventType IN [user.availability.changed, user.deleted]
+      SNS subscription filter: EventType IN [UserAvailabilityChanged, UserDeleted]
         (Workflow reacts to OOO changes for task-reassignment hints and UserDeleted
          as a safety-net guard — see HLD §9.4 and §8.9)
     security:
@@ -507,7 +511,7 @@ channels:
       (UserAvailabilityChanged — delegate pointer affects authorization decisions),
       and evicts the user entry entirely on UserDeleted (HLD §9.4).
       SNS subscription filter policy:
-        { "EventType": ["user.updated", "user.availability.changed", "user.deleted"] }
+        { "EventType": ["UserUpdated", "UserAvailabilityChanged", "UserDeleted"] }
     messages:
       UserUpdated:
         $ref: '#/components/messages/UserUpdated'
@@ -540,7 +544,7 @@ channels:
       flow, Workflow auto-pauses affected workflow instances and pages on-call
       (HLD §8.9 safety-net).
       SNS subscription filter policy:
-        { "EventType": ["user.availability.changed", "user.deleted"] }
+        { "EventType": ["UserAvailabilityChanged", "UserDeleted"] }
     messages:
       UserAvailabilityChanged:
         $ref: '#/components/messages/UserAvailabilityChanged'
@@ -783,7 +787,7 @@ operations:
     description: |
       Consumer: AuthZ Enrichment Service
       Queue   : user-authz-q  |  DLQ: user-authz-q-dlq
-      Filter  : EventType IN [user.updated, user.availability.changed, user.deleted]
+      Filter  : EventType IN [UserUpdated, UserAvailabilityChanged, UserDeleted]
 
       On UserUpdated: inspect changed_fields; if "email" is present, invalidate
         the Valkey decision-cache entry for the user (key pattern authz:{tenant}:{user}).
@@ -811,7 +815,7 @@ operations:
     description: |
       Consumer: Workflow Service
       Queue   : user-wf-q  |  DLQ: user-wf-q-dlq
-      Filter  : EventType IN [user.availability.changed, user.deleted]
+      Filter  : EventType IN [UserAvailabilityChanged, UserDeleted]
 
       On UserAvailabilityChanged: update the OOO warning surface on the task
         override screen — "Bob is OOO, delegate: Carol" (HLD §10.5, §8.6 step 1).
@@ -929,8 +933,8 @@ components:
           messageAttributes:
             EventType:
               dataType: String
-              value: user.provisioned
-              description: Dot-notation event type. Set by platform-events v1.3.0 from envelope.type. Attribute name is PascalCase per LLD §7.3.
+              value: UserProvisioned
+              description: PascalCase event type. Set by platform-events v1.3.0 from envelope.type. Attribute name and value are both PascalCase per LLD §7.3.1.
             TenantID:
               dataType: String
               description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
@@ -969,8 +973,8 @@ components:
           messageAttributes:
             EventType:
               dataType: String
-              value: user.updated
-              description: Dot-notation event type. Set by platform-events v1.3.0 from envelope.type. Attribute name is PascalCase per LLD §7.3.
+              value: UserUpdated
+              description: PascalCase event type. Set by platform-events v1.3.0 from envelope.type. Attribute name and value are both PascalCase per LLD §7.3.1.
             TenantID:
               dataType: String
               description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
@@ -1008,8 +1012,8 @@ components:
           messageAttributes:
             EventType:
               dataType: String
-              value: user.availability.changed
-              description: Dot-notation event type. Set by platform-events v1.3.0 from envelope.type. Attribute name is PascalCase per LLD §7.3.
+              value: UserAvailabilityChanged
+              description: PascalCase event type. Set by platform-events v1.3.0 from envelope.type. Attribute name and value are both PascalCase per LLD §7.3.1.
             TenantID:
               dataType: String
               description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
@@ -1051,8 +1055,8 @@ components:
           messageAttributes:
             EventType:
               dataType: String
-              value: user.deleted
-              description: Dot-notation event type. Set by platform-events v1.3.0 from envelope.type. Attribute name is PascalCase per LLD §7.3.
+              value: UserDeleted
+              description: PascalCase event type. Set by platform-events v1.3.0 from envelope.type. Attribute name and value are both PascalCase per LLD §7.3.1.
             TenantID:
               dataType: String
               description: Dynamic — set from envelope.tenant_id at publish time. Enables per-tenant SNS filter policies without parsing the message body.
@@ -1136,23 +1140,23 @@ components:
         type:
           type: string
           enum:
-            - user.provisioned
-            - user.updated
-            - user.availability.changed
-            - user.deleted
+            - UserProvisioned
+            - UserUpdated
+            - UserAvailabilityChanged
+            - UserDeleted
           x-enum-descriptions:
-            user.provisioned: >-
+            UserProvisioned: >-
               A new user record was created via the internal provisioning endpoint.
               Emitted exactly once per user; never re-emitted on re-provision.
-            user.updated: >-
+            UserUpdated: >-
               One or more user profile fields were updated. The changed_fields array
               in the payload lists exactly which fields changed. Consumers should
               branch on changed_fields values, not assume a full-record update.
-            user.availability.changed: >-
+            UserAvailabilityChanged: >-
               The user's availability status, OOO window, or delegate pointer was
               updated. ooo_from / ooo_until / delegate_user_id presence depends on
               whether status == ooo.
-            user.deleted: >-
+            UserDeleted: >-
               The user record was soft-deleted (GDPR erasure or account termination).
               PII fields are zeroed in the payload. The record is retained in the DB
               with status=deleted; hard-delete is a separate manual operation.
@@ -1263,11 +1267,11 @@ components:
 
             Population rule (LLD §7.3):
               • Present on events emitted from user-initiated endpoints
-                (all /api/v1/users/* routes) — user.updated, user.availability.changed
+                (all /api/v1/users/* routes) — UserUpdated, UserAvailabilityChanged
                 triggered by end-user HTTP calls.
               • Absent (null) on events emitted from machine-to-machine
-                /internal/* endpoints — user.provisioned, user.updated (internal
-                patch), user.deleted — and on events emitted by background workers
+                /internal/* endpoints — UserProvisioned, UserUpdated (internal
+                patch), UserDeleted — and on events emitted by background workers
                 such as the OOO expiry sweep (§8.9), where no end-user HTTP session
                 exists to source the field from.
         user_agent:
@@ -1432,7 +1436,7 @@ components:
             Names of the user fields that changed. Each value is one of the
             well-known field constants defined above; consumers can switch on
             them without fragile string matching.
-            Never empty — a user.updated event is only published when at least
+            Never empty — a UserUpdated event is only published when at least
             one consumer-visible field changed. Internal-only flag changes
             (display_name_overridden, job_title_overridden) do not by
             themselves trigger an event.
@@ -1454,7 +1458,7 @@ components:
           x-enum-descriptions:
             active: "User can authenticate and be assigned work."
             disabled: "User cannot authenticate; existing assignments/delegations pointing at them must be wound down by consumers."
-            deleted: "Soft-deleted (GDPR); also see the separate user.deleted event, which fires from the same PatchUser/DELETE flow."
+            deleted: "Soft-deleted (GDPR); also see the separate UserDeleted event, which fires from the same PatchUser/DELETE flow."
           description: |
             New account status value. Present only when "status" is in
             changed_fields — without it, a consumer cannot tell what the
@@ -1572,16 +1576,32 @@ components:
       type: object
       required:
         - tenant_id
+        - realm
+        - export_s3_key
+        - offboarded_at
       additionalProperties: true
       description: |
         Canonical schema owned by the Realm Provisioner (tenant-offboarding-workflow.md).
-        Documented here only as this service's consumer-side contract (LLD §7.1, §8.7a) —
-        verify against the upstream spec before relying on fields beyond tenant_id.
+        Documented here as this service's consumer-side contract (LLD §7.1, §8.7a) — required
+        fields/properties match the upstream iam-realm-provisioner asyncapi.yaml definition
+        (which, as of this writing, has drifted to `additionalProperties: false` there — that
+        violates this platform's own open-schema guard, so this copy deliberately keeps
+        `additionalProperties: true` per `schema-gov validate`'s Pass 5, rather than
+        replicating that drift). Kept in sync so `schema-gov register` treats this service's
+        local copy as an unchanged/compatible no-op against the real owner's registered
+        version in the shared `iam-events` Glue registry, rather than pushing a competing
+        definition. This service's own scrub logic only reads tenant_id.
       properties:
         tenant_id:
           type: string
           format: uuid
           description: The tenant to scrub. Drives the batched scrub loop in LLD §8.7a.
+        realm:
+          type: string
+          description: Keycloak realm name. Not read by this service — present for schema parity with the upstream definition.
+        export_s3_key:
+          type: string
+          description: S3 object key of the pre-deletion tenant data export. Not read by this service — present for schema parity with the upstream definition.
         offboarded_at:
           type: string
           format: date-time

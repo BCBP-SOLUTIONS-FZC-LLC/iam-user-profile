@@ -366,7 +366,7 @@ sequenceDiagram
         DB -->>- PROV: upserted
         PROV ->>+ DB: INSERT user_llm_preferences (defaults) ON CONFLICT DO NOTHING
         PROV ->>+ DB: INSERT user_availability (available) ON CONFLICT DO NOTHING
-        PROV ->>+ OB: INSERT outbox_events(user.provisioned) — same TX
+        PROV ->>+ OB: INSERT outbox_events(UserProvisioned) — same TX
         OB -->>- PROV: inserted
         PROV -->>- API: *domain.User
         API -->>- EC: 200 UserResponse{provisional: false}
@@ -374,12 +374,12 @@ sequenceDiagram
         EC -->>- KC: ACK
     end
 
-    Note over API,DB: Subsequent Keycloak user.updated webhooks<br/>call PATCH /internal/users/:id and apply an IdP recency guard:<br/>if event_time <= users.last_idp_sync_at → no-op, no event,<br/>iam_stale_idp_sync_skipped_total++.<br/>Otherwise: apply patch, bump last_idp_sync_at, emit user.updated.
+    Note over API,DB: Subsequent Keycloak update webhooks<br/>call PATCH /internal/users/:id and apply an IdP recency guard:<br/>if event_time <= users.last_idp_sync_at → no-op, no event,<br/>iam_stale_idp_sync_skipped_total++.<br/>Otherwise: apply patch, bump last_idp_sync_at, emit UserUpdated.
 ```
 
 **Lazy self-provision:** If a user calls `GET /users/:id` (self) before the inbound consumer has run, the handler creates a minimal provisional row from the trusted identity headers and seeds defaults. The inbound consumer's later `POST /internal/users` enriches it via `ON CONFLICT DO UPDATE`.
 
-**IdP recency guard (`PATCH /internal/users/:id`):** Keycloak `user.updated` webhooks carry an `event_time`. The handler compares it against `users.last_idp_sync_at` inside the same transaction — when `event_time <= users.last_idp_sync_at` the patch is a no-op: no columns change, no `user.updated` event is emitted, and `iam_stale_idp_sync_skipped_total` is incremented. On successful application, `last_idp_sync_at` is bumped in the same tx via `UserRepository.TouchLastIdpSync`. This makes out-of-order IdP webhook delivery order-independent — see also § Concurrency and optimistic locking.
+**IdP recency guard (`PATCH /internal/users/:id`):** Keycloak update webhooks carry an `event_time`. The handler compares it against `users.last_idp_sync_at` inside the same transaction — when `event_time <= users.last_idp_sync_at` the patch is a no-op: no columns change, no `UserUpdated` event is emitted, and `iam_stale_idp_sync_skipped_total` is incremented. On successful application, `last_idp_sync_at` is bumped in the same tx via `UserRepository.TouchLastIdpSync`. This makes out-of-order IdP webhook delivery order-independent — see also § Concurrency and optimistic locking.
 
 ---
 
@@ -412,7 +412,7 @@ sequenceDiagram
             DEL -->> User: 422
         else still active
             UserSVC -->>- AvailSVC: *domain.User (active)
-            AvailSVC ->>+ DB: RunInTx{ UPSERT user_availability · INSERT outbox_events(user.availability.changed) }
+            AvailSVC ->>+ DB: RunInTx{ UPSERT user_availability · INSERT outbox_events(UserAvailabilityChanged) }
             DB -->>- AvailSVC: committed
             AvailSVC -->>- UPAvail: *domain.Availability
             UPAvail -->>- DEL: 200 AvailabilityResponse
@@ -602,7 +602,7 @@ sequenceDiagram
 
             loop for each event
                 Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher, via events.WithCodec
-                Note over Codec: GlueCodec: prepend 18-byte Glue header\n[0x03][0x00][16-byte schema version UUID (big-endian)]\nschemaVersionID fetched from GLUE_REGISTRY_NAME at startup.\nSchema names are PascalCase (UserProvisioned, UserUpdated,\nUserAvailabilityChanged, UserDeleted) — mapped from the\ndot-lowercase event_type via domain.GlueSchemaName().\nNoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)\nApplied transiently before publish — never written back to outbox_events.
+                Note over Codec: GlueCodec: prepend 18-byte Glue header\n[0x03][0x00][16-byte schema version UUID (big-endian)]\nschemaVersionID fetched from GLUE_REGISTRY_NAME at startup.\nSchema names are PascalCase (UserProvisioned, UserUpdated,\nUserAvailabilityChanged, UserDeleted) — the event_type string\nIS the Glue schema name, no translation (LLD rev 0.46).\nNoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)\nApplied transiently before publish — never written back to outbox_events.
                 Codec -->> Runner: (encoded bytes, schemaID)
                 Runner ->>+ SNS: Publish(\n  TopicArn: iam-user-events,\n  Message: JSON envelope,\n  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}\n)
                 SNS -->>- Runner: MessageID
@@ -618,7 +618,7 @@ sequenceDiagram
         end
     end
 
-    SNS ->>+ SQS: fan-out to three queues (filtered by EventType MessageAttribute)\nuser-audit-q: all events\nuser-authz-q: user.updated · user.availability.changed · user.deleted\nuser-wf-q: user.availability.changed · user.deleted
+    SNS ->>+ SQS: fan-out to three queues (filtered by EventType MessageAttribute)\nuser-audit-q: all events\nuser-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted\nuser-wf-q: UserAvailabilityChanged · UserDeleted
     SQS -->>- Consumer: SQS message
 
     Consumer ->>+ DB: INSERT processed_events(id, consumer, processed_at)\nON CONFLICT DO NOTHING
@@ -633,14 +633,14 @@ sequenceDiagram
 
 `tenant_id` is carried by the envelope, **not** the data. `data.tenant_id` never appears — use `envelope.tenant_id` as the authoritative tenant identifier.
 
-| Type (`event_type` on the wire) | Glue schema name (`domain.GlueSchemaName`) | Data key fields | Key consumers |
-|------|------|--------------------|---------------|
-| `user.provisioned` | `UserProvisioned` | `user_id, email, username` | Audit, AuthZ cache warmup |
-| `user.updated` | `UserUpdated` | `user_id, changed_fields[], email?` | Audit, AuthZ enrichment |
-| `user.availability.changed` | `UserAvailabilityChanged` | `user_id, status, delegate_user_id?` | Workflow Service, AuthZ |
-| `user.deleted` | `UserDeleted` | `user_id` | Audit, AuthZ, Workflow safety-net |
+| Type (`event_type` on the wire, IS the Glue schema name) | Data key fields | Key consumers |
+|------|--------------------|---------------|
+| `UserProvisioned` | `user_id, email, username` | Audit, AuthZ cache warmup |
+| `UserUpdated` | `user_id, changed_fields[], email?` | Audit, AuthZ enrichment |
+| `UserAvailabilityChanged` | `user_id, status, delegate_user_id?` | Workflow Service, AuthZ |
+| `UserDeleted` | `user_id` | Audit, AuthZ, Workflow safety-net |
 
-**Schema name convention.** `event_type` is dot-lowercase on the wire (Cloud-Events convention). Glue Schema Registry stores schemas under **PascalCase** names because AsyncAPI `components/messages/*` entries use PascalCase, and `schema-gov extract` derives Glue names from those. `domain.GlueSchemaName(eventType)` is the single mapping function — the `GlueCodec` calls it at startup to fetch the schema version ID for each registered event type. If a new event is added, register both sides of the mapping there.
+**Schema name convention.** `event_type` is PascalCase on the wire, used verbatim as the Glue Schema Registry schema name — no translation layer, matching the HLD's Event Catalog (§9.4) and every sibling IAM service (`iam-delegation`'s `DelegationStarted`, `iam-realm-provisioner`'s `TenantOffboarded`, etc.). Migrated from dot-notation (`user.provisioned`, ...) while this service was still undeployed — the old `domain.GlueSchemaName(eventType)` mapping function was removed; see CHANGELOG.md and LLD rev 0.46. If a new event is added, its PascalCase constant in `internal/core/domain/events.go` is the only name to register — in `eventschema.ByEventType` (`internal/eventschema/schemas.go`) and `api/asyncapi.yaml`.
 
 **Consumed event types:**
 
@@ -662,10 +662,10 @@ Concrete guidance for common event types:
 
 | Event | Safe consumer pattern | Anti-pattern |
 |-------|----------------------|--------------|
-| `user.deleted` | Flag user as pending-deletion in local cache; re-verify deletion status via `GET /internal/users/:id` before revoking hard access | Hard-delete the user's local record and ACL entries on receipt |
-| `user.availability.changed` | Update a soft availability hint in local cache; re-read availability for SLA-critical routing decisions | Gate a workflow approval step on `delegate_user_id` from the event without re-verifying the current delegation in User Profile |
-| `user.updated` | Invalidate enrichment cache for changed fields; re-fetch from User Profile before using the updated value in a decision | Promote `changed_fields` values directly into an access-control policy without re-reading the authoritative record |
-| `user.provisioned` | Warm an identity cache entry; do not bootstrap permissions from event data alone | Create role assignments or grants from `email` / `username` in the event data |
+| `UserDeleted` | Flag user as pending-deletion in local cache; re-verify deletion status via `GET /internal/users/:id` before revoking hard access | Hard-delete the user's local record and ACL entries on receipt |
+| `UserAvailabilityChanged` | Update a soft availability hint in local cache; re-read availability for SLA-critical routing decisions | Gate a workflow approval step on `delegate_user_id` from the event without re-verifying the current delegation in User Profile |
+| `UserUpdated` | Invalidate enrichment cache for changed fields; re-fetch from User Profile before using the updated value in a decision | Promote `changed_fields` values directly into an access-control policy without re-reading the authoritative record |
+| `UserProvisioned` | Warm an identity cache entry; do not bootstrap permissions from event data alone | Create role assignments or grants from `email` / `username` in the event data |
 
 The event outbox guarantees **delivery** (at-least-once). Consumers own the responsibility of **verifying current state** before acting on event data in any decision-critical path.
 
@@ -801,7 +801,7 @@ if _, ok := pgcommon.GUCSetFromContext(ctx); !ok {
 
 > **Note:** `pgcommon.HasGUC` does not exist. The correct idiom is `pgcommon.GUCSetFromContext(ctx)` which returns `(GUCSet, bool)` — the boolean is `false` when no GUCSet was placed on the context.
 
-Intentional exception: `AvailabilityRepository.ResetExpiredOOO`/`ResetExpiredOOOAtomic` and their forward-direction counterpart `ActivatePendingOOOAtomic` (cross-service future-OOO bug fix — activates a row once `ooo_from` is reached, deferred there by `SetAvailability`'s future-`ooo_from` guard) use `sysPool` (`*pgxpool.Pool`, not `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — they deliberately bypass RLS. This is the **only** sanctioned bypass in the codebase. All other repository methods must go through the GUC-injecting `pgcommon.Pool`. The service-layer methods `SweepExpiredOOO`/`ActivatePendingOOO` wrap these repo calls and emit a `user.availability.changed` event per affected row; `runOOOSweep` in `main.go` calls both — `availSvc.ActivatePendingOOO(ctx)` then `availSvc.SweepExpiredOOO(ctx)` — on the same ticker each tick. `ActivatePendingOOOAtomic`'s single `UPDATE` also handles the "missed window" edge case (the service was down through an entire OOO window) by clearing the stale scheduling fields instead of activating a window that's already closed — see `000002_ooo_activation_sweep_index` and `port.OOOActivator`.
+Intentional exception: `AvailabilityRepository.ResetExpiredOOO`/`ResetExpiredOOOAtomic` and their forward-direction counterpart `ActivatePendingOOOAtomic` (cross-service future-OOO bug fix — activates a row once `ooo_from` is reached, deferred there by `SetAvailability`'s future-`ooo_from` guard) use `sysPool` (`*pgxpool.Pool`, not `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — they deliberately bypass RLS. This is the **only** sanctioned bypass in the codebase. All other repository methods must go through the GUC-injecting `pgcommon.Pool`. The service-layer methods `SweepExpiredOOO`/`ActivatePendingOOO` wrap these repo calls and emit a `UserAvailabilityChanged` event per affected row; `runOOOSweep` in `main.go` calls both — `availSvc.ActivatePendingOOO(ctx)` then `availSvc.SweepExpiredOOO(ctx)` — on the same ticker each tick. `ActivatePendingOOOAtomic`'s single `UPDATE` also handles the "missed window" edge case (the service was down through an entire OOO window) by clearing the stale scheduling fields instead of activating a window that's already closed — see `000002_ooo_activation_sweep_index` and `port.OOOActivator`.
 
 **Migration 000024 — hardened RLS violation logging.** The `rls_check_tenant` trigger function was rewritten as `STRICT` with an explicit `search_path` (locks lookups to `pg_catalog` and prevents object-shadowing attacks) and now distinguishes two violation types when writing to `rls_violation_log`:
 
@@ -836,7 +836,7 @@ UPDATE users
 | OOO window with delegate | Pass version — concurrent OOO updates must be serialised |
 | Notification preferences (low contention) | Omit — last-writer-wins acceptable |
 
-**IdP recency guard — second layer of order-independence.** `record_version` protects against concurrent user-driven edits, but Keycloak `user.updated` webhooks are pushed at-least-once and can arrive out of order — an older webhook can land after a newer one. To prevent an older event from clobbering fresher data, `ProvisioningService.PatchIdentity` reads `users.last_idp_sync_at` in the same transaction and compares it to the incoming `event_time`. If `event_time <= last_idp_sync_at`, the patch is silently skipped (no columns change, no `user.updated` event, `iam_stale_idp_sync_skipped_total++`); otherwise the fields are applied and `last_idp_sync_at` is bumped to `event_time` via `UserRepository.TouchLastIdpSync` inside the same tx. This layer is orthogonal to `record_version` — user-driven writes still take the version path, while IdP-driven writes are ordered by `event_time`.
+**IdP recency guard — second layer of order-independence.** `record_version` protects against concurrent user-driven edits, but Keycloak update webhooks are pushed at-least-once and can arrive out of order — an older webhook can land after a newer one. To prevent an older event from clobbering fresher data, `ProvisioningService.PatchIdentity` reads `users.last_idp_sync_at` in the same transaction and compares it to the incoming `event_time`. If `event_time <= last_idp_sync_at`, the patch is silently skipped (no columns change, no `UserUpdated` event, `iam_stale_idp_sync_skipped_total++`); otherwise the fields are applied and `last_idp_sync_at` is bumped to `event_time` via `UserRepository.TouchLastIdpSync` inside the same tx. This layer is orthogonal to `record_version` — user-driven writes still take the version path, while IdP-driven writes are ordered by `event_time`.
 
 ---
 
@@ -887,13 +887,13 @@ The `outbox_events` table is the durability backstop for all three options — e
 | Batch rate limiting is per caller, not per process | `perUserLimiter` in `user_handler.go` — `get(userID)` returns an independent `*rate.Limiter` per `x-user-id`; idle entries are evicted after 1 hour when the map exceeds 10 000 entries. User A exhausting their bucket has zero effect on user B |
 | Events are informational, not authorization grants | Consumers must re-read authoritative state from User Profile (or their own storage) before making decision-critical access-control changes; event payloads are at-least-once, point-in-time snapshots |
 | ValidatingCodec (aka SchemaValidator) is fail-closed | `ValidatingCodec.Encode` returns an error for any event type not registered in `eventschema.ByEventType` at startup — the event is never enqueued. Prevents silent publishing of schema-less events. |
-| SoftDelete is idempotent | `ProvisioningService.SoftDelete` returns `nil` when the user is not found — Keycloak may retry `user.deleted` events after the row is already gone; treating not-found as success prevents event-processing loops. |
+| SoftDelete is idempotent | `ProvisioningService.SoftDelete` returns `nil` when the user is not found — Keycloak may retry `UserDeleted` events after the row is already gone; treating not-found as success prevents event-processing loops. |
 | Soft-deleted users are visible via FindByID and FindManyByIDs | `user_repository.go` — no `status != 'deleted'` filter; callers receive `status: "deleted"` rows (LLD §5.4) |
 | `touch_row()` only bumps `record_version` when data actually changes | `WHEN (OLD.* IS DISTINCT FROM NEW.*)` guard on the trigger — no-op UPDATE leaves `record_version` unchanged; prevents spurious event publishing on idempotent writes |
 | IdP recency guard on `PATCH /internal/users/:id` | `ProvisioningService.PatchIdentity` — event_time <= `users.last_idp_sync_at` short-circuits the patch (no columns, no event, `iam_stale_idp_sync_skipped_total++`); orthogonal to `record_version`, protects against out-of-order Keycloak webhooks |
 | GDPR signature erasure is crash-safe | `SoftDelete` only flips `signature_erasure_pending = true`; `cmd/reconciler/` calls `DeleteAllVersions` (paginated `ListObjectVersions` + `DeleteObjects` loop) and clears the flag on success — a failed reconciler run leaves the flag set for retry on the next run |
 | No dangling `delegate_id` after user goes inactive | Inbound-delegate sweep on soft-delete and status→disabled: `UPDATE user_availability SET delegate_id = NULL … RETURNING user_id`, then `UserAvailabilityChanged` per delegator + `DEL up:user:{tenant}:{delegator}` |
-| Glue schema names are PascalCase (single mapping function) | `domain.GlueSchemaName(eventType)` — the `GlueCodec` fetches schema version IDs at startup using this mapping; any new event type must register both sides |
+| Glue schema names are PascalCase, no translation layer | `domain.EventUser*` constants (`internal/core/domain/events.go`) are PascalCase and used verbatim as the Glue schema name — `GlueCodec` fetches schema version IDs at startup keyed directly by event type; any new event type only needs one registration (`eventschema.ByEventType`) |
 
 ---
 
@@ -1009,7 +1009,7 @@ producer deploys. Monitor DLQ depth in the 30 minutes following a producer rollo
 
 **Ordering**
 - [ ] Do not assume SNS preserves delivery order — `time` is an ordering hint, not a guarantee
-- [ ] Handle `user.updated` arriving before `user.provisioned` gracefully (e.g. upsert, not insert-only)
+- [ ] Handle `UserUpdated` arriving before `UserProvisioned` gracefully (e.g. upsert, not insert-only)
 
 **Authorization safety**
 - [ ] Do not treat event payload fields as authorization grants — re-read authoritative state from User Profile for any decision-critical access-control change
@@ -1028,7 +1028,7 @@ producer deploys. Monitor DLQ depth in the 30 minutes following a producer rollo
 
 ## Schema lifecycle
 
-Every breaking schema change requires a new versioned event type (e.g. `user.updated.v2`). Without
+Every breaking schema change requires a new versioned event type (e.g. `UserUpdated.v2`). Without
 explicit lifecycle tracking these old versions accumulate in the Glue Schema Registry indefinitely —
 **schema explosion**. The `x-lifecycle` annotation in `api/asyncapi.yaml` and the
 `schema-gov validate` CI check (Pass 4) enforce a four-state lifecycle machine for every
@@ -1059,7 +1059,7 @@ x-lifecycle:
 # Deprecated schema — replacement pointer and deadline are required.
 x-lifecycle:
   status: deprecated
-  deprecated-by: user.updated.v2   # required: name of the replacement event type
+  deprecated-by: UserUpdated.v2   # required: name of the replacement event type
   retire-after: "2026-12-01"       # recommended: ISO-8601 deadline for consumer migration
                                    # CI warns within 30 days and fails if passed
 
@@ -1072,15 +1072,15 @@ x-lifecycle:
 
 When a breaking change is required:
 
-1. **Create** `user.updated.v2` in `api/asyncapi.yaml`; run `make extract-schemas` to derive `internal/eventschema/user_updated.v2.json` and commit it
-2. **Mark** the old message `status: deprecated`, add `deprecated-by: user.updated.v2`, and set a
+1. **Create** `UserUpdated.v2` in `api/asyncapi.yaml`; run `make extract-schemas` to derive `internal/eventschema/user_updated.v2.json` and commit it
+2. **Mark** the old message `status: deprecated`, add `deprecated-by: UserUpdated.v2`, and set a
    `retire-after` date (minimum 90 days to allow all consumer teams to migrate)
 3. **Notify** consumers; link to the `x-forward-compatibility` block in asyncapi.yaml for per-language
    settings required to handle the transition safely
-4. **Deploy producer** in dual-publish mode: emit both `user.updated` and `user.updated.v2`
+4. **Deploy producer** in dual-publish mode: emit both `UserUpdated` and `UserUpdated.v2`
 5. **At retire-after**: confirm all consumers have migrated, move `status` to `retired`
 6. **Cleanup** (within one sprint of marking `retired` — CI will fail until done):
-   - Delete from Glue: `aws glue delete-schema --schema-id 'RegistryName=<REG>,SchemaName=user.updated'`
+   - Delete from Glue: `aws glue delete-schema --schema-id 'RegistryName=<REG>,SchemaName=UserUpdated'`
    - Remove the file: `git rm internal/eventschema/user_updated.json`
    - Remove the `UserUpdated` message entry from `api/asyncapi.yaml`
    - Stop dual-publish in the producer

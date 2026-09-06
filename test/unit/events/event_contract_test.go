@@ -1,7 +1,7 @@
 // Package events_test verifies the AsyncAPI event contract:
 // - Correct event type strings per api/asyncapi.yaml
 // - Correct payload fields for each event type
-// - Correct changed_fields routing in user.updated
+// - Correct changed_fields routing in UserUpdated
 // - Correct OOO payload presence/absence per availability status
 // - Idempotency: no second event on repeated soft-delete
 // - SNS filter routing constants match AsyncAPI fan-out table
@@ -26,10 +26,10 @@ import (
 // api/asyncapi.yaml (bindings.sns.messageAttributes.event_type).
 func TestEventTypeConstants_MatchAsyncAPISpec(t *testing.T) {
 	t.Parallel()
-	assert.Equal(t, "user.provisioned", domain.EventUserProvisioned)
-	assert.Equal(t, "user.updated", domain.EventUserUpdated)
-	assert.Equal(t, "user.availability.changed", domain.EventUserAvailabilityChanged)
-	assert.Equal(t, "user.deleted", domain.EventUserDeleted)
+	assert.Equal(t, "UserProvisioned", domain.EventUserProvisioned)
+	assert.Equal(t, "UserUpdated", domain.EventUserUpdated)
+	assert.Equal(t, "UserAvailabilityChanged", domain.EventUserAvailabilityChanged)
+	assert.Equal(t, "UserDeleted", domain.EventUserDeleted)
 }
 
 // ── EVT-02: SQS queue name constants match AsyncAPI fan-out table ─────────────
@@ -45,8 +45,8 @@ func TestQueueNameConstants_MatchAsyncAPIFanOut(t *testing.T) {
 // Encodes the routing table from api/asyncapi.yaml:
 //
 //	user-audit-q   : ALL four event types (no filter)
-//	user-authz-q   : user.updated, user.availability.changed, user.deleted
-//	user-wf-q      : user.availability.changed, user.deleted
+//	user-authz-q   : UserUpdated, UserAvailabilityChanged, UserDeleted
+//	user-wf-q      : UserAvailabilityChanged, UserDeleted
 //
 // This test documents the contract; actual SNS filter enforcement is validated
 // by TestE2E_SNSFilterPolicies_QueueRouting (e2e build tag, requires Docker).
@@ -66,7 +66,7 @@ func TestSNSFilterRouting_AuditQueue_ReceivesAllEventTypes(t *testing.T) {
 
 func TestSNSFilterRouting_AuthZQueue_ExcludesUserProvisioned(t *testing.T) {
 	t.Parallel()
-	// AuthZ filter: user.updated, user.availability.changed, user.deleted
+	// AuthZ filter: UserUpdated, UserAvailabilityChanged, UserDeleted
 	authzFiltered := []string{
 		domain.EventUserUpdated,
 		domain.EventUserAvailabilityChanged,
@@ -74,26 +74,26 @@ func TestSNSFilterRouting_AuthZQueue_ExcludesUserProvisioned(t *testing.T) {
 	}
 	for _, et := range authzFiltered {
 		assert.NotEqual(t, domain.EventUserProvisioned, et,
-			"user.provisioned must not be in the AuthZ filter policy")
+			"UserProvisioned must not be in the AuthZ filter policy")
 	}
 }
 
 func TestSNSFilterRouting_WorkflowQueue_ExcludesProvisionedAndUpdated(t *testing.T) {
 	t.Parallel()
-	// Workflow filter: user.availability.changed, user.deleted ONLY
+	// Workflow filter: UserAvailabilityChanged, UserDeleted ONLY
 	wfFiltered := []string{
 		domain.EventUserAvailabilityChanged,
 		domain.EventUserDeleted,
 	}
 	for _, et := range wfFiltered {
 		assert.NotEqual(t, domain.EventUserProvisioned, et,
-			"user.provisioned must not be in the Workflow filter policy")
+			"UserProvisioned must not be in the Workflow filter policy")
 		assert.NotEqual(t, domain.EventUserUpdated, et,
-			"user.updated must not be in the Workflow filter policy")
+			"UserUpdated must not be in the Workflow filter policy")
 	}
 }
 
-// ── EVT-04: Provision → publishes user.provisioned with correct type ──────────
+// ── EVT-04: Provision → publishes UserProvisioned with correct type ──────────
 func TestProvision_PublishesUserProvisioned_CorrectType(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
@@ -111,7 +111,7 @@ func TestProvision_PublishesUserProvisioned_CorrectType(t *testing.T) {
 	events := pub.Events()
 	require.Len(t, events, 1)
 	assert.Equal(t, domain.EventUserProvisioned, events[0].Type,
-		"Provision must emit user.provisioned (exact AsyncAPI type string)")
+		"Provision must emit UserProvisioned (exact AsyncAPI type string)")
 	assert.Equal(t, userID, events[0].UserID)
 	assert.Equal(t, tenantID, events[0].TenantID)
 }
@@ -142,7 +142,7 @@ func TestProvision_UserProvisionedPayload_RequiredFields(t *testing.T) {
 	assert.False(t, payload.CreatedAt.IsZero(), "payload.created_at must be set")
 }
 
-// ── EVT-06: UpdateUser display_name → user.updated with changed_fields=["display_name"] ──
+// ── EVT-06: UpdateUser display_name → UserUpdated with changed_fields=["display_name"] ──
 func TestUpdateUser_PatchDisplayName_PublishesUserUpdated_WithDisplayNameField(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
@@ -168,11 +168,11 @@ func TestUpdateUser_PatchDisplayName_PublishesUserUpdated_WithDisplayNameField(t
 	assert.Contains(t, payload.ChangedFields, domain.FieldDisplayName,
 		"changed_fields must contain display_name when display_name was updated")
 	assert.Nil(t, payload.Email,
-		"email must be absent from user.updated payload when email did not change")
+		"email must be absent from UserUpdated payload when email did not change")
 }
 
-// ── EVT-07: PatchIdentity email → user.updated with changed_fields=["email"] + email field ──
-// AsyncAPI spec: email is only present in user.updated payload when email is in changed_fields.
+// ── EVT-07: PatchIdentity email → UserUpdated with changed_fields=["email"] + email field ──
+// AsyncAPI spec: email is only present in UserUpdated payload when email is in changed_fields.
 // AuthZ Enrichment subscribes specifically to receive the email field on email change.
 func TestPatchIdentity_Email_PublishesUserUpdated_WithEmailInPayload(t *testing.T) {
 	t.Parallel()
@@ -199,11 +199,11 @@ func TestPatchIdentity_Email_PublishesUserUpdated_WithEmailInPayload(t *testing.
 	assert.Contains(t, payload.ChangedFields, domain.FieldEmail,
 		"changed_fields must contain email when email was updated")
 	require.NotNil(t, payload.Email,
-		"email field must be present in user.updated payload when email changed (AuthZ subscribes for this)")
+		"email field must be present in UserUpdated payload when email changed (AuthZ subscribes for this)")
 	assert.Equal(t, "newemail@example.com", *payload.Email)
 }
 
-// ── EVT-08: user.updated without email change → email absent from payload ─────
+// ── EVT-08: UserUpdated without email change → email absent from payload ─────
 // AsyncAPI: email is present ONLY when email is in changed_fields.
 func TestUpdateUser_NonEmailChange_NoEmailInPayload(t *testing.T) {
 	t.Parallel()
@@ -269,7 +269,7 @@ func TestUpdateUser_MultipleFields_AllInChangedFields(t *testing.T) {
 	assert.Contains(t, payload.ChangedFields, domain.FieldPhone)
 }
 
-// ── EVT-09b: UpdateUser with identical values emits NO user.updated event ────
+// ── EVT-09b: UpdateUser with identical values emits NO UserUpdated event ────
 // Regression guard for the value-equality diff (memory: project-user-updated-
 // diff-gap). A PATCH resending stored values must not fabricate false-change
 // entries — downstream Audit Log + cache invalidation key off changed_fields.
@@ -296,10 +296,10 @@ func TestUpdateUser_IdenticalValues_NoEventEmitted(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Empty(t, pub.Events(),
-		"identical-value PATCH must not emit user.updated (false-change guard)")
+		"identical-value PATCH must not emit UserUpdated (false-change guard)")
 }
 
-// ── EVT-10: SetAvailability → publishes user.availability.changed ─────────────
+// ── EVT-10: SetAvailability → publishes UserAvailabilityChanged ─────────────
 func TestSetAvailability_PublishesUserAvailabilityChanged(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
@@ -319,11 +319,11 @@ func TestSetAvailability_PublishesUserAvailabilityChanged(t *testing.T) {
 	events := pub.Events()
 	require.Len(t, events, 1)
 	assert.Equal(t, domain.EventUserAvailabilityChanged, events[0].Type,
-		"SetAvailability must emit user.availability.changed (exact AsyncAPI type string)")
+		"SetAvailability must emit UserAvailabilityChanged (exact AsyncAPI type string)")
 	assert.Equal(t, userID, events[0].UserID)
 }
 
-// ── EVT-11: user.availability.changed payload with status=ooo includes OOO fields ──
+// ── EVT-11: UserAvailabilityChanged payload with status=ooo includes OOO fields ──
 // AsyncAPI: ooo_from, ooo_until, delegate_user_id present ONLY when status=ooo.
 func TestSetAvailability_OOO_PayloadIncludesOOOFields(t *testing.T) {
 	t.Parallel()
@@ -354,7 +354,7 @@ func TestSetAvailability_OOO_PayloadIncludesOOOFields(t *testing.T) {
 	assert.NotNil(t, payload.OooUntil, "ooo_until must be present in payload when status=ooo")
 }
 
-// ── EVT-12: user.availability.changed with status=available → no OOO fields ───
+// ── EVT-12: UserAvailabilityChanged with status=available → no OOO fields ───
 func TestSetAvailability_Available_PayloadHasNoOOOFields(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
@@ -381,7 +381,7 @@ func TestSetAvailability_Available_PayloadHasNoOOOFields(t *testing.T) {
 	assert.Nil(t, payload.DelegateUserID, "delegate_user_id must be absent when status=available")
 }
 
-// ── EVT-13: SoftDelete → publishes user.deleted with user_id + deleted_at ─────
+// ── EVT-13: SoftDelete → publishes UserDeleted with user_id + deleted_at ─────
 func TestSoftDelete_PublishesUserDeleted_WithRequiredPayloadFields(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
@@ -405,9 +405,9 @@ func TestSoftDelete_PublishesUserDeleted_WithRequiredPayloadFields(t *testing.T)
 	assert.False(t, payload.DeletedAt.IsZero(), "payload.deleted_at must be set")
 }
 
-// ── EVT-14: SoftDelete twice → only ONE user.deleted event (idempotency) ───────
-// AsyncAPI: user.provisioned is "emitted exactly once per user; never re-emitted on re-provision."
-// Same semantics for user.deleted — a second delete on an already-deleted user must be a no-op.
+// ── EVT-14: SoftDelete twice → only ONE UserDeleted event (idempotency) ───────
+// AsyncAPI: UserProvisioned is "emitted exactly once per user; never re-emitted on re-provision."
+// Same semantics for UserDeleted — a second delete on an already-deleted user must be a no-op.
 func TestSoftDelete_AlreadyDeleted_NoSecondUserDeletedEvent(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
@@ -424,10 +424,10 @@ func TestSoftDelete_AlreadyDeleted_NoSecondUserDeletedEvent(t *testing.T) {
 	err := svc.SoftDelete(context.Background(), tenantID, userID)
 	require.NoError(t, err, "second soft-delete must be a silent no-op")
 	assert.Empty(t, pub.Events(),
-		"user.deleted must NOT be emitted again for an already-deleted user (idempotency)")
+		"UserDeleted must NOT be emitted again for an already-deleted user (idempotency)")
 }
 
-// ── EVT-15: UpdateLLMPrefs → user.updated with preferred_model in changed_fields ──
+// ── EVT-15: UpdateLLMPrefs → UserUpdated with preferred_model in changed_fields ──
 func TestUpdateLLMPrefs_PublishesUserUpdated_WithPreferredModelField(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
@@ -454,7 +454,7 @@ func TestUpdateLLMPrefs_PublishesUserUpdated_WithPreferredModelField(t *testing.
 		"changed_fields must contain preferred_model when LLM model was updated")
 }
 
-// ── EVT-16: ReplaceNotifPrefs → user.updated with notification_preferences in changed_fields ──
+// ── EVT-16: ReplaceNotifPrefs → UserUpdated with notification_preferences in changed_fields ──
 func TestReplaceNotifPrefs_PublishesUserUpdated_WithNotifPrefsField(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
@@ -506,7 +506,7 @@ func TestUpdateLLMPrefs_WritingTone_ChangedFieldsContainsTone(t *testing.T) {
 	assert.Contains(t, payload.ChangedFields, domain.FieldWritingTone)
 }
 
-// ── EVT-18: user.updated event includes correct tenant_id and user_id ──────────
+// ── EVT-18: UserUpdated event includes correct tenant_id and user_id ──────────
 func TestUserUpdated_EnvelopeFields_CorrectTenantAndUser(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
@@ -533,15 +533,15 @@ func TestUserUpdated_EnvelopeFields_CorrectTenantAndUser(t *testing.T) {
 	assert.Equal(t, tenantID, events[0].TenantID, "event.TenantID must equal the caller's tenant")
 }
 
-// ── EVT-19: SchemaValidator — user.provisioned valid payload passes through ────
+// ── EVT-19: SchemaValidator — UserProvisioned valid payload passes through ────
 // Already covered in schema_validator_test.go but included here for completeness
 // of the contract test suite.
 
 // ── EVT-20: SchemaValidator — missing required field is rejected (fail-closed) ─
-// AsyncAPI required fields: user.provisioned needs user_id, email, source, created_at.
+// AsyncAPI required fields: UserProvisioned needs user_id, email, source, created_at.
 // SchemaValidator must reject before the payload is enqueued.
 
-// ── EVT-21: user.availability.changed with delegate → delegate_user_id in payload ──
+// ── EVT-21: UserAvailabilityChanged with delegate → delegate_user_id in payload ──
 func TestSetAvailability_OOO_WithDelegate_PayloadIncludesDelegateID(t *testing.T) {
 	t.Parallel()
 	tenantID, userID, delegateID := uuid.New(), uuid.New(), uuid.New()
@@ -589,7 +589,7 @@ func TestUpdateUser_NoChanges_NoEventPublished(t *testing.T) {
 	_, err := svc.UpdateUser(context.Background(), tenantID, userID, service.UpdateUserInput{})
 	require.NoError(t, err)
 	assert.Empty(t, pub.Events(),
-		"no user.updated event must be published when no fields were changed")
+		"no UserUpdated event must be published when no fields were changed")
 }
 
 // ── EVT-23: PatchIdentity username → changed_fields contains username ──────────

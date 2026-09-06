@@ -8,6 +8,89 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — schema-gov extract drift (missing consumed-event schema file)
+
+- **`internal/eventschema/tenant_offboarded.json` was missing**, failing CI's
+  `schema-gov extract --check`. `schema-gov` extracts a schema file for every message in
+  `api/asyncapi.yaml` — published or consumed, no filter — so this service's *consumed*-only
+  `TenantOffboardedPayload` (produced by `iam-realm-provisioner`) needed a file too.
+- **Widened `TenantOffboardedPayload` in `api/asyncapi.yaml`** to match the real owner's fields
+  (`tenant_id`, `realm`, `export_s3_key`, `offboarded_at` — was `tenant_id` only) before
+  generating the file, since `schema-registry.yml`'s `register` step pushes every file in
+  `internal/eventschema/` to the shared `iam-events` Glue registry unconditionally — an
+  as-extracted stub would have pushed an incomplete, competing definition of a schema this
+  service doesn't own. Kept `additionalProperties: true` per `schema-gov validate`'s Pass 5
+  open-schema guard (platform-wide rule, no `false` allowed) — `iam-realm-provisioner`'s own
+  `asyncapi.yaml` currently uses `false` there, which is a bug on their side, not replicated
+  here.
+- **No Go code changes** — `tenant_offboarded.json` is not `go:embed`'d; `eventschema.ByEventType`
+  only covers this service's own four published events. See LLD rev 0.48.
+
+### Fixed — go-arch-lint cross-adapter dependency violations
+
+- **`.go-arch-lint.yml` had drifted from the actual package layout** and CI's `go-arch-lint` job
+  started failing: `api/embed.go` was never registered as a component, and two real cross-adapter
+  import edges had crept in as the codebase grew (`adapters_inbound` importing `adapters_outbound`,
+  and one `adapters_outbound` member importing another — both forbidden by the archfile). Fixed as
+  code changes, not linter suppressions, mirroring the equivalent fix already shipped in
+  `iam-org-membership`.
+- **New `internal/glueformat` package** — the Glue wire-format header logic (`PrependHeader`/
+  `StripHeader`) extracted out of `eventbus/codec.go`, plus `glueformat.DecodeCodec` replacing
+  `eventbus.GlueDecodeCodec` (see the "Added" entry above). The inbound SQS consumer
+  (`user_event_consumer.go`) now depends on this no-internal-deps leaf package instead of the
+  outbound `eventbus` package.
+- **`internal/core/port/tx_runner.go` now owns `WithTx`/`TxFromContext`** (the `pgx.Tx` context
+  accessor), moved out of `internal/adapter/outbound/postgres/db.go` — `postgres.WithTx`/
+  `TxFromContext` remain as thin re-exports for existing call sites. `eventbus.Publisher.Enqueue`
+  now calls `port.TxFromContext` directly instead of importing the `postgres` package.
+- **New `apispec` component** (`in: api`) added to `.go-arch-lint.yml`, matching
+  `iam-org-membership`'s naming, so `internal/adapter/inbound/http/asyncapi.go`'s embed of
+  `api/embed.go` is a recognized dependency rather than an untracked import.
+- No schema/API/event *behavior* changed anywhere in this fix — only package locations. See LLD
+  rev 0.47.
+
+### Changed — Event type names migrated to PascalCase (breaking wire-format change)
+
+- **`user.provisioned` → `UserProvisioned`, `user.updated` → `UserUpdated`, `user.availability.changed` → `UserAvailabilityChanged`, `user.deleted` → `UserDeleted`.**
+  Closes a divergence from the HLD's own Event Catalog (§9.4), which has always specified
+  PascalCase for every event on the platform including this service's own four, and from every
+  sibling IAM service's actual convention (`iam-delegation`'s `DelegationStarted`,
+  `iam-realm-provisioner`'s `TenantOffboarded`) — all of which use the HLD's PascalCase name
+  verbatim, with no translation layer. This service was the only one that deviated, publishing a
+  different string as the wire-level `type`/SNS `EventType` value and translating it to PascalCase
+  only at the Glue API boundary. Undertaken now, while this service remains undeployed — this
+  becomes a breaking change requiring dual-publish/consumer-migration the moment a real deployment
+  or a real consumer exists.
+- **Removed `domain.GlueSchemaName(eventType)`** (`internal/core/domain/events.go`) — the event
+  type constant IS the Glue schema name now, no translation, matching `iam-delegation`'s
+  `domain.event.go` convention. `GlueCodec.fetchVersionID` (`internal/adapter/outbound/eventbus/codec.go`)
+  passes the event type directly to `SchemaId.SchemaName`.
+- **`internal/eventschema/schemas.go`'s `ByEventType` map** re-keyed to the PascalCase constants.
+- **`api/asyncapi.yaml`** updated throughout: `info.description`'s naming-convention text, all four
+  messages' `EventType` message-attribute `value:` fields, every SNS filter-policy list, the
+  `EventEnvelopeBase.type` enum and its `x-enum-descriptions` keys.
+- **`scripts/init-localstack.sh`** — SNS subscription filter policies for `user-authz-q`/`user-wf-q`.
+- **`scripts/patch-swagger-extensions.py`** — the `x-events` Swagger extension's per-event `type`
+  values and cross-referencing filter strings.
+- **Tests updated**: every literal event-type-string assertion across
+  `test/unit/eventbus/`, `test/unit/events/`, `test/unit/user_service/`, `test/e2e/`, and
+  `test/fixtures/` now uses the PascalCase form. `test/unit/domain/glue_schema_name_test.go` deleted
+  (tested the now-removed `GlueSchemaName` function).
+- **Docs**: LLD rev 0.46, `ARCHITECTURE.md` (including three mermaid diagrams — one of which
+  mistakenly conflated this service's own `UserUpdated` event with Keycloak's unrelated external
+  webhook naming during a first-pass mechanical find/replace; caught and corrected before commit),
+  `README.md`, `.claude/*.md`. No schema/API *payload* shape changed — only the `type` string and
+  the Glue schema name.
+- **Cross-service audit (follow-up):** checked every sibling IAM repo for a dependency on the old
+  wire value. `iam-delegation` hardcoded `domain.EventUserUpdated = "user.updated"` for its
+  delegate-disabled cascade (Bug 2/DLG-D26) — updated to `"UserUpdated"` in the same pass (that
+  repo's LLD rev 2.11), since its still-unprovisioned SNS subscription would otherwise have gone
+  live already broken. `iam-authz-enrichment` already hardcoded PascalCase in its own consumer and
+  `api/asyncapi.yaml` — that integration was silently broken *before* this migration (expecting a
+  value this service never sent) and is fixed as a side effect; no changes needed there.
+  `iam-org-membership`, `iam-realm-provisioner`, `iam-catalog-admin`, `iam-group-mapping`, and
+  `iam-tender-acl` have no dependency on any of these event types.
+
 ### Added — Multi-consumer idempotency store, inbound Glue decoding, consumer metrics
 
 - **`port.IdempotencyStore` replaced by `port.ProcessedEventsStore`, generalized from a single
@@ -36,6 +119,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `TenantOffboarded`) decode correctly regardless of this service's own
   publish-side `GLUE_REGISTRY_NAME` configuration. `GlueCodec.Decode` and
   the new codec now share a `stripGlueHeader` helper.
+  ***Moved** in a later pass — see "Fixed — go-arch-lint cross-adapter dependency violations"
+  below — to `internal/glueformat.DecodeCodec`; same behavior, new package.*
 - **Two new Prometheus counters**: `iam_processed_events_duplicates_total{consumer}`
   (incremented when the idempotency pre-check finds an already-processed
   event — IDEMP-4) and `iam_unknown_event_acknowledged_total{consumer, event_type}`

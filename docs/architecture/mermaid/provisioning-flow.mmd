@@ -34,7 +34,7 @@ sequenceDiagram
         PROV ->>+ DB: INSERT user_availability (available) ON CONFLICT DO NOTHING
         DB -->>- PROV: seeded
 
-        PROV ->>+ OB: INSERT outbox_events(user.provisioned payload)
+        PROV ->>+ OB: INSERT outbox_events(UserProvisioned payload)
         Note over OB: same transaction as user INSERT — atomic
         OB -->>- PROV: inserted
 
@@ -51,4 +51,4 @@ sequenceDiagram
         EC -->>- KC: ACK
     end
 
-    Note over EC,API: Subsequent Keycloak user.updated events<br/>call PATCH /internal/users/:id instead<br/>— refreshes SAML attributes, email, username<br/><br/>IdP recency guard: if event_time <= users.last_idp_sync_at<br/>the patch is a no-op (no columns change, NO user.updated event emitted,<br/>iam_stale_idp_sync_skipped_total is incremented).<br/>On successful apply, last_idp_sync_at is bumped in the same tx.
+    Note over EC,API: Subsequent Keycloak update events<br/>call PATCH /internal/users/:id instead<br/>— refreshes SAML attributes, email, username<br/><br/>IdP recency guard: if event_time <= users.last_idp_sync_at<br/>the patch is a no-op (no columns change, NO UserUpdated event emitted,<br/>iam_stale_idp_sync_skipped_total is incremented).<br/>On successful apply, last_idp_sync_at is bumped in the same tx.

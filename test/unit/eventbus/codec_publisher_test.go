@@ -62,7 +62,7 @@ func TestNoopCodec_Encode_ReturnsPayloadUnchanged(t *testing.T) {
 	codec := eventbus.NoopCodec{}
 	payload := []byte(`{"user_id":"abc"}`)
 
-	encoded, versionID, err := codec.Encode(context.Background(), "user.provisioned", payload)
+	encoded, versionID, err := codec.Encode(context.Background(), "UserProvisioned", payload)
 
 	require.NoError(t, err)
 	assert.Equal(t, payload, encoded, "NoopCodec must return the original payload unchanged")
@@ -131,20 +131,20 @@ func TestSchemaValidator_Validate_InvalidJSON_ReturnsError(t *testing.T) {
 	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
-	valErr := v.Validate(context.Background(), "user.provisioned", []byte(`{bad json`))
+	valErr := v.Validate(context.Background(), "UserProvisioned", []byte(`{bad json`))
 
 	require.Error(t, valErr, "non-JSON payload must produce an unmarshal error")
 }
 
-// EB-07: A fully valid user.provisioned payload must pass validation.
+// EB-07: A fully valid UserProvisioned payload must pass validation.
 func TestSchemaValidator_Validate_ValidPayload_Succeeds(t *testing.T) {
 	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
-	// user.provisioned requires: user_id, email, source, created_at
+	// UserProvisioned requires: user_id, email, source, created_at
 	payload := []byte(`{"user_id":"aabbccdd-0000-0000-0000-000000000001","email":"test@example.com","source":"local","created_at":"2024-01-01T00:00:00Z"}`)
 
-	valErr := v.Validate(context.Background(), "user.provisioned", payload)
+	valErr := v.Validate(context.Background(), "UserProvisioned", payload)
 
 	require.NoError(t, valErr)
 }
@@ -154,8 +154,8 @@ func TestSchemaValidator_Validate_MissingRequiredFields_ReturnsError(t *testing.
 	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
-	// user.provisioned requires user_id, email, source, created_at — all absent.
-	valErr := v.Validate(context.Background(), "user.provisioned", []byte(`{"display_name":"Test"}`))
+	// UserProvisioned requires user_id, email, source, created_at — all absent.
+	valErr := v.Validate(context.Background(), "UserProvisioned", []byte(`{"display_name":"Test"}`))
 
 	require.Error(t, valErr, "payload missing required fields must be rejected")
 }
@@ -167,10 +167,10 @@ func TestSchemaValidator_AllFourEventTypes_AreRegistered(t *testing.T) {
 	require.NoError(t, err)
 
 	registeredTypes := []string{
-		"user.provisioned",
-		"user.updated",
-		"user.deleted",
-		"user.availability.changed",
+		"UserProvisioned",
+		"UserUpdated",
+		"UserDeleted",
+		"UserAvailabilityChanged",
 	}
 	for _, et := range registeredTypes {
 		t.Run(et, func(t *testing.T) {
@@ -195,38 +195,38 @@ func TestSchemaValidator_UnregisteredEventType_IsRejected(t *testing.T) {
 	assert.Contains(t, valErr.Error(), "no schema registered")
 }
 
-// EB-11: Valid user.updated payload passes SchemaValidator.
+// EB-11: Valid UserUpdated payload passes SchemaValidator.
 func TestSchemaValidator_Validate_UserUpdated_ValidPayload(t *testing.T) {
 	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
 	payload := []byte(`{"user_id":"aabbccdd-0000-0000-0000-000000000001","changed_fields":["display_name"]}`)
 
-	valErr := v.Validate(context.Background(), "user.updated", payload)
+	valErr := v.Validate(context.Background(), "UserUpdated", payload)
 
 	require.NoError(t, valErr)
 }
 
-// EB-12: Valid user.deleted payload passes SchemaValidator.
+// EB-12: Valid UserDeleted payload passes SchemaValidator.
 func TestSchemaValidator_Validate_UserDeleted_ValidPayload(t *testing.T) {
 	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
 	payload := []byte(`{"user_id":"aabbccdd-0000-0000-0000-000000000001","deleted_at":"2024-06-01T12:00:00Z"}`)
 
-	valErr := v.Validate(context.Background(), "user.deleted", payload)
+	valErr := v.Validate(context.Background(), "UserDeleted", payload)
 
 	require.NoError(t, valErr)
 }
 
-// EB-13: Valid user.availability.changed payload passes SchemaValidator.
+// EB-13: Valid UserAvailabilityChanged payload passes SchemaValidator.
 func TestSchemaValidator_Validate_UserAvailabilityChanged_ValidPayload(t *testing.T) {
 	v, err := eventbus.NewSchemaValidator()
 	require.NoError(t, err)
 
 	payload := []byte(`{"user_id":"aabbccdd-0000-0000-0000-000000000001","status":"available"}`)
 
-	valErr := v.Validate(context.Background(), "user.availability.changed", payload)
+	valErr := v.Validate(context.Background(), "UserAvailabilityChanged", payload)
 
 	require.NoError(t, valErr)
 }
@@ -494,7 +494,7 @@ func TestPublisher_Enqueue_WithOtelSpan_PopulatesTraceIDs(t *testing.T) {
 }
 
 // EB-23: every domain.Field* changed-fields constant must validate against the
-// real user.updated schema's changed_fields enum. FieldSignatureVersionID was
+// real UserUpdated schema's changed_fields enum. FieldSignatureVersionID was
 // added to internal/core/domain/events.go and wired into a real changed_fields
 // event (user_service.go's GetUserForSignatureUpdate) without adding it to
 // internal/eventschema/user_updated.json's enum — SchemaValidator then rejected
@@ -531,7 +531,7 @@ func TestSchemaValidator_AllChangedFieldConstants_ValidateAgainstUserUpdatedSche
 	for _, f := range fields {
 		t.Run(f, func(t *testing.T) {
 			payload := fmt.Appendf(nil, `{"user_id":"aabbccdd-0000-0000-0000-000000000001","changed_fields":["%s"]}`, f)
-			valErr := v.Validate(context.Background(), "user.updated", payload)
+			valErr := v.Validate(context.Background(), "UserUpdated", payload)
 			assert.NoError(t, valErr, "domain.Field constant %q must be present in user_updated.json's changed_fields enum", f)
 		})
 	}

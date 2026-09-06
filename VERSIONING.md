@@ -8,7 +8,7 @@ We use [SemVer 2.0.0](https://semver.org/): `MAJOR.MINOR.PATCH` (e.g. `v1.2.3`).
 
 | Bump | When you change | Examples |
 |------|-----------------|----------|
-| **MAJOR** | Breaking change in the runtime contract (§ below) | Removing/renaming a REST field or endpoint, narrowing an enum, changing `signature_key`'s meaning or format, a breaking event-schema change not shipped as a new `type` (e.g. `user.updated.v2` per `api/asyncapi.yaml`'s own schema-evolution rules), removing/renaming a required env var, an incompatible `values.yaml` restructure |
+| **MAJOR** | Breaking change in the runtime contract (§ below) | Removing/renaming a REST field or endpoint, narrowing an enum, changing `signature_key`'s meaning or format, a breaking event-schema change not shipped as a new `type` (e.g. `UserUpdated.v2` per `api/asyncapi.yaml`'s own schema-evolution rules), removing/renaming a required env var, an incompatible `values.yaml` restructure |
 | **MINOR** | New backward-compatible capability | A new optional REST field or endpoint, a new optional env var, a new optional Helm value, a new published or consumed event type, a new Prometheus metric |
 | **PATCH** | Backward-compatible fix | Bug fix, performance improvement, dependency bump with no observable behavior change, documentation-only correction |
 

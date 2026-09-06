@@ -50,7 +50,7 @@
 
 **Optimistic lock conflict (409):** Concurrent edit detected; client must re-read current `record_version` and retry.
 
-**OOO not expiring:** Check `runOOOSweep` background goroutine is running and `OOO_SWEEP_INTERVAL_SECONDS` is set; check `rls_violation_log` for GUC injection errors. `SweepExpiredOOO` calls `ResetExpiredOOOAtomic` (RETURNING clause) then enqueues `user.availability.changed` per expired row.
+**OOO not expiring:** Check `runOOOSweep` background goroutine is running and `OOO_SWEEP_INTERVAL_SECONDS` is set; check `rls_violation_log` for GUC injection errors. `SweepExpiredOOO` calls `ResetExpiredOOOAtomic` (RETURNING clause) then enqueues `UserAvailabilityChanged` per expired row.
 
 **OOO not activating (a `PUT .../availability` or a delegation with a future `ooo_from`/`starts_at` never flips to `ooo` once that time arrives):** cross-service future-OOO bug fix, DLG-D25 — check the same `runOOOSweep` goroutine (it runs `ActivatePendingOOO` before `SweepExpiredOOO` every tick, not a separate schedule) and `sysPool`/`SYSTEM_DATABASE_URL`, same as above. `ActivatePendingOOO` calls `ActivatePendingOOOAtomic`, gated behind the optional `port.OOOActivator` type assertion — if a repository substitute doesn't implement it, this silently no-ops with a log line rather than erroring, which is the usual cause in a misconfigured test/staging wiring. Also check migration `000002_ooo_activation_sweep_index` actually applied — its partial index is what keeps the candidate SELECT from a full scan.
 

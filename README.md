@@ -428,17 +428,17 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
 
 | Event type | Data fields | When to consume |
 |------------|---------------|-----------------|
-| `user.provisioned` | `user_id`, `email`, `username` | Seed user records in other services (Audit, AuthZ cache warmup) |
-| `user.updated` | `user_id`, `changed_fields[]`, `email?` | Invalidate downstream caches; re-enrich AuthZ context if `email` is present in the data |
-| `user.availability.changed` | `user_id`, `status`, `delegate_user_id?` | Trigger workflow reassignment; update routing tables |
-| `user.deleted` | `user_id` | Hard-delete or anonymise references in your own tables |
+| `UserProvisioned` | `user_id`, `email`, `username` | Seed user records in other services (Audit, AuthZ cache warmup) |
+| `UserUpdated` | `user_id`, `changed_fields[]`, `email?` | Invalidate downstream caches; re-enrich AuthZ context if `email` is present in the data |
+| `UserAvailabilityChanged` | `user_id`, `status`, `delegate_user_id?` | Trigger workflow reassignment; update routing tables |
+| `UserDeleted` | `user_id` | Hard-delete or anonymise references in your own tables |
 
 **Envelope shape (SNS → SQS):**
 
 ```json
 {
   "id":             "01926f3a-...",
-  "type":           "user.availability.changed",
+  "type":           "UserAvailabilityChanged",
   "tenant_id":      "f0e1d2c3-...",
   "subject":        "a1b2c3d4-...",    // duplicates data.user_id — present for broker-level filtering
   "source":         "iam-user-profile",
@@ -698,8 +698,8 @@ make docker-up
 |----------|------|-----------|
 | `iam-user-events` | SNS topic | `arn:aws:sns:ap-south-1:000000000000:iam-user-events` |
 | `user-audit-q` | SQS queue (all events) | `http://localhost:4566/000000000000/user-audit-q` |
-| `user-authz-q` | SQS queue (user.updated, user.availability.changed, user.deleted) | `http://localhost:4566/000000000000/user-authz-q` |
-| `user-wf-q` | SQS queue (user.availability.changed, user.deleted) | `http://localhost:4566/000000000000/user-wf-q` |
+| `user-authz-q` | SQS queue (UserUpdated, UserAvailabilityChanged, UserDeleted) | `http://localhost:4566/000000000000/user-authz-q` |
+| `user-wf-q` | SQS queue (UserAvailabilityChanged, UserDeleted) | `http://localhost:4566/000000000000/user-wf-q` |
 | `tenant-lifecycle-user-profile-q` | SQS queue — **inbound**, this service's own consumer (`SQS_QUEUE_URL`) | `http://localhost:4566/000000000000/tenant-lifecycle-user-profile-q` |
 
 The queue is subscribed to the topic with `RawMessageDelivery=true` — SQS bodies are plain JSON envelopes, not wrapped in an SNS notification object.
@@ -778,24 +778,24 @@ curl -s -X POST http://localhost:8080/api/v1/internal/users \
        \"email\":\"alice@acmecorp.com\",\"display_name\":\"Alice Smith\"}" | jq .
 ```
 
-A `200` response means the user row and the `user.provisioned` outbox event were committed atomically (LLD §8.8.15 — provisioning returns 200 OK whether the row was newly created or an existing enrichment returned). Expect the message in SQS within ~500 ms.
+A `200` response means the user row and the `UserProvisioned` outbox event were committed atomically (LLD §8.8.15 — provisioning returns 200 OK whether the row was newly created or an existing enrichment returned). Expect the message in SQS within ~500 ms.
 
 Other events you can trigger:
 
 ```bash
-# user.updated — change display name or availability
+# UserUpdated — change display name or availability
 curl -s -X PATCH http://localhost:8080/api/v1/users/$USER_ID \
   -H "Content-Type: application/json" \
   -H "x-user-id: $USER_ID" -H "x-tenant-id: $TENANT_ID" \
   -d '{"display_name":"Alice B. Smith"}' | jq .
 
-# user.availability.changed
+# UserAvailabilityChanged
 curl -s -X PUT http://localhost:8080/api/v1/users/$USER_ID/availability \
   -H "Content-Type: application/json" \
   -H "x-user-id: $USER_ID" -H "x-tenant-id: $TENANT_ID" \
   -d '{"status":"busy"}' | jq .
 
-# user.deleted
+# UserDeleted
 curl -s -X DELETE http://localhost:8080/api/v1/internal/users/$USER_ID \
   -H "x-user-id: $USER_ID" -H "x-tenant-id: $TENANT_ID" \
   -H "x-tenant-roles: iam-system" | jq .
@@ -832,12 +832,12 @@ docker compose exec localstack \
     --region ap-south-1 | jq '.Messages[].Body | fromjson'
 ```
 
-Example output for a `user.provisioned` event:
+Example output for a `UserProvisioned` event:
 
 ```json
 {
   "id":             "019ee815-610d-73d8-87fa-ad523fe75a33",
-  "type":           "user.provisioned",
+  "type":           "UserProvisioned",
   "source":         "iam-user-profile",
   "tenant_id":      "f0e1d2c3-b4a5-6789-0fed-cba987654321",
   "subject":        "a1b2c3d4-e5f6-7890-abcd-ef1234567890",

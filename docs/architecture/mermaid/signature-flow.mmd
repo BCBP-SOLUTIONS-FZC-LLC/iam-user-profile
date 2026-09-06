@@ -78,7 +78,7 @@ sequenceDiagram
     Note over Client,S3: Phase 5 — GDPR erasure (two-stage, reconciler-driven)
 
     Client ->>+ SVC: DELETE /internal/users/:id  (or SoftDelete via provisioning)
-    SVC ->>+ DB: RunInTx{ UPDATE users SET status='deleted', signature_erasure_pending=(signature_key IS NOT NULL) · INSERT outbox_events(user.deleted) · sweepInboundDelegatesTx }
+    SVC ->>+ DB: RunInTx{ UPDATE users SET status='deleted', signature_erasure_pending=(signature_key IS NOT NULL) · INSERT outbox_events(UserDeleted) · sweepInboundDelegatesTx }
     Note over DB: Stage 1 — synchronous soft-delete only flips the pending flag.<br/>No best-effort S3 delete inline (eliminates the previous race).<br/>Returns 200 OK per LLD §8.8.17 (was 204).
     DB -->>- SVC: committed
     SVC -->>- Client: 200 OK

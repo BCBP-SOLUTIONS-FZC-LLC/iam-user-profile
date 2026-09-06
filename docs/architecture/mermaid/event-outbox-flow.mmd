@@ -45,7 +45,7 @@ sequenceDiagram
 
             loop for each event
                 Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher, via events.WithCodec
-                Note over Codec: GlueCodec: prepend 18-byte Glue header\n[0x03][0x00][16-byte schema version UUID (big-endian)]\nschemaVersionID fetched from GLUE_REGISTRY_NAME at startup.\nSchema names are PascalCase (UserProvisioned, UserUpdated,\nUserAvailabilityChanged, UserDeleted) — mapped from the\ndot-lowercase event_type via domain.GlueSchemaName().\nNoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)\nApplied transiently before publish — never written back to outbox_events.
+                Note over Codec: GlueCodec: prepend 18-byte Glue header\n[0x03][0x00][16-byte schema version UUID (big-endian)]\nschemaVersionID fetched from GLUE_REGISTRY_NAME at startup.\nSchema names are PascalCase (UserProvisioned, UserUpdated,\nUserAvailabilityChanged, UserDeleted) — the event_type string\nIS the Glue schema name, no translation (LLD rev 0.46).\nNoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)\nApplied transiently before publish — never written back to outbox_events.
                 Codec -->> Runner: (encoded bytes, schemaID)
                 Runner ->>+ SNS: Publish(\n  TopicArn: iam-user-events,\n  Message: JSON envelope,\n  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}\n)
                 SNS -->>- Runner: MessageID
@@ -61,7 +61,7 @@ sequenceDiagram
         end
     end
 
-    SNS ->>+ SQS: fan-out to three queues (filtered by EventType MessageAttribute)\nuser-audit-q: all events\nuser-authz-q: user.updated · user.availability.changed · user.deleted\nuser-wf-q: user.availability.changed · user.deleted
+    SNS ->>+ SQS: fan-out to three queues (filtered by EventType MessageAttribute)\nuser-audit-q: all events\nuser-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted\nuser-wf-q: UserAvailabilityChanged · UserDeleted
     SQS -->>- Consumer: SQS message
 
     Consumer ->>+ DB: INSERT processed_events(id, consumer, processed_at)\nON CONFLICT DO NOTHING

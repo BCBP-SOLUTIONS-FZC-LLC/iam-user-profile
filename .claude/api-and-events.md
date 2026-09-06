@@ -82,7 +82,7 @@ The `error` and `code` fields carry the same value; new clients should read `err
 
 | Key | Value | TTL | Invalidated by |
 |-----|-------|-----|-----------------|
-| `up:user:{tenant}:{user}` | Profile + availability projection | 300 s ± 30 s jitter | Local writes, inbound `user.updated` |
+| `up:user:{tenant}:{user}` | Profile + availability projection | 300 s ± 30 s jitter | Local writes, inbound `UserUpdated` |
 | `up:llmctx:{tenant}:{user}` | LLM context projection | 300 s ± 30 s jitter | Local LLM pref/profile writes |
 | `up:sig:{tenant}:{user}` | — (invalidation-only) | n/a | DEL on signature PUT/DELETE; never SET by current implementation |
 | `up:llmprefs:{tenant}:{user}` | LLM preferences JSON | 300 s ± 30 s jitter | Local LLM pref writes |
@@ -110,22 +110,22 @@ Return hits + DB rows in request order
 - Event ID is UUID v7 (idempotency key for consumers).
 - INSERT columns: `(id, event_type, payload, tenant_id, trace_id, created_at, scheduled_at)` — written by `platform-events/pkg/outbox.Enqueue`, called directly from `eventbus/publisher.go`'s `Publisher.Enqueue`. (There is no local `insertEnvelope` wrapper any more — platform-events v1.3.1 fixed `Enqueue`'s own JSONB/PgBouncer encoding bug upstream, so the local workaround this doc used to describe was removed; see the Glue Schema Registry section below for the version history.)
 
-**Event types (dot-notation):**
+**Event types (PascalCase — matching the HLD's Event Catalog §9.4 and every sibling IAM service; migrated from dot-notation while this service was still undeployed, LLD rev 0.46):**
 
 | Type | Emitted when | Key consumers |
 |------|--------------|----------------|
-| `user.provisioned` | First-time user created (endpoint 15) | Audit |
-| `user.updated` | Profile/preferences changed | Audit; AuthZ Enrichment (if email changed) |
-| `user.availability.changed` | Availability/OOO set | Workflow Service (reassignment), AuthZ |
-| `user.deleted` | Soft-delete + PII scrub (endpoint 17) | Audit, AuthZ, Workflow (safety-net) |
+| `UserProvisioned` | First-time user created (endpoint 15) | Audit |
+| `UserUpdated` | Profile/preferences changed | Audit; AuthZ Enrichment (if email changed) |
+| `UserAvailabilityChanged` | Availability/OOO set | Workflow Service (reassignment), AuthZ |
+| `UserDeleted` | Soft-delete + PII scrub (endpoint 17) | Audit, AuthZ, Workflow (safety-net) |
 
 **Fan-out queues (local dev — `scripts/init-localstack.sh`):**
 
 | Queue | DLQ | SNS filter (`EventType` MessageAttribute) |
 |-------|-----|--------------------------|
 | `user-audit-q` | `user-audit-q-dlq` | all event types (no filter) |
-| `user-authz-q` | `user-authz-q-dlq` | `user.updated`, `user.availability.changed`, `user.deleted` |
-| `user-wf-q` | `user-wf-q-dlq` | `user.availability.changed`, `user.deleted` |
+| `user-authz-q` | `user-authz-q-dlq` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` |
+| `user-wf-q` | `user-wf-q-dlq` | `UserAvailabilityChanged`, `UserDeleted` |
 
 In production each consuming service owns its queue; `init-localstack.sh` creates them so the full publish → fan-out pipeline works in local dev without running the consuming services.
 
@@ -140,7 +140,7 @@ In production each consuming service owns its queue; `init-localstack.sh` create
 
 **Envelope + data structure (CloudEvents-aligned field names as of platform-events v1.3.0):** Each SNS message body carries the platform `EventEnvelope` with fields `(id, type, source, specversion, dataschema, tenant_id, subject, time, actor, trace_id, correlation_id, ip_address, user_agent, data)`:
 - `id` — RFC 4122 UUID v7, use as idempotency key in `processed_events(id, consumer)`
-- `type` — dot-notation event type string (e.g. `user.provisioned`); also set as SNS `MessageAttribute` `EventType` for filter policies
+- `type` — PascalCase event type string (e.g. `UserProvisioned`); also set as SNS `MessageAttribute` `EventType` for filter policies — same string, no translation
 - `time` — ISO 8601 UTC, when the event envelope was created (CloudEvents `time` field)
 - `specversion` — always `"1"` (semantic version; CloudEvents `specversion` field; set by publisher unconditionally)
 - `dataschema` — Glue schema version UUID; **absent in dev** (NoopCodec path, `GLUE_REGISTRY_NAME` unset; CloudEvents `dataschema` field)
@@ -153,7 +153,7 @@ In production each consuming service owns its queue; `init-localstack.sh` create
 
 # Glue Schema Registry Wire Format
 
-**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type. **Schema names in the registry are PascalCase per LLD §7.3.1** — `UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` — mapped from the dot-notation event type strings by `domain.GlueSchemaName(eventType)`. The source JSON schema filenames under `internal/eventschema/` remain snake_case (`user_provisioned.json`, etc.) and are the input to `schema-gov extract`/`register`. Schema version 1 (initial). Local dev: `init-localstack.sh` also uses `iam-events` as the registry name, but Glue is only available in LocalStack Pro; the `NoopCodec` path is used when `GLUE_REGISTRY_NAME` is unset.
+**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type. **Schema names in the registry are PascalCase** — `UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` — used verbatim as the domain event type constant, with no translation layer (`domain.GlueSchemaName` was removed; LLD rev 0.46). The source JSON schema filenames under `internal/eventschema/` remain snake_case (`user_provisioned.json`, etc.) and are the input to `schema-gov extract`/`register` — file naming is an independent convention from the wire-level event type. Schema version 1 (initial). Local dev: `init-localstack.sh` also uses `iam-events` as the registry name, but Glue is only available in LocalStack Pro; the `NoopCodec` path is used when `GLUE_REGISTRY_NAME` is unset.
 
 **Wire format (18-byte header prepended to JSON payload):**
 ```

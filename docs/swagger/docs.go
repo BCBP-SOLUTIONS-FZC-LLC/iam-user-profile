@@ -52,7 +52,7 @@ const docTemplate = `{
             },
             "events": [
                 {
-                    "type": "user.provisioned",
+                    "type": "UserProvisioned",
                     "trigger": "POST /internal/users — first-time user row creation",
                     "payload": {
                         "user_id": "uuid",
@@ -71,7 +71,7 @@ const docTemplate = `{
                     ]
                 },
                 {
-                    "type": "user.updated",
+                    "type": "UserUpdated",
                     "trigger": "PATCH /users/{id} or PATCH /internal/users/{id} — any profile field changed",
                     "payload": {
                         "user_id": "uuid",
@@ -89,12 +89,12 @@ const docTemplate = `{
                             "queue": "user-authz-q",
                             "dlq": "user-authz-q-dlq",
                             "service": "AuthZ Enrichment",
-                            "filter": "event_type IN [user.updated, user.availability.changed, user.deleted]"
+                            "filter": "event_type IN [UserUpdated, UserAvailabilityChanged, UserDeleted]"
                         }
                     ]
                 },
                 {
-                    "type": "user.availability.changed",
+                    "type": "UserAvailabilityChanged",
                     "trigger": "PUT /users/{id}/availability — availability status or OOO window changed",
                     "payload": {
                         "user_id": "uuid",
@@ -114,18 +114,18 @@ const docTemplate = `{
                             "queue": "user-authz-q",
                             "dlq": "user-authz-q-dlq",
                             "service": "AuthZ Enrichment",
-                            "filter": "event_type IN [user.updated, user.availability.changed, user.deleted]"
+                            "filter": "event_type IN [UserUpdated, UserAvailabilityChanged, UserDeleted]"
                         },
                         {
                             "queue": "user-wf-q",
                             "dlq": "user-wf-q-dlq",
                             "service": "Workflow Service",
-                            "filter": "event_type IN [user.availability.changed, user.deleted]"
+                            "filter": "event_type IN [UserAvailabilityChanged, UserDeleted]"
                         }
                     ]
                 },
                 {
-                    "type": "user.deleted",
+                    "type": "UserDeleted",
                     "trigger": "DELETE /internal/users/{id} — user soft-deleted",
                     "payload": {
                         "user_id": "uuid",
@@ -142,13 +142,13 @@ const docTemplate = `{
                             "queue": "user-authz-q",
                             "dlq": "user-authz-q-dlq",
                             "service": "AuthZ Enrichment",
-                            "filter": "event_type IN [user.updated, user.availability.changed, user.deleted]"
+                            "filter": "event_type IN [UserUpdated, UserAvailabilityChanged, UserDeleted]"
                         },
                         {
                             "queue": "user-wf-q",
                             "dlq": "user-wf-q-dlq",
                             "service": "Workflow Service",
-                            "filter": "event_type IN [user.availability.changed, user.deleted]"
+                            "filter": "event_type IN [UserAvailabilityChanged, UserDeleted]"
                         }
                     ]
                 }
@@ -171,17 +171,6 @@ const docTemplate = `{
     "paths": {
         "/internal/users": {
             "post": {
-                "security": [
-                    {
-                        "UserID": []
-                    },
-                    {
-                        "TenantID": []
-                    },
-                    {
-                        "TenantRoles": []
-                    }
-                ],
                 "description": "Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 200 response is cached for 24h and returned verbatim on subsequent calls with the same key. Response status is 200 OK (LLD §8.8.15 sequence).",
                 "consumes": [
                     "application/json"
@@ -248,11 +237,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            }
-        },
-        "/internal/users/{id}": {
-            "delete": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -263,7 +248,11 @@ const docTemplate = `{
                     {
                         "TenantRoles": []
                     }
-                ],
+                ]
+            }
+        },
+        "/internal/users/{id}": {
+            "delete": {
                 "description": "Soft-deletes the user profile and replaces PII fields with anonymous placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted event. Returns 200 OK per LLD §8.8.17 (idempotent — repeated deletes for the same user id also return 200).",
                 "produces": [
                     "application/json"
@@ -310,9 +299,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            },
-            "patch": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -323,7 +310,9 @@ const docTemplate = `{
                     {
                         "TenantRoles": []
                     }
-                ],
+                ]
+            },
+            "patch": {
                 "description": "Updates identity fields (email, username, display name, job title, attributes) derived from a Keycloak user-updated event. If provided, email must be a valid lowercase RFC 5322 address and display_name must be 1-255 chars with no control characters. ` + "`" + `event_time` + "`" + ` is intended for the Event Consumer only — it is the Keycloak webhook envelope timestamp used by the recency guard (LLD §8.8.16); direct callers should omit it. When ` + "`" + `event_time` + "`" + ` is supplied but is \u003c= ` + "`" + `users.last_idp_sync_at` + "`" + `, the patch is silently accepted as a no-op (HTTP 200 with the unchanged record) and the response carries ` + "`" + `X-IdP-Sync-Skipped: true` + "`" + `.",
                 "consumes": [
                     "application/json"
@@ -391,19 +380,22 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            }
-        },
-        "/internal/users/{id}/availability": {
-            "put": {
+                },
                 "security": [
                     {
                         "UserID": []
                     },
                     {
                         "TenantID": []
+                    },
+                    {
+                        "TenantRoles": []
                     }
-                ],
+                ]
+            }
+        },
+        "/internal/users/{id}/availability": {
+            "put": {
                 "description": "Identical behaviour to PUT /users/{id}/availability but callable by iam-system callers without the self-or-admin restriction (gated at the network layer by RequireSystemRole middleware).",
                 "consumes": [
                     "application/json"
@@ -465,22 +457,19 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            }
-        },
-        "/internal/users/{id}/llm-context": {
-            "get": {
+                },
                 "security": [
                     {
                         "UserID": []
                     },
                     {
                         "TenantID": []
-                    },
-                    {
-                        "TenantRoles": []
                     }
-                ],
+                ]
+            }
+        },
+        "/internal/users/{id}/llm-context": {
+            "get": {
                 "description": "Returns a denormalised snapshot combining identity, availability, and LLM preference fields. Consumed by the RAG \u0026 Generation Service to build personalised system prompts.",
                 "produces": [
                     "application/json"
@@ -524,11 +513,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            }
-        },
-        "/internal/users/{id}/signature": {
-            "get": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -539,7 +524,11 @@ const docTemplate = `{
                     {
                         "TenantRoles": []
                     }
-                ],
+                ]
+            }
+        },
+        "/internal/users/{id}/signature": {
+            "get": {
                 "description": "Returns a short-lived presigned GET URL for the user's stored signature image. Called by the Approver workflow service.",
                 "produces": [
                     "application/json"
@@ -583,19 +572,22 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            }
-        },
-        "/users/{id}": {
-            "get": {
+                },
                 "security": [
                     {
                         "UserID": []
                     },
                     {
                         "TenantID": []
+                    },
+                    {
+                        "TenantRoles": []
                     }
-                ],
+                ]
+            }
+        },
+        "/users/{id}": {
+            "get": {
                 "description": "Returns the full user profile for any member of the same tenant (§5.3 — required for dashboards and assignee pickers). If the caller requests their own profile and it does not exist, it is provisioned lazily.",
                 "produces": [
                     "application/json"
@@ -639,9 +631,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            },
-            "patch": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -649,7 +639,9 @@ const docTemplate = `{
                     {
                         "TenantID": []
                     }
-                ],
+                ]
+            },
+            "patch": {
                 "description": "Applies partial updates to a user profile. Users may only update their own profile unless they hold the admin role. Supports optimistic locking via expected_version. Validation: display_name (1-255 chars, no control chars), phone (E.164 or empty), timezone (IANA), locale (BCP-47), credentials values (alphanumeric + - / . ( ) space).",
                 "consumes": [
                     "application/json"
@@ -717,11 +709,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            }
-        },
-        "/users/{id}/availability": {
-            "get": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -729,7 +717,11 @@ const docTemplate = `{
                     {
                         "TenantID": []
                     }
-                ],
+                ]
+            }
+        },
+        "/users/{id}/availability": {
+            "get": {
                 "description": "Returns the user's current availability status including any active OOO window and optional delegate.",
                 "produces": [
                     "application/json"
@@ -773,9 +765,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            },
-            "put": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -783,7 +773,9 @@ const docTemplate = `{
                     {
                         "TenantID": []
                     }
-                ],
+                ]
+            },
+            "put": {
                 "description": "Replaces the user's availability record. Users may only update their own status unless they hold the admin role. Supports optimistic locking via expected_version. When status is \"ooo\", ooo_from and ooo_until are required; ooo_until must be after ooo_from and the window must not exceed 180 days.",
                 "consumes": [
                     "application/json"
@@ -851,11 +843,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            }
-        },
-        "/users/{id}/llm-preferences": {
-            "get": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -863,7 +851,11 @@ const docTemplate = `{
                     {
                         "TenantID": []
                     }
-                ],
+                ]
+            }
+        },
+        "/users/{id}/llm-preferences": {
+            "get": {
                 "description": "Returns the user's LLM model selection, writing tone, prompt templates, and context documents.",
                 "produces": [
                     "application/json"
@@ -907,9 +899,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            },
-            "put": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -917,7 +907,9 @@ const docTemplate = `{
                     {
                         "TenantID": []
                     }
-                ],
+                ]
+            },
+            "put": {
                 "description": "Replaces the user's LLM preferences. Users may only update their own preferences unless they hold the admin role. Supports optimistic locking via expected_version. writing_tone must be one of: formal, technical, concise, persuasive, neutral.",
                 "consumes": [
                     "application/json"
@@ -985,11 +977,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            }
-        },
-        "/users/{id}/notification-preferences": {
-            "get": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -997,7 +985,11 @@ const docTemplate = `{
                     {
                         "TenantID": []
                     }
-                ],
+                ]
+            }
+        },
+        "/users/{id}/notification-preferences": {
+            "get": {
                 "description": "Returns the user's per-event-type notification channel and urgency threshold settings.",
                 "produces": [
                     "application/json"
@@ -1041,9 +1033,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            },
-            "put": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -1051,7 +1041,9 @@ const docTemplate = `{
                     {
                         "TenantID": []
                     }
-                ],
+                ]
+            },
+            "put": {
                 "description": "Replaces all notification preferences for the user. Users may only update their own preferences unless they hold the admin role.",
                 "consumes": [
                     "application/json"
@@ -1113,11 +1105,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            }
-        },
-        "/users/{id}/signature": {
-            "put": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -1125,7 +1113,11 @@ const docTemplate = `{
                     {
                         "TenantID": []
                     }
-                ],
+                ]
+            }
+        },
+        "/users/{id}/signature": {
+            "put": {
                 "description": "Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. Returns 201 on first upload, 200 on replace. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix. Content-Type enforcement is handled by S3 at upload time (see PresignSignature); this endpoint re-reads the object to compute the hash, so any content that reached S3 has already passed the MIME check.",
                 "consumes": [
                     "application/json"
@@ -1199,9 +1191,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            },
-            "post": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -1209,7 +1199,9 @@ const docTemplate = `{
                     {
                         "TenantID": []
                     }
-                ],
+                ]
+            },
+            "post": {
                 "description": "Returns a short-lived presigned S3 PUT URL. Accepted content types: image/png, image/jpeg. The presigned URL is signed for the exact Content-Type supplied — the PUT request to S3 must include that same Content-Type header or S3 will reject the upload with 403 SignatureDoesNotMatch (MIME spoofing is prevented at the S3 layer). Maximum upload size: 1 MB (1,048,576 bytes) — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited to 10 requests per minute per user, enforced via a shared Valkey counter so the limit is consistent across all replicas. X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
                 "consumes": [
                     "application/json"
@@ -1305,9 +1297,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            },
-            "delete": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -1315,7 +1305,9 @@ const docTemplate = `{
                     {
                         "TenantID": []
                     }
-                ],
+                ]
+            },
+            "delete": {
                 "description": "Marks the signature for durable erasure (signature_erasure_pending=true); does not delete the S3 object synchronously. The signature-erasure reconciler CronJob deletes all object versions in both the primary and CRR replica buckets and clears the pending flag on confirmed erasure (LLD §8.7 K2). No-op if the user has no signature.",
                 "produces": [
                     "application/json"
@@ -1362,11 +1354,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
-            }
-        },
-        "/users:batch": {
-            "post": {
+                },
                 "security": [
                     {
                         "UserID": []
@@ -1374,7 +1362,11 @@ const docTemplate = `{
                     {
                         "TenantID": []
                     }
-                ],
+                ]
+            }
+        },
+        "/users:batch": {
+            "post": {
                 "description": "Returns profiles for up to 200 user IDs for any member of the same tenant (§5.3 — required for dashboards and assignee pickers). IDs with no matching user are listed in the \"missing\" array. The response includes a cursor-based pagination envelope (limit = IDs requested, total = profiles found, next_cursor omitted for ID-based batch). Rate limiting: 20 req/s sustained per user per replica (burst: 5). X-RateLimit-Limit reports the per-replica steady-state rate; effective global limit scales with replica count (see HPA config). X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset headers are set on every response.",
                 "consumes": [
                     "application/json"
@@ -1456,7 +1448,15 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     }
-                }
+                },
+                "security": [
+                    {
+                        "UserID": []
+                    },
+                    {
+                        "TenantID": []
+                    }
+                ]
             }
         }
     },
