@@ -18,9 +18,10 @@
 `PATCH /internal/users/:id` accepts an optional `event_time` (RFC 3339) representing when the IdP produced the change. `PatchIdentity` returns `PatchIdentityResult{User, Skipped}`:
 
 1. Load the current row (RLS-scoped).
-2. If `event_time` is present AND `event_time < users.last_idp_sync_at`, return `{User: current, Skipped: true}` — the patch is stale (out-of-order Keycloak webhook delivery).
-3. Otherwise apply the patch and `TouchLastIdpSync` (bumps `last_idp_sync_at`) in the same transaction.
-4. Handler translates `Skipped=true` into HTTP 200 with the current record and increments `iam_stale_idp_sync_skipped_total`; the client sees an idempotent no-op, not an error.
+2. **Terminal-state guard (EC-Q10 follow-up fix):** if the loaded row's `status == 'deleted'`, return `ErrUserNotFound` (404) — same idiom as `UserService.GetUser` (see "Soft-deleted user reads" below). `FindByID` returns soft-deleted rows by design (§5.4), and `PatchIdentity` previously had no check for this, unlike `Provision`'s explicit resurrection guard and `SoftDelete`'s own idempotency check. Without it, a reordered/replayed webhook — e.g. a stale `{"status":"active"}` PATCH delivered after the delete — would flip `status` away from `'deleted'` in `Update` while `deleted_at` stayed set, producing a partially-undead row. Fixed at two layers: the service-layer check here, plus a defense-in-depth `AND deleted_at IS NULL` added to `Update`'s SQL `WHERE` clause (mirroring `Upsert`'s existing resurrection guard) — a concurrent `SoftDelete` landing between `FindByID` and `Update` now makes `Update` a no-op (0 rows affected) that surfaces as the existing `ErrUserNotFound` ("user not found or already deleted") rather than silently reactivating the row.
+3. If `event_time` is present AND `event_time < users.last_idp_sync_at`, return `{User: current, Skipped: true}` — the patch is stale (out-of-order Keycloak webhook delivery).
+4. Otherwise apply the patch and `TouchLastIdpSync` (bumps `last_idp_sync_at`) in the same transaction.
+5. Handler translates `Skipped=true` into HTTP 200 with the current record and increments `iam_stale_idp_sync_skipped_total`; the client sees an idempotent no-op, not an error.
 
 ## Inbound-delegate sweep — transactional (LLD v10)
 

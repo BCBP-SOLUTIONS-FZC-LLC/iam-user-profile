@@ -78,6 +78,35 @@ func TestUserRepository_FindByID_ReturnsSoftDeletedUser(t *testing.T) {
 	assert.NotNil(t, u.DeletedAt, "deleted_at must be set")
 }
 
+// LLD §8.8.16 rev 0.49: Update's WHERE clause requires deleted_at IS NULL
+// (mirroring Upsert's ON CONFLICT ... WHERE deleted_at IS NULL resurrection
+// guard) so a soft-deleted row can never be reactivated by a reordered PATCH
+// racing a concurrent SoftDelete between the caller's FindByID and Update.
+func TestUserRepository_Update_RejectsAlreadyDeletedUser(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "toscrub@example.com")
+	repo := pgadapter.NewUserRepository(pool)
+	rc := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	require.NoError(t, repo.SoftDelete(rc, tenantID, userID))
+	deleted, err := repo.FindByID(rc, tenantID, userID)
+	require.NoError(t, err)
+
+	deleted.Status = domain.UserStatusActive
+	err = repo.Update(rc, deleted, nil)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrUserNotFound)
+
+	// Row must still read back as deleted — Update must not have applied.
+	u, err := repo.FindByID(rc, tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.UserStatusDeleted, u.Status)
+}
+
 func TestUserRepository_FindManyByIDs(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)

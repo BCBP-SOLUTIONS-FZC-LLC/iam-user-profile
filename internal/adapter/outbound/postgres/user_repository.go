@@ -250,12 +250,19 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 			user.SignatureVersionID,
 		}
 
+		// deleted_at IS NULL: same resurrection guard as Upsert's ON CONFLICT
+		// clause above — a soft-deleted row must never be written back to a
+		// non-deleted state via Update. The service layer (PatchIdentity)
+		// already checks user.Status before calling Update; this is
+		// defense-in-depth against any other/future caller that skips that
+		// check, and against the FindByID-then-Update TOCTOU window where a
+		// concurrent SoftDelete lands in between.
 		var q string
 		if expectedVersion != nil {
-			q = baseSQL + ` WHERE id = $17 AND tenant_id = $18 AND record_version = $19`
+			q = baseSQL + ` WHERE id = $17 AND tenant_id = $18 AND deleted_at IS NULL AND record_version = $19`
 			args = append(args, user.ID, user.TenantID, *expectedVersion)
 		} else {
-			q = baseSQL + ` WHERE id = $17 AND tenant_id = $18`
+			q = baseSQL + ` WHERE id = $17 AND tenant_id = $18 AND deleted_at IS NULL`
 			args = append(args, user.ID, user.TenantID)
 		}
 

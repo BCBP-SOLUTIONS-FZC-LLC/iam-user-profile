@@ -322,6 +322,34 @@ func TestPatchIdentity_UserNotFound(t *testing.T) {
 	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
 }
 
+func TestPatchIdentity_AlreadyDeletedUser_RejectedAsNotFound(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.Status = domain.UserStatusDeleted
+	repo.users[userID] = u
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(
+		repo,
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	)
+
+	// A reordered/replayed webhook attempting to reactivate a deleted user
+	// (e.g. {"status":"active"}) must not un-delete the row.
+	active := domain.UserStatusActive
+	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, Status: &active,
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, domain.ErrUserNotFound))
+	assert.Equal(t, domain.UserStatusDeleted, repo.users[userID].Status, "status must not change")
+	assert.Empty(t, pub.Events(), "no UserUpdated must be emitted")
+}
+
 // ── SoftDelete ────────────────────────────────────────────────────────────────
 
 func TestSoftDelete_SetsDeletedStatus(t *testing.T) {

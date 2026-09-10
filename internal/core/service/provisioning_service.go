@@ -181,6 +181,16 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 	if err != nil {
 		return nil, err
 	}
+	// Terminal-state guard: `deleted` never transitions back (LLD §5.4 line 559).
+	// FindByID returns soft-deleted rows by design (dashboards/audit views need
+	// them), so without this check a reordered/replayed PATCH — e.g. a stale
+	// {"status":"active"} webhook that arrives after the delete — would flip
+	// status away from 'deleted' while deleted_at stays set, producing a
+	// partially-undead row. Mirrors the identical guard in Provision (above)
+	// and UserService.GetUser (user_service.go).
+	if user.Status == domain.UserStatusDeleted {
+		return nil, domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
 
 	// Recency guard (LLD §8.8.16 L2): reject out-of-order IdP webhooks.
 	// event_time <= last_idp_sync_at means a later change has already been
