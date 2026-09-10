@@ -12,11 +12,11 @@ sequenceDiagram
 
     Note over Client,S3: Phase 1 — Request presigned upload URL
 
-    Client ->>+ Presign: POST /api/v1/users/:id/signature\n{content_type: "image/png"}
-    Note over Presign: rate limit: 10 req / 60 s per user\n(Valkey fixed-window counter — RateLimitIncr, key up:rl:sig:{tenant}:{user})\nfails open on cache error\nauthZ: self or admin
+    Client ->>+ Presign: POST /api/v1/users/:id/signature<br/>{content_type: "image/png"}
+    Note over Presign: rate limit: 10 req / 60 s per user<br/>(Valkey fixed-window counter — RateLimitIncr, key up:rl:sig:{tenant}:{user})<br/>fails open on cache error<br/>authZ: self or admin
 
     Presign ->>+ S3Store: PresignPut(ctx, tenantID, userID, contentType)
-    Note over S3Store: key = {tenantID}/{userID}/sig-{uuid}.png\nTTL = 300s
+    Note over S3Store: key = {tenantID}/{userID}/sig-{uuid}.png<br/>TTL = 300s
 
     S3Store ->>+ S3: CreatePresignedPutObjectRequest
     S3 -->>- S3Store: presigned URL
@@ -25,13 +25,13 @@ sequenceDiagram
     Presign -->>- Client: 200 {upload_url, object_key, expires_in_seconds}
 
     Note over Client,S3: Phase 2 — Client uploads directly to S3 (no proxy)
-    Client ->>+ S3: HTTP PUT {upload_url}\nContent-Type: image/png\nbody: image bytes
+    Client ->>+ S3: HTTP PUT {upload_url}<br/>Content-Type: image/png<br/>body: image bytes
     S3 -->>- Client: 200 OK (ETag, x-amz-checksum-sha256)
 
     Note over Client,DB: Phase 3 — Confirm upload and store key
 
     Note over Client,Confirm: Request field name is `sha256` (LLD §5.4 #11 rename);<br/>DB column + response field stay as `signature_image_hash`.
-    Client ->>+ Confirm: PUT /api/v1/users/:id/signature\n{object_key, sha256, expected_version?}
+    Client ->>+ Confirm: PUT /api/v1/users/:id/signature<br/>{object_key, sha256, expected_version?}
 
     Confirm ->>+ VAL: ValidateSignatureHash("sha256", hash)
     Note over VAL: must be 64 lowercase hex chars (SHA-256)
@@ -52,7 +52,7 @@ sequenceDiagram
         S3Store -->>- Confirm: serverHash
 
         alt serverHash != client hash
-            Confirm -->> Client: 422 hash_mismatch\n"SHA-256 hash does not match uploaded object"
+            Confirm -->> Client: 422 hash_mismatch<br/>"SHA-256 hash does not match uploaded object"
         else hashes match
 
             Confirm ->>+ SVC: GetUserForSignatureUpdate(ctx, tenantID, userID, objectKey, hash)
@@ -73,7 +73,7 @@ sequenceDiagram
     S3 -->>- S3Store: presigned GET URL
     S3Store -->>- Approver: 200 {url, signature_image_hash, expires_in_seconds:300}
 
-    Note over Approver: verify hash client-side if tamper detection required\nfetch fresh URL per render — do not cache presigned URL
+    Note over Approver: verify hash client-side if tamper detection required<br/>fetch fresh URL per render — do not cache presigned URL
 
     Note over Client,S3: Phase 5 — GDPR erasure (two-stage, reconciler-driven)
 

@@ -17,15 +17,15 @@ sequenceDiagram
     DB -->>- TX: row affected
 
     TX ->>+ SVC: pub.EnqueueCtx(txCtx, domainEvent)
-    SVC ->> Validator: codec.Encode(ctx, event.Type, jsonPayload)\n(Publisher discards the returned bytes — Encode is called for its\nvalidation side effect only; inner is always NoopCodec here)
-    Note over Validator: validates jsonPayload against the event's\nregistered JSON Schema (draft-07) BEFORE the outbox INSERT — fail-closed:\nan invalid payload or unregistered event type returns an error here\nand nothing is written to the outbox (whole TX rolls back).\nNo wire-format encoding happens here — the outbox always stores plain JSON\n(the *original* payload is marshaled into the envelope, not Encode's return value).
+    SVC ->> Validator: codec.Encode(ctx, event.Type, jsonPayload)<br/>(Publisher discards the returned bytes — Encode is called for its<br/>validation side effect only; inner is always NoopCodec here)
+    Note over Validator: validates jsonPayload against the event's<br/>registered JSON Schema (draft-07) BEFORE the outbox INSERT — fail-closed:<br/>an invalid payload or unregistered event type returns an error here<br/>and nothing is written to the outbox (whole TX rolls back).<br/>No wire-format encoding happens here — the outbox always stores plain JSON<br/>(the *original* payload is marshaled into the envelope, not Encode's return value).
     alt schema validation fails
         Validator -->> SVC: error
         SVC -->>- TX: error
         TX ->> DB: ROLLBACK (business row change discarded too)
     else validation passes
         Validator -->> SVC: nil
-        SVC ->>+ OB: INSERT outbox_events(\n  id           UUID v7,\n  event_type   VARCHAR,\n  payload      JSONB  — plain JSON envelope + metadata,\n  tenant_id    UUID,\n  trace_id     TEXT,\n  created_at   TIMESTAMPTZ  NOW(),\n  scheduled_at TIMESTAMPTZ  NOW()\n)
+        SVC ->>+ OB: INSERT outbox_events(<br/>  id           UUID v7,<br/>  event_type   VARCHAR,<br/>  payload      JSONB  — plain JSON envelope + metadata,<br/>  tenant_id    UUID,<br/>  trace_id     TEXT,<br/>  created_at   TIMESTAMPTZ  NOW(),<br/>  scheduled_at TIMESTAMPTZ  NOW()<br/>)
         OB -->>- SVC: inserted
 
         TX ->>+ DB: COMMIT
@@ -36,7 +36,7 @@ sequenceDiagram
     Note over Runner,Consumer: Phase 2 — Outbox polling and SNS publish (at-least-once)
 
     loop every 500ms (OUTBOX_POLL_INTERVAL)
-        Runner ->>+ OB: SELECT * FROM outbox_events\nWHERE published_at IS NULL\nORDER BY created_at\nLIMIT 50 FOR UPDATE SKIP LOCKED
+        Runner ->>+ OB: SELECT * FROM outbox_events<br/>WHERE published_at IS NULL<br/>ORDER BY created_at<br/>LIMIT 50 FOR UPDATE SKIP LOCKED
         OB -->>- Runner: unpublished events batch
 
         alt batch empty
@@ -45,27 +45,27 @@ sequenceDiagram
 
             loop for each event
                 Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher, via events.WithCodec
-                Note over Codec: GlueCodec: prepend 18-byte Glue header\n[0x03][0x00][16-byte schema version UUID (big-endian)]\nschemaVersionID fetched from GLUE_REGISTRY_NAME at startup.\nSchema names are PascalCase (UserProvisioned, UserUpdated,\nUserAvailabilityChanged, UserDeleted) — the event_type string\nIS the Glue schema name, no translation (LLD rev 0.46).\nNoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)\nApplied transiently before publish — never written back to outbox_events.
+                Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID fetched from GLUE_REGISTRY_NAME at startup.<br/>Schema names are PascalCase (UserProvisioned, UserUpdated,<br/>UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
                 Codec -->> Runner: (encoded bytes, schemaID)
-                Runner ->>+ SNS: Publish(\n  TopicArn: iam-user-events,\n  Message: JSON envelope,\n  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}\n)
+                Runner ->>+ SNS: Publish(<br/>  TopicArn: iam-user-events,<br/>  Message: JSON envelope,<br/>  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}<br/>)
                 SNS -->>- Runner: MessageID
 
-                Runner ->>+ OB: UPDATE outbox_events\nSET published_at = now()\nWHERE id = $1
+                Runner ->>+ OB: UPDATE outbox_events<br/>SET published_at = now()<br/>WHERE id = $1
                 OB -->>- Runner: marked published
 
                 alt publish fails (network / SNS unavailable)
-                    Runner ->> OB: increment attempts\nretry up to OUTBOX_MAX_ATTEMPTS (5)
-                    Note over Runner: exponential backoff with jitter\nafter max attempts → dead-letter alert
+                    Runner ->> OB: increment attempts<br/>retry up to OUTBOX_MAX_ATTEMPTS (5)
+                    Note over Runner: exponential backoff with jitter<br/>after max attempts → dead-letter alert
                 end
             end
         end
     end
 
-    SNS ->>+ SQS: fan-out to three queues (filtered by EventType MessageAttribute)\nuser-audit-q: all events\nuser-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted\nuser-wf-q: UserAvailabilityChanged · UserDeleted
+    SNS ->>+ SQS: fan-out to three queues (filtered by EventType MessageAttribute)<br/>user-audit-q: all events<br/>user-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted<br/>user-wf-q: UserAvailabilityChanged · UserDeleted
     SQS -->>- Consumer: SQS message
 
-    Consumer ->>+ DB: INSERT processed_events(id, consumer, processed_at)\nON CONFLICT DO NOTHING
-    Note over Consumer: idempotency guard — UUID v7 id is the dedup key\nprocessed_events prevents double-processing on redelivery
+    Consumer ->>+ DB: INSERT processed_events(id, consumer, processed_at)<br/>ON CONFLICT DO NOTHING
+    Note over Consumer: idempotency guard — UUID v7 id is the dedup key<br/>processed_events prevents double-processing on redelivery
     DB -->>- Consumer: idempotency checked
 
     Consumer ->>+ SQS: DeleteMessage (ACK)

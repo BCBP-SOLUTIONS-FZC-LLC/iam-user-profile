@@ -24,13 +24,13 @@ sequenceDiagram
     Pool ->>+ DB: SET LOCAL app.user_id   = '{userID}'
     Pool ->>+ DB: SET LOCAL app.tenant_id = '{tenantID}'
     Pool ->>+ DB: SET LOCAL app.roles     = '{role1,role2}'
-    Note over DB: GUC values available to RLS policies\nfor the duration of the current transaction
+    Note over DB: GUC values available to RLS policies<br/>for the duration of the current transaction
 
     Pool ->>+ DB: SELECT / UPDATE / INSERT (your query)
-    Note over DB: RLS POLICY USING (tenant_id = current_setting('app.tenant_id')::uuid)\nenforces tenant isolation at the DB layer\nfails closed: missing GUC → empty result set, not error
+    Note over DB: RLS POLICY USING (tenant_id = current_setting('app.tenant_id')::uuid)<br/>enforces tenant isolation at the DB layer<br/>fails closed: missing GUC → empty result set, not error
 
     DB -->>- Pool: rows (tenant-scoped)
 
-    Note over DB: No cross-tenant data leakage is possible\neven if application code omits a WHERE tenant_id = ? clause
+    Note over DB: No cross-tenant data leakage is possible<br/>even if application code omits a WHERE tenant_id = ? clause
 
-    Note over DB: Migration 000024 — rls_check_tenant() is STRICT with pinned search_path.\nOn violation, insert into rls_violation_log with violation_type ∈ {missing_guc, tenant_mismatch}\nplus user_id, session_role, client_addr, application_name, query_text.\nrunRLSViolationExporter (every 5m) increments iam_rls_violations_total{violation_type}.
+    Note over DB: Migration 000024 — rls_check_tenant() is STRICT with pinned search_path.<br/>On violation, insert into rls_violation_log with violation_type ∈ {missing_guc, tenant_mismatch}<br/>plus user_id, session_role, client_addr, application_name, query_text.<br/>runRLSViolationExporter (every 5m) increments iam_rls_violations_total{violation_type}.

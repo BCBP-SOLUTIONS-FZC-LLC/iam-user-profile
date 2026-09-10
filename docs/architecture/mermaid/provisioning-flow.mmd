@@ -11,11 +11,11 @@ sequenceDiagram
     KC ->>+ EC: Keycloak user.created webhook (HMAC signed)
     Note over EC: verify HMAC signature<br/>dedup: check processed_events(id, consumer)<br/>extract: user_id, tenant_id, email, username, attributes
 
-    EC ->>+ API: POST /api/v1/internal/users\n{user_id, tenant_id, email, username, display_name, ...}
-    Note over API: x-tenant-roles: iam-system\nGUCBridgeMiddleware sets RLS GUC
+    EC ->>+ API: POST /api/v1/internal/users<br/>{user_id, tenant_id, email, username, display_name, ...}
+    Note over API: x-tenant-roles: iam-system<br/>GUCBridgeMiddleware sets RLS GUC
 
     API ->>+ VAL: ValidateEmail, ValidateDisplayName, ValidateUsername
-    Note over VAL: email — RFC 5322, lowercase, max 254, TLD≥2\nusername — 3-64 chars, [a-z0-9_-] after ToLower\ndisplay_name — 1-200 chars, no control chars
+    Note over VAL: email — RFC 5322, lowercase, max 254, TLD≥2<br/>username — 3-64 chars, [a-z0-9_-] after ToLower<br/>display_name — 1-200 chars, no control chars
 
     alt validation fails
         VAL -->> API: []FieldError
@@ -26,8 +26,8 @@ sequenceDiagram
 
         API ->>+ PROV: Provision(ctx, input)
 
-        PROV ->>+ DB: INSERT users (...) ON CONFLICT (id) DO UPDATE SET ...\n  WHERE provisional = true OR keycloak fields differ
-        Note over DB: idempotent — safe to replay\nclears provisional=true flag\nrespects display_name_overridden / job_title_overridden flags
+        PROV ->>+ DB: INSERT users (...) ON CONFLICT (id) DO UPDATE SET ...<br/>  WHERE provisional = true OR keycloak fields differ
+        Note over DB: idempotent — safe to replay<br/>clears provisional=true flag<br/>respects display_name_overridden / job_title_overridden flags
         DB -->>- PROV: upserted row
 
         PROV ->>+ DB: INSERT user_llm_preferences (defaults) ON CONFLICT DO NOTHING
