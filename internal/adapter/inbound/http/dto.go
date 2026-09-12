@@ -180,7 +180,7 @@ type ProvisionRequest struct {
 // callers (manual API tests, ad-hoc integrations) should OMIT event_time — when
 // supplied but <= users.last_idp_sync_at, the patch is silently accepted as a
 // no-op (HTTP 200 with the unchanged record + response header
-// X-IdP-Sync-Skipped: true; iam_stale_idp_sync_skipped_total is incremented).
+// X-IdP-Sync-Skipped: true; iam_user_profile_stale_idp_sync_skipped_total is incremented).
 type PatchIdentityRequest struct {
 	Email             *string           `json:"email"                binding:"omitempty,max=254"               example:"alice.smith@acmecorp.com"`
 	Username          *string           `json:"username"            binding:"omitempty,min=3,max=64"         example:"alice_smith"`

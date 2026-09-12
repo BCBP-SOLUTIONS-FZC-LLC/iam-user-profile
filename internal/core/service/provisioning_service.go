@@ -170,7 +170,7 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 
 // PatchIdentityResult reports the outcome of PatchIdentity so the handler can
 // distinguish successful applies from silent recency-guard skips (needed to
-// emit iam_stale_idp_sync_skipped_total per LLD §11.2).
+// emit iam_user_profile_stale_idp_sync_skipped_total per LLD §11.2).
 type PatchIdentityResult struct {
 	User    *domain.User
 	Skipped bool // true when input.EventTime <= User.LastIdpSyncAt (LLD §8.8.16 L2)

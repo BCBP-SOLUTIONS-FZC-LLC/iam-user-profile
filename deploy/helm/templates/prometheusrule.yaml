@@ -130,7 +130,7 @@ spec:
 
         - alert: IAMUserProfileProvisioningSpike
           expr: |
-            rate(iam_users_provisioned_total[5m]) > 10
+            rate(iam_user_profile_users_provisioned_total[5m]) > 10
           for: 5m
           labels:
             severity: warning
@@ -144,8 +144,8 @@ spec:
 
     # LLD §11.2: compliance and correctness alerts.
     # These fire on the gauges/counters registered in metrics/business.go
-    # (iam_signature_erasure_pending, iam_signature_erasure_failed_total,
-    # iam_stale_idp_sync_skipped_total, iam_provisional_users_stale) and the
+    # (iam_user_profile_signature_erasure_pending, iam_user_profile_signature_erasure_failed_total,
+    # iam_user_profile_stale_idp_sync_skipped_total, iam_user_profile_provisional_users_stale) and the
     # audit rows produced by the RLS violation logger.
     - name: iam_user_profile_compliance
       rules:
@@ -154,7 +154,7 @@ spec:
           # The reconciler CronJob runs every 5m; if this gauge stays >0 for
           # 15 minutes, the reconciler is failing.
           expr: |
-            max(iam_signature_erasure_pending) > 0
+            max(iam_user_profile_signature_erasure_pending) > 0
           for: 15m
           labels:
             severity: critical
@@ -163,7 +163,7 @@ spec:
           annotations:
             summary: signature erasure backlog is not draining
             description: >-
-              iam_signature_erasure_pending has been non-zero for 15 minutes.
+              iam_user_profile_signature_erasure_pending has been non-zero for 15 minutes.
               Current backlog: {{ "{{ $value | humanize }}" }}.
               Check the signature-erasure CronJob status:
               kubectl get cronjob {{ include "iam-user-profile.fullname" . }}-signature-erasure
@@ -178,7 +178,7 @@ spec:
           # signal that a specific S3 object or IAM permission is broken,
           # not just that the queue is momentarily deep.
           expr: |
-            max(iam_signature_erasure_pending_stale) > 0
+            max(iam_user_profile_signature_erasure_pending_stale) > 0
           for: 10m
           labels:
             severity: critical
@@ -187,18 +187,18 @@ spec:
           annotations:
             summary: signature erasure has been stuck > 15 minutes for at least one user
             description: >-
-              iam_signature_erasure_pending_stale is non-zero — one or more
+              iam_user_profile_signature_erasure_pending_stale is non-zero — one or more
               users have signature_erasure_pending set for longer than the
               15-minute SLA. Rows that persist this long usually indicate a
               deterministic failure (missing IAM permission on the primary
               or replica bucket, KMS access issue, or a specific S3 object
               stuck in an inconsistent state). Split
-              iam_signature_erasure_failed_total by error_reason to route
+              iam_user_profile_signature_erasure_failed_total by error_reason to route
               the fix.
 
         - alert: IAMUserProfileSignatureErasureFailing
           expr: |
-            increase(iam_signature_erasure_failed_total[30m]) > 0
+            increase(iam_user_profile_signature_erasure_failed_total[30m]) > 0
           for: 5m
           labels:
             severity: critical
@@ -218,7 +218,7 @@ spec:
           # Non-zero rate of skipped webhooks indicates upstream reordering or
           # clock skew — usually recoverable, but warn so ops can investigate.
           expr: |
-            rate(iam_stale_idp_sync_skipped_total[10m]) > 0
+            rate(iam_user_profile_stale_idp_sync_skipped_total[10m]) > 0
           for: 10m
           labels:
             severity: warning
@@ -232,7 +232,7 @@ spec:
 
         - alert: IAMUserProfileProvisionalUsersStale
           expr: |
-            max(iam_provisional_users_stale) > 0
+            max(iam_user_profile_provisional_users_stale) > 0
           for: 15m
           labels:
             severity: warning
@@ -240,7 +240,7 @@ spec:
           annotations:
             summary: provisional users are not being enriched
             description: >-
-              iam_provisional_users_stale has been non-zero for 15 minutes.
+              iam_user_profile_provisional_users_stale has been non-zero for 15 minutes.
               The Event Consumer that enriches lazy-provisioned rows is
               either paused, misconfigured, or failing. Users experience
               missing display data on subsequent logins.

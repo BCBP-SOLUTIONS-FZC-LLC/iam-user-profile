@@ -37,7 +37,7 @@ type UserRepository interface {
 	CountSignatureErasurePending(ctx context.Context) (int64, error)
 	// CountSignatureErasurePendingStale counts users whose erasure has been
 	// pending longer than olderThan (LLD §11.2). Populates the
-	// iam_signature_erasure_pending_stale gauge; non-zero on a stable window
+	// iam_user_profile_signature_erasure_pending_stale gauge; non-zero on a stable window
 	// means the reconciler is not draining and needs operator attention.
 	CountSignatureErasurePendingStale(ctx context.Context, olderThan time.Duration) (int64, error)
 }

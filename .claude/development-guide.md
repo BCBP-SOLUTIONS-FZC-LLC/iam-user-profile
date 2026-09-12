@@ -62,7 +62,7 @@
 
 **Cross-tenant reads return 0 rows in prod:** `SYSTEM_DATABASE_URL` is unset. The reconciler, OOO expiry sweep, and compliance-metric exporters use the BYPASSRLS `sysPool` from that DSN. Without it they fall back to the app pool (RLS-enforced, no tenant GUC set) and return 0 rows. Startup logs `"SYSTEM_DATABASE_URL not set — sysPool reuses app DSN; cross-tenant queries will be RLS-filtered"` — set it to a role with `BYPASSRLS` (e.g. `user_profile_migrator` or `admin_readonly`).
 
-**Erasure reconciler failing on the replica bucket:** Check `iam_signature_erasure_failed_total{error_reason="delete_replica"}`. Root cause is usually IAM — the pod role needs `SignatureReplicaListForGDPRErasure` + `SignatureReplicaDeleteForGDPRErasure` scoped to the replica bucket ARN with `aws:ResourceTag/GDPRErasureReplica=true`. See `deploy/iam/policy.json`.
+**Erasure reconciler failing on the replica bucket:** Check `iam_user_profile_signature_erasure_failed_total{error_reason="delete_replica"}`. Root cause is usually IAM — the pod role needs `SignatureReplicaListForGDPRErasure` + `SignatureReplicaDeleteForGDPRErasure` scoped to the replica bucket ARN with `aws:ResourceTag/GDPRErasureReplica=true`. See `deploy/iam/policy.json`.
 
 ---
 

@@ -90,10 +90,10 @@ func TestRegister_LLDv10_MetricsInitialized(t *testing.T) {
 		defer func() { recover() }() //nolint:errcheck
 		metrics.Register()
 	}()
-	assert.NotNil(t, metrics.StaleIdpSyncSkipped, "iam_stale_idp_sync_skipped_total")
-	assert.NotNil(t, metrics.ProvisionalUsersStale, "iam_provisional_users_stale")
-	assert.NotNil(t, metrics.SignatureErasurePending, "iam_signature_erasure_pending")
-	assert.NotNil(t, metrics.SignatureErasureFailed, "iam_signature_erasure_failed_total")
+	assert.NotNil(t, metrics.StaleIdpSyncSkipped, "iam_user_profile_stale_idp_sync_skipped_total")
+	assert.NotNil(t, metrics.ProvisionalUsersStale, "iam_user_profile_provisional_users_stale")
+	assert.NotNil(t, metrics.SignatureErasurePending, "iam_user_profile_signature_erasure_pending")
+	assert.NotNil(t, metrics.SignatureErasureFailed, "iam_user_profile_signature_erasure_failed_total")
 	assert.NotNil(t, metrics.RLSViolations, "iam_rls_violations_total")
 }
 
@@ -137,8 +137,8 @@ func TestRegister_ConsumerMetrics_Initialized(t *testing.T) {
 		defer func() { recover() }() //nolint:errcheck
 		metrics.Register()
 	}()
-	assert.NotNil(t, metrics.ProcessedEventsDuplicates, "iam_processed_events_duplicates_total")
-	assert.NotNil(t, metrics.UnknownEventAcknowledged, "iam_unknown_event_acknowledged_total")
+	assert.NotNil(t, metrics.ProcessedEventsDuplicates, "iam_user_profile_processed_events_duplicates_total")
+	assert.NotNil(t, metrics.UnknownEventAcknowledged, "iam_user_profile_unknown_event_acknowledged_total")
 }
 
 // TestRegister_ConsumerMetrics_AreUsable proves the label sets the consumer

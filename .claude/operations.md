@@ -50,27 +50,27 @@
 - `outbox_leased_total`, `outbox_dead_letters_total` from `platform-events` (alert on DLQ rate > 0).
 - `events_oversized_event_type_label_total` (alert on rate > 0 — means event type string is malformed).
 - Custom business counters (all labelled by `version` = `BUILD_VERSION`):
-  - `iam_users_provisioned_total` — successful profile creations (Provision + lazy EnsureSelfProvisioned).
-  - `iam_users_deleted_total` — successful GDPR soft-deletions.
-  - `iam_availability_changes_total{status}` — availability status changes, labelled by new status (`available`/`busy`/`ooo`).
-  - `iam_signatures_uploaded_total` — successful signature confirmations.
-  - `iam_signatures_deleted_total` — successful signature deletions.
-  - `iam_stale_idp_sync_skipped_total` (LLD v10) — `PatchIdentity` calls where the recency guard skipped a stale IdP event (`event_time <= last_idp_sync_at`).
-  - `iam_provisional_users_stale` (LLD v10, gauge) — count of `users` rows with `provisional=true` older than the lazy-provision SLA window; scraped from a periodic query.
-  - `iam_signature_erasure_pending` (LLD v10, gauge) — count of `users` rows with `signature_erasure_pending=true`. Populated by BOTH the reconciler pod AND by `runSignatureErasurePendingExporter` in the long-running server so Prometheus sees a stable series across reconciler pod exits.
-  - `iam_signature_erasure_pending_stale` (LLD v10, gauge) — count of rows whose `signature_erasure_pending` has been true longer than the 15-min SLA. Non-zero on a stable window is a stuck-reconciler signal. Populated by `runSignatureErasurePendingExporter`.
-  - `iam_signature_erasure_failed_total{version, error_reason}` (LLD v10) — reconciler failures. `error_reason` labels: `list_error`, `delete_primary`, `delete_replica`, `clear_flag`. Alert authors must split PromQL by reason to distinguish AWS-side failures from DB-side ones.
+  - `iam_user_profile_users_provisioned_total` — successful profile creations (Provision + lazy EnsureSelfProvisioned).
+  - `iam_user_profile_users_deleted_total` — successful GDPR soft-deletions.
+  - `iam_user_profile_availability_changes_total{status}` — availability status changes, labelled by new status (`available`/`busy`/`ooo`).
+  - `iam_user_profile_signatures_uploaded_total` — successful signature confirmations.
+  - `iam_user_profile_signatures_deleted_total` — successful signature deletions.
+  - `iam_user_profile_stale_idp_sync_skipped_total` (LLD v10) — `PatchIdentity` calls where the recency guard skipped a stale IdP event (`event_time <= last_idp_sync_at`).
+  - `iam_user_profile_provisional_users_stale` (LLD v10, gauge) — count of `users` rows with `provisional=true` older than the lazy-provision SLA window; scraped from a periodic query.
+  - `iam_user_profile_signature_erasure_pending` (LLD v10, gauge) — count of `users` rows with `signature_erasure_pending=true`. Populated by BOTH the reconciler pod AND by `runSignatureErasurePendingExporter` in the long-running server so Prometheus sees a stable series across reconciler pod exits.
+  - `iam_user_profile_signature_erasure_pending_stale` (LLD v10, gauge) — count of rows whose `signature_erasure_pending` has been true longer than the 15-min SLA. Non-zero on a stable window is a stuck-reconciler signal. Populated by `runSignatureErasurePendingExporter`.
+  - `iam_user_profile_signature_erasure_failed_total{version, error_reason}` (LLD v10) — reconciler failures. `error_reason` labels: `list_error`, `delete_primary`, `delete_replica`, `clear_flag`. Alert authors must split PromQL by reason to distinguish AWS-side failures from DB-side ones.
   - `iam_rls_violations_total{violation_type}` (LLD v10) — Prometheus counter re-exported from `rls_violation_log` by the in-process exporter (see below); labels: `missing_or_invalid_guc`, `cross_tenant_access`.
 - **Compliance-metric exporters (LLD v10) — all use the `sysPool` (`SYSTEM_DATABASE_URL`, BYPASSRLS role) so cross-tenant reads succeed:**
   - `runRLSViolationExporter` — every 5 min, scrapes `rls_violation_log.occurred_at`, groups by `violation_type`, updates `iam_rls_violations_total`.
-  - `runProvisionalStaleExporter` — every 5 min, counts `users WHERE provisional AND created_at < now()-15min`, sets `iam_provisional_users_stale` gauge.
+  - `runProvisionalStaleExporter` — every 5 min, counts `users WHERE provisional AND created_at < now()-15min`, sets `iam_user_profile_provisional_users_stale` gauge.
   - `runSignatureErasurePendingExporter` — every 5 min, sets both the pending and pending-stale gauges from long-running server pods (the CronJob-only path was unreliable because the reconciler pod exits between scrapes).
 - **New / updated alerts (LLD v10):**
-  - `SignatureErasurePending` (Warning) — `iam_signature_erasure_pending > 0` for > 30 min.
-  - `SignatureErasurePendingStale` (Critical) — `iam_signature_erasure_pending_stale > 0` sustained → the reconciler is stuck; GDPR SLA is at risk.
-  - `SignatureErasureFailing` (Critical) — `rate(iam_signature_erasure_failed_total[15m]) > 0`; split by `error_reason` to route the page (`delete_replica` → IAM/CRR config; `clear_flag` → DB unreachable; etc.).
-  - `StaleIdpSyncSpike` (Warning) — `rate(iam_stale_idp_sync_skipped_total[10m])` sustained above baseline (indicates out-of-order Keycloak webhook delivery).
-  - `ProvisionalUsersStale` (Warning) — `iam_provisional_users_stale > 0` (rows stuck in `provisional=true` past SLA).
+  - `SignatureErasurePending` (Warning) — `iam_user_profile_signature_erasure_pending > 0` for > 30 min.
+  - `SignatureErasurePendingStale` (Critical) — `iam_user_profile_signature_erasure_pending_stale > 0` sustained → the reconciler is stuck; GDPR SLA is at risk.
+  - `SignatureErasureFailing` (Critical) — `rate(iam_user_profile_signature_erasure_failed_total[15m]) > 0`; split by `error_reason` to route the page (`delete_replica` → IAM/CRR config; `clear_flag` → DB unreachable; etc.).
+  - `StaleIdpSyncSpike` (Warning) — `rate(iam_user_profile_stale_idp_sync_skipped_total[10m])` sustained above baseline (indicates out-of-order Keycloak webhook delivery).
+  - `ProvisionalUsersStale` (Warning) — `iam_user_profile_provisional_users_stale > 0` (rows stuck in `provisional=true` past SLA).
   - `RLSCrossTenantAccess` (Critical) — `iam_rls_violations_total{violation_type="cross_tenant_access"}` increases at all; **pages on first occurrence** (no threshold, no `for:` window).
   - `RLSMissingGUC` (Warning) — `iam_rls_violations_total{violation_type="missing_or_invalid_guc"}` increasing (pool/middleware misconfiguration).
 

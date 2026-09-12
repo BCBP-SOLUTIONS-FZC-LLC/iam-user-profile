@@ -8,6 +8,42 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — Enterprise Platform Observability Standard: metric renames + label additions
+
+- **All 12 service-specific Prometheus metrics renamed** from `iam_*` to `iam_user_profile_*`
+  (Tier 3 naming: `<domain>_<service>_<metric>`) per the Enterprise Platform Observability
+  Standard adopted 2026-09-12. Go variable names in `internal/adapter/outbound/metrics/`
+  are unchanged — callers reference `metrics.UsersProvisioned` etc. Only the registered
+  Prometheus metric name strings changed:
+  - `iam_users_provisioned_total` → `iam_user_profile_users_provisioned_total`
+  - `iam_users_deleted_total` → `iam_user_profile_users_deleted_total`
+  - `iam_availability_changes_total` → `iam_user_profile_availability_changes_total`
+  - `iam_signatures_uploaded_total` → `iam_user_profile_signatures_uploaded_total`
+  - `iam_signatures_deleted_total` → `iam_user_profile_signatures_deleted_total`
+  - `iam_stale_idp_sync_skipped_total` → `iam_user_profile_stale_idp_sync_skipped_total`
+  - `iam_provisional_users_stale` → `iam_user_profile_provisional_users_stale`
+  - `iam_signature_erasure_pending` → `iam_user_profile_signature_erasure_pending`
+  - `iam_signature_erasure_pending_stale` → `iam_user_profile_signature_erasure_pending_stale`
+  - `iam_signature_erasure_failed_total` → `iam_user_profile_signature_erasure_failed_total`
+  - `iam_processed_events_duplicates_total` → `iam_user_profile_processed_events_duplicates_total`
+  - `iam_unknown_event_acknowledged_total` → `iam_user_profile_unknown_event_acknowledged_total`
+- **`iam_rls_violations_total` retained** as a Tier 2 domain-shared metric (identical
+  semantics across IAM services that use PostgreSQL + RLS). Differentiated via `service`
+  and `environment` const labels, not the metric name.
+- **`environment` const label added** to all business metrics (Tier 2 required label;
+  value from `APP_ENV` env var, default `"dev"`). Injected centrally in `gincommonLabels()`.
+- **Alert expressions updated** in `deploy/monitoring/app-alerts.yml` and
+  `deploy/helm/templates/prometheusrule.yaml` to use the new metric names.
+- **`deploy/monitoring/app-alerts.yml` outbox alert corrected** — now uses
+  `outbox_dead_letters_total` (from `platform-events`) matching the Helm template,
+  replacing a stale heuristic expression that relied on `iam_users_provisioned_total`.
+- **LLD §11.2 prefix decision J4** updated to reflect that the earlier `iam_` shared-prefix
+  resolution is superseded by the standard; see `docs/lld/iam-lld-user-profile.md`.
+- **CI enforcement added**: `scripts/validate-metrics.sh` + `make metrics-check` target
+  verifies Tier classification, counter `_total` suffix, no high-cardinality labels,
+  `environment` label present, and no legacy metric names in alert YAML files.
+  `make ci` now includes `metrics-check`.
+
 ### Added — Test coverage expansion, internal availability route documented
 
 - **New unit tests raising statement coverage** across several previously-thin packages:
@@ -154,9 +190,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the new codec now share a `stripGlueHeader` helper.
   ***Moved** in a later pass — see "Fixed — go-arch-lint cross-adapter dependency violations"
   below — to `internal/glueformat.DecodeCodec`; same behavior, new package.*
-- **Two new Prometheus counters**: `iam_processed_events_duplicates_total{consumer}`
+- **Two new Prometheus counters**: `iam_user_profile_processed_events_duplicates_total{consumer}`
   (incremented when the idempotency pre-check finds an already-processed
-  event — IDEMP-4) and `iam_unknown_event_acknowledged_total{consumer, event_type}`
+  event — IDEMP-4) and `iam_user_profile_unknown_event_acknowledged_total{consumer, event_type}`
   (incremented when an inbound event has no registered handler and is
   acknowledged without processing, previously logged at `Warn` with no
   metric — the log level for this case is now `Info`, since an
@@ -411,7 +447,7 @@ non-C-item alignment work.
   delegate_id IS NOT NULL` (migration 000023) supports the sweep query.
 
 - **C7 (J3) — provisional-user staleness alert.** New Prometheus gauge
-  `iam_provisional_users_stale` + alert `IAMUserProfileProvisionalUsersStale`
+  `iam_user_profile_provisional_users_stale` + alert `IAMUserProfileProvisionalUsersStale`
   in `deploy/helm/templates/prometheusrule.yaml`. Non-zero for 15 minutes
   → warn.
 
@@ -434,7 +470,7 @@ non-C-item alignment work.
   confirmed erasure. Runs as a Kubernetes CronJob every 5 minutes
   (`deploy/helm/templates/signature-erasure-cronjob.yaml`; the Dockerfile now
   bakes the `reconciler` binary alongside the server). Two new metrics:
-  `iam_signature_erasure_pending` (gauge) + `iam_signature_erasure_failed_total`
+  `iam_user_profile_signature_erasure_pending` (gauge) + `iam_user_profile_signature_erasure_failed_total`
   (counter), each with a page-level alert.
 
 - **C11 (L1) — field-level phone minimization on cross-user reads.** New
@@ -452,7 +488,7 @@ non-C-item alignment work.
   `EventTime *time.Time`. `ProvisioningService.PatchIdentity` now returns
   `PatchIdentityResult{User, Skipped}` — when `event_time <=
   users.last_idp_sync_at` the request is a 200 no-op and no `UserUpdated`
-  event fires. New counter `iam_stale_idp_sync_skipped_total` +
+  event fires. New counter `iam_user_profile_stale_idp_sync_skipped_total` +
   `IAMUserProfileStaleIdpSyncSpike` alert. Applied event_time is stamped via
   `UserRepository.TouchLastIdpSync` in the same transaction that persists the
   update.
@@ -496,8 +532,8 @@ non-C-item alignment work.
   (required, 1..1_048_576) added to the DTO.
 
 - **§11.2 metrics catalogue** — five new Prometheus series:
-  `iam_stale_idp_sync_skipped_total`, `iam_provisional_users_stale`,
-  `iam_signature_erasure_pending`, `iam_signature_erasure_failed_total`,
+  `iam_user_profile_stale_idp_sync_skipped_total`, `iam_user_profile_provisional_users_stale`,
+  `iam_user_profile_signature_erasure_pending`, `iam_user_profile_signature_erasure_failed_total`,
   `iam_rls_violations_total`. All registered in
   `internal/adapter/outbound/metrics/business.go` with `iam_` prefix
   disambiguated by Prometheus `job` label per C8.
@@ -627,15 +663,15 @@ compliance / correctness gaps surfaced by three adversarial audits.
 
 **Observability additions**
 
-- New gauge `iam_signature_erasure_pending_stale` — count of rows whose
+- New gauge `iam_user_profile_signature_erasure_pending_stale` — count of rows whose
   `signature_erasure_pending` has been true longer than the LLD §11.1
   SLA (15m). Non-zero on a stable window is a stuck-reconciler signal.
-- `iam_signature_erasure_failed_total` gains an `error_reason` label
+- `iam_user_profile_signature_erasure_failed_total` gains an `error_reason` label
   (`list_error`, `delete_primary`, `delete_replica`, `clear_flag`).
   Alert authors should split PromQL by reason.
 - New background workers in `cmd/server/main.go`:
   `runProvisionalStaleExporter` (5-min tick, populates
-  `iam_provisional_users_stale`) and `runSignatureErasurePendingExporter`
+  `iam_user_profile_provisional_users_stale`) and `runSignatureErasurePendingExporter`
   (5-min tick, populates both erasure gauges from the long-running
   pod — the CronJob-only path was unreliable because the reconciler
   pod exits between Prometheus scrapes).

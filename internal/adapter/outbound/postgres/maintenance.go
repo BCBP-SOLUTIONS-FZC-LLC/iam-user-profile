@@ -23,7 +23,7 @@ const DefaultHousekeepingBatchLimit = 1000
 // sysPool  — optional BYPASSRLS *pgcommon.Pool (no GUCProvider, so it sees
 //
 //	across every tenant) for gauge exports that read tenant tables (e.g.
-//	iam_provisional_users_stale). Falls back to pool when unset.
+//	iam_user_profile_provisional_users_stale). Falls back to pool when unset.
 type MaintenanceSweeper struct {
 	pool    *pgcommon.Pool
 	sysPool *pgcommon.Pool
@@ -116,7 +116,7 @@ func (s *MaintenanceSweeper) pruneRLSViolationLog(ctx context.Context, cutoff ti
 }
 
 // CountProvisionalStale returns the number of provisional users whose
-// creation is older than the given cutoff. Populates iam_provisional_users_stale
+// creation is older than the given cutoff. Populates iam_user_profile_provisional_users_stale
 // per LLD §11.2 J3 — used by the operator alert
 // `IAMUserProfileProvisionalUsersStale`, which fires when this metric is
 // non-zero for 15+ minutes. Runs cross-tenant with BYPASSRLS by relying on
@@ -153,7 +153,7 @@ func (s *MaintenanceSweeper) CountProvisionalStale(ctx context.Context, olderTha
 }
 
 // RLSViolationCounts returns violation-count-by-type over the given window,
-// so the caller can update the iam_rls_violations_total counter without
+// so the caller can update the iam_rls_violations_total counter (Tier 2, shared across IAM services) without
 // exposing the underlying audit table (LLD §11.2). Called every ~5m by the
 // server's background loop.
 func (s *MaintenanceSweeper) RLSViolationCounts(ctx context.Context, window time.Duration) (map[string]int64, error) {

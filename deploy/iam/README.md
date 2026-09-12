@@ -48,7 +48,7 @@ production:
    --bucket <signatures> --prefix <tenant>/<user>/signature` from within a
    debug pod.
 3. Deploy the new image + Helm chart.
-4. Watch `iam_signature_erasure_failed_total` — a non-zero rate immediately
+4. Watch `iam_user_profile_signature_erasure_failed_total` — a non-zero rate immediately
    after rollout means the policy did not apply. Roll back the CronJob (`helm
    upgrade --set signatureErasure.enabled=false`) while investigating.
 

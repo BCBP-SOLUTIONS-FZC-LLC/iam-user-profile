@@ -136,24 +136,22 @@ groups:
       # outbox runner is not draining.
       - alert: IAMUserProfileOutboxStuck
         expr: |
-          increase(iam_users_provisioned_total[30m]) > 0
-          unless
-          increase(http_requests_total{job="iam-user-profile", path="/api/v1/internal/users", method="POST", status="201"}[30m]) > 0
+          increase(outbox_dead_letters_total[30m]) > 0
         for: 15m
         labels:
           severity: warning
           team: platform
         annotations:
-          summary: iam-user-profile users provisioned but events may not be publishing
+          summary: iam-user-profile outbox events moved to dead-letter queue
           description: >-
-            Users are being provisioned but event publication cannot be confirmed.
-            Check the outbox runner logs for SNS publish errors and verify
-            SNS_TOPIC_ARN connectivity.
+            One or more outbox events have been moved to the dead-letter queue
+            (max retry attempts exceeded). Check the outbox runner logs for SNS
+            publish errors and verify SNS_TOPIC_ARN connectivity.
 
       # ── Sustained provisioning spike ─────────────────────────────────────────
       - alert: IAMUserProfileProvisioningSpike
         expr: |
-          rate(iam_users_provisioned_total[5m]) > 10
+          rate(iam_user_profile_users_provisioned_total[5m]) > 10
         for: 5m
         labels:
           severity: warning
