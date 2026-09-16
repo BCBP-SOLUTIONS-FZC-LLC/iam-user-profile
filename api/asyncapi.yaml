@@ -569,6 +569,35 @@ channels:
   # own AsyncAPI spec for iam.tenant.events — the message/schema definitions below
   # are this service's consumer-side documentation and must be kept in sync with
   # the upstream contract, not treated as authoritative for it.
+  delegationEndedQueue:
+    address: "delegation-ended-user-profile-q"
+    servers:
+      - $ref: '#/servers/sqsTenantLifecycle'
+    description: |
+      SQS queue this service consumes from. Produced by iam-delegation on
+      iam.delegation.events whenever any delegation ends (expired, cancelled,
+      reassigned, delegate_removed, review_expired, delegate_disabled).
+      Drives Gap 7 Option C: User Profile self-heals a stale delegate pointer
+      in user_availability by clearing delegate_id for the delegator, emitting
+      UserAvailabilityChanged, and evicting the Valkey cache — without depending
+      on Delegation's fire-and-forget DEL-6 HTTP call succeeding.
+      Env var: DELEGATION_EVENTS_QUEUE_URL. DLQ: delegation-ended-user-profile-q-dlq.
+    messages:
+      DelegationEnded:
+        $ref: '#/components/messages/DelegationEnded'
+    bindings:
+      sqs:
+        queue:
+          name: delegation-ended-user-profile-q
+          fifoQueue: false
+          receiveMessageWaitTime: 20
+          messageRetentionPeriod: 345600    # 4 days (seconds)
+          visibilityTimeout: 30
+          redrivePolicy:
+            deadLetterQueue:
+              name: delegation-ended-user-profile-q-dlq
+            maxReceiveCount: 5
+
   tenantOffboardedQueue:
     address: "tenant-lifecycle-user-profile-q"
     servers:

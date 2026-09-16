@@ -375,14 +375,15 @@ x-tenant-roles: iam-system
 Content-Type:   application/json
 
 {
-  "status":           "ooo",
-  "ooo_from":         "2026-07-01T00:00:00Z",
-  "ooo_until":        "2026-07-14T23:59:59Z",
-  "delegate_id":      "b2c3d4e5-...",
-  "note":             "Annual leave",
-  "expected_version": 3
+  "status":      "ooo",
+  "ooo_from":    "2026-07-01T00:00:00Z",
+  "ooo_until":   "2026-07-14T23:59:59Z",
+  "delegate_id": "b2c3d4e5-...",
+  "note":        "Annual leave"
 }
 ```
+
+> **Note on `expected_version`:** System callers such as the Delegation Service omit this field — they have no prior `GET` to obtain a version number and rely on last-writer-wins semantics, which is safe for system-driven writes. Pass `expected_version` only when you have read the current version from a preceding `GET /users/:id/availability` response.
 
 **Call order is critical:**
 1. The Delegation service validates delegate (active, same tenant).
@@ -429,7 +430,7 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
 | Event type | Data fields | When to consume |
 |------------|---------------|-----------------|
 | `UserProvisioned` | `user_id`, `email`, `username` | Seed user records in other services (Audit, AuthZ cache warmup) |
-| `UserUpdated` | `user_id`, `changed_fields[]`, `email?` | Invalidate downstream caches; re-enrich AuthZ context if `email` is present in the data |
+| `UserUpdated` | `user_id`, `changed_fields[]`, `email?`, `status?` | Invalidate downstream caches; re-enrich AuthZ context if `email` present; `status?` is included only when `"status"` appears in `changed_fields` — value is `active` \| `disabled` \| `deleted`; consumers that react to user-disable events (e.g. Delegation Service) must read this field |
 | `UserAvailabilityChanged` | `user_id`, `status`, `delegate_user_id?` | Trigger workflow reassignment; update routing tables |
 | `UserDeleted` | `user_id` | Hard-delete or anonymise references in your own tables |
 
@@ -1355,6 +1356,52 @@ SNS_TOPIC_ARN=arn:aws:sns:ap-south-1:000000000000:iam-user-events
 ```
 
 If `SNS_TOPIC_ARN` is empty, the outbox runner is a no-op — events accumulate in `outbox_events` but are not published. This is intentional for local development when you don't need downstream consumers.
+
+---
+
+## Cross-service dependencies
+
+Most read endpoints (`GET /users/:id`, `POST /users:batch`, `GET /internal/users/:id/llm-context`, availability and preferences reads) have **no** synchronous cross-service dependency — served from Postgres + Valkey only. Signature operations are the exception (see table below).
+
+### Outbound sync dependencies (this service calls)
+
+| Operation | Sync dependency | Posture | On failure |
+|---|---|---|---|
+| LLM preference write — model name validation | RAG & Generation Service (`RAG_SERVICE_URL`) — `startModelFetcher` polls in the background on a 5-minute TTL; **not** a per-request call | fail-open | Falls back to `FALLBACK_LLM_MODELS` built-in allow-list; preference write succeeds with cached or built-in model list |
+| Signature presign (`POST /users/:id/signature`) | AWS S3 — presigned PUT URL generation | fail-closed | `503`; no presigned URL returned, upload cannot proceed |
+| Signature confirm (`PUT /users/:id/signature`) | AWS S3 — `GetObject` streamed for server-side SHA-256 verification | fail-closed | `503`; upload not confirmed, `signature_key` not written to the user row |
+| Signature GET (`GET /internal/users/:id/signature`) | AWS S3 — presigned GET URL generation | fail-closed | `503`; Approver workflow service cannot render the signature |
+| Signature erasure (`DELETE /users/:id/signature`, CronJob reconciler) | AWS S3 — `DeleteAllVersions` across primary bucket (+ `S3_REPLICA_BUCKET` when set) | fail-open + durable retry | Sets / leaves `signature_erasure_pending = true`; CronJob reconciler retries every 5 min until S3 confirms full version deletion |
+
+### Services that depend on this service (inbound callers)
+
+| Caller | Endpoint(s) | Call posture | On this service being down |
+|---|---|---|---|
+| IAM Event Consumer (Keycloak `user.created`) | `POST /internal/users` | Sync HTTP, `iam-system` role | Caller retries; provisioning is idempotent — safe to replay at-least-once |
+| IAM Event Consumer (Keycloak `user.updated`) | `PATCH /internal/users/:id` | Sync HTTP, `iam-system` role | Caller retries; `event_time` recency guard prevents stale overwrites on recovery |
+| IAM Event Consumer (Keycloak `user.deleted`) | `DELETE /internal/users/:id` | Sync HTTP, `iam-system` role | Caller retries; GDPR scrub is delayed but not lost |
+| Delegation Service — Create immediate (DLG-2) | `PUT /internal/users/:id/availability` (DEL-6) — delegate OOO check + set pointer; **call order is critical**: User Profile succeeds before Delegation commits its row or emits `DelegationStarted` | Sync HTTP, `iam-system` role | **fail-closed** — `503 user_profile_unavailable`; no delegation written |
+| Delegation Service — Create future-dated (DLG-2, `scheduled`) | `PUT /internal/users/:id/availability` (DEL-6) — **not called at create time**; deferred until the `delegation-activation` CronJob promotes the row once `starts_at` is reached | — | — |
+| Delegation Service — Cancel (DLG-3) | `PUT /internal/users/:id/availability` (DEL-6) — clear delegate pointer | Sync HTTP, `iam-system` role | fail-open — cancel commits; pointer-clear omitted |
+| Delegation Service — Reassign end-leg (DLG-5) | `PUT /internal/users/:id/availability` (DEL-6) — clear old delegate's pointer | Sync HTTP, `iam-system` role | fail-open — end-leg commits; pointer-clear omitted |
+| Delegation Service — Reassign create-leg (DLG-5) | `PUT /internal/users/:id/availability` (DEL-6) — membership check + set new delegate's pointer | Sync HTTP, `iam-system` role | **fail-closed** — `503`; full reassign rolled back |
+| Delegation Service — `delegation-activation` CronJob | `PUT /internal/users/:id/availability` (DEL-6) — flip `scheduled` → `active` once `starts_at` reached | Sync HTTP, `iam-system` role | **fail-closed** — row stays `scheduled`; retried at next `*/5` run |
+| Delegation Service — `delegation-expiry` CronJob | `PUT /internal/users/:id/availability` (DEL-6) — clear pointer on expiry | Sync HTTP, `iam-system` role | self-retrying — row stays `active`; retried at next `*/5` run |
+| RAG & Generation Service (per generation request) | `GET /internal/users/:id/llm-context` | Sync HTTP, `iam-system` role; served from Valkey projection key (TTL 300 s) | RAG service should degrade to a generic system prompt; Valkey cache buffers brief outages |
+| Approver Workflow Service (document render) | `GET /internal/users/:id/signature` | Sync HTTP, `iam-system` role | Approver renders a placeholder; `404` is a valid "no signature uploaded yet" signal — not an error |
+| Any service or UI resolving user display | `GET /api/v1/users/:id`, `POST /api/v1/users:batch` | Sync HTTP; gateway-scoped roles | Callers handle `404` as "no profile yet" (default display name, assume available); batch returns `missing[]` for unknown IDs rather than `404` |
+
+### Async consumers of this service's events
+
+Services that subscribe to `iam-user-events` via SQS filter policy — not a sync dependency, but break if events stop publishing:
+
+| Subscriber queue | Events consumed | Consumer |
+|---|---|---|
+| `user-audit-q` | All four event types (catch-all, no filter) | Audit Log Service |
+| `user-authz-q` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` | AuthZ Enrichment (cache invalidation) |
+| `user-wf-q` | `UserAvailabilityChanged`, `UserDeleted` | Workflow / Delegation Service (reassignment triggers) |
+
+This service also **consumes** exactly one event itself: `TenantOffboarded` from `iam.tenant.events` (produced by Realm Provisioner), delivered via `tenant-lifecycle-user-profile-q` and driving the tenant-wide GDPR scrub (`ScrubTenant`). That queue is not a sync dependency — at-least-once SQS delivery retries until the scrub commits.
 
 ---
 

@@ -153,6 +153,42 @@ func (h *AvailabilityHandler) InternalPutAvailability(c *gin.Context) {
 	h.PutAvailability(c)
 }
 
+// InternalDeleteDelegatePointer clears the delegate_id pointer from a user's
+// availability record without changing their status. Called by the Delegation
+// Service when a delegation ends, is cancelled, or expires (Gap 3 Option B).
+//
+// @Summary      Clear delegate pointer (internal)
+// @Description  Clears only the delegate_id field on the user's availability record. Status, OOO window, and note are preserved. Idempotent — safe to retry.
+// @Tags         Internal
+// @Param        id   path      string  true  "User UUID"  format(uuid)
+// @Success      204  "No Content"
+// @Failure      400  {object}  ErrorResponse
+// @Failure      403  {object}  ErrorResponse  "caller lacks the iam-system role"
+// @Failure      404  {object}  ErrorResponse
+// @Failure      500  {object}  ErrorResponse
+// @Security     UserID
+// @Security     TenantID
+// @Router       /internal/users/{id}/availability/delegate [delete]
+func (h *AvailabilityHandler) InternalDeleteDelegatePointer(c *gin.Context) {
+	ctx := c.Request.Context()
+	rc, ok := mustRC(c)
+	if !ok {
+		return
+	}
+
+	userID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		return
+	}
+
+	if err := h.svc.ClearDelegatePointer(ctx, rc.TenantID, userID); err != nil {
+		handleError(c, err, h.log)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
 func toAvailabilityResponse(a *domain.Availability) gin.H {
 	return gin.H{
 		"user_id":        a.UserID,

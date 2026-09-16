@@ -144,4 +144,26 @@ awslocal sqs create-queue --queue-name "$TENANT_LIFECYCLE_QUEUE" --attributes "$
 echo "  Queue: $(awslocal sqs get-queue-url --queue-name "$TENANT_LIFECYCLE_QUEUE" --output text)"
 echo "  DLQ:   $TL_DLQ_URL"
 
+# ── Inbound queue: DelegationEnded (Gap 7 Option C) ─────────────────────────
+# Self-healing delegate pointer clear — User Profile reacts to DelegationEnded
+# events from iam-delegation (DELEGATION_EVENTS_QUEUE_URL) and calls
+# ClearDelegatePointer so a stale delegate_id in user_availability is fixed
+# even when Delegation's own fire-and-forget HTTP call failed.
+# The SNS subscription (iam-delegation-events → this queue) is provisioned in
+# iam-delegation's init-localstack.sh, which owns that topic.
+echo "Creating inbound delegation-events queue..."
+DEL_EVENTS_QUEUE=delegation-events-user-profile-q
+DEL_EVENTS_DLQ="${DEL_EVENTS_QUEUE}-dlq"
+DE_DLQ_URL=$(awslocal sqs create-queue --queue-name "$DEL_EVENTS_DLQ" --query QueueUrl --output text)
+DE_DLQ_ARN=$(awslocal sqs get-queue-attributes \
+  --queue-url "$DE_DLQ_URL" \
+  --attribute-names QueueArn \
+  --query 'Attributes.QueueArn' --output text)
+DE_REDRIVE=$(printf '{"deadLetterTargetArn":"%s","maxReceiveCount":"5"}' "$DE_DLQ_ARN")
+DE_REDRIVE_ESC=$(printf '%s' "$DE_REDRIVE" | sed 's/"/\\"/g')
+DE_QUEUE_ATTRS=$(printf '{"RedrivePolicy":"%s"}' "$DE_REDRIVE_ESC")
+awslocal sqs create-queue --queue-name "$DEL_EVENTS_QUEUE" --attributes "$DE_QUEUE_ATTRS" >/dev/null
+echo "  Queue: $(awslocal sqs get-queue-url --queue-name "$DEL_EVENTS_QUEUE" --output text)"
+echo "  DLQ:   $DE_DLQ_URL"
+
 echo "LocalStack initialisation complete."

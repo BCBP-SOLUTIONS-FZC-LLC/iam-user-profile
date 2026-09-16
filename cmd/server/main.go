@@ -309,6 +309,18 @@ func main() {
 		panic(fmt.Sprintf("create SQS consumer: %v", err))
 	}
 
+	// Gap 7 Option C — DelegationEnded consumer (delegation-ended-user-profile-q).
+	// Clears stale delegate pointers when iam-delegation ends a delegation,
+	// regardless of whether Delegation's own fire-and-forget DEL-6 call succeeded.
+	delEventsEnv := eventcfg.SQSConfigEnv{
+		QueueURL: os.Getenv("DELEGATION_EVENTS_QUEUE_URL"),
+		Region:   envOr("AWS_REGION", "ap-south-1"),
+	}
+	delegationConsumer, err := consumer.NewDelegationConsumer(sqsClient, delEventsEnv, log, processedEventsRepo, txRunner, availSvc)
+	if err != nil {
+		panic(fmt.Sprintf("create delegation events consumer: %v", err))
+	}
+
 	go func() {
 		if err := outboxRunner.Start(ctx); err != nil {
 			log.Error("outbox runner stopped", map[string]interface{}{"error": err.Error()})
@@ -330,6 +342,14 @@ func main() {
 		go func() {
 			if err := sqsConsumer.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				log.Error("SQS consumer stopped", map[string]interface{}{"error": err.Error()})
+			}
+		}()
+	}
+	// Gap 7 Option C: start the DelegationEnded consumer when the queue URL is set.
+	if os.Getenv("DELEGATION_EVENTS_QUEUE_URL") != "" {
+		go func() {
+			if err := delegationConsumer.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Error("delegation events consumer stopped", map[string]interface{}{"error": err.Error()})
 			}
 		}()
 	}
@@ -474,9 +494,12 @@ func main() {
 	// 3. Cancel background goroutines (OOO sweep, model fetcher, exporters).
 	cancelBackgroundWork()
 
-	// 4. Drain SQS consumer — waits for any in-flight handlers to finish.
+	// 4. Drain SQS consumers — wait for any in-flight handlers to finish.
 	if err := sqsConsumer.Stop(); err != nil {
 		log.Error("SQS consumer stop error", map[string]interface{}{"error": err.Error()})
+	}
+	if err := delegationConsumer.Stop(); err != nil {
+		log.Error("delegation events consumer stop error", map[string]interface{}{"error": err.Error()})
 	}
 
 	// 5. Close Valkey client — drains the connection pool after all cache reads
