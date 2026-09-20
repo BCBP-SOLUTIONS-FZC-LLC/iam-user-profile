@@ -97,10 +97,13 @@ and permanently corrupts the audit trail for the duration.
 
 ## Local development
 
-`scripts/init-localstack.sh` registers the four schemas under the same
-PascalCase names into LocalStack's Glue mock. LocalStack Pro is required for
-Glue; without it the script logs and continues, and the app must run with
-`GLUE_REGISTRY_NAME=""` (NoopCodec).
+`scripts/init-floci.sh` registers the four schemas under the same PascalCase
+names into floci's Glue emulation. Unlike LocalStack Community (which gated
+Glue behind a Pro licence), floci includes Glue Schema Registry in its free
+tier, so `GLUE_REGISTRY_NAME=iam-events` is the `.env-example` default and the
+real `GlueCodec` wire format runs in local dev out of the box. Set
+`GLUE_REGISTRY_NAME=""` only to fall back to `NoopCodec` for a quick local
+run without the wire-format encoding.
 
 ## Adding a new event type
 
@@ -110,7 +113,7 @@ Glue; without it the script logs and continues, and the app must run with
 2. Add the JSON schema file to `internal/eventschema/` using the snake_case
    filename convention (e.g. `user_approver_promoted.json`).
 3. Register the schema in `eventschema.ByEventType` (`internal/eventschema/schemas.go`) — both the enqueue-time `ValidatingCodec` and `cmd/server/main.go`'s Glue pre-fetch `schemaNames` list derive from this one map, so there's no separate registration step in `eventbus/`.
-4. Update `scripts/init-localstack.sh` with the new `register_schema` call.
+4. Update `scripts/init-floci.sh` with the new `register_schema` call.
 5. Run `make schema-validate` locally.
 6. Merge, then run `make schema-register` in every environment before the
    first pod that would publish the new event starts.

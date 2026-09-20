@@ -119,7 +119,7 @@ Return hits + DB rows in request order
 | `UserAvailabilityChanged` | Availability/OOO set | Workflow Service (reassignment), AuthZ |
 | `UserDeleted` | Soft-delete + PII scrub (endpoint 17) | Audit, AuthZ, Workflow (safety-net) |
 
-**Fan-out queues (local dev — `scripts/init-localstack.sh`):**
+**Fan-out queues (local dev — `scripts/init-floci.sh`):**
 
 | Queue | DLQ | SNS filter (`EventType` MessageAttribute) |
 |-------|-----|--------------------------|
@@ -127,7 +127,7 @@ Return hits + DB rows in request order
 | `user-authz-q` | `user-authz-q-dlq` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` |
 | `user-wf-q` | `user-wf-q-dlq` | `UserAvailabilityChanged`, `UserDeleted` |
 
-In production each consuming service owns its queue; `init-localstack.sh` creates them so the full publish → fan-out pipeline works in local dev without running the consuming services.
+In production each consuming service owns its queue; `init-floci.sh` creates them so the full publish → fan-out pipeline works in local dev without running the consuming services.
 
 **Consuming:**
 - **Primary provisioning path is HTTP, not SQS** — Event Consumer calls endpoints 15/16 directly (LLD §7.1).
@@ -143,7 +143,7 @@ In production each consuming service owns its queue; `init-localstack.sh` create
 - `type` — PascalCase event type string (e.g. `UserProvisioned`); also set as SNS `MessageAttribute` `EventType` for filter policies — same string, no translation
 - `time` — ISO 8601 UTC, when the event envelope was created (CloudEvents `time` field)
 - `specversion` — always `"1"` (semantic version; CloudEvents `specversion` field; set by publisher unconditionally)
-- `dataschema` — Glue schema version UUID; **absent in dev** (NoopCodec path, `GLUE_REGISTRY_NAME` unset; CloudEvents `dataschema` field)
+- `dataschema` — Glue schema version UUID; **present in local dev too** now that `.env-example` defaults `GLUE_REGISTRY_NAME=iam-events` (floci provisions Glue for free via `scripts/init-floci.sh`); absent only on the `NoopCodec` path when `GLUE_REGISTRY_NAME` is left blank (CloudEvents `dataschema` field)
 - `tenant_id` — RFC 4122 UUID; always present
 - `subject` — the entity the event is about (usually the target `user_id`); set via `events.WithSubject`
 - `actor` — UUID of the user/system that triggered the event; always present
@@ -153,7 +153,7 @@ In production each consuming service owns its queue; `init-localstack.sh` create
 
 # Glue Schema Registry Wire Format
 
-**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type. **Schema names in the registry are PascalCase** — `UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` — used verbatim as the domain event type constant, with no translation layer (`domain.GlueSchemaName` was removed; LLD rev 0.46). The source JSON schema filenames under `internal/eventschema/` remain snake_case (`user_provisioned.json`, etc.) and are the input to `schema-gov extract`/`register` — file naming is an independent convention from the wire-level event type. Schema version 1 (initial). Local dev: `init-localstack.sh` also uses `iam-events` as the registry name, but Glue is only available in LocalStack Pro; the `NoopCodec` path is used when `GLUE_REGISTRY_NAME` is unset.
+**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type. **Schema names in the registry are PascalCase** — `UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` — used verbatim as the domain event type constant, with no translation layer (`domain.GlueSchemaName` was removed; LLD rev 0.46). The source JSON schema filenames under `internal/eventschema/` remain snake_case (`user_provisioned.json`, etc.) and are the input to `schema-gov extract`/`register` — file naming is an independent convention from the wire-level event type. Schema version 1 (initial). Local dev: `scripts/init-floci.sh` also registers under `iam-events` — floci (unlike LocalStack Community, which gated Glue behind Pro) includes Glue Schema Registry in its free tier, so the real `GlueCodec` wire format runs locally by default; the `NoopCodec` path is used only when `GLUE_REGISTRY_NAME` is explicitly left blank.
 
 **Wire format (18-byte header prepended to JSON payload):**
 ```

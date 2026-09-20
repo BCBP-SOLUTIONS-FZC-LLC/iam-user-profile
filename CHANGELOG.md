@@ -8,6 +8,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — Local dev AWS emulator swapped from LocalStack to floci
+
+- **`docker-compose.yml`'s `localstack` service replaced by `floci` + a new `floci-ui`**
+  web console (`http://localhost:4503`), matching the swap `iam-org-membership` and
+  `iam-delegation` already made. floci is an open-source (MIT), always-free drop-in
+  LocalStack replacement that includes Glue Schema Registry in its free tier — local dev
+  now exercises the real `GlueCodec` wire format by default instead of falling back to
+  `NoopCodec`. `.env-example` now defaults `GLUE_REGISTRY_NAME=iam-events` /
+  `GLUE_REGISTRY_ARN` to real values and no longer has `LOCALSTACK_AUTH_TOKEN`;
+  `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` changed from `localstack`/`localstack` to
+  `test`/`test` (floci's compat image convention).
+- **`docker-compose.pro.yml` deleted** — no longer needed; floci needs no Pro-tier split
+  to get Glue.
+- **`scripts/init-localstack.sh` renamed to `scripts/init-floci.sh`** and rewritten
+  against the plain `aws` CLI (floci's compat image, not `awslocal`) — same S3 bucket,
+  SNS topic, fan-out queues, and Glue registry topology as before.
+- **`Makefile`'s `docker-up-pro` target removed.** `make docker-up` now starts
+  `floci`/`floci-ui` alongside Postgres/PgBouncer/Valkey.
+- Not changed: `test/fixtures/localstack.go`/`localstack_snssqs.go` and the e2e/postgres
+  testcontainers suites, which pull `localstack/localstack:3` directly via
+  testcontainers-go for CI — a separate concern from the `make docker-up` local dev
+  stack. No production code, API, or event schema changed.
+
 ### Added — Test coverage expansion, internal availability route documented
 
 - **New unit tests raising statement coverage** across several previously-thin packages:

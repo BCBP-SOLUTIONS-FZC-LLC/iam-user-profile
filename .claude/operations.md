@@ -168,9 +168,8 @@ Step 2 MUST come before step 3. The outbox Runner respects the ctx passed to `St
 | `S3_PRESIGN_EXPIRY_SECONDS` | `300` | Presigned PUT/GET URL lifetime |
 | `S3_REPLICA_BUCKET` | — | **LLD §8.7 K2** cross-region CRR replica bucket name. When set, `ObjectStore.DeleteAllVersions` sweeps both primary and replica during GDPR erasure (S3 does NOT replicate version-specific deletes). Leave empty for single-region deployments |
 | `S3_REPLICA_REGION` | — | Region of the replica bucket; if the replica lives in the same region as the primary, leave empty |
-| `AWS_ENDPOINT_URL` | — | LocalStack endpoint override for local dev/CI; leave empty in prod |
-| `LOCALSTACK_AUTH_TOKEN` | — | LocalStack Pro token (local dev only) |
-| `GLUE_REGISTRY_NAME` | `""` (NoopCodec) | Glue Schema Registry name. Safe to set in any environment, including with `PG_BOUNCER_MODE=true` — Glue encoding happens at SNS-publish time via `events.WithCodec` (platform-events v1.4.0), never touching the JSONB outbox. See `api-and-events.md` for details |
+| `AWS_ENDPOINT_URL` | — | floci endpoint override for local dev/CI (`http://localhost:4566`); leave empty in prod |
+| `GLUE_REGISTRY_NAME` | `iam-events` (local dev default) | Glue Schema Registry name. Safe to set in any environment, including with `PG_BOUNCER_MODE=true` — Glue encoding happens at SNS-publish time via `events.WithCodec` (platform-events v1.4.0), never touching the JSONB outbox. Non-empty by default in `.env-example` since floci includes Glue in its free tier; leave blank for `NoopCodec`. See `api-and-events.md` for details |
 | `GLUE_REGISTRY_ARN` | — | Full registry ARN (used by `schema-gov register` CI job) |
 | `SCHEMA_GOV_IMAGE` | (workflow-pinned) | Container image for `schema-gov` CLI invocations in CI |
 | `BUILD_VERSION` | `dev` | Injected at build; used as the `version` label on all custom counters |
@@ -237,7 +236,7 @@ this migration:
 | File | Purpose |
 |---|---|
 | `scripts/init-db.sql` | Local dev DB setup (roles, extensions) |
-| `scripts/init-localstack.sh` | LocalStack S3 bucket + SNS topic bootstrap |
+| `scripts/init-floci.sh` | floci S3 bucket + SNS/SQS topology + Glue registry bootstrap |
 | `scripts/patch-swagger-extensions.py` | Swagger post-processing during `make swag` |
 | `scripts/merge_coverage.py` | Merges per-suite coverage profiles for the CI gate |
 

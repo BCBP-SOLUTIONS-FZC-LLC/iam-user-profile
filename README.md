@@ -551,7 +551,7 @@ Two background workers run independently of the HTTP path and are worth knowing 
 ### Prerequisites
 
 - Go 1.26.6+
-- Docker (for PostgreSQL, Valkey, and LocalStack)
+- Docker (for PostgreSQL, Valkey, and floci)
 - `GOPRIVATE=github.com/BCBP-SOLUTIONS-FZC-LLC/*` (private modules)
 
 ### Setup
@@ -559,7 +559,7 @@ Two background workers run independently of the HTTP path and are worth knowing 
 ```bash
 make setup    # copies .env-example → .env and installs .githooks/pre-commit (run once before anything else)
 make tidy     # go mod tidy
-make docker-up  # start PostgreSQL + Valkey via docker-compose
+make docker-up  # start PostgreSQL + Valkey + floci via docker-compose
 ```
 
 ### Common commands
@@ -588,7 +588,7 @@ make docker-up  # start PostgreSQL + Valkey via docker-compose
 | `make swag-check` | Fail if regenerating Swagger docs would change `docs/swagger/` |
 | `make install-hooks` | Install local git hooks (`.githooks/` → `.git/hooks/`); also run by `make setup` |
 | `make ci` | `tidy` + `vet` + `lint` + `test-ci` + `build` (full pipeline) |
-| `make docker-up` | Start PostgreSQL + Valkey + LocalStack |
+| `make docker-up` | Start PostgreSQL + PgBouncer + Valkey + floci + floci-ui |
 | `make docker-down` | Stop containers |
 | `make clean` | Remove `bin/` artefacts |
 | `make extract-schemas` | Derive `internal/eventschema/*.json` from `api/asyncapi.yaml` (runs Docker) |
@@ -677,11 +677,11 @@ service layer  ──(same tx)──▶  outbox_events (Postgres)
                                outbox runner (500 ms poll)
                                       │
                                       ▼
-                               SNS topic: iam-user-events        (LocalStack)
+                               SNS topic: iam-user-events        (floci)
                                       │
-                               SNS fan-out to: user-audit-q, user-authz-q, user-wf-q   (LocalStack)
+                               SNS fan-out to: user-audit-q, user-authz-q, user-wf-q   (floci)
                                       │
-                               your consumer / curl / LocalStack Desktop
+                               your consumer / curl / floci-ui
 ```
 
 The outbox insert is atomic with the business write — if the HTTP request succeeds (2xx) an event **will** appear in `outbox_events`. The runner delivers it to SNS within one poll interval (default 500 ms).
@@ -692,7 +692,7 @@ The outbox insert is atomic with the business write — if the HTTP request succ
 make docker-up
 ```
 
-`docker-compose.yml` starts PostgreSQL, PgBouncer, Valkey, and LocalStack. The LocalStack init script (`scripts/init-localstack.sh`) automatically creates:
+`docker-compose.yml` starts PostgreSQL, PgBouncer, Valkey, and **floci** — an open-source (MIT), always-free AWS emulator (drop-in LocalStack replacement). Unlike LocalStack Community, floci includes Glue Schema Registry in its free tier, so the real `GlueCodec` wire format runs locally out of the box (`GLUE_REGISTRY_NAME=iam-events` is the `.env-example` default). The floci init script (`scripts/init-floci.sh`) automatically creates:
 
 | Resource | Type | ARN / URL |
 |----------|------|-----------|
@@ -708,50 +708,57 @@ The queue is subscribed to the topic with `RawMessageDelivery=true` — SQS bodi
 
 #### Step 2 — Verify SNS/SQS exist
 
-Use `awslocal` inside the LocalStack container (no local AWS CLI install needed):
+Use the plain `aws` CLI inside the floci container (no local AWS CLI install needed):
 
 ```bash
 # List SNS topics
-docker compose exec localstack \
-  awslocal sns list-topics --region ap-south-1
+docker compose exec floci \
+  aws --region ap-south-1 sns list-topics
 
 # List SQS queues
-docker compose exec localstack \
-  awslocal sqs list-queues --region ap-south-1
+docker compose exec floci \
+  aws --region ap-south-1 sqs list-queues
 
 # Check queue depth (does not consume messages)
-docker compose exec localstack \
-  awslocal sqs get-queue-attributes \
-    --queue-url http://localhost:4566/000000000000/user-audit-q \
-    --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible \
-    --region ap-south-1
+docker compose exec floci \
+  aws --region ap-south-1 sqs get-queue-attributes \
+    --queue-url http://floci:4566/000000000000/user-audit-q \
+    --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible
 ```
 
-If the init script failed (check with `docker compose logs localstack | grep ERROR`), create the resources manually:
+If the init script failed (check with `docker compose logs floci | grep -i error`), create the resources manually:
 
 ```bash
 # Create SNS topic
-docker compose exec localstack \
-  awslocal sns create-topic --name iam-user-events --region ap-south-1
+docker compose exec floci \
+  aws --region ap-south-1 sns create-topic --name iam-user-events
 
 TOPIC_ARN=arn:aws:sns:ap-south-1:000000000000:iam-user-events
 
 # Create user-audit-q (all events) and subscribe it
-QUEUE_URL=$(docker compose exec localstack \
-  awslocal sqs create-queue --queue-name user-audit-q \
-    --region ap-south-1 --query QueueUrl --output text)
+QUEUE_URL=$(docker compose exec floci \
+  aws --region ap-south-1 sqs create-queue --queue-name user-audit-q \
+    --query QueueUrl --output text)
 
-QUEUE_ARN=$(docker compose exec localstack \
-  awslocal sqs get-queue-attributes \
+QUEUE_ARN=$(docker compose exec floci \
+  aws --region ap-south-1 sqs get-queue-attributes \
     --queue-url "$QUEUE_URL" --attribute-names QueueArn \
-    --query 'Attributes.QueueArn' --output text --region ap-south-1)
+    --query 'Attributes.QueueArn' --output text)
 
-docker compose exec localstack \
-  awslocal sns subscribe \
+docker compose exec floci \
+  aws --region ap-south-1 sns subscribe \
     --topic-arn "$TOPIC_ARN" \
     --protocol sqs --notification-endpoint "$QUEUE_ARN" \
-    --attributes '{"RawMessageDelivery":"true"}' --region ap-south-1
+    --attributes RawMessageDelivery=true
 ```
+
+#### Step 2b — Verify event delivery in the browser (floci-ui)
+
+`make docker-up` also starts **floci-ui**, a web console for floci, at **http://localhost:4503**. It's a faster way to confirm an event landed on the right queue than shelling into the CLI each time:
+
+1. Open **http://localhost:4503** → sidebar → **Integration → SQS**. You'll see all the queues `init-floci.sh` provisioned (`user-audit-q`, `user-authz-q`, `user-wf-q`, `tenant-lifecycle-user-profile-q`, ...), each with a **Messages** column.
+2. Trigger an event (Step 4 below), then refresh — the matching queue's **Messages** count increments.
+3. The UI shows queue metadata (message counts, ARN, retention) only, not message bodies or SNS topics/subscriptions — see Steps 5 and 2 above for the CLI equivalents.
 
 #### Step 3 — Start the service
 
@@ -806,11 +813,10 @@ curl -s -X DELETE http://localhost:8080/api/v1/internal/users/$USER_ID \
 Everything above is the *outbound* direction (this service publishing). This service also **consumes** exactly one event — `TenantOffboarded` — on the `tenant-lifecycle-user-profile-q` queue created in Step 1. There's no local SNS topic for it (no local producer), so exercise the consumer by sending directly to the queue:
 
 ```bash
-docker compose exec localstack \
-  awslocal sqs send-message \
-    --queue-url http://localhost:4566/000000000000/tenant-lifecycle-user-profile-q \
-    --message-body "{\"id\":\"$(python3 -c 'import uuid; print(uuid.uuid4())')\",\"type\":\"TenantOffboarded\",\"source\":\"iam-realm-provisioner\",\"specversion\":\"1\",\"tenant_id\":\"$TENANT_ID\",\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"data\":{\"tenant_id\":\"$TENANT_ID\"}}" \
-    --region ap-south-1
+docker compose exec floci \
+  aws --region ap-south-1 sqs send-message \
+    --queue-url http://floci:4566/000000000000/tenant-lifecycle-user-profile-q \
+    --message-body "{\"id\":\"$(python3 -c 'import uuid; print(uuid.uuid4())')\",\"type\":\"TenantOffboarded\",\"source\":\"iam-realm-provisioner\",\"specversion\":\"1\",\"tenant_id\":\"$TENANT_ID\",\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"data\":{\"tenant_id\":\"$TENANT_ID\"}}"
 ```
 
 The service's SQS consumer picks this up, dedups on `id` against `processed_events`, and scrubs every not-already-deleted `users` row for `tenant_id` to the same PII-erased state as a per-user GDPR delete (LLD §8.7a) — no per-user `UserDeleted` event is emitted for this path. Confirm with:
@@ -825,11 +831,10 @@ docker compose exec postgres \
 
 ```bash
 # Receive up to 10 messages (makes them invisible for 30 s, does NOT delete them)
-docker compose exec localstack \
-  awslocal sqs receive-message \
-    --queue-url http://localhost:4566/000000000000/user-audit-q \
-    --max-number-of-messages 10 \
-    --region ap-south-1 | jq '.Messages[].Body | fromjson'
+docker compose exec floci \
+  aws --region ap-south-1 sqs receive-message \
+    --queue-url http://floci:4566/000000000000/user-audit-q \
+    --max-number-of-messages 10 | jq '.Messages[].Body | fromjson'
 ```
 
 Example output for a `UserProvisioned` event:
@@ -859,16 +864,16 @@ Example output for a `UserProvisioned` event:
 To delete a message after inspecting it (so it does not reappear after the visibility timeout):
 
 ```bash
-RECEIPT=$(docker compose exec localstack \
-  awslocal sqs receive-message \
-    --queue-url http://localhost:4566/000000000000/user-audit-q \
-    --max-number-of-messages 1 --region ap-south-1 \
+RECEIPT=$(docker compose exec floci \
+  aws --region ap-south-1 sqs receive-message \
+    --queue-url http://floci:4566/000000000000/user-audit-q \
+    --max-number-of-messages 1 \
     --query 'Messages[0].ReceiptHandle' --output text)
 
-docker compose exec localstack \
-  awslocal sqs delete-message \
-    --queue-url http://localhost:4566/000000000000/user-audit-q \
-    --receipt-handle "$RECEIPT" --region ap-south-1
+docker compose exec floci \
+  aws --region ap-south-1 sqs delete-message \
+    --queue-url http://floci:4566/000000000000/user-audit-q \
+    --receipt-handle "$RECEIPT"
 ```
 
 #### Step 6 — Inspect the outbox in Postgres
@@ -900,15 +905,9 @@ docker compose exec postgres \
 | `last_error` | Last SNS error string (e.g. `404 NotFound` when topic missing) |
 | Row in `outbox_dead_letters` | Exhausted `OUTBOX_MAX_ATTEMPTS` (default 5); requires manual reprocessing |
 
-#### Step 7 — (Optional) LocalStack Desktop / web UI
+#### Step 7 — Browse resources in floci-ui
 
-If you have a LocalStack Pro licence, [LocalStack Desktop](https://app.localstack.cloud) provides a visual resource browser.
-
-1. Set `LOCALSTACK_AUTH_TOKEN=<your-token>` in `.env` (never in `.env-example` — it is committed to git).
-2. Open LocalStack Desktop → **Resource Browser** → set region **`ap-south-1`**.
-3. Navigate to **SNS → Topics** or **SQS → Queues → `user-audit-q` → Send/receive messages → Poll for messages**.
-
-Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it works identically.
+See Step 2b above — floci-ui at **http://localhost:4503** is the visual resource browser for this stack (no licence or auth token needed; floci is always free). Use `docker exec ... aws` (Steps 2–5 above) for anything floci-ui doesn't show yet (message bodies, SNS topics/subscriptions).
 
 #### Troubleshooting events
 
@@ -918,8 +917,8 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `outbox_events` row has `last_error` containing `404 NotFound` | Topic ARN in `SNS_TOPIC_ARN` does not match the created topic | Verify topic exists; recreate with Step 2 commands |
 | `outbox_events` is empty after a write | Event was published and the row was pruned, **or** the write did not go through | Re-check the HTTP response code; a `2xx` guarantees the outbox row was committed |
 | Messages keep reappearing after `receive-message` | Normal — `receive-message` only hides messages (visibility timeout). Use `delete-message` to remove them permanently |
-| `NewGlueCodec` fails at startup with `prefetch glue schema ... EntityNotFoundException` | The Glue registry does not have the expected schema registered (common when `GLUE_REGISTRY_NAME` is set but LocalStack Pro / the Glue registry wasn't bootstrapped) | Run `scripts/init-localstack.sh` (dev) or `make schema-verify` (any env) to confirm the four expected schemas exist, or leave `GLUE_REGISTRY_NAME` empty to use `NoopCodec` |
-| LocalStack logs `"Header host contains invalid value"` and SNS→SQS fan-out does not work | LocalStack 3.x defaults to virtual-hosted-style queue URLs (`sqs.ap-south-1.localhost.localstack.cloud:4566`); its own SNS delivery rejects them. Fixed by `LOCALSTACK_HOST=localhost` in `docker-compose.yml` (already set) — recreate containers with `make docker-down && make docker-up` if upgrading from an older compose file |
+| `NewGlueCodec` fails at startup with `prefetch glue schema ... EntityNotFoundException` | The Glue registry does not have the expected schema registered (common when `GLUE_REGISTRY_NAME` is set but floci hasn't finished its ready-hook yet, or a schema was renamed without updating `scripts/init-floci.sh`) | Run `scripts/init-floci.sh` (dev) or `make schema-verify` (any env) to confirm the four expected schemas exist, or leave `GLUE_REGISTRY_NAME` empty to use `NoopCodec` |
+| `floci` never reports healthy / `app`'s `depends_on` hangs | `init-floci.sh` is still provisioning (~50 sequential `aws` CLI round-trips) or failed partway | Check `docker compose logs floci`; the healthcheck polls for the last resource the script creates (the `UserDeleted` Glue schema), so a slow but successful run just needs more time before retries are exhausted |
 
 ---
 
@@ -970,10 +969,10 @@ Without a Pro licence use `docker exec ... awslocal` (Steps 2–5 above) — it 
 | `SQS_WAIT_SECONDS` | `20` | `20` | Long-poll wait time |
 | `SQS_VISIBILITY_TIMEOUT` | `30s` | `30s` | Message visibility timeout while a handler runs |
 | `AWS_REGION` | `ap-south-1` | `ap-south-1` | AWS region |
-| `AWS_ACCESS_KEY_ID` | `localstack` | — | AWS credentials (use IRSA in production — reference IAM policy, Terraform snippet, and setup guide live under [`deploy/iam/`](deploy/iam/)) |
-| `AWS_SECRET_ACCESS_KEY` | `localstack` | — | AWS credentials |
-| `AWS_ENDPOINT_URL` | `http://localhost:4566` | — | LocalStack endpoint (leave unset in production) |
-| `GLUE_REGISTRY_NAME` | `iam-user-profile-registry` | — | AWS Glue Schema Registry name; omit in dev (falls back to `NoopCodec`) |
+| `AWS_ACCESS_KEY_ID` | `test` | — | AWS credentials (use IRSA in production — reference IAM policy, Terraform snippet, and setup guide live under [`deploy/iam/`](deploy/iam/)) |
+| `AWS_SECRET_ACCESS_KEY` | `test` | — | AWS credentials |
+| `AWS_ENDPOINT_URL` | `http://localhost:4566` | — | floci endpoint (leave unset in production) |
+| `GLUE_REGISTRY_NAME` | `iam-events` | `iam-events` (local dev) | AWS Glue Schema Registry name; leave blank to fall back to `NoopCodec` |
 | `GLUE_REGISTRY_ARN` | `arn:aws:glue:...` | — | Glue registry ARN for IAM policy scoping (required in production) |
 | `S3_BUCKET` | `user-profile-signatures` | — | S3 bucket for signature images |
 | `S3_PRESIGN_EXPIRY_SECONDS` | `300` | `300` | Presigned URL TTL |
@@ -1074,12 +1073,13 @@ The Helm CronJob template runs the same image with a `command: ["/reconciler"]` 
 | `postgres` | `postgres:17-alpine` | `5432` | Primary store with RLS (direct connections for migrations) |
 | `pgbouncer` | `edoburu/pgbouncer` | `5433` | Connection pooler (transaction mode) — app connects here |
 | `redis` | `valkey/valkey:8-alpine` | `6379` | Cache (Valkey is Redis-compatible) |
-| `localstack` | `localstack/localstack:4.4.0` | `4566` | S3, SNS, SQS (community edition; Glue and KMS require Pro licence) |
+| `floci` | `floci/floci:2.1.0-compat` | `4566` | S3, SNS, SQS, Glue Schema Registry — real `GlueCodec` locally, no Pro tier needed |
+| `floci-ui` | `floci/floci-ui:0.5.0` | `4503 → 4500` | Web console for `floci` — http://localhost:4503 |
 
-> **LocalStack community vs Pro:** the default `docker-compose.yml` uses the community image which supports S3, SNS, and SQS. Glue Schema Registry and KMS are Pro-only. When `GLUE_REGISTRY_NAME` is unset (the default for local dev), the service starts with `NoopCodec` — events publish as plain JSON without the Glue wire-format header. A `docker-compose.override.yml` is included for community-mode overrides and is automatically applied by `make docker-up`.
+> **floci vs LocalStack:** floci is an open-source (MIT), always-free drop-in LocalStack replacement. Unlike LocalStack Community, it includes Glue Schema Registry in its free tier, so `GLUE_REGISTRY_NAME=iam-events` is the `.env-example` default and the service runs with the real `GlueCodec` wire format locally out of the box — no Pro licence or auth token needed. Set `GLUE_REGISTRY_NAME=""` to fall back to `NoopCodec` (plain JSON, no wire-format header) instead.
 
 ```bash
-# Start all infrastructure containers (community LocalStack by default)
+# Start all infrastructure containers
 make docker-up        # equivalent to: docker compose up -d
 
 # Stop and remove containers (data volumes preserved)
@@ -1089,7 +1089,7 @@ make docker-down
 docker compose down -v
 ```
 
-The LocalStack init script (`scripts/init-localstack.sh`) automatically creates the `user-profile-signatures` S3 bucket, the `iam-user-events` SNS topic, and three fan-out SQS queues (`user-audit-q`, `user-authz-q`, `user-wf-q`) with DLQs and SNS filter subscriptions on first start. The Glue registry setup in the same script is best-effort — it is skipped gracefully when the Pro licence does not include Glue, so SNS/SQS are always created regardless.
+The floci init script (`scripts/init-floci.sh`) automatically creates the `user-profile-signatures` S3 bucket, the `iam-user-events` SNS topic, three fan-out SQS queues (`user-audit-q`, `user-authz-q`, `user-wf-q`) with DLQs and SNS filter subscriptions, the inbound `tenant-lifecycle-user-profile-q`, and the `iam-events` Glue registry + all 4 schemas on first start.
 
 ---
 
@@ -1148,13 +1148,12 @@ services:
       timeout: 5s
       retries: 5
 
-  iam-localstack:
-    image: localstack/localstack:4.4.0
-    environment:
-      SERVICES: s3
-      AWS_DEFAULT_REGION: ap-south-1
+  iam-floci:
+    # Floci — open-source (MIT), always-free AWS emulator; drop-in
+    # LocalStack replacement, Glue Schema Registry included for free.
+    image: floci/floci:2.1.0-compat
     healthcheck:
-      test: ["CMD", "awslocal", "s3", "ls"]
+      test: ["CMD", "aws", "--region", "ap-south-1", "s3", "ls"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -1174,9 +1173,9 @@ services:
       PG_SSLMODE:       disable
       VALKEY_URL:       iam-valkey:6379
       AWS_REGION:       ap-south-1
-      AWS_ACCESS_KEY_ID:     localstack
-      AWS_SECRET_ACCESS_KEY: localstack
-      AWS_ENDPOINT_URL: http://iam-localstack:4566
+      AWS_ACCESS_KEY_ID:     test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_ENDPOINT_URL: http://iam-floci:4566
       S3_BUCKET:        user-profile-signatures
       SNS_TOPIC_ARN:    arn:aws:sns:ap-south-1:000000000000:iam-user-events
       OTEL_EXPORTER_OTLP_INSECURE: "true"
@@ -1185,7 +1184,7 @@ services:
         condition: service_healthy
       iam-valkey:
         condition: service_healthy
-      iam-localstack:
+      iam-floci:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
@@ -1246,7 +1245,7 @@ If the repos are side-by-side and you only need the infrastructure (not the serv
 ```yaml
 # your-service/docker-compose.yml
 include:
-  - path: ../iam-user-profile/docker-compose.yml   # starts postgres, redis, localstack
+  - path: ../iam-user-profile/docker-compose.yml   # starts postgres, redis, floci, floci-ui
 
 services:
   your-service:
@@ -1271,7 +1270,7 @@ When services run in the same Docker Compose file (or the same network), use con
 | PostgreSQL (direct) | `iam-postgres` | `5432` |
 | PgBouncer | `iam-pgbouncer` | `5432` |
 | Valkey | `iam-valkey` | `6379` |
-| LocalStack | `iam-localstack` | `4566` |
+| floci | `iam-floci` | `4566` |
 
 When calling from the **host machine** (e.g., `curl`, Go tests, your IDE):
 
@@ -1281,7 +1280,8 @@ When calling from the **host machine** (e.g., `curl`, Go tests, your IDE):
 | PostgreSQL (direct — migrations only) | `localhost` | `5432` |
 | PgBouncer (app connections) | `localhost` | `5433` |
 | Valkey | `localhost` | `6379` |
-| LocalStack | `localhost` | `4566` |
+| floci | `localhost` | `4566` |
+| floci-ui | `localhost` | `4503` |
 
 ---
 
@@ -1341,10 +1341,10 @@ PG_PASSWORD=devpassword
 # Valkey
 VALKEY_URL=localhost:6379
 
-# AWS (LocalStack for local dev)
+# AWS (floci for local dev)
 AWS_REGION=ap-south-1
-AWS_ACCESS_KEY_ID=localstack
-AWS_SECRET_ACCESS_KEY=localstack
+AWS_ACCESS_KEY_ID=test
+AWS_SECRET_ACCESS_KEY=test
 AWS_ENDPOINT_URL=http://localhost:4566   # omit in production
 S3_BUCKET=user-profile-signatures
 ```

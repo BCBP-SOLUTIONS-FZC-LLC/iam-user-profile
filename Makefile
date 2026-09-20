@@ -65,8 +65,7 @@ help:
 	@echo "  make cover           - coverage profile + open HTML report"
 	@echo "  make cover-func      - coverage summary by function"
 	@echo "  make ci              - tidy + fmt-check + vet + lint + test-ci + build"
-	@echo "  make docker-up       - start local infra with LocalStack community (no token needed)"
-	@echo "  make docker-up-pro   - start local infra with LocalStack Pro (requires LOCALSTACK_AUTH_TOKEN in .env)"
+	@echo "  make docker-up       - start local infra with floci (S3/SNS/SQS/Glue, no token needed)"
 	@echo "  make docker-down     - stop local containers"
 	@echo "  make fmt-check       - verify gofmt formatting (no changes applied)"
 	@echo "  make mod-verify      - go mod verify (check module download integrity)"
@@ -83,7 +82,7 @@ help:
 	@echo "  make schema-pull      - pull the schema-gov Docker image"
 	@echo "  make schema-validate  - validate AsyncAPI + event schemas — 8 passes (no AWS required)"
 	@echo "  make schema-diff      - diff two schema files: CURRENT=<path> PROPOSED=<path>"
-	@echo "  make schema-register  - register event schemas to Glue (requires AWS/LocalStack)"
+	@echo "  make schema-register  - register event schemas to Glue (requires AWS/floci)"
 	@echo "  make schema-verify    - pre-deploy check: fail if PascalCase schemas are missing (requires AWS)"
 	@echo "  make schema-prune     - dry-run: list orphaned Glue schemas (requires AWS)"
 
@@ -237,14 +236,8 @@ build:
 
 .PHONY: docker-up
 docker-up:
-	@echo "Starting local PostgreSQL + PgBouncer + Valkey + LocalStack (community)..."
-	docker compose up -d postgres pgbouncer redis localstack
-
-.PHONY: docker-up-pro
-docker-up-pro:
-	@echo "Starting local PostgreSQL + PgBouncer + Valkey + LocalStack Pro (Glue + KMS)..."
-	@grep -q '^LOCALSTACK_AUTH_TOKEN=.\+' .env 2>/dev/null || { echo "ERROR: LOCALSTACK_AUTH_TOKEN not set in .env"; exit 1; }
-	docker compose -f docker-compose.yml -f docker-compose.pro.yml up -d postgres pgbouncer redis localstack
+	@echo "Starting local PostgreSQL + PgBouncer + Valkey + floci (S3/SNS/SQS/Glue)..."
+	docker compose up -d postgres pgbouncer redis floci floci-ui
 
 .PHONY: docker-down
 docker-down:
@@ -404,8 +397,8 @@ schema-prune:
 	  --registry   "$(GLUE_REGISTRY_NAME)" \
 	  $(if $(filter true,$(EXECUTE)),--execute,)
 
-# schema-register: register event schemas to Glue (requires AWS credentials or LocalStack).
-# Set AWS_ENDPOINT_URL=http://localhost:4566 in .env for LocalStack.
+# schema-register: register event schemas to Glue (requires AWS credentials or floci).
+# Set AWS_ENDPOINT_URL=http://localhost:4566 in .env for floci.
 .PHONY: schema-register
 schema-register:
 	@test -n "$(GLUE_REGISTRY_NAME)" || { \
