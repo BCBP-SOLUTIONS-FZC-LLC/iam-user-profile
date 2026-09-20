@@ -72,6 +72,17 @@ jobs:
           TESTCONTAINERS_RYUK_DISABLED: 'true'
         run: make test-ci
 
+      # Full-stack e2e suite (test/e2e/, -tags=e2e): real HTTP server +
+      # Postgres/LocalStack testcontainers, no external dependency beyond
+      # Docker. Runs after the race+coverage gate (not merged into it — e2e
+      # writes no coverage profile, matching Makefile's test-e2e target).
+      # TestE2E_EventPublishing_GlueEncoding self-skips (LocalStack Community
+      # has no Glue API) — that's expected, not a failure.
+      - name: Tests — e2e (full-stack, testcontainers)
+        env:
+          TESTCONTAINERS_RYUK_DISABLED: 'true'
+        run: make test-e2e
+
       # make test-ci already merges all three coverage profiles into coverage.out
       # via _merge-coverage. Assert the combined statement coverage meets 95%.
       # Do not lower this threshold.

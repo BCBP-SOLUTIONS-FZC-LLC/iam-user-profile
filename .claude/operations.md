@@ -184,6 +184,7 @@ GitHub Actions (`.github/workflows/`):
 1. **validate-test.yml** — on push/PR (single `test` job, steps run in sequence):
    - Race detector + coverage: unit + postgres + integration with `-race`, merges coverage profiles
    - Coverage gate: combined statement coverage ≥ 95%; uploads `coverage.out` artifact, emits `pct` output for `pr-summary`
+   - E2E: `make test-e2e` (`test/e2e/`, `-tags=e2e`) — full-stack, self-contained via Postgres/LocalStack testcontainers, no coverage profile. `TestE2E_EventPublishing_GlueEncoding` self-skips (LocalStack Community has no Glue API)
    - Architecture lint: `go-arch-lint` enforces Clean Architecture rules
    - Swagger staleness: `make swag` + diff
    - Schema sync: `schema-gov extract --check`

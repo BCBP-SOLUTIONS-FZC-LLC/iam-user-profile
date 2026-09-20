@@ -22,6 +22,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -72,11 +73,18 @@ type apiStep struct {
 func TestE2E_All18APIs_1By1_WithSQSVerification(t *testing.T) {
 	ctx := context.Background()
 
+	// Without these, the AWS SDK's default credential chain falls through to
+	// EC2 IMDS (no env/shared-config credentials found), which times out
+	// against 169.254.169.254 and makes every SNS publish fail — matching
+	// TestE2E_SNSFilterPolicies_QueueRouting / TestE2E_DLQ_PoisonMessage_E2E13.
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+
 	// Register Gin custom validators (username, phone, event_type)
 	httpadapter.RegisterValidators()
 
 	// 1. Setup Test DB & LocalStack SNS/SQS
-	pool, _, cleanupDB := fixtures.NewTestDB(ctx, t)
+	pool, rawPool, cleanupDB := fixtures.NewTestDB(ctx, t)
 	defer cleanupDB()
 
 	ls := fixtures.NewLocalStackSNSSQS(ctx, t)
@@ -138,9 +146,18 @@ func TestE2E_All18APIs_1By1_WithSQSVerification(t *testing.T) {
 	server := httptest.NewServer(router.Handler())
 	defer server.Close()
 
-	// Outbox runner to drain transactional outbox to SNS -> SQS
+	// Outbox runner to drain transactional outbox to SNS -> SQS. Uses a
+	// separate pool (no GUCProvider) from the app's RLS-enforced pool above —
+	// matches TestE2E_SNSFilterPolicies_QueueRouting's pattern; the runner's
+	// background polling has no request-scoped tenant GUC to inject.
+	runnerPool, err := pgcommon.NewPool(ctx, pgcommon.Config{
+		DSN: rawPool.Config().ConnString(),
+	})
+	require.NoError(t, err, "must create runner pool")
+	defer runnerPool.Close()
+
 	runner, err := outbox.NewRunner(outbox.Config{
-		Pool:           pool,
+		Pool:           runnerPool,
 		Publisher:      snsPublisher,
 		PollInterval:   50 * time.Millisecond,
 		BatchSize:      50,
@@ -153,7 +170,22 @@ func TestE2E_All18APIs_1By1_WithSQSVerification(t *testing.T) {
 	defer func() { cancelRunner(); _ = runner.Stop() }()
 	go func() { _ = runner.Start(runCtx) }()
 
-	time.Sleep(200 * time.Millisecond)
+	// Poll runner.Ready() rather than a fixed sleep — runner.Start() replaces
+	// readyCh under a mutex when the goroutine actually begins, so checking
+	// runner.Ready() before that happens would observe the old (never closed)
+	// channel and block forever; the short poll below avoids that race.
+	readyDeadline := time.NewTimer(30 * time.Second)
+	defer readyDeadline.Stop()
+waitReady:
+	for {
+		select {
+		case <-runner.Ready():
+			break waitReady
+		case <-readyDeadline.C:
+			t.Fatal("outbox runner did not become ready within 30s")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 
 	tenantID := uuid.New()
 	userID := uuid.New()

@@ -8,6 +8,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — E2E suite wired into CI
+
+- **`validate-test.yml`'s `test` job now runs `make test-e2e`** (`test/e2e/`, `-tags=e2e`)
+  after the existing race+coverage step. Fully self-contained via Postgres/LocalStack
+  testcontainers — no external dependency beyond Docker, same as the existing
+  postgres/integration suites. A failure here now blocks `trivy`/`smoke`/`push`/release
+  exactly like the race detector and coverage gate already do. `TestE2E_EventPublishing_GlueEncoding`
+  self-skips (LocalStack Community has no Glue API) — expected, not a failure.
+- **Fixed a real bug found while validating this wiring:** `TestE2E_All18APIs_1By1_WithSQSVerification`
+  never set `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, unlike its sibling e2e tests
+  (`TestE2E_SNSFilterPolicies_QueueRouting`, `TestE2E_DLQ_PoisonMessage_E2E13`). Without
+  them the AWS SDK's default credential chain fell through to EC2 IMDS, which timed out
+  against `169.254.169.254` on every SNS publish attempt — the outbox runner retried
+  silently (no `Warn`/`Error` log, since the runner only logs poll-cycle failures, not
+  per-message publish failures) and every step's SQS-delivery assertion failed. Fixed by
+  adding the same `t.Setenv` calls. Also switched the test's outbox runner to its own
+  pool (no `GUCProvider`) and to polling `runner.Ready()` instead of a fixed sleep before
+  issuing requests, matching `TestE2E_SNSFilterPolicies_QueueRouting`'s established
+  pattern — belt-and-suspenders, not itself the fix for the credential issue.
+- **`README.md`/`.claude/operations.md`/`ARCHITECTURE.md`** updated to describe the new
+  CI step and document `TestE2E_All18APIs_1By1_WithSQSVerification` (previously undocumented).
+
 ### Fixed — Outbox retention conflated with dedup-ledger TTL; observability/library-boundary gaps
 
 - **Outbox pruning used `PROCESSED_EVENTS_TTL_DAYS` instead of its own retention setting.**

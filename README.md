@@ -1024,20 +1024,21 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 
 GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 
-**`validate-test` job** (single job — every step below runs in sequence, so a race-detector failure or a coverage-gate failure both block everything downstream):
+**`validate-test` job** (single job — every step below runs in sequence, so a race-detector failure, an e2e failure, or a coverage-gate failure all block everything downstream):
 1. Race detector + coverage — unit + postgres + integration with `-race`, then merge coverage profiles
 2. Coverage gate — combined statement coverage must be **≥ 95%**; uploads `coverage.out` as an artifact and emits a `pct` output consumed by the PR summary
-3. Architecture lint — `go-arch-lint` (binary cached) enforces Clean Architecture dependency rules
-4. Swagger staleness check — `make swag` + assert `docs/swagger/` is up to date
-5. Event schema sync — `schema-gov extract --check` verifies `internal/eventschema/*.json` matches `api/asyncapi.yaml`
+3. E2E — `make test-e2e` (full-stack, real HTTP server + Postgres/LocalStack testcontainers, no external dependency beyond Docker). Writes no coverage profile, so it doesn't feed the gate above; `TestE2E_EventPublishing_GlueEncoding` self-skips since LocalStack Community has no Glue API
+4. Architecture lint — `go-arch-lint` (binary cached) enforces Clean Architecture dependency rules
+5. Swagger staleness check — `make swag` + assert `docs/swagger/` is up to date
+6. Event schema sync — `schema-gov extract --check` verifies `internal/eventschema/*.json` matches `api/asyncapi.yaml`
 
 **`validate-quality` job:**
-6. Format — `gofmt`
-7. Tidy drift — `go mod tidy` + diff check
-8. Vet — `go vet ./...`
-9. Lint — `golangci-lint` (with inline GHA annotations)
-10. Vulnerability scan — `govulncheck`
-11. Module integrity — `go mod verify`
+7. Format — `gofmt`
+8. Tidy drift — `go mod tidy` + diff check
+9. Vet — `go vet ./...`
+10. Lint — `golangci-lint` (with inline GHA annotations)
+11. Vulnerability scan — `govulncheck`
+12. Module integrity — `go mod verify`
 
 **Additional CI jobs:**
 - `build-image` — lints the Dockerfile (Hadolint + `.dockerignore` check) as its first steps, then a Docker Buildx build cached to GHA + GHCR registry cache (fork-safe); `linux/amd64` only. A lint failure exits before the build starts — no separate lint job/job-minute.
