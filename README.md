@@ -989,6 +989,7 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | `OUTBOX_PUBLISH_TIMEOUT` | `10s` | (platform default) | Per-message publish timeout for SNS calls |
 | `OUTBOX_STARTUP_JITTER` | `2s` | `0` | Random delay before the first outbox poll cycle (prevents thundering herd on deployment) |
 | `OUTBOX_CLAIM_LEASE_DURATION` | `10m` | `10m` | How long the outbox runner leases a batch before another runner can claim it |
+| `OUTBOX_RETENTION_DAYS` | `8` | `8` | Days to retain published `outbox_events` rows before `PrunePublished` deletes them. Independent of `PROCESSED_EVENTS_TTL_DAYS` — one is the outbox's own retention, the other is the SQS consumer's dedup ledger |
 | `SIGNATURE_ERASURE_RECONCILE_BATCH` | `100` | `100` | Max user rows processed per signature-erasure reconcile tick |
 | `PROCESSED_EVENTS_TTL_DAYS` | `8` | `8` | Days to retain processed SQS event IDs in `processed_events` before pruning (PE-1: strictly > 7-day SQS lifetime) |
 | `CACHE_TTL_SECONDS` | `300` | `300` | Base TTL in seconds for Valkey cache entries (actual TTL = base ± 30 s jitter) |

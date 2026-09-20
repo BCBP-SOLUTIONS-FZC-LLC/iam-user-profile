@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/eventschema"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -101,6 +102,6 @@ func TestNewValidatingCodec_SchemaCompileError(t *testing.T) {
 	eventschema.ByEventType[badKey] = []byte("{invalid json — forces compileSchema to fail")
 	t.Cleanup(func() { delete(eventschema.ByEventType, badKey) })
 
-	_, err := NewValidatingCodec(NoopCodec{})
+	_, err := NewValidatingCodec(events.NoopCodec{})
 	require.Error(t, err, "NewValidatingCodec must return error when a schema entry is invalid")
 }

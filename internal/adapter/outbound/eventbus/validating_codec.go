@@ -38,7 +38,7 @@ type SchemaValidator = ValidatingCodec
 // rather than silently publishing malformed events).
 func NewValidatingCodec(inner events.Codec) (*ValidatingCodec, error) {
 	if inner == nil {
-		inner = NoopCodec{}
+		inner = events.NoopCodec{}
 	}
 	c := &ValidatingCodec{inner: inner, schemas: make(map[string]*jsonschema.Schema, len(eventschema.ByEventType))}
 	compiler := jsonschema.NewCompiler()
@@ -53,9 +53,9 @@ func NewValidatingCodec(inner events.Codec) (*ValidatingCodec, error) {
 }
 
 // NewSchemaValidator compiles the four event schemas and returns a
-// ValidatingCodec wrapping NoopCodec — the production enqueue path.
+// ValidatingCodec wrapping platform-events NoopCodec — the production enqueue path.
 func NewSchemaValidator() (*ValidatingCodec, error) {
-	return NewValidatingCodec(NoopCodec{})
+	return NewValidatingCodec(events.NoopCodec{})
 }
 
 func compileSchema(compiler *jsonschema.Compiler, name string, raw []byte) (*jsonschema.Schema, error) {

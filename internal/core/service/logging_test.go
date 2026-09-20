@@ -27,20 +27,17 @@ func (r *recordingLogger) Warn(msg string, fields map[string]interface{}) {
 }
 func (r *recordingLogger) Error(string, map[string]interface{}) {}
 
-// Covers the "no log injected" branch — logCtx falls back to slog.Default()
-// so services built without WithLogger (most unit tests) behave exactly as
-// before this package gained port.Logger support.
-func TestLogCtx_NilLogger_FallsBackToSlogDefault(t *testing.T) {
+// Covers the "no log injected" branch — nil is a no-op (never slog.Default()),
+// matching iam-org-membership's SlogStyleLogger.
+func TestLogCtx_NilLogger_IsNoOp(t *testing.T) {
 	t.Parallel()
-	// Warn must not panic when log is nil; there is no return value to
-	// assert on for the slog.Default() path, so this only proves it's safe.
 	assert.NotPanics(t, func() {
 		logCtx(context.Background(), nil).Warn("msg", "k", "v")
 	})
 }
 
 // Covers the "with injected logger" branch — every Warn call reaches the
-// injected port.Logger, not slog.Default().
+// injected port.Logger (platform-gincommon Zap in production).
 func TestLogCtx_WithLogger_DelegatesToInjectedLogger(t *testing.T) {
 	t.Parallel()
 	rec := &recordingLogger{}

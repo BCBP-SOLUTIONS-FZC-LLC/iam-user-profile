@@ -28,8 +28,8 @@ func NewSignatureErasureService(users port.UserRepository, store port.ObjectStor
 
 // WithLogger attaches log so per-row erasure-failure warnings route through
 // the same Zap-backed sink as the rest of the service (see logCtx).
-// Optional — nil is a valid value (the default), in which case those
-// warnings fall back to slog.Default().
+// Optional — nil is a no-op (never slog.Default()); production always
+// injects platform-gincommon's logger.NewLogger.
 func (s *SignatureErasureService) WithLogger(log port.Logger) *SignatureErasureService {
 	s.log = log
 	return s

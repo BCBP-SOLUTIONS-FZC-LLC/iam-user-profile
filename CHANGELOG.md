@@ -8,6 +8,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Outbox retention conflated with dedup-ledger TTL; observability/library-boundary gaps
+
+- **Outbox pruning used `PROCESSED_EVENTS_TTL_DAYS` instead of its own retention setting.**
+  `runMaintenanceSweep` (`cmd/server/main.go`) called `runner.PrunePublished` with the SQS
+  consumer's dedup-ledger TTL — a value with no relationship to how long published
+  `outbox_events` rows should be kept. Added a dedicated `OUTBOX_RETENTION_DAYS` env var
+  (default `8`, documented in `README.md`/`.claude/operations.md`, wired into
+  `.env-example` and `deploy/helm/values.yaml`) and pass it to `PrunePublished` instead.
+- **`cmd/reconciler/main.go` never wired Postgres pool/query metrics onto gincommon's
+  registerer**, unlike `cmd/server`. Added `pgmetrics.InitWithRegisterer(serviceName,
+  buildVersion, gincommon.MetricsRegisterer())` so the reconciler's DB metrics are
+  collected the same way the server's are.
+- **Logs could silently bypass the gincommon-backed sink.** `internal/core/service/logging.go`'s
+  `contextLogger` fell back to `slog.Default()` (writing to stderr via Go's stdlib `log/slog`,
+  not through `platform-gincommon`) whenever a service was constructed without `WithLogger`.
+  Removed the fallback — a nil logger is now a true no-op, matching `iam-org-membership`'s
+  convention. Production wiring always calls `WithLogger` with gincommon's `logger.NewLogger`,
+  so this only changes behavior for services built without it (mostly tests).
+- **Duplicate local interfaces removed** in favor of the single `internal/core/port` versions:
+  `service.TxRunner` (`internal/core/service/helpers.go`) and `postgres.Logger`
+  (`internal/adapter/outbound/postgres/logger_adapter.go`) were structurally identical
+  to `port.TxRunner`/`port.Logger` and are now just that type directly.
+- **`internal/adapter/outbound/eventbus/codec.go` defined its own `NoopCodec`**, duplicating
+  `platform-events/pkg/events.NoopCodec` byte-for-byte. Removed the local type; every call
+  site (production and tests) now uses `events.NoopCodec` directly.
+
 ### Changed — Local dev AWS emulator swapped from LocalStack to floci
 
 - **`docker-compose.yml`'s `localstack` service replaced by `floci` + a new `floci-ui`**

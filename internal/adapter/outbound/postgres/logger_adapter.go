@@ -1,37 +1,27 @@
 package postgres
 
 import (
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/domain"
 )
 
-// Logger is the structured logging interface LoggerAdapter wraps. Matches
-// gincommon's own port.Logger shape (Debug/Info/Warn/Error(msg, fields)) so
-// the same Zap-backed logger built in main.go can be passed straight
-// through, with no further adapter needed on the caller's side.
-type Logger interface {
-	Debug(msg string, fields map[string]interface{})
-	Info(msg string, fields map[string]interface{})
-	Warn(msg string, fields map[string]interface{})
-	Error(msg string, fields map[string]interface{})
-}
-
 // LoggerAdapter implements platform-pgcommon's pkg/domain.Logger (Debug/Info/
-// Warn/Error(msg, ...domain.Field)) on top of a Logger. Before pgcommon
+// Warn/Error(msg, ...domain.Field)) on top of port.Logger. Before pgcommon
 // v1.2.0, Config.Logger/migrate.Runner.Logger were typed against pgcommon's
 // unexported internal port.Logger — whose methods took a struct from an
 // internal package — making them structurally impossible for any external
 // module to implement. v1.2.0 retyped those fields against the new public
 // domain.Logger, so pgcommon's slow-query logging and migration log output
-// can now be routed into this service's own Zap-backed sink instead of
-// going nowhere.
+// can now be routed into this service's Zap-backed sink (platform-gincommon
+// logger.NewLogger) instead of going nowhere.
 type LoggerAdapter struct {
-	log Logger
+	log port.Logger
 }
 
 var _ domain.Logger = LoggerAdapter{}
 
 // NewLoggerAdapter wraps log as a pgcommon domain.Logger.
-func NewLoggerAdapter(log Logger) LoggerAdapter {
+func NewLoggerAdapter(log port.Logger) LoggerAdapter {
 	return LoggerAdapter{log: log}
 }
 

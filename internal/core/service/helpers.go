@@ -14,11 +14,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// TxRunner abstracts the transaction boundary (implemented by postgres adapter).
-type TxRunner interface {
-	RunInTx(ctx context.Context, fn func(ctx context.Context) error) error
-}
-
 // cachedUserProfile is the JSON envelope stored in Valkey for the user cache key.
 type cachedUserProfile struct {
 	User  *domain.User         `json:"user"`

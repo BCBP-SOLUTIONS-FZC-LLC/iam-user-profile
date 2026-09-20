@@ -190,7 +190,10 @@ func main() {
 	sqsClient := sqs.NewFromConfig(awsCfg, sqsOpts...)
 	glueClient := glue.NewFromConfig(awsCfg, glueOpts...)
 
-	enqueueCodec, err := eventbusadapter.NewValidatingCodec(eventbusadapter.NoopCodec{})
+	// Enqueue-time codec: platform-events NoopCodec + local ValidatingCodec
+	// (JSON Schema fail-closed). Glue wire encoding is applied later on the
+	// SNS publish path via events.WithCodec — outbox stores plain JSON.
+	enqueueCodec, err := eventbusadapter.NewValidatingCodec(events.NoopCodec{})
 	if err != nil {
 		panic(fmt.Sprintf("init validating codec: %v", err))
 	}
@@ -318,9 +321,15 @@ func main() {
 	if n, err := strconv.Atoi(os.Getenv("PROCESSED_EVENTS_TTL_DAYS")); err == nil && n > 0 {
 		processedEventsTTL = time.Duration(n) * 24 * time.Hour
 	}
+	// Outbox prune retention is independent of the consumer dedup ledger
+	// (matches iam-org-membership OUTBOX_RETENTION_DAYS → PrunePublished).
+	outboxRetention := 8 * 24 * time.Hour
+	if n, err := strconv.Atoi(os.Getenv("OUTBOX_RETENTION_DAYS")); err == nil && n > 0 {
+		outboxRetention = time.Duration(n) * 24 * time.Hour
+	}
 	go runOOOSweep(ctx, availSvc, log)
 	sweeper := pgadapter.NewMaintenanceSweeper(pool).WithSysPool(sysPool)
-	go runMaintenanceSweep(ctx, sweeper, outboxRunner, processedEventsTTL, log)
+	go runMaintenanceSweep(ctx, sweeper, outboxRunner, processedEventsTTL, outboxRetention, log)
 	go runRLSViolationExporter(ctx, sweeper, log)
 	go runProvisionalStaleExporter(ctx, sweeper, log)
 	go runSignatureErasurePendingExporter(ctx, userRepo, log)
@@ -680,7 +689,7 @@ func validateRequiredEnv(appEnv string) {
 	}
 }
 
-func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, runner *outbox.Runner, processedEventsTTL time.Duration, log port.Logger) {
+func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, runner *outbox.Runner, processedEventsTTL, outboxRetention time.Duration, log port.Logger) {
 	const (
 		interval         = 24 * time.Hour
 		rlsLogTTL        = 30 * 24 * time.Hour
@@ -702,7 +711,8 @@ func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSwee
 					"rls_log_deleted":          rlsDel,
 				})
 			}
-			pruned, err := runner.PrunePublished(ctx, processedEventsTTL, outboxPruneLimit)
+			// platform-events owns outbox prune — never hand-roll DELETE FROM outbox_events.
+			pruned, err := runner.PrunePublished(ctx, outboxRetention, outboxPruneLimit)
 			if err != nil {
 				log.Error("outbox prune error", map[string]any{"error": err.Error()})
 			} else {

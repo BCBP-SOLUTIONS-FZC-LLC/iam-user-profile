@@ -28,6 +28,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/logger"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgmetrics"
 )
 
 func main() {
@@ -44,17 +45,21 @@ func main() {
 	defer func() { _ = gincommon.Shutdown(log) }()
 
 	serviceName := envOr("APP_NAME", "iam-user-profile-reconciler")
+	buildVersion := envOr("BUILD_VERSION", "dev")
 	// Prime gincommon's metrics-init API so Register() picks up
 	// {service, version} const labels, matching cmd/server and
-	// iam-realm-provisioner's reconciler. There is no /metrics listener
+	// iam-org-membership's reconciler. There is no /metrics listener
 	// on this CronJob; the collectors still have to exist because the
 	// job increments them.
 	_ = gincommon.ObservabilityMiddlewares(gincommon.Config{
 		Logger:       log,
 		ServiceName:  serviceName,
-		BuildVersion: envOr("BUILD_VERSION", "dev"),
+		BuildVersion: buildVersion,
 	})
 	metrics.Register()
+	// pgcommon pool/query metrics share gincommon's registerer (same as
+	// cmd/server and iam-org-membership reconciler).
+	pgmetrics.InitWithRegisterer(serviceName, buildVersion, gincommon.MetricsRegisterer())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()

@@ -11,6 +11,7 @@ import (
 
 	eventbus "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -65,7 +66,7 @@ func TestGlueCodec_WithLogger_NilLogger(t *testing.T) {
 // returns the input bytes as json.RawMessage.
 func TestValidatingCodec_Decode_DelegatesToInner(t *testing.T) {
 	t.Parallel()
-	vc, err := eventbus.NewValidatingCodec(eventbus.NoopCodec{})
+	vc, err := eventbus.NewValidatingCodec(events.NoopCodec{})
 	require.NoError(t, err)
 
 	payload := json.RawMessage(`{"user_id":"aabbccdd-0000-0000-0000-000000000001"}`)

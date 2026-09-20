@@ -77,7 +77,7 @@ func ApplyStatementTimeout(dsn string) string {
 // ConfigFromEnv so sysPool and the app pool share one env-driven source
 // of truth. Tracer is left unset — call sites wire NewOTelTracer so
 // db.query spans export through gincommon's TracerProvider.
-func SystemPoolConfig(dsn string, log Logger) pgcommon.Config {
+func SystemPoolConfig(dsn string, log port.Logger) pgcommon.Config {
 	cfg, _ := pgcommon.ConfigFromEnv()
 	cfg.DSN = ApplyStatementTimeout(dsn)
 	cfg.GUCProvider = nil
@@ -118,7 +118,7 @@ func MigrationDSNFromEnv() string {
 	return DSNFromEnv()
 }
 
-// TxRunner wraps pgcommon.Pool to implement service.TxRunner.
+// TxRunner wraps pgcommon.Pool to implement port.TxRunner.
 // When a port.EventPublisher is provided it is injected into the transaction
 // context so services can call port.EventPublisherFromContext(txCtx).
 type TxRunner struct {

@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"log/slog"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
@@ -17,12 +16,11 @@ import (
 // to remember to attach the correlation fields by hand.
 //
 // log is the owning service's injected port.Logger (see WithLogger on each
-// *Service type) and may be nil — services built without WithLogger (e.g.
-// most unit tests, which don't assert on log output) fall back to
-// slog.Default(), preserving this package's pre-injection behavior exactly.
-// Production wiring (cmd/server/main.go, cmd/reconciler/main.go) always
-// calls WithLogger, so real traffic logs through the same Zap-backed sink
-// (platform-gincommon's logger.NewLogger) as the HTTP and consumer layers.
+// *Service type) and may be nil — a nil log is a no-op (never slog.Default()),
+// matching iam-org-membership's SlogStyleLogger. Production wiring
+// (cmd/server/main.go, cmd/reconciler/main.go) always calls WithLogger with
+// platform-gincommon's Zap logger.NewLogger, so real traffic logs through
+// the same sink as the HTTP and consumer layers.
 type contextLogger struct {
 	log  port.Logger
 	base []any
@@ -49,7 +47,6 @@ func logCtx(ctx context.Context, log port.Logger) contextLogger {
 // merged with the correlation attributes captured at logCtx time.
 func (l contextLogger) Warn(msg string, kv ...any) {
 	if l.log == nil {
-		slog.Warn(msg, append(append([]any{}, l.base...), kv...)...)
 		return
 	}
 	fields := make(map[string]interface{}, (len(l.base)+len(kv))/2)
