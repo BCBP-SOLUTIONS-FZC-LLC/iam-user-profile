@@ -6,13 +6,17 @@
 #
 #   1. Counter metrics MUST end with _total
 #   2. Histogram metrics MUST end with _seconds
-#   3. Platform-shared metrics (platform_*) MUST NOT encode a service name
-#   4. Domain-shared IAM metrics (iam_*) MUST NOT encode a service name
+#   3. Platform-shared metrics (platform_*) MUST NOT encode a service name in
+#      the metric name — differentiate via the `domain`, `service`, `environment`
+#      const labels only. Approved Tier 1 names are listed in PLATFORM_APPROVED.
+#   4. Platform-shared metrics MUST carry a `domain` const label (centrally
+#      injected via platformLabels() — this check ensures it stays wired).
+#   5. Domain-shared IAM metrics (iam_*) MUST NOT encode a service name
 #      EXCEPT for Tier 3 service-specific metrics (iam_user_profile_*)
-#   5. No banned high-cardinality label names in metric registrations
-#   6. No legacy unprefixed metric names (iam_users_*, iam_signatures_*, etc.)
+#   6. No banned high-cardinality label names in metric registrations
+#   7. No legacy unprefixed metric names (iam_users_*, iam_signatures_*, etc.)
 #      that violate the Tier 3 iam_user_profile_* naming standard
-#   7. Alert expressions in YAML must use the current metric names
+#   8. Alert expressions in YAML must use the current metric names
 #
 # Exit 0 = all checks pass. Exit 1 = one or more violations found.
 set -euo pipefail
@@ -58,13 +62,58 @@ awk '
   /^\}/ { in_hist=0 }
 ' "$METRICS_FILE" | grep -q "^BAD_HISTOGRAM:" && err "Histogram metric without _seconds suffix found in $METRICS_FILE"
 
-# ── 3. Platform-shared metrics must not encode a service name ─────────────────
+# ── 3. Platform-shared metric names: no service encoding + approved-list check ─
 # platform_* metrics must not contain service identifiers in the metric name.
 if grep -E '"platform_[a-z_]*(user_profile|iam_user_profile|user_profile_iam)[a-z_]*"' "$METRICS_FILE"; then
   err "platform_* metric encodes a service name — use labels for differentiation"
 fi
 
-# ── 4. Legacy unprefixed Tier 3 metric names ──────────────────────────────────
+# Approved Tier 1 platform_* names for this service (registry-ratified or
+# registry-proposed; expand this list only after observability governance
+# approval — see CONTRIBUTING.md Observability section).
+PLATFORM_APPROVED=(
+  '"platform_messages_received_total"'
+  '"platform_messages_processed_total"'
+  '"platform_messages_failed_total"'
+  '"platform_duplicate_messages_total"'
+)
+# Extract every platform_* Name: value actually used in the metrics file and
+# verify each one appears in PLATFORM_APPROVED.
+while IFS= read -r name; do
+  found=false
+  for approved in "${PLATFORM_APPROVED[@]}"; do
+    if [ "\"$name\"" = "$approved" ]; then
+      found=true; break
+    fi
+  done
+  if ! $found; then
+    err "platform_* metric \"$name\" is not in the approved registry list — submit for governance approval before adoption"
+  fi
+done < <(awk '
+  /prometheus\.NewCounter(Vec)?[^{]*\{/ { in_block=1 }
+  /prometheus\.NewHistogram(Vec)?[^{]*\{/ { in_block=1 }
+  /prometheus\.NewGauge[^{]*\{/ { in_block=1 }
+  in_block && /Name:/ {
+    match($0, /"platform_[^"]+"/);
+    if (RLENGTH > 0) {
+      print substr($0, RSTART+1, RLENGTH-2)
+    }
+    in_block=0
+  }
+  /^\}/ { in_block=0 }
+' "$METRICS_FILE")
+
+# ── 4. platform_* metrics must carry a `domain` const label ───────────────────
+# platformLabels() is the central injector; verify the function and the
+# "domain" key are still present so a refactor does not silently drop it.
+if ! grep -q 'platformLabels' "$METRICS_FILE"; then
+  err "platformLabels() function not found in $METRICS_FILE — platform_* metrics require a centrally-injected 'domain' label"
+fi
+if ! grep -q '"domain"' "$METRICS_FILE"; then
+  err "\"domain\" label not found in $METRICS_FILE — required for Tier 1 platform_* metrics ({domain, service, environment})"
+fi
+
+# ── 5. Legacy unprefixed Tier 3 metric names ──────────────────────────────────
 # These are the old names that violated the Tier 3 iam_user_profile_* requirement.
 BANNED_PATTERNS=(
   '"iam_users_provisioned_total"'
@@ -86,7 +135,7 @@ for pattern in "${BANNED_PATTERNS[@]}"; do
   fi
 done
 
-# ── 5. High-cardinality label names ───────────────────────────────────────────
+# ── 6. High-cardinality label names ───────────────────────────────────────────
 BANNED_LABELS=("user_id" "email" "tenant_id" "request_id" "event_id" "session_id")
 for label in "${BANNED_LABELS[@]}"; do
   if grep -E "\"$label\"" "$METRICS_FILE" | grep -qE '\[\]string\{|WithLabelValues'; then
@@ -94,13 +143,13 @@ for label in "${BANNED_LABELS[@]}"; do
   fi
 done
 
-# ── 6. Required labels present ────────────────────────────────────────────────
+# ── 7. Required labels present ────────────────────────────────────────────────
 # environment label must be present in gincommonLabels (centrally injected).
 if ! grep -q '"environment"' "$METRICS_FILE"; then
   err "\"environment\" const label not found in $METRICS_FILE — required for Tier 2/3 metrics"
 fi
 
-# ── 7. Monitoring YAML: legacy metric names in alert expressions ───────────────
+# ── 8. Monitoring YAML: legacy metric names in alert expressions ───────────────
 BANNED_ALERT_PATTERNS=(
   "iam_users_provisioned_total"
   "iam_users_deleted_total"

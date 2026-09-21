@@ -33,7 +33,7 @@ graph TD
         valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only) · RateLimitIncr"]
         eventbus["eventbus/\nPublisher (port.EventPublisher, takes events.Codec) · ValidatingCodec (aka SchemaValidator)\nGlueCodec (events.Codec, wired via events.WithCodec at SNS-publish\ntime — the real Glue pair, distinct from Publisher's enqueue-time codec).\nNo-op case uses platform-events' own events.NoopCodec directly (no local duplicate)"]
         s3["s3/\nObjectStore — PresignPut · PresignGet · ComputeHash · Delete\nDeleteAllVersions (paginated, primary + replica)\nWithReplica(client, bucket) — LLD §8.7 K2 CRR erasure"]
-        metrics["metrics/\nbusiness.go — 11 series:\niam_users_provisioned_total · iam_users_deleted_total\niam_availability_changes_total\niam_signatures_uploaded_total · iam_signatures_deleted_total\niam_stale_idp_sync_skipped_total\niam_provisional_users_stale (gauge)\niam_signature_erasure_pending (gauge)\niam_signature_erasure_pending_stale (gauge)\niam_signature_erasure_failed_total{error_reason}\niam_rls_violations_total{violation_type}"]
+        metrics["metrics/\nbusiness.go — Enterprise Platform Observability Standard (3 tiers):\nTier 1 platform_* {domain=iam}: platform_messages_received_total · processed · failed · duplicate_messages\nTier 2 iam_*: iam_rls_violations_total{violation_type}\nTier 3 iam_user_profile_*: users_provisioned · users_deleted · availability_changes\nsignatures_uploaded · signatures_deleted · stale_idp_sync_skipped\nprovisional_users_stale (gauge) · signature_erasure_pending (gauge)\nsignature_erasure_pending_stale (gauge) · signature_erasure_failed{error_reason}\nAll carry {service,version,environment}; Tier 1 additionally {domain=iam}"]
     end
 
     subgraph eventschema_grp["Generated Schemas  —  internal/eventschema/"]
@@ -721,14 +721,31 @@ graph LR
 
 **Validation log invariant:** `input_validation_failed` log entries contain only `field` and `code` — never the submitted value. This prevents PII (phone numbers, email addresses, display names) from appearing in log aggregators.
 
-**LLD v10 business metrics (see `internal/adapter/outbound/metrics/business.go`):**
-- `iam_stale_idp_sync_skipped_total` — incremented by `ProvisioningService.PatchIdentity` when `event_time <= users.last_idp_sync_at`; non-zero rates indicate out-of-order IdP webhook delivery, which is expected and safely ignored.
-- `iam_provisional_users_stale` — gauge of `users` rows still `provisional=true` past the freshness threshold; helps surface Keycloak → User Profile enrichment failures.
-- `iam_signature_erasure_pending` — gauge of rows with `signature_erasure_pending=true` waiting for the reconciler. Populated every 5 min by `runSignatureErasurePendingExporter` in the long-running server (uses `sysPool`) and also by the reconciler CronJob run.
-- `iam_signature_erasure_pending_stale` — gauge of rows whose flag has been set longer than the 15-min SLA. Non-zero on a stable window is a stuck-reconciler signal.
-- `iam_signature_erasure_failed_total{version, error_reason}` — counter of reconciler failures classified by `error_reason ∈ {list_error, delete_primary, delete_replica, clear_flag}`. Alerts should split PromQL by reason.
-- `iam_provisional_users_stale` — gauge populated every 5 min by `runProvisionalStaleExporter` (uses `sysPool`).
-- `iam_rls_violations_total{violation_type}` — counter incremented by the `runRLSViolationExporter` goroutine in `cmd/server/main.go`, which scrapes `rls_violation_log.occurred_at` every 5 minutes and translates new rows into deltas by `violation_type` (`missing_or_invalid_guc`, `cross_tenant_access`).
+**Business metrics — Enterprise Platform Observability Standard (see `internal/adapter/outbound/metrics/business.go`):**
+
+All metrics carry `{service, version, environment}` const labels (injected centrally via `gincommonLabels()`). The `/metrics` endpoint is served via `promhttp.HandlerFor(gincommon.MetricsRegisterer(), ...)`.
+
+**Tier 1 — `platform_*` (cross-domain, additionally carries `domain="iam"`):**
+- `platform_messages_received_total{queue, event_type}` — inbound SQS messages before dedup/dispatch. Emitted by `handleWithMetrics` in `consumer/dedup.go` for all consumers.
+- `platform_messages_processed_total{queue, event_type}` — handler completed successfully (incl. forward-compat acks).
+- `platform_messages_failed_total{queue, event_type, reason}` — handler error; `reason="handler_error"`.
+- `platform_duplicate_messages_total{queue, event_type}` — IDEMP-4 dedup hit; supersedes legacy Tier 3 counter during parallel-emit window.
+
+**Tier 2 — `iam_*` (domain-shared):**
+- `iam_rls_violations_total{violation_type}` — scraped from `rls_violation_log` every 5 min by `runRLSViolationExporter`.
+
+**Tier 3 — `iam_user_profile_*` (service-specific):**
+- `iam_user_profile_stale_idp_sync_skipped_total` — `PatchIdentity` skipped because `event_time <= last_idp_sync_at`.
+- `iam_user_profile_provisional_users_stale` — gauge of `provisional=true` rows past freshness threshold.
+- `iam_user_profile_signature_erasure_pending` — gauge of rows with `signature_erasure_pending=true`. Populated by `runSignatureErasurePendingExporter` (sysPool) and the reconciler.
+- `iam_user_profile_signature_erasure_pending_stale` — gauge of rows whose flag exceeds the 15-min SLA. Non-zero is a stuck-reconciler signal.
+- `iam_user_profile_signature_erasure_failed_total{error_reason}` — reconciler failures by `error_reason ∈ {list_error, delete_primary, delete_replica, clear_flag}`.
+
+**Alert rules** (both `deploy/monitoring/app-alerts.yml` and `deploy/helm/templates/prometheusrule.yaml`):
+- `IAMUserProfileConsumerHandlerFailing` — `rate(platform_messages_failed_total[5m]) > 0` for 5 min (warning).
+- `IAMUserProfileConsumerNotProcessing` — messages received but none processed for 10 min (critical).
+- HTTP error-rate alerts use `status_class="5xx"` (the label platform-gincommon v1.3.0 emits; NOT `status=~"5.."`).
+- GDPR/compliance alerts on signature erasure gauges and `iam_rls_violations_total` remain unchanged.
 
 ### sysPool architecture (LLD §4.4)
 

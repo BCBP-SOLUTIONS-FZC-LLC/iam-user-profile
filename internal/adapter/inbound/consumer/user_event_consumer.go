@@ -42,43 +42,45 @@ func NewUserEventConsumer(scrubber *service.ProvisioningService, dedup port.Proc
 
 // Handle implements events.Handler.
 func (c *UserEventConsumer) Handle(ctx context.Context, env events.Envelope[json.RawMessage]) error {
-	if env.ID == "" {
-		c.log.Error("envelope has invalid or missing id — cannot dedup, acknowledging to prevent redelivery loop", map[string]interface{}{
-			"event_type": env.Type,
-		})
-		return nil
-	}
-	if _, err := uuid.Parse(env.ID); err != nil {
-		c.log.Error("envelope has invalid or missing id — cannot dedup, acknowledging to prevent redelivery loop", map[string]interface{}{
-			"event_type": env.Type,
-			"event_id":   env.ID,
-		})
-		return nil //nolint:nilerr // deliberate: malformed id can never be fixed by redelivery
-	}
+	return handleWithMetrics(domain.ConsumerTenantLifecycle, env.Type, func() error {
+		if env.ID == "" {
+			c.log.Error("envelope has invalid or missing id — cannot dedup, acknowledging to prevent redelivery loop", map[string]interface{}{
+				"event_type": env.Type,
+			})
+			return nil
+		}
+		if _, err := uuid.Parse(env.ID); err != nil {
+			c.log.Error("envelope has invalid or missing id — cannot dedup, acknowledging to prevent redelivery loop", map[string]interface{}{
+				"event_type": env.Type,
+				"event_id":   env.ID,
+			})
+			return nil //nolint:nilerr // deliberate: malformed id can never be fixed by redelivery
+		}
 
-	if env.Type != tenantOffboardedEventType {
-		if err := ackUnknown(ctx, c.tx, c.dedup, c.log, domain.ConsumerTenantLifecycle, env); err != nil {
+		if env.Type != tenantOffboardedEventType {
+			if err := ackUnknown(ctx, c.tx, c.dedup, c.log, domain.ConsumerTenantLifecycle, env); err != nil {
+				return err
+			}
+			return nil
+		}
+
+		processed, err := skipDuplicate(ctx, c.dedup, domain.ConsumerTenantLifecycle, env.Type, env.ID)
+		if err != nil {
 			return err
 		}
-		return nil
-	}
+		if processed {
+			c.log.Info("duplicate event delivery, skipping", map[string]interface{}{
+				"event_type": env.Type,
+				"event_id":   env.ID,
+			})
+			return nil
+		}
 
-	processed, err := skipDuplicate(ctx, c.dedup, domain.ConsumerTenantLifecycle, env.ID)
-	if err != nil {
-		return err
-	}
-	if processed {
-		c.log.Info("duplicate event delivery, skipping", map[string]interface{}{
-			"event_type": env.Type,
-			"event_id":   env.ID,
-		})
-		return nil
-	}
-
-	if err := handleTenantOffboarded(ctx, env, c.log, c.scrubber); err != nil {
-		return err
-	}
-	return markProcessedInTx(ctx, c.tx, c.dedup, domain.ConsumerTenantLifecycle, env.ID)
+		if err := handleTenantOffboarded(ctx, env, c.log, c.scrubber); err != nil {
+			return err
+		}
+		return markProcessedInTx(ctx, c.tx, c.dedup, domain.ConsumerTenantLifecycle, env.ID)
+	})
 }
 
 // New creates a platform-events–backed SQS consumer.

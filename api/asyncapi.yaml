@@ -953,12 +953,16 @@ operations:
       Redelivery is a safe no-op — the scrub re-selects only not-yet-scrubbed rows,
       matching the tenant-offboarding saga's resumability guarantee.
 
-      Deliberately does NOT emit a per-user UserDeleted fan-out (LLD §8.7a) — the
-      tenant-level TenantOffboarded is already the authoritative audit signal, and
-      the realm is deleted so no user of the tenant can authenticate regardless.
-      Deliberately does NOT run the inbound-delegate-pointer sweep (J1) either —
-      delegation pointers are tenant-scoped, so scrubbing the whole tenant leaves
-      no surviving delegator in another tenant to dangle.
+      DOES emit one UserDeleted event per scrubbed user — ScrubTenant delegates to
+      SoftDelete for each user row, and SoftDelete enqueues a UserDeleted event via
+      the transactional outbox (exactly as the per-user DELETE /internal/users/:id
+      path does). Consumers of UserDeleted (Audit, AuthZ, Workflow) will receive a
+      burst of UserDeleted events when a tenant is offboarded. TenantOffboarded is
+      the authoritative tenant-lifecycle signal; UserDeleted per-user events are a
+      side-effect that keeps downstream projections consistent.
+      Deliberately does NOT run the inbound-delegate-pointer sweep (J1) — delegation
+      pointers are tenant-scoped, so scrubbing the whole tenant leaves no surviving
+      delegator in another tenant to dangle.
 
       Idempotency key: (id, consumer="user_event_consumer") in processed_events —
       the same consumer name this service's one inbound SQS consumer always

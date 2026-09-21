@@ -104,12 +104,12 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 // ConfirmSignature confirms a completed signature upload and stores the object key on the user record.
 //
 // @Summary      Confirm signature upload
-// @Description  Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. Returns 201 on first upload, 200 on replace. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix. Content-Type enforcement is handled by S3 at upload time (see PresignSignature); this endpoint re-reads the object to compute the hash, so any content that reached S3 has already passed the MIME check.
+// @Description  Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. Returns 201 on first upload, 200 on replace. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix. Content-Type enforcement is handled by S3 at upload time (see PresignSignature); this endpoint re-reads the object to compute the hash, so any content that reached S3 has already passed the MIME check. expected_version is an optional optimistic-concurrency token — if supplied and it does not match the current record_version the request is rejected with 409.
 // @Tags         Signature
 // @Accept       json
 // @Produce      json
 // @Param        id       path      string                   true  "User UUID"  format(uuid)
-// @Param        request  body      ConfirmSignatureRequest   true  "Object key and expected hash"
+// @Param        request  body      ConfirmSignatureRequest   true  "Object key, expected hash, and optional expected_version for optimistic concurrency"
 // @Success      201      {object}  SignatureConfirmResponse  "signature created (first upload)"
 // @Success      200      {object}  SignatureConfirmResponse  "signature replaced"
 // @Failure      400      {object}  ErrorResponse
@@ -251,6 +251,7 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 // @Param        id   path      string               true  "User UUID"  format(uuid)
 // @Success      200  {object}  SignatureURLResponse
 // @Failure      400  {object}  ErrorResponse
+// @Failure      403  {object}  ErrorResponse  "caller lacks the iam-system role"
 // @Failure      404  {object}  ErrorResponse
 // @Failure      500  {object}  ErrorResponse
 // @Security     UserID

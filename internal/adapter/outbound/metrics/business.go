@@ -1,6 +1,11 @@
 // Package metrics registers Prometheus metrics for the iam-user-profile service,
 // classified by the Enterprise Platform Observability Standard (adopted 2026-09-12):
 //
+//   - Tier 1 (platform_*): cross-domain, identical semantics across IAM,
+//     Billing, Workflow, Tender Management, Notifications, Documents.
+//     Required labels: domain, service, environment (+ version from platform-gincommon).
+//     Example: platform_messages_processed_total{domain="iam", queue="tenant_lifecycle", event_type="TenantOffboarded"}.
+//
 //   - Tier 2 (iam_*): domain-shared, identical semantics across IAM services.
 //     Required labels: service, environment (+ version from platform-gincommon).
 //     Example: iam_rls_violations_total.
@@ -10,9 +15,16 @@
 //     Example: iam_user_profile_users_provisioned_total.
 //
 // All metrics share the {service, version, environment} const labels injected
-// centrally via gincommonLabels() so instrumentation code cannot omit or misspell
-// them. HTTP request metrics (http_request_duration_seconds, http_requests_total)
-// are emitted separately by platform-gincommon.
+// centrally via gincommonLabels(); Tier 1 metrics additionally carry domain="iam"
+// injected via platformLabels(). Instrumentation code cannot omit or misspell
+// those labels. HTTP request metrics (http_request_duration_seconds,
+// http_requests_total) are emitted separately by platform-gincommon.
+//
+// Backward compatibility: during the platform_duplicate_messages_total sunset
+// window, the legacy Tier 3 counter iam_user_profile_processed_events_duplicates_total
+// continues to be emitted in parallel (ProcessedEventsDuplicates var) so existing
+// dashboards, alerts, and recording rules keep working. Remove it once the approved
+// sunset period ends and every consumer has been migrated to the Tier 1 name.
 package metrics
 
 import (
@@ -22,6 +34,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
 )
 
@@ -79,12 +92,51 @@ var (
 
 	// ProcessedEventsDuplicates counts SQS redeliveries filtered by the
 	// processed_events composite PK (IDEMP-4).
+	//
+	// DEPRECATED: superseded by DuplicateMessages (platform_duplicate_messages_total).
+	// Kept during the standard's parallel-emit compatibility window; remove after
+	// dashboards, alerts, and recording rules have migrated.
 	ProcessedEventsDuplicates *prometheus.CounterVec
 
 	// UnknownEventAcknowledged counts inbound events with no registered
 	// handler — acked forward-compat so new event types do not wedge the queue.
 	UnknownEventAcknowledged *prometheus.CounterVec
+
+	// ── Tier 1 (platform_*) ────────────────────────────────────────────────────
+	// Cross-domain metrics with identical semantics platform-wide. Required
+	// labels: domain, service, environment (const, injected by platformLabels()).
+	// Additional labels come from the approved Platform Observability Registry.
+
+	// MessagesReceived counts inbound messages pulled off any subscribed queue,
+	// before any dedup or handler dispatch. `queue` is a stable short identifier
+	// (e.g. "tenant_lifecycle"); `event_type` is the envelope Type string.
+	MessagesReceived *prometheus.CounterVec
+
+	// MessagesProcessed counts inbound messages that a handler processed to
+	// completion (including forward-compat unknown-type acks).
+	MessagesProcessed *prometheus.CounterVec
+
+	// MessagesFailed counts inbound messages whose handler returned an error
+	// (the message is left on the queue for redelivery). `reason` is always
+	// "handler_error" — the handleWithMetrics wrapper in consumer/dedup.go
+	// emits this label unconditionally for any non-nil fn() return. The label
+	// is retained for forward-compatibility with future reason differentiation
+	// (e.g. if skipDuplicate or markProcessedInTx errors are distinguished at
+	// the call site rather than absorbed into the generic handler error path).
+	MessagesFailed *prometheus.CounterVec
+
+	// DuplicateMessages counts inbound messages skipped because the envelope ID
+	// was already recorded in processed_events (IDEMP-4). Registry-proposed
+	// canonical name for the shared duplicate-message counter across platform
+	// consumers.
+	DuplicateMessages *prometheus.CounterVec
 )
+
+// domainIAM is the const `domain` label value stamped on every Tier 1
+// (platform_*) metric emitted by this service. All services in the IAM
+// subsystem MUST use "iam" so cross-service aggregation queries such as
+// sum by (domain) (rate(platform_messages_processed_total[5m])) remain valid.
+const domainIAM = "iam"
 
 // gincommonLabels returns the platform const labels ({service, version} from
 // gincommon) extended with the required Tier 2/3 label `environment` (APP_ENV,
@@ -105,6 +157,20 @@ func gincommonLabels() prometheus.Labels {
 	maps.Copy(labels, base)
 	labels["environment"] = env
 	return labels
+}
+
+// platformLabels returns gincommonLabels() extended with the required Tier 1
+// `domain` label (fixed to "iam" for this service). Tier 1 platform_* metrics
+// MUST use this instead of gincommonLabels() so the {domain, service,
+// environment} triple is stamped centrally and cannot be omitted or misspelt
+// by instrumentation code.
+func platformLabels() prometheus.Labels {
+	base := gincommonLabels()
+	if base == nil {
+		return prometheus.Labels{"domain": domainIAM}
+	}
+	base["domain"] = domainIAM
+	return base
 }
 
 var registerOnce sync.Once
@@ -205,6 +271,37 @@ func registerMetrics() {
 		ConstLabels: labels,
 	}, []string{"violation_type"})
 
+	// ── Tier 1: platform_* ──────────────────────────────────────────────────────
+	// Cross-domain metrics with identical semantics platform-wide. `domain` is
+	// stamped centrally via platformLabels() so aggregation across the fleet
+	// (IAM, Billing, Workflow, etc.) stays valid.
+
+	platform := platformLabels()
+
+	MessagesReceived = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name:        "platform_messages_received_total",
+		Help:        "Total inbound messages pulled from a queue before dedup/dispatch, by queue and event type.",
+		ConstLabels: platform,
+	}, []string{"queue", "event_type"})
+
+	MessagesProcessed = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name:        "platform_messages_processed_total",
+		Help:        "Total inbound messages processed to completion (includes forward-compat unknown-type acks), by queue and event type.",
+		ConstLabels: platform,
+	}, []string{"queue", "event_type"})
+
+	MessagesFailed = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name:        "platform_messages_failed_total",
+		Help:        "Total inbound messages whose handler returned an error and were left on the queue for redelivery, by queue, event type, and reason. Current reason value: handler_error (emitted by the handleWithMetrics wrapper for any fn() non-nil return).",
+		ConstLabels: platform,
+	}, []string{"queue", "event_type", "reason"})
+
+	DuplicateMessages = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name:        "platform_duplicate_messages_total",
+		Help:        "Total inbound messages skipped because the envelope id was already recorded in processed_events (IDEMP-4), by queue and event type.",
+		ConstLabels: platform,
+	}, []string{"queue", "event_type"})
+
 	registerer.MustRegister(
 		UsersProvisioned,
 		UsersDeleted,
@@ -219,6 +316,10 @@ func registerMetrics() {
 		ProcessedEventsDuplicates,
 		UnknownEventAcknowledged,
 		RLSViolations,
+		MessagesReceived,
+		MessagesProcessed,
+		MessagesFailed,
+		DuplicateMessages,
 	)
 
 	// Pre-initialise so the first scrape shows 0 rather than "no data".
@@ -232,8 +333,39 @@ func registerMetrics() {
 	}
 	RLSViolations.WithLabelValues("missing_or_invalid_guc")
 	RLSViolations.WithLabelValues("cross_tenant_access")
-	ProcessedEventsDuplicates.WithLabelValues("user_event_consumer")
+	// Use domain constants (not raw strings) so a future rename of the wire
+	// value stays in sync automatically. Both consumers must be pre-inited so
+	// the legacy compat counter shows zero-baseline from the first scrape —
+	// including for the delegation consumer, which was omitted originally.
+	for _, c := range []domain.ProcessedEventsConsumer{
+		domain.ConsumerTenantLifecycle,
+		domain.ConsumerDelegationEvents,
+	} {
+		ProcessedEventsDuplicates.WithLabelValues(string(c))
+	}
 	for _, s := range []string{"available", "busy", "ooo"} {
 		AvailabilityChanges.WithLabelValues(s)
+	}
+	// Tier 1 pre-init: both subscribed queues and their bounded event_type sets.
+	// Unknown-type envelopes fold into event_type="unknown" so cardinality stays
+	// bounded regardless of what iam-realm-provisioner or iam-delegation add later.
+	queuePreinits := []struct {
+		queue   string
+		knownET string
+	}{
+		{"tenant_lifecycle", "TenantOffboarded"},
+		{"delegation_events", "DelegationEnded"},
+	}
+	for _, q := range queuePreinits {
+		for _, et := range []string{q.knownET, "unknown"} {
+			MessagesReceived.WithLabelValues(q.queue, et)
+			MessagesProcessed.WithLabelValues(q.queue, et)
+			DuplicateMessages.WithLabelValues(q.queue, et)
+			// "handler_error" is the only reason emitted by handleWithMetrics today.
+			// Pre-init both knownET and "unknown" event_type so the series exists
+			// at zero from the first scrape, including the path where ackUnknown's
+			// markProcessedInTx fails (which surfaces as et="unknown").
+			MessagesFailed.WithLabelValues(q.queue, et, "handler_error")
+		}
 	}
 }

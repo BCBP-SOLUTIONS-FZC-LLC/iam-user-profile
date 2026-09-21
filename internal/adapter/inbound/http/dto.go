@@ -167,6 +167,11 @@ type ProvisionRequest struct {
 	Source         string            `json:"source"           binding:"omitempty"                            example:"local"`
 	Credentials    map[string]string `json:"credentials"      example:"department:Engineering,employee_id:E-1042,org:BCBP"`
 	SamlAttributes map[string]string `json:"saml_attributes"` // accepted and ignored (LLD §5.4 #15)
+	// EventTime is the Keycloak webhook envelope timestamp forwarded by iam-event-consumer.
+	// When provided, it seeds users.last_idp_sync_at so the recency guard in PatchIdentity
+	// is effective from the very first provision (EC-4 fix). Optional — direct callers
+	// (manual tests, ad-hoc integrations) should omit it.
+	EventTime *time.Time `json:"event_time" format:"date-time" example:"2026-06-01T12:00:00Z"`
 }
 
 // PatchIdentityRequest updates Keycloak-sourced identity fields on an existing profile.

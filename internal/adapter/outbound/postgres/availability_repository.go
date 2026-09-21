@@ -44,7 +44,7 @@ func (r *AvailabilityRepository) FindByUserID(ctx context.Context, tenantID, use
 		)
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if isNoRows(err) {
 			return &domain.Availability{
 				UserID:    userID,
 				TenantID:  tenantID,

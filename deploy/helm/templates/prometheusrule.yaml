@@ -277,4 +277,57 @@ spec:
               Sustained rate of missing_or_invalid_guc violations over 10m.
               A caller service is not setting app.tenant_id correctly.
               Check platform-pgcommon GUC middleware wiring.
+
+    # Tier 1 platform_* consumer metrics alerts.
+    # These fire on platform_messages_failed_total and
+    # platform_messages_processed_total registered in metrics/business.go.
+    - name: iam_user_profile_consumer
+      rules:
+        - alert: IAMUserProfileConsumerHandlerFailing
+          expr: |
+            sum by (queue, event_type) (
+              rate(platform_messages_failed_total{
+                domain="iam",
+                service={{ include "iam-user-profile.fullname" . | quote }}
+              }[5m])
+            ) > 0
+          for: 5m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: iam-user-profile SQS consumer handler is failing
+            description: >-
+              platform_messages_failed_total for queue={{ "{{ $labels.queue }}" }},
+              event_type={{ "{{ $labels.event_type }}" }} has been non-zero for 5m.
+              Handler errors leave messages on the queue for SQS redelivery.
+              Sustained failures exhaust MaxReceiveCount and route messages to
+              the dead-letter queue. Check pod logs for the specific error.
+
+        - alert: IAMUserProfileConsumerNotProcessing
+          expr: |
+            sum by (queue) (
+              increase(platform_messages_received_total{
+                domain="iam",
+                service={{ include "iam-user-profile.fullname" . | quote }}
+              }[10m])
+            ) > 0
+            and
+            sum by (queue) (
+              increase(platform_messages_processed_total{
+                domain="iam",
+                service={{ include "iam-user-profile.fullname" . | quote }}
+              }[10m])
+            ) == 0
+          for: 10m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: iam-user-profile SQS consumer receiving but not processing messages
+            description: >-
+              Messages are being received on queue={{ "{{ $labels.queue }}" }} but
+              none are reaching the processed state. The handler may be panicking,
+              the DB may be unreachable, or the visibility timeout too short.
+              Check pod logs and database connectivity.
 {{- end }}

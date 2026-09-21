@@ -7,11 +7,15 @@
 # Deploy via PrometheusRule CRD (kube-prometheus-stack) or include in a
 # Prometheus --rule-files directory.
 #
-# Labels on all HTTP metrics (from platform-gincommon):
-#   service  — "iam-user-profile"
-#   method   — HTTP method
-#   path     — route pattern (e.g. /api/v1/users/:id)
-#   status   — HTTP status code
+# Labels on all HTTP metrics (from platform-gincommon v1.3.0+):
+#   service      — "iam-user-profile"
+#   method       — HTTP method
+#   route        — route pattern (e.g. /api/v1/users/:id)
+#   status_class — aggregated HTTP status class: "2xx", "4xx", "5xx"
+#   error_class  — error class string (empty for 2xx)
+#
+# NOTE: platform-gincommon emits status_class (not status). Expressions
+# that filter on status_class="5xx" will silently match zero series.
 
 groups:
   - name: iam_user_profile_availability
@@ -52,7 +56,7 @@ groups:
       # ── HTTP 5xx error rate ───────────────────────────────────────────────────
       - alert: IAMUserProfileHighErrorRate
         expr: |
-          sum(rate(http_requests_total{job="iam-user-profile", status=~"5.."}[5m]))
+          sum(rate(http_requests_total{job="iam-user-profile", status_class="5xx"}[5m]))
             /
           sum(rate(http_requests_total{job="iam-user-profile"}[5m]))
           > 0.05
@@ -70,7 +74,7 @@ groups:
       # ── HTTP 5xx error rate — critical ────────────────────────────────────────
       - alert: IAMUserProfileCriticalErrorRate
         expr: |
-          sum(rate(http_requests_total{job="iam-user-profile", status=~"5.."}[5m]))
+          sum(rate(http_requests_total{job="iam-user-profile", status_class="5xx"}[5m]))
             /
           sum(rate(http_requests_total{job="iam-user-profile"}[5m]))
           > 0.20
@@ -163,3 +167,64 @@ groups:
             Rate: {{ $value | humanize }}/s.
             This may indicate a bulk import, a provisioning loop, or a retry storm.
             Verify the caller (IAM gateway / Keycloak event handler).
+
+  - name: iam_user_profile_consumer
+    rules:
+
+      # ── SQS consumer handler failures ────────────────────────────────────────
+      # Sustained handler failures mean messages are being left on the queue for
+      # redelivery. A persistent non-zero rate exhausts SQS MaxReceiveCount and
+      # routes messages to the dead-letter queue (platform_dlq_messages_total),
+      # where they are permanently stuck until manually reprocessed.
+      # Labels: domain="iam", service="iam-user-profile", environment, queue, event_type.
+      - alert: IAMUserProfileConsumerHandlerFailing
+        expr: |
+          sum by (queue, event_type) (
+            rate(platform_messages_failed_total{
+              domain="iam",
+              service="iam-user-profile"
+            }[5m])
+          ) > 0
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: iam-user-profile SQS consumer handler is failing
+          description: >-
+            platform_messages_failed_total for queue={{ $labels.queue }},
+            event_type={{ $labels.event_type }} has been non-zero for 5 minutes.
+            Handler errors leave messages on the queue for SQS redelivery.
+            Check pod logs for the specific error; sustained failures will
+            exhaust MaxReceiveCount and move messages to the dead-letter queue.
+
+      # ── SQS consumer not processing messages ─────────────────────────────────
+      # If messages are received but none are processed, the consumer is stuck.
+      # Compares received vs processed over a 10-minute window.
+      - alert: IAMUserProfileConsumerNotProcessing
+        expr: |
+          sum by (queue) (
+            increase(platform_messages_received_total{
+              domain="iam",
+              service="iam-user-profile"
+            }[10m])
+          ) > 0
+          and
+          sum by (queue) (
+            increase(platform_messages_processed_total{
+              domain="iam",
+              service="iam-user-profile"
+            }[10m])
+          ) == 0
+        for: 10m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: iam-user-profile SQS consumer receiving but not processing messages
+          description: >-
+            Messages are being received on queue={{ $labels.queue }} but none are
+            reaching the processed state over the last 10 minutes. The consumer
+            handler may be panicking, the database may be unreachable, or the
+            SQS visibility timeout may be too short for the workload.
+            Check pod logs and database connectivity.

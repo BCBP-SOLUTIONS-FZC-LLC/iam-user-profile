@@ -27,6 +27,7 @@ func NewLLMContextHandler(svc *service.LLMContextService, log HandlerLogger) *LL
 // @Param        id   path      string              true  "User UUID"  format(uuid)
 // @Success      200  {object}  LLMContextResponse
 // @Failure      400  {object}  ErrorResponse
+// @Failure      403  {object}  ErrorResponse  "caller lacks the iam-system role"
 // @Failure      404  {object}  ErrorResponse
 // @Failure      500  {object}  ErrorResponse
 // @Security     UserID

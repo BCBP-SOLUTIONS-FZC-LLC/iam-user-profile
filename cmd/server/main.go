@@ -21,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	_ "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/docs/swagger"
@@ -438,8 +439,23 @@ func main() {
 	// access without also granting it access to the tenant-facing/gateway
 	// API surface. Mirrors iam-org-membership's and iam-tender-acl's
 	// identical split.
+	//
+	// HandlerFor uses gincommon.MetricsRegisterer() (cast to Gatherer — safe
+	// because both prometheus.DefaultRegisterer and the isolated registry
+	// created by InitWithRegisterer implement prometheus.Gatherer) so the
+	// /metrics endpoint serves from the same registry that all business metrics
+	// (metrics.Register), gincommon middleware metrics, pgcommon, and
+	// platform-events all register into. This is the "pass through
+	// platform-gincommon" contract for metric serving.
+	metricsGatherer, ok := metricsReg.(prometheus.Gatherer)
+	if !ok {
+		panic("gincommon.MetricsRegisterer() does not implement prometheus.Gatherer — upgrade platform-gincommon")
+	}
 	metricsMux := http.NewServeMux()
-	metricsMux.Handle("/metrics", promhttp.Handler())
+	metricsMux.Handle("/metrics", promhttp.HandlerFor(
+		metricsGatherer,
+		promhttp.HandlerOpts{EnableOpenMetrics: true},
+	))
 	metricsServer := &http.Server{
 		Addr:              ":" + envOr("METRICS_PORT", "9090"),
 		Handler:           metricsMux,

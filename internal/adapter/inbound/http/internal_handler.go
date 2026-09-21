@@ -147,6 +147,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		JobTitle:    req.JobTitle,
 		Source:      domain.UserSource(req.Source),
 		Credentials: req.Credentials,
+		EventTime:   req.EventTime,
 	}
 
 	user, err := h.prov.Provision(ctx, input)
@@ -298,14 +299,13 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 // DeleteUser soft-deletes a user and scrubs PII from the profile record.
 //
 // @Summary      Delete user (internal)
-// @Description  Soft-deletes the user profile and replaces PII fields with anonymous placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted event. Returns 200 OK per LLD §8.8.17 (idempotent — repeated deletes for the same user id also return 200).
+// @Description  Soft-deletes the user profile and replaces PII fields with anonymous placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted event. Returns 200 OK per LLD §8.8.17 (idempotent — repeated deletes for the same or a non-existent user id also return 200; 404 is never returned).
 // @Tags         Internal
 // @Produce      json
 // @Param        id   path      string  true  "User UUID"  format(uuid)
-// @Success      200  "OK"
+// @Success      200  "OK — deleted, or already deleted/non-existent (idempotent)"
 // @Failure      400  {object}  ErrorResponse
 // @Failure      403  {object}  ErrorResponse  "caller lacks the iam-system role"
-// @Failure      404  {object}  ErrorResponse
 // @Failure      500  {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID

@@ -29,6 +29,7 @@ func NewPreferencesHandler(svc *service.PreferencesService, users *service.UserS
 // @Param        id   path      string            true  "User UUID"  format(uuid)
 // @Success      200  {object}  LLMPrefsResponse
 // @Failure      400  {object}  ErrorResponse
+// @Failure      403  {object}  ErrorResponse  "non-admin caller attempting to read another user's preferences"
 // @Failure      404  {object}  ErrorResponse
 // @Failure      500  {object}  ErrorResponse
 // @Security     UserID
@@ -154,6 +155,7 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 // @Param        id   path      string                  true  "User UUID"  format(uuid)
 // @Success      200  {object}  NotifPrefsListResponse
 // @Failure      400  {object}  ErrorResponse
+// @Failure      403  {object}  ErrorResponse  "non-admin caller attempting to read another user's preferences"
 // @Failure      404  {object}  ErrorResponse
 // @Failure      500  {object}  ErrorResponse
 // @Security     UserID

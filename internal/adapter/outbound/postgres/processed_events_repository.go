@@ -13,6 +13,13 @@ import (
 // ProcessedEventsRepository implements port.ProcessedEventsStore against the
 // processed_events table (created by migration 000001). event_id is stored
 // as text, not uuid — matching every other IAM consumer's ledger shape.
+//
+// This table is a LOCAL consumer dedup ledger following the pattern documented
+// in platform-events pkg/events: use Envelope.ID (UUID v7) as the idempotency
+// key, implemented as INSERT ON CONFLICT DO NOTHING. platform-events v1.4.0
+// has no API for this table; its lifecycle is owned entirely by this service.
+// The outbox_events table (transactional outbox) is managed exclusively by
+// platform-events' outbox.Enqueue and outbox.Runner — never touched here.
 type ProcessedEventsRepository struct {
 	pool *pgcommon.Pool
 }
@@ -50,7 +57,13 @@ func (r *ProcessedEventsRepository) MarkProcessed(ctx context.Context, consumer 
 	})
 }
 
-// MarkProcessedInTx records eventID as processed for consumer inside tx.
+// MarkProcessedInTx records eventID as processed for consumer inside the
+// caller-supplied pgx.Tx. This is NOT part of port.ProcessedEventsStore — it
+// is an adapter-internal helper exposed for the postgres integration test suite
+// (test/postgres/processed_events_repository_test.go) so that tests can verify
+// error propagation from a cancelled context against an already-open tx.
+// Production callers must use MarkProcessed (context-driven, joins ambient tx
+// via withPool).
 func (r *ProcessedEventsRepository) MarkProcessedInTx(ctx context.Context, tx pgx.Tx, consumer domain.ProcessedEventsConsumer, eventID string) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO processed_events (event_id, consumer, processed_at)

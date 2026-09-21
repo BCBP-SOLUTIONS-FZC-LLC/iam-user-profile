@@ -11,12 +11,10 @@ package postgres
 
 import (
 	"context"
-	"errors"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 // scanRows is the minimal subset of pgx.Rows used by the drainage helpers.
@@ -175,7 +173,7 @@ func resetOneExpiredRow(
 		a := &availabilityPayload{}
 		if err := tx.QueryRow(ctx, updateSQL, cand.UserID, cand.TenantID).
 			Scan(&a.UserID, &a.TenantID); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
+			if isNoRows(err) {
 				// Row is no longer expired (concurrent update); nothing to
 				// do — commit the (empty) transaction rather than error.
 				return nil
@@ -246,7 +244,7 @@ func activateOnePendingRow(
 		a := &activationPayload{}
 		if err := tx.QueryRow(ctx, updateSQL, cand.UserID, cand.TenantID).
 			Scan(&a.UserID, &a.TenantID, &a.Status); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
+			if isNoRows(err) {
 				// Row no longer matches (concurrent update); nothing to do —
 				// commit the (empty) transaction rather than error.
 				return nil

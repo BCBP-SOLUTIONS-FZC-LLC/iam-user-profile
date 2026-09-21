@@ -179,3 +179,104 @@ func TestRegister_AvailabilityChanges_AllValidStatuses(t *testing.T) {
 		}, "AvailabilityChanges must accept status label %q", status)
 	}
 }
+
+// ── Tier 1 platform_* metric tests ───────────────────────────────────────────
+
+// TestRegister_Tier1_MetricsInitialized verifies that all four Tier 1
+// platform_* counters are non-nil after Register().
+func TestRegister_Tier1_MetricsInitialized(t *testing.T) {
+	func() {
+		defer func() { recover() }() //nolint:errcheck
+		metrics.Register()
+	}()
+	assert.NotNil(t, metrics.MessagesReceived, "platform_messages_received_total must be non-nil")
+	assert.NotNil(t, metrics.MessagesProcessed, "platform_messages_processed_total must be non-nil")
+	assert.NotNil(t, metrics.MessagesFailed, "platform_messages_failed_total must be non-nil")
+	assert.NotNil(t, metrics.DuplicateMessages, "platform_duplicate_messages_total must be non-nil")
+}
+
+// TestRegister_Tier1_MessagesReceived_LabelSets verifies MessagesReceived
+// accepts the label combinations wired in the consumer.
+func TestRegister_Tier1_MessagesReceived_LabelSets(t *testing.T) {
+	func() {
+		defer func() { recover() }() //nolint:errcheck
+		metrics.Register()
+	}()
+	if metrics.MessagesReceived == nil {
+		t.Skip("metrics not initialised — duplicate-registration race")
+	}
+	cases := []struct{ queue, eventType string }{
+		{"tenant_lifecycle", "TenantOffboarded"},
+		{"tenant_lifecycle", "unknown"},
+		{"delegation_events", "DelegationEnded"},
+		{"delegation_events", "unknown"},
+	}
+	for _, c := range cases {
+		q, et := c.queue, c.eventType
+		assert.NotPanics(t, func() {
+			metrics.MessagesReceived.WithLabelValues(q, et).Inc()
+		}, "MessagesReceived must accept queue=%q event_type=%q", q, et)
+	}
+}
+
+// TestRegister_Tier1_MessagesProcessed_LabelSets exercises the processed counter.
+func TestRegister_Tier1_MessagesProcessed_LabelSets(t *testing.T) {
+	func() {
+		defer func() { recover() }() //nolint:errcheck
+		metrics.Register()
+	}()
+	if metrics.MessagesProcessed == nil {
+		t.Skip("metrics not initialised — duplicate-registration race")
+	}
+	assert.NotPanics(t, func() {
+		metrics.MessagesProcessed.WithLabelValues("tenant_lifecycle", "TenantOffboarded").Inc()
+		metrics.MessagesProcessed.WithLabelValues("delegation_events", "DelegationEnded").Inc()
+	})
+}
+
+// TestRegister_Tier1_MessagesFailed_LabelSets verifies MessagesFailed accepts
+// the bounded reason labels defined in the consumer.
+func TestRegister_Tier1_MessagesFailed_LabelSets(t *testing.T) {
+	func() {
+		defer func() { recover() }() //nolint:errcheck
+		metrics.Register()
+	}()
+	if metrics.MessagesFailed == nil {
+		t.Skip("metrics not initialised — duplicate-registration race")
+	}
+	for _, reason := range []string{"handler_error", "dedup_lookup", "mark_processed"} {
+		r := reason
+		assert.NotPanics(t, func() {
+			metrics.MessagesFailed.WithLabelValues("tenant_lifecycle", "TenantOffboarded", r).Inc()
+			metrics.MessagesFailed.WithLabelValues("delegation_events", "DelegationEnded", r).Inc()
+		}, "MessagesFailed must accept reason=%q", r)
+	}
+}
+
+// TestRegister_Tier1_DuplicateMessages_LabelSets verifies DuplicateMessages
+// accepts the same {queue, event_type} pairs as MessagesReceived.
+func TestRegister_Tier1_DuplicateMessages_LabelSets(t *testing.T) {
+	func() {
+		defer func() { recover() }() //nolint:errcheck
+		metrics.Register()
+	}()
+	if metrics.DuplicateMessages == nil {
+		t.Skip("metrics not initialised — duplicate-registration race")
+	}
+	assert.NotPanics(t, func() {
+		metrics.DuplicateMessages.WithLabelValues("tenant_lifecycle", "TenantOffboarded").Inc()
+		metrics.DuplicateMessages.WithLabelValues("delegation_events", "DelegationEnded").Inc()
+	})
+}
+
+// TestRegister_Tier1_LegacyDuplicateCounterStillEmitted confirms the legacy
+// Tier 3 iam_user_profile_processed_events_duplicates_total counter is still
+// non-nil during the parallel-emit compatibility window.
+func TestRegister_Tier1_LegacyDuplicateCounterStillEmitted(t *testing.T) {
+	func() {
+		defer func() { recover() }() //nolint:errcheck
+		metrics.Register()
+	}()
+	assert.NotNil(t, metrics.ProcessedEventsDuplicates,
+		"iam_user_profile_processed_events_duplicates_total must remain non-nil during backward-compat window")
+}

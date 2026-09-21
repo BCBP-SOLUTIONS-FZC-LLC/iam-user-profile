@@ -13,17 +13,28 @@ import (
 // the full table scan — matching iam-org-membership's batched prune.
 const DefaultHousekeepingBatchLimit = 1000
 
-// MaintenanceSweeper deletes old rows from unbounded housekeeping tables and
-// exports cluster-wide compliance metrics. Both operations run cross-tenant.
+// MaintenanceSweeper manages two housekeeping concerns that are NOT owned by
+// platform-events:
 //
-// pool     — plain app pool for housekeeping (processed_events, rls_violation_log
+//  1. processed_events — the local consumer dedup ledger. platform-events has
+//     no dedup-table API; per its doc pattern, consumers own the Envelope.ID +
+//     INSERT ON CONFLICT DO NOTHING table and its lifecycle entirely.
+//     CleanOldRows/pruneProcessedEvents handles this table exclusively.
 //
-//	are non-tenant tables so RLS is irrelevant here).
+//  2. rls_violation_log — a local audit log for row-level-security violations,
+//     not part of any platform library.
 //
-// sysPool  — optional BYPASSRLS *pgcommon.Pool (no GUCProvider, so it sees
+// NOTE: outbox_events (the transactional outbox) is NOT touched here. It is
+// owned and pruned by platform-events' outbox.Runner.PrunePublished, called
+// from runMaintenanceSweep in cmd/server/main.go.
 //
-//	across every tenant) for gauge exports that read tenant tables (e.g.
-//	iam_user_profile_provisional_users_stale). Falls back to pool when unset.
+// pool    — app pool for housekeeping (processed_events + rls_violation_log are
+//
+//	non-tenant tables so RLS is irrelevant).
+//
+// sysPool — optional BYPASSRLS *pgcommon.Pool for gauge exports that read
+//
+//	tenant tables (e.g. iam_user_profile_provisional_users_stale).
 type MaintenanceSweeper struct {
 	pool    *pgcommon.Pool
 	sysPool *pgcommon.Pool
@@ -59,6 +70,8 @@ func (s *MaintenanceSweeper) CleanOldRows(ctx context.Context, processedEventsTT
 
 // pruneProcessedEvents deletes expired processed_events rows in LIMIT batches
 // until a short batch is returned (matching iam-org-membership PruneProcessedEvents).
+// processed_events is the local SQS consumer dedup ledger — NOT the platform-events
+// outbox. outbox_events pruning is handled by outbox.Runner.PrunePublished.
 func (s *MaintenanceSweeper) pruneProcessedEvents(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
 	var total int64
 	for {

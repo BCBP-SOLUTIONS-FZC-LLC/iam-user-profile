@@ -44,35 +44,61 @@
 
 ## Metrics
 
+All metrics carry `{service, version, environment}` const labels injected centrally by `gincommonLabels()`. Tier 1 metrics additionally carry `domain="iam"` from `platformLabels()`. See `internal/adapter/outbound/metrics/business.go` for the full registry and the three-tier classification comment.
+
 - RED metrics per route (rate, errors, duration) from `gincommon` middleware.
 - `http_request_timeout_total` counter distinguishes timeout-induced 503s.
 - `pgmetrics` query histograms; slow-query log at 200 ms threshold.
 - `outbox_leased_total`, `outbox_dead_letters_total` from `platform-events` (alert on DLQ rate > 0).
 - `events_oversized_event_type_label_total` (alert on rate > 0 — means event type string is malformed).
-- Custom business counters (all labelled by `version` = `BUILD_VERSION`):
-  - `iam_users_provisioned_total` — successful profile creations (Provision + lazy EnsureSelfProvisioned).
-  - `iam_users_deleted_total` — successful GDPR soft-deletions.
-  - `iam_availability_changes_total{status}` — availability status changes, labelled by new status (`available`/`busy`/`ooo`).
-  - `iam_signatures_uploaded_total` — successful signature confirmations.
-  - `iam_signatures_deleted_total` — successful signature deletions.
-  - `iam_stale_idp_sync_skipped_total` (LLD v10) — `PatchIdentity` calls where the recency guard skipped a stale IdP event (`event_time <= last_idp_sync_at`).
-  - `iam_provisional_users_stale` (LLD v10, gauge) — count of `users` rows with `provisional=true` older than the lazy-provision SLA window; scraped from a periodic query.
-  - `iam_signature_erasure_pending` (LLD v10, gauge) — count of `users` rows with `signature_erasure_pending=true`. Populated by BOTH the reconciler pod AND by `runSignatureErasurePendingExporter` in the long-running server so Prometheus sees a stable series across reconciler pod exits.
-  - `iam_signature_erasure_pending_stale` (LLD v10, gauge) — count of rows whose `signature_erasure_pending` has been true longer than the 15-min SLA. Non-zero on a stable window is a stuck-reconciler signal. Populated by `runSignatureErasurePendingExporter`.
-  - `iam_signature_erasure_failed_total{version, error_reason}` (LLD v10) — reconciler failures. `error_reason` labels: `list_error`, `delete_primary`, `delete_replica`, `clear_flag`. Alert authors must split PromQL by reason to distinguish AWS-side failures from DB-side ones.
-  - `iam_rls_violations_total{violation_type}` (LLD v10) — Prometheus counter re-exported from `rls_violation_log` by the in-process exporter (see below); labels: `missing_or_invalid_guc`, `cross_tenant_access`.
-- **Compliance-metric exporters (LLD v10) — all use the `sysPool` (`SYSTEM_DATABASE_URL`, BYPASSRLS role) so cross-tenant reads succeed:**
-  - `runRLSViolationExporter` — every 5 min, scrapes `rls_violation_log.occurred_at`, groups by `violation_type`, updates `iam_rls_violations_total`.
-  - `runProvisionalStaleExporter` — every 5 min, counts `users WHERE provisional AND created_at < now()-15min`, sets `iam_provisional_users_stale` gauge.
-  - `runSignatureErasurePendingExporter` — every 5 min, sets both the pending and pending-stale gauges from long-running server pods (the CronJob-only path was unreliable because the reconciler pod exits between scrapes).
-- **New / updated alerts (LLD v10):**
-  - `SignatureErasurePending` (Warning) — `iam_signature_erasure_pending > 0` for > 30 min.
-  - `SignatureErasurePendingStale` (Critical) — `iam_signature_erasure_pending_stale > 0` sustained → the reconciler is stuck; GDPR SLA is at risk.
-  - `SignatureErasureFailing` (Critical) — `rate(iam_signature_erasure_failed_total[15m]) > 0`; split by `error_reason` to route the page (`delete_replica` → IAM/CRR config; `clear_flag` → DB unreachable; etc.).
-  - `StaleIdpSyncSpike` (Warning) — `rate(iam_stale_idp_sync_skipped_total[10m])` sustained above baseline (indicates out-of-order Keycloak webhook delivery).
-  - `ProvisionalUsersStale` (Warning) — `iam_provisional_users_stale > 0` (rows stuck in `provisional=true` past SLA).
-  - `RLSCrossTenantAccess` (Critical) — `iam_rls_violations_total{violation_type="cross_tenant_access"}` increases at all; **pages on first occurrence** (no threshold, no `for:` window).
-  - `RLSMissingGUC` (Warning) — `iam_rls_violations_total{violation_type="missing_or_invalid_guc"}` increasing (pool/middleware misconfiguration).
+
+**Tier 1 — platform_\* (cross-domain, `{domain="iam", service, environment}`):**
+
+- `platform_messages_received_total{queue, event_type}` — inbound SQS messages pulled from a queue before dedup/dispatch. Labels: `queue` (`tenant_lifecycle`, `delegation_events`); `event_type` (wired type verbatim, else `"unknown"`).
+- `platform_messages_processed_total{queue, event_type}` — messages whose handler returned nil (includes forward-compat acks of unknown types).
+- `platform_messages_failed_total{queue, event_type, reason}` — messages whose handler returned an error and were left on the queue for redelivery. `reason="handler_error"` is the only value currently emitted (the `handleWithMetrics` wrapper hardcodes it; `dedup_lookup` and `mark_processed` are reserved for future differentiation).
+- `platform_duplicate_messages_total{queue, event_type}` — messages skipped because their envelope ID was already in `processed_events` (IDEMP-4). Supersedes the legacy Tier 3 counter during the parallel-emit window.
+
+*Note:* `platform_duplicate_messages_total` and `platform_messages_received_total` are registry-proposed names pending Platform Observability Registry ratification. Until ratified, they are emitted alongside the legacy Tier 3 counter (`iam_user_profile_processed_events_duplicates_total`) so existing dashboards keep working.
+
+**Tier 2 — iam_\* (domain-shared, `{service, environment}`):**
+
+- `iam_rls_violations_total{violation_type}` (LLD v10) — Prometheus counter re-exported from `rls_violation_log` by the in-process exporter (see below); labels: `missing_or_invalid_guc`, `cross_tenant_access`.
+
+**Tier 3 — iam_user_profile_\* (service-specific, `{service, environment}`):**
+
+- `iam_user_profile_users_provisioned_total` — successful profile creations (Provision + lazy EnsureSelfProvisioned).
+- `iam_user_profile_users_deleted_total` — successful GDPR soft-deletions.
+- `iam_user_profile_availability_changes_total{status}` — availability status changes, labelled by new status (`available`/`busy`/`ooo`).
+- `iam_user_profile_signatures_uploaded_total` — successful signature confirmations.
+- `iam_user_profile_signatures_deleted_total` — successful signature deletions.
+- `iam_user_profile_stale_idp_sync_skipped_total` (LLD v10) — `PatchIdentity` calls where the recency guard skipped a stale IdP event (`event_time <= last_idp_sync_at`).
+- `iam_user_profile_provisional_users_stale` (LLD v10, gauge) — count of `users` rows with `provisional=true` older than the lazy-provision SLA window; scraped from a periodic query.
+- `iam_user_profile_signature_erasure_pending` (LLD v10, gauge) — count of `users` rows with `signature_erasure_pending=true`. Populated by BOTH the reconciler pod AND by `runSignatureErasurePendingExporter` in the long-running server so Prometheus sees a stable series across reconciler pod exits.
+- `iam_user_profile_signature_erasure_pending_stale` (LLD v10, gauge) — count of rows whose `signature_erasure_pending` has been true longer than the 15-min SLA. Non-zero on a stable window is a stuck-reconciler signal. Populated by `runSignatureErasurePendingExporter`.
+- `iam_user_profile_signature_erasure_failed_total{error_reason}` (LLD v10) — reconciler failures. `error_reason` labels: `list_error`, `delete_primary`, `delete_replica`, `clear_flag`. Alert authors must split PromQL by reason to distinguish AWS-side failures from DB-side ones.
+- `iam_user_profile_processed_events_duplicates_total{consumer}` — legacy Tier 3 duplicate-message counter; **deprecated**, kept during parallel-emit compat window alongside `platform_duplicate_messages_total`.
+- `iam_user_profile_unknown_event_acknowledged_total{consumer, event_type}` — inbound events with no handler registered, acked forward-compat.
+
+**Compliance-metric exporters (LLD v10)** — all use the `sysPool` (`SYSTEM_DATABASE_URL`, BYPASSRLS role) so cross-tenant reads succeed:
+
+- `runRLSViolationExporter` — every 5 min, scrapes `rls_violation_log.occurred_at`, groups by `violation_type`, updates `iam_rls_violations_total`.
+- `runProvisionalStaleExporter` — every 5 min, counts `users WHERE provisional AND created_at < now()-15min`, sets `iam_user_profile_provisional_users_stale` gauge.
+- `runSignatureErasurePendingExporter` — every 5 min, sets both the pending and pending-stale gauges from long-running server pods (the CronJob-only path was unreliable because the reconciler pod exits between scrapes).
+
+**Alerts (LLD v10):**
+
+- `SignatureErasurePending` (Critical) — `iam_user_profile_signature_erasure_pending > 0` for > 15 min.
+- `SignatureErasurePendingStale` (Critical) — `iam_user_profile_signature_erasure_pending_stale > 0` sustained → the reconciler is stuck; GDPR SLA is at risk.
+- `SignatureErasureFailing` (Critical) — `rate(iam_user_profile_signature_erasure_failed_total[30m]) > 0`; split by `error_reason` to route the page (`delete_replica` → IAM/CRR config; `clear_flag` → DB unreachable; etc.).
+- `StaleIdpSyncSpike` (Warning) — `rate(iam_user_profile_stale_idp_sync_skipped_total[10m])` sustained above baseline (indicates out-of-order Keycloak webhook delivery).
+- `ProvisionalUsersStale` (Warning) — `iam_user_profile_provisional_users_stale > 0` (rows stuck in `provisional=true` past SLA).
+- `RLSCrossTenantAccess` (Critical) — `iam_rls_violations_total{violation_type="cross_tenant_access"}` increases at all; **pages on first occurrence** (no threshold, no `for:` window).
+- `RLSMissingGUC` (Warning) — `iam_rls_violations_total{violation_type="missing_or_invalid_guc"}` increasing (pool/middleware misconfiguration).
+- `IAMUserProfileConsumerHandlerFailing` (Warning) — `rate(platform_messages_failed_total{domain="iam"}[5m]) > 0` for 5 min; handler errors leave SQS messages on the queue for redelivery and eventually exhaust `MaxReceiveCount`, routing to DLQ.
+- `IAMUserProfileConsumerNotProcessing` (Critical) — messages received but none processed for 10 min; indicates a stalled or panic-looping consumer handler.
+
+**Important:** HTTP error-rate alerts (`IAMUserProfileHighErrorRate`, `IAMUserProfileCriticalErrorRate`) use `status_class="5xx"` — this is the label platform-gincommon v1.3.0 emits. Using `status=~"5.."` matches nothing and makes the alert permanently silent.
 
 ## Tracing & logging
 

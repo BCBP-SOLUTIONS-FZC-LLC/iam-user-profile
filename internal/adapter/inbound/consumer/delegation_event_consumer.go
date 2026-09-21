@@ -48,39 +48,41 @@ func NewDelegationEventConsumer(avail *service.AvailabilityService, dedup port.P
 
 // Handle implements events.Handler.
 func (c *DelegationEventConsumer) Handle(ctx context.Context, env events.Envelope[json.RawMessage]) error {
-	if env.ID == "" {
-		c.log.Error("delegation event envelope has missing id — acknowledging to prevent redelivery loop", map[string]interface{}{
-			"event_type": env.Type,
-		})
-		return nil
-	}
-	if _, err := uuid.Parse(env.ID); err != nil {
-		c.log.Error("delegation event envelope has invalid id — acknowledging to prevent redelivery loop", map[string]interface{}{
-			"event_type": env.Type,
-			"event_id":   env.ID,
-		})
-		return nil //nolint:nilerr // deliberate: malformed id can never be fixed by redelivery
-	}
+	return handleWithMetrics(domain.ConsumerDelegationEvents, env.Type, func() error {
+		if env.ID == "" {
+			c.log.Error("delegation event envelope has missing id — acknowledging to prevent redelivery loop", map[string]interface{}{
+				"event_type": env.Type,
+			})
+			return nil
+		}
+		if _, err := uuid.Parse(env.ID); err != nil {
+			c.log.Error("delegation event envelope has invalid id — acknowledging to prevent redelivery loop", map[string]interface{}{
+				"event_type": env.Type,
+				"event_id":   env.ID,
+			})
+			return nil //nolint:nilerr // deliberate: malformed id can never be fixed by redelivery
+		}
 
-	if env.Type != delegationEndedEventType {
-		return ackUnknown(ctx, c.tx, c.dedup, c.log, domain.ConsumerDelegationEvents, env)
-	}
+		if env.Type != delegationEndedEventType {
+			return ackUnknown(ctx, c.tx, c.dedup, c.log, domain.ConsumerDelegationEvents, env)
+		}
 
-	processed, err := skipDuplicate(ctx, c.dedup, domain.ConsumerDelegationEvents, env.ID)
-	if err != nil {
-		return err
-	}
-	if processed {
-		c.log.Info("duplicate DelegationEnded delivery, skipping", map[string]interface{}{
-			"event_id": env.ID,
-		})
-		return nil
-	}
+		processed, err := skipDuplicate(ctx, c.dedup, domain.ConsumerDelegationEvents, env.Type, env.ID)
+		if err != nil {
+			return err
+		}
+		if processed {
+			c.log.Info("duplicate DelegationEnded delivery, skipping", map[string]interface{}{
+				"event_id": env.ID,
+			})
+			return nil
+		}
 
-	if err := c.handleDelegationEnded(ctx, env); err != nil {
-		return err
-	}
-	return markProcessedInTx(ctx, c.tx, c.dedup, domain.ConsumerDelegationEvents, env.ID)
+		if err := c.handleDelegationEnded(ctx, env); err != nil {
+			return err
+		}
+		return markProcessedInTx(ctx, c.tx, c.dedup, domain.ConsumerDelegationEvents, env.ID)
+	})
 }
 
 func (c *DelegationEventConsumer) handleDelegationEnded(ctx context.Context, env events.Envelope[json.RawMessage]) error {

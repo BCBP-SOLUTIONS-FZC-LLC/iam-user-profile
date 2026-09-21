@@ -143,11 +143,13 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 // @Param        request  body      PutAvailabilityRequest  true  "Availability payload"
 // @Success      200      {object}  AvailabilityResponse
 // @Failure      400      {object}  ErrorResponse
+// @Failure      403      {object}  ErrorResponse  "caller lacks the iam-system role"
 // @Failure      409      {object}  ErrorResponse
 // @Failure      422      {object}  ErrorResponse  "input validation failed (ooo_window)"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID
+// @Security     TenantRoles
 // @Router       /internal/users/{id}/availability [put]
 func (h *AvailabilityHandler) InternalPutAvailability(c *gin.Context) {
 	h.PutAvailability(c)
