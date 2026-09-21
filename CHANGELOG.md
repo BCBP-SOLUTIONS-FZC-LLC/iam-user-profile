@@ -138,7 +138,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`api/asyncapi.yaml`** updated throughout: `info.description`'s naming-convention text, all four
   messages' `EventType` message-attribute `value:` fields, every SNS filter-policy list, the
   `EventEnvelopeBase.type` enum and its `x-enum-descriptions` keys.
-- **`scripts/init-localstack.sh`** — SNS subscription filter policies for `user-authz-q`/`user-wf-q`.
+- **`scripts/init-floci.sh`** — SNS subscription filter policies for `user-authz-q`/`user-wf-q`.
 - **`scripts/patch-swagger-extensions.py`** — the `x-events` Swagger extension's per-event `type`
   values and cross-referencing filter strings.
 - **Tests updated**: every literal event-type-string assertion across
@@ -420,7 +420,7 @@ actually pushed.
   `PGBouncerMode: true` (`pgx.QueryExecModeSimpleProtocol`), the one protocol
   mode no existing test covered. Verified it reproduces the SQLSTATE 22P02
   failure when `insertEnvelope`'s payload param is reverted to `[]byte`.
-- **Fixed `TestE2E_DLQ_PoisonMessage_E2E13`** — LocalStack evaluates a queue's
+- **Fixed `TestE2E_DLQ_PoisonMessage_E2E13`** — floci evaluates a queue's
   `RedrivePolicy` lazily, only when a receive is next attempted against the
   source queue, unlike real AWS SQS's background sweep. The test now resets
   visibility after every attempt (including the last) and issues one explicit
@@ -522,7 +522,7 @@ non-C-item alignment work.
   are translated to PascalCase schema names at the AWS API boundary via
   `domain.GlueSchemaName` (`user.provisioned` → `UserProvisioned`, etc.).
   `GlueCodec.fetchVersionID` uses it before every `GetSchemaVersion` call.
-  `scripts/init-localstack.sh` was updated to register under PascalCase too so
+  `scripts/init-floci.sh` was updated to register under PascalCase too so
   local dev matches production. New `make schema-verify` target checks each
   expected name is present in the target registry pre-deploy.
 

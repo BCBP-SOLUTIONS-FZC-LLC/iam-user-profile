@@ -26,7 +26,7 @@
 
 **Idempotency-Key (endpoint 15):** `POST /internal/users` accepts an optional `Idempotency-Key` header (max 128 chars). The first successful response is cached in Valkey for 24h; retries with the same key return the original response byte-for-byte without re-executing. Concurrent races are serialised via `SetNX` on `provision:lock:{key}`; the loser gets **409 `duplicate_request`** if the winner has not yet written the cached response, or the cached response otherwise.
 
-**Key endpoints (18 total):**
+**Key endpoints (19 total):**
 
 | # | Method | Path | Purpose |
 |---|--------|------|---------|
@@ -48,6 +48,7 @@
 | 16 | `PATCH` | `/internal/users/:id` | Event Consumer — apply Keycloak-derived change; accepts optional `event_time` (RFC 3339); recency guard compares against `last_idp_sync_at` and skips (no-op, 200) if the event is older. **Rejects `status="deleted"` with 422 `invalid_status_transition`** — deletion must use endpoint 17. |
 | 17 | `DELETE` | `/internal/users/:id` | Event Consumer — soft-delete + PII scrub (GDPR). **Returns 200 OK** (LLD §8.8.17, not 204). Idempotent — repeated deletes for the same user id also return 200. |
 | 18 | `PUT` | `/internal/users/:id/availability` | Delegation Service (`iam-delegation`) — set OOO with delegation |
+| 19 | `DELETE` | `/internal/users/:id/availability/delegate` | Delegation Service / system — clear only the `delegate_id` pointer (Gap 3B); status and OOO window are preserved. 204 No Content. Idempotent. |
 
 **Error envelope shape (LLD §17):** Every 4xx/5xx response uses a hybrid `ErrorResponse` that carries both the LLD-mandated `gincommon.ErrorResponse` fields AND the legacy fields for client backwards compatibility:
 
@@ -119,7 +120,7 @@ Return hits + DB rows in request order
 | `UserAvailabilityChanged` | Availability/OOO set | Workflow Service (reassignment), AuthZ |
 | `UserDeleted` | Soft-delete + PII scrub (endpoint 17) | Audit, AuthZ, Workflow (safety-net) |
 
-**Fan-out queues (local dev — `scripts/init-localstack.sh`):**
+**Fan-out queues (local dev — `scripts/init-floci.sh`):**
 
 | Queue | DLQ | SNS filter (`EventType` MessageAttribute) |
 |-------|-----|--------------------------|
@@ -127,12 +128,14 @@ Return hits + DB rows in request order
 | `user-authz-q` | `user-authz-q-dlq` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` |
 | `user-wf-q` | `user-wf-q-dlq` | `UserAvailabilityChanged`, `UserDeleted` |
 
-In production each consuming service owns its queue; `init-localstack.sh` creates them so the full publish → fan-out pipeline works in local dev without running the consuming services.
+In production each consuming service owns its queue; `init-floci.sh` creates them so the full publish → fan-out pipeline works in local dev without running the consuming services.
 
 **Consuming:**
 - **Primary provisioning path is HTTP, not SQS** — Event Consumer calls endpoints 15/16 directly (LLD §7.1).
-- **One live SQS subscription:** `TenantOffboarded` on `iam.tenant.events` (produced by the Realm Provisioner), received on `tenant-lifecycle-user-profile-q` (DLQ `-dlq`), dispatched to `ProvisioningService.ScrubTenant` by `internal/adapter/inbound/consumer/user_event_consumer.go`. Drives the tenant-wide GDPR PII scrub (LLD §8.7a) — every not-already-deleted `users` row for the tenant is scrubbed in the same terminal state as a per-user delete, with no per-user `UserDeleted` fan-out. All other event types on that consumer are a no-op. This is the service's only inbound event; a future `billing.events` locale/currency projection would add a second queue (`billing-user-profile-q`) the same way.
-- Idempotency via `processed_events` table keyed on `(id, consumer)` — `consumer` is `domain.ProcessedEventsConsumer` (`internal/core/domain/events.go`), a typed string enum; the sole value today is `domain.ConsumerTenantLifecycle = "user_event_consumer"`. `port.ProcessedEventsStore{IsProcessed, MarkProcessed}` (`internal/core/port/processed_events.go`) is the multi-consumer-shaped dedup port — the column/key design already supports more than one consumer sharing the table, even though only one is wired today. Non-`TenantOffboarded` deliveries are acked (not error-retried) via `internal/adapter/inbound/consumer/dedup.go`'s `ackUnknown`, which marks processed unconditionally (no pre-check — there's no business logic to duplicate) and increments `iam_user_profile_unknown_event_acknowledged_total{consumer, event_type}`.
+- **Two live SQS subscriptions:**
+  1. `TenantOffboarded` on `iam.tenant.events` (produced by the Realm Provisioner), received on `tenant-lifecycle-user-profile-q` (DLQ `-dlq`), dispatched to `ProvisioningService.ScrubTenant` by `internal/adapter/inbound/consumer/user_event_consumer.go`. Drives the tenant-wide GDPR PII scrub (LLD §8.7a) — every not-already-deleted `users` row for the tenant is scrubbed in the same terminal state as a per-user delete, with no per-user `UserDeleted` fan-out. All other event types on that consumer are a no-op.
+  2. `DelegationEnded` on `iam.delegation.events` (produced by `iam-delegation`), received on `delegation-events-user-profile-q` (env var `DELEGATION_EVENTS_QUEUE_URL`), dispatched to `AvailabilityService.ClearDelegatePointer` by `internal/adapter/inbound/consumer/delegation_event_consumer.go`. Implements Gap 7 Option C — self-heals stale `delegate_id` when iam-delegation ends a delegation and the fire-and-forget HTTP clear (endpoint 19, Gap 3B) fails or is missed. An empty `DELEGATION_EVENTS_QUEUE_URL` idles the consumer. All other event types on that consumer are a no-op.
+- Idempotency via `processed_events` table keyed on `(id, consumer)` — `consumer` is `domain.ProcessedEventsConsumer` (`internal/core/domain/events.go`), a typed string enum with two values: `domain.ConsumerTenantLifecycle = "user_event_consumer"` (tenant lifecycle queue) and `domain.ConsumerDelegationEvents = "delegation_events_consumer"` (delegation events queue). `port.ProcessedEventsStore{IsProcessed, MarkProcessed}` (`internal/core/port/processed_events.go`) is the multi-consumer-shaped dedup port — both consumers share the table, partitioned by the `consumer` column. Non-handled event types on either consumer are acked (not error-retried) via `internal/adapter/inbound/consumer/dedup.go`'s `ackUnknown`, which marks processed unconditionally (no pre-check — there's no business logic to duplicate) and increments `iam_user_profile_unknown_event_acknowledged_total{consumer, event_type}`.
 
 # AsyncAPI Contract
 
@@ -153,7 +156,7 @@ In production each consuming service owns its queue; `init-localstack.sh` create
 
 # Glue Schema Registry Wire Format
 
-**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type. **Schema names in the registry are PascalCase** — `UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` — used verbatim as the domain event type constant, with no translation layer (`domain.GlueSchemaName` was removed; LLD rev 0.46). The source JSON schema filenames under `internal/eventschema/` remain snake_case (`user_provisioned.json`, etc.) and are the input to `schema-gov extract`/`register` — file naming is an independent convention from the wire-level event type. Schema version 1 (initial). Local dev: `init-localstack.sh` also uses `iam-events` as the registry name, but Glue is only available in LocalStack Pro; the `NoopCodec` path is used when `GLUE_REGISTRY_NAME` is unset.
+**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type. **Schema names in the registry are PascalCase** — `UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` — used verbatim as the domain event type constant, with no translation layer (`domain.GlueSchemaName` was removed; LLD rev 0.46). The source JSON schema filenames under `internal/eventschema/` remain snake_case (`user_provisioned.json`, etc.) and are the input to `schema-gov extract`/`register` — file naming is an independent convention from the wire-level event type. Schema version 1 (initial). Local dev: `init-floci.sh` also uses `iam-events` as the registry name, but Glue is only available in floci; the real GlueCodec runs locally when `GLUE_REGISTRY_NAME=iam-events` (set by default in .env-example).
 
 **Wire format (18-byte header prepended to JSON payload):**
 ```

@@ -42,7 +42,7 @@ make ci              # tidy + vet + lint + test-ci + build (full CI pipeline)
 make swag            # Generate Swagger docs from handler annotations → docs/swagger/
 make schema-verify   # Pre-deploy check: verifies Glue registry schema names/versions match api/asyncapi.yaml (via schema-gov)
 make godoc           # Serve package docs locally via pkgsite (http://localhost:8080)
-make docker-up       # Start PostgreSQL + PgBouncer + Valkey + LocalStack (Docker required)
+make docker-up       # Start PostgreSQL + PgBouncer + Valkey + floci (SNS/SQS/Glue, Docker required)
 make docker-down     # Stop containers
 make clean           # Remove bin/ artefacts and coverage files
 ```
@@ -98,7 +98,7 @@ iam-user-profile/
 │   │   │   └── logger.go              # Logger{Debug,Info,Warn,Error(msg, fields)} — matches platform-gincommon's own Logger shape, satisfied directly by the gincommon-backed logger built in main.go; eventbus and consumer packages now take this type directly instead of each declaring their own duplicate local Logger interface
 │   │   └── service/                   # use cases
 │   │       ├── user_service.go
-│   │       ├── availability_service.go
+│   │       ├── availability_service.go    # SetAvailability, SweepExpiredOOO, ActivatePendingOOO (deferred-OOO flip when ooo_from arrives), ClearDelegatePointer (Gap 3B / Gap 7)
 │   │       ├── preferences_service.go
 │   │       ├── llm_context_service.go
 │   │       ├── provisioning_service.go
@@ -135,8 +135,11 @@ iam-user-profile/
 │       │   │   ├── validation.go          # respondValidationErrors, checkRateLimit, checkPresignRateLimit
 │       │   │   ├── asyncapi_test.go       # AsyncAPI handler tests
 │       │   │   └── ratelimit_test.go      # presign rate-limit tests (white-box, package http)
-│       │   └── consumer/              # SQS consumer — TenantOffboarded -> ScrubTenant (GAP-02); other event types acked via dedup.go's ackUnknown
-│       │       ├── user_event_consumer.go # UserEventConsumer{Handle} — dispatches by envelope type; New() wires the platform-events SQS consumer from eventcfg.SQSConfigEnv
+│       │   └── consumer/              # SQS consumers — TenantOffboarded -> ScrubTenant (GAP-02); DelegationEnded -> ClearDelegatePointer (Gap 7 Option C); other event types acked via dedup.go's ackUnknown
+│       │       ├── user_event_consumer.go      # UserEventConsumer{Handle} — dispatches by envelope type; New() wires the platform-events SQS consumer from eventcfg.SQSConfigEnv
+│       │       ├── delegation_event_consumer.go # DelegationEventConsumer{avail, dedup, tx, log} — handles DelegationEnded from iam.delegation.events via delegation-events-user-profile-q; self-heals stale delegate_id when iam-delegation ends a delegation and the fire-and-forget HTTP clear fails (Gap 7 Option C)
+│       │       ├── delegation_event_consumer_test.go # unit tests for DelegationEventConsumer
+│       │       ├── guc.go             # GUC helpers shared across consumer package
 │       │       └── dedup.go           # skipDuplicate/ackUnknown/markProcessedInTx — shared processed_events dedup helpers used by every consumer handler
 │       └── outbound/
 │           ├── eventbus/              # event publishing: validate → outbox.Enqueue; wire-format (Glue) encoding happens later, at SNS-publish time
@@ -158,8 +161,8 @@ iam-user-profile/
 │           │   └── cache.go
 │           ├── s3/                    # signature object store (aws-sdk-go-v2)
 │           │   └── object_store.go
-│           └── metrics/               # custom Prometheus counters/histograms
-│               └── business.go
+│           └── metrics/               # custom Prometheus counters/histograms (Enterprise Platform Observability Standard, adopted 2026-09-12)
+│               └── business.go        # all service metrics named iam_user_profile_* (Tier 3); iam_rls_violations_total kept as Tier 2; environment const label on all metrics
 ├── pkg/
 │   └── requestctx/
 │       └── context.go                 # typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}, IsAdmin()
@@ -176,8 +179,9 @@ iam-user-profile/
 │   └── runbook-schema-registry.md     # operator runbook for Glue registry drift, rollback, IAM (LLD v10)
 ├── scripts/                           # local dev + build tooling (NO governance logic)
 │   ├── init-db.sql                    # local dev DB setup (roles, extensions)
-│   ├── init-localstack.sh             # LocalStack S3 bucket + SNS topic bootstrap
+│   ├── init-floci.sh                  # floci S3 bucket + SNS/SQS/Glue bootstrap
 │   ├── patch-swagger-extensions.py    # post-processes docs/swagger during `make swag`
+│   ├── validate-metrics.sh            # CI enforcement: verifies all custom metric names match iam_user_profile_* naming standard (`make metrics-check`)
 │   └── merge_coverage.py              # merges per-suite coverage profiles for the CI gate
 ├── deploy/
 │   ├── helm/                          # Helm chart + values.yaml
@@ -191,7 +195,7 @@ iam-user-profile/
 │   ├── postgres/                      # RLS + DB integration (testcontainers)
 │   ├── integration/                   # cross-layer tests
 │   ├── e2e/                           # end-to-end
-│   └── fixtures/                      # shared test helpers
+│   └── fixtures/                      # shared test helpers (floci.go, floci_snssqs.go — replaced localstack equivalents)
 ├── Dockerfile  docker-compose.yml  Makefile  go.mod  .golangci.yml
 ├── ARCHITECTURE.md                    # detailed architecture documentation (~900 lines)
 ├── README.md                          # onboarding + quick-start (~1300 lines)
@@ -206,7 +210,7 @@ iam-user-profile/
 require (
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon  v1.3.0
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events     v1.4.0
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon   v1.2.1
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon   v1.3.0
 )
 ```
 
@@ -226,8 +230,8 @@ require (
 
 ## Key Files to Know
 
-- **`cmd/server/main.go`** — wiring, pool setup (`pool` + BYPASSRLS `sysPool` from `SYSTEM_DATABASE_URL`), middleware config (incl. `RequireJSONContentType`), graceful shutdown (HTTP → outbox.Stop → cancelBg → SQS → cache close). Background workers: `runOOOSweep`, `runMaintenanceSweep`, `runRLSViolationExporter`, `runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`. Also: `validateRequiredEnv`, `startModelFetcher`. Builds two distinct `events.Codec`s: `enqueueCodec` (`eventbus.NewValidatingCodec(eventbus.NoopCodec{})`, schema-validation-only, passed to `eventbus.New` for the outbox `Publisher`) and `snsCodec` (`buildGlueCodec`, real Glue wire encoding, passed to `buildSNSPublisher` for the SNS-publish-time codec) — never confuse the two.
-- **`cmd/server/wiring.go`** — `buildGlueCodec` (constructs `GlueCodec` pre-fetching schema version IDs, or `events.NoopCodec{}` when `GLUE_REGISTRY_NAME` is empty) and `buildSNSPublisher` (wraps `events.NewSNSPublisher` with `events.WithCodec`, or a `noopPublisher` when `SNS_TOPIC_ARN` is empty) — factored out of `main.go` so the composition root stays readable.
+- **`cmd/server/main.go`** — wiring, pool setup (`pool` + BYPASSRLS `sysPool` from `SYSTEM_DATABASE_URL`), middleware config (incl. `RequireJSONContentType`), graceful shutdown (HTTP → outbox.Stop → cancelBg → sqsConsumer.Stop() + delegationConsumer.Stop() → cache close). Background workers: `runOOOSweep` (runs both `ActivatePendingOOO` and `SweepExpiredOOO` on the same ticker — activation first, then expiry), `runMaintenanceSweep`, `runRLSViolationExporter`, `runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`. Also: `validateRequiredEnv`, `startModelFetcher` (polls `RAG_SERVICE_URL/api/internal/models` every `RAG_MODELS_CACHE_TTL`; falls back to `FALLBACK_LLM_MODELS` env var or compiled-in default on failure). Builds two distinct `events.Codec`s: `enqueueCodec` (`eventbus.NewValidatingCodec(eventbus.NoopCodec{})`, schema-validation-only, passed to `eventbus.New` for the outbox `Publisher`) and `snsCodec` (`buildGlueCodec`, real Glue wire encoding, passed to `buildSNSPublisher` for the SNS-publish-time codec) — never confuse the two. Wires `delegationConsumer` from `consumer.NewDelegationConsumer(...)` (Gap 7 Option C, `DELEGATION_EVENTS_QUEUE_URL`). Starts a separate metrics server on `METRICS_PORT` (default 9090) so NetworkPolicy can allow the monitoring namespace access to `/metrics` without exposing the API port.
+- **`cmd/server/wiring.go`** — `buildGlueCodec` (constructs `GlueCodec` pre-fetching schema version IDs at startup then refreshing every 5 min via `StartRefresher`, or `events.NoopCodec{}` when `GLUE_REGISTRY_NAME` is empty) and `buildSNSPublisher` (wraps `events.NewSNSPublisher` with `events.WithCodec`, or a `noopPublisher` when `SNS_TOPIC_ARN` is empty) — factored out of `main.go` so the composition root stays readable.
 - **`cmd/server/swagger_info.go`** — swaggo `@title`/`@version`/security definition annotations; entry point for `make swag`.
 - **`internal/core/domain/*.go`** — entities, value objects, `DomainError`; no external deps. `domain.EventUser*` constants (`UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted`) are PascalCase — matching the HLD's Event Catalog (§9.4) and every sibling IAM service — and used verbatim as both the envelope `type`/SNS `EventType` value and the Glue registry schema name. No translation layer (`domain.GlueSchemaName` was removed; migrated from dot-notation while this service was still undeployed — LLD rev 0.46).
 - **`internal/core/service/validator.go`** — all field-level validation functions (`ValidateDisplayName` ≤200, `ValidateJobTitle`, `ValidatePhone`, `ValidateTimezone`, `ValidateLocale`, `ValidateLLMTone`, `ValidateCredentials`, `ValidateContextDocuments` ≤10×≤1000 chars, `ValidateTemplates` ≤20×≤500 chars, `ValidateAvailabilityStatus`, `ValidateNotificationChannel(s)`, `ValidateUrgencyThreshold`, `ValidateSignatureContentType`, `ValidateUserSource`, `ValidateUserStatus`, `ValidateNote`, `ValidateOOOWindow`).
@@ -248,7 +252,9 @@ require (
 - **`internal/adapter/outbound/eventbus/publisher.go`** — `Publisher` implementing `port.EventPublisher`; takes an `events.Codec` (not a bespoke `Validator` interface — removed), calls `codec.Encode` purely to validate (the returned encoded bytes are discarded, `_, _, err := codec.Encode(...)`), marshals the *original* plain-JSON payload into the envelope, reads the active tx via `port.TxFromContext` (not `postgres.TxFromContext` — same go-arch-lint reason as `glueformat` above), and calls `outbox.Enqueue`. Always stores plain JSON — no wire-format encoding at this stage. **The codec passed to `eventbus.New` here must be the enqueue-time `ValidatingCodec`, never the real `GlueCodec`** — see `main.go`'s `enqueueCodec`/`snsCodec` split.
 - **`internal/adapter/outbound/postgres/outbox_publisher.go`** — legacy `EventPublisher` impl; superseded by `eventbus/publisher.go` (kept for reference).
 - **`internal/adapter/inbound/consumer/dedup.go`** — `skipDuplicate` (pre-check against `port.ProcessedEventsStore.IsProcessed`, increments `ProcessedEventsDuplicates` on a hit), `ackUnknown` (forward-compat path for an event type with no wired handler: logs, increments `UnknownEventAcknowledged{consumer, event_type}`, marks processed — unconditionally, no dedup pre-check, since there's no business logic to duplicate), `markProcessedInTx` (runs `dedup.MarkProcessed` inside the caller's `port.TxRunner`). Shared by every inbound SQS consumer handler in this package.
-- **`internal/adapter/inbound/consumer/user_event_consumer.go`** — `UserEventConsumer{scrubber, dedup, tx, log}` with a `Handle(ctx, env) error` method (implements `events.Handler` via the method value). Non-`TenantOffboarded` types go through `dedup.go`'s `ackUnknown`; `TenantOffboarded` goes through `skipDuplicate` → `handleTenantOffboarded` (dispatches to `ProvisioningService.ScrubTenant`) → `markProcessedInTx`. `New(client, sqsEnv, log, dedup, tx, scrubber)` builds the platform-events SQS consumer from `eventcfg.SQSConfigEnv` (queue URL/region/concurrency/visibility timeout all env-driven via `config.LoadSQS()`, not hardcoded) — an empty `QueueURL` returns an `idleConsumer`; decodes Glue-wire-format messages via `events.WithConsumerCodec(glueformat.DecodeCodec{})`, not `eventbus.GlueDecodeCodec` (moved to `internal/glueformat` — see above).
+- **`internal/adapter/inbound/consumer/user_event_consumer.go`** — `UserEventConsumer{scrubber, dedup, tx, log}` with a `Handle(ctx, env) error` method (implements `events.Handler` via the method value). Non-`TenantOffboarded` types go through `dedup.go`'s `ackUnknown`; `TenantOffboarded` goes through `skipDuplicate` → `handleTenantOffboarded` (dispatches to `ProvisioningService.ScrubTenant`) → `markProcessedInTx`. `New(client, sqsEnv, log, dedup, tx, scrubber)` builds the platform-events SQS consumer from `eventcfg.SQSConfigEnv` (queue URL/region/concurrency/visibility timeout all env-driven via `config.LoadSQS()`, not hardcoded) — an empty `QueueURL` returns an `idleConsumer`; decodes Glue-wire-format messages via `events.WithConsumerCodec(glueformat.DecodeCodec{})`, not `eventbus.GlueDecodeCodec` (moved to `internal/glueformat` — see above). See sibling `DelegationEventConsumer` in the same package for Gap 7 Option C.
+- **`internal/adapter/inbound/consumer/delegation_event_consumer.go`** — `DelegationEventConsumer{avail, dedup, tx, log}` with a `Handle(ctx, env) error` method. Handles `DelegationEnded` events from `iam.delegation.events` (queue `delegation-events-user-profile-q`, env var `DELEGATION_EVENTS_QUEUE_URL`). On `DelegationEnded`: `skipDuplicate` → `handleDelegationEnded` (calls `AvailabilityService.ClearDelegatePointer`) → `markProcessedInTx`. Self-heals stale `delegate_id` when iam-delegation ends a delegation and the fire-and-forget HTTP clear (Gap 3B) fails. Uses `domain.ConsumerDelegationEvents = "delegation_events_consumer"` for the `processed_events` dedup partition. An empty `DELEGATION_EVENTS_QUEUE_URL` returns an `idleConsumer`.
+- **`internal/adapter/outbound/metrics/business.go`** — all custom Prometheus counters/histograms. Enterprise Platform Observability Standard (adopted 2026-09-12): service-specific metrics are named `iam_user_profile_*` (Tier 3); `iam_rls_violations_total` is kept as Tier 2 (platform-wide cross-service metric). All metrics carry an `environment` const label sourced from `APP_ENV` (default `dev`). Exposed on a dedicated metrics server at `METRICS_PORT` (default 9090), separate from the API port, so NetworkPolicy can grant monitoring namespace access without exposing the API.
 - **`internal/adapter/outbound/valkey/cache.go`** — cache implementation (go-redis/v9).
 - **`pkg/requestctx/context.go`** — typed `RequestContext{UserID, TenantID uuid.UUID; Roles []string; ClientIP, UserAgent string}`, `HasRole()`, `IsAdmin()`.
 - **`docs/swagger/`** — generated API spec (checked in); regenerate with `make swag`.

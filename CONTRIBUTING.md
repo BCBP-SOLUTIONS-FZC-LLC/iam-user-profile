@@ -16,7 +16,7 @@ git clone https://github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile
 cd iam-user-profile
 make setup      # copies .env-example → .env and installs .githooks/pre-commit
 make tidy       # go mod tidy
-make docker-up  # start PostgreSQL + PgBouncer + Valkey + LocalStack
+make docker-up  # start PostgreSQL + PgBouncer + Valkey + floci (SNS/SQS/Glue, always free)
 make lint       # verify linter passes
 make test       # run all tests (requires Docker)
 make run        # start the server on :8080

@@ -18,14 +18,14 @@ The service is organised in concentric Clean Architecture layers. Inner layers h
 ```mermaid
 graph TD
     subgraph cmd["Composition Roots  —  cmd/"]
-        main["server/main.go + server/wiring.go\nwire all dependencies (wiring.go: buildGlueCodec · buildSNSPublisher)\napp pool + sysPool (BYPASSRLS from SYSTEM_DATABASE_URL)\nrouter registration + RequireJSONContentType middleware\nbackground workers: runOOOSweep · runMaintenanceSweep\nrunRLSViolationExporter · runProvisionalStaleExporter\nrunSignatureErasurePendingExporter\ngraceful shutdown order: HTTP → outbox.Stop → cancelBg → SQS → cache"]
+        main["server/main.go + server/wiring.go\nwire all dependencies (wiring.go: buildGlueCodec · buildSNSPublisher)\napp pool + sysPool (BYPASSRLS from SYSTEM_DATABASE_URL)\nrouter registration + RequireJSONContentType middleware\nbackground workers: runOOOSweep · runMaintenanceSweep\nrunRLSViolationExporter · runProvisionalStaleExporter\nrunSignatureErasurePendingExporter\ngraceful shutdown order: HTTP → outbox.Stop → cancelBg → sqsConsumer.Stop → delegationConsumer.Stop → cache"]
         swagger_info["server/swagger_info.go\nSwaggo API metadata annotations"]
         reconciler["reconciler/main.go\nsignature-erasure reconciler binary\n(CronJob every 5 min — sibling of cmd/server/)\nsysPool + optional S3 replica client\nwalks users where signature_erasure_pending = true,\ncalls DeleteAllVersions on PRIMARY + REPLICA, clears the flag\nclassifies failures by error_reason label"]
     end
 
     subgraph adapters_in["Inbound Adapters  —  internal/adapter/inbound/"]
         http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — respondValidationErrors · checkRateLimit · checkPresignRateLimit\nerrors.go — mustRC · unwrapDomainError\ndto.go — ErrorResponse · ValidationError · request/response DTOs"]
-        consumer["consumer/\nUserEventConsumer{Handle}\n(TenantOffboarded -> ScrubTenant)\ndedup.go — skipDuplicate · ackUnknown · markProcessedInTx"]
+        consumer["consumer/\nUserEventConsumer{Handle}\n(TenantOffboarded -> ScrubTenant)\nDelegationEventConsumer{Handle}\n(DelegationEnded -> ClearDelegatePointer)\ndedup.go — skipDuplicate · ackUnknown · markProcessedInTx\nguc.go — withTenantGUC"]
     end
 
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
@@ -152,6 +152,7 @@ graph LR
     http_h      --> api
 
     consumer    --> prov_svc
+    consumer    --> avail_svc
 
     reconciler  --> postgres
     reconciler  --> s3
@@ -574,8 +575,8 @@ sequenceDiagram
     DB -->>- TX: row affected
 
     TX ->>+ SVC: pub.EnqueueCtx(txCtx, domainEvent)
-    SVC ->> Validator: codec.Encode(ctx, event.Type, jsonPayload)<br/>(Publisher discards the returned bytes — Encode is called for its<br/>validation side effect only; inner is always NoopCodec here)
-    Note over Validator: validates jsonPayload against the event's<br/>registered JSON Schema (draft-07) BEFORE the outbox INSERT — fail-closed:<br/>an invalid payload or unregistered event type returns an error here<br/>and nothing is written to the outbox (whole TX rolls back).<br/>No wire-format encoding happens here — the outbox always stores plain JSON<br/>(the *original* payload is marshaled into the envelope, not Encode's return value).
+    SVC ->> Validator: codec.Encode(ctx, event.Type, jsonPayload)
+    Note over Validator: Publisher calls Encode for its validation side effect only — returned bytes are discarded; inner codec is always NoopCodec here.<br/>Validates jsonPayload against the event's registered JSON Schema (draft-07) BEFORE the outbox INSERT — fail-closed:<br/>an invalid payload or unregistered event type returns an error here<br/>and nothing is written to the outbox (whole TX rolls back).<br/>No wire-format encoding happens here — the outbox always stores plain JSON<br/>(the *original* payload is marshaled into the envelope, not Encode's return value).
     alt schema validation fails
         Validator -->> SVC: error
         SVC -->>- TX: error
@@ -649,6 +650,7 @@ This service is a producer for the four events above and, separately, a **consum
 | Type (`EventType` SNS attribute) | Producer | Queue this service owns | Data key fields | Drives |
 |------|------|------|--------------------|---------------|
 | `TenantOffboarded` | Realm Provisioner | `tenant-lifecycle-user-profile-q` (DLQ `-dlq`) | `tenant_id` | Tenant-wide GDPR PII scrub (LLD §8.7a) — batched, idempotent via `processed_events`, no per-user `UserDeleted` fan-out |
+| `DelegationEnded` | Delegation Service | `delegation-events-user-profile-q` (DLQ `-dlq`) | `delegator_id`, `delegate_id` | Gap 7 Option C self-healing — `DelegationEventConsumer` calls `AvailabilityService.ClearDelegatePointer` to clear stale `delegate_id` on the delegator's availability row |
 
 Canonical schema ownership for `TenantOffboarded` sits with the Realm Provisioner's own AsyncAPI spec, not this repo — the `TenantOffboardedEnvelope`/`TenantOffboardedPayload` schemas in `api/asyncapi.yaml` are this service's consumer-side documentation and must be kept in sync with the upstream contract manually; they deliberately do not extend `EventEnvelopeBase` (whose `type` enum is scoped to this service's own `user.*` events) for that reason.
 
@@ -949,7 +951,7 @@ Rolling deploy. `migrate.Runner` appends `lock_timeout=30s` to the migration DSN
   - `outbox_pgbouncer_test.go` — exercises `eventbus.Publisher.Enqueue` with `PGBouncerMode: true` (`pgx.QueryExecModeSimpleProtocol`), the one protocol mode `test/fixtures/db.go`'s default (`PGBouncerMode: false`, extended protocol) does not cover — the class of bug this catches is a JSONB column silently encoded via `fmt.Sprintf("%v", ...)` under simple-protocol mode instead of proper binary encoding.
   - `processed_events_repository_test.go` — SQS consumer idempotency-ledger behavior.
 - **Integration** (`test/integration/`, `-tags=integration`, real Postgres): repository-level tests — `user_repository_test.go`, `availability_repository_test.go`, `preferences_repository_test.go`, `outbox_publisher_test.go`, `idempotency_test.go` — plus dedicated coverage-gap files (`coverage_gaps_test.go`, `repo_error_paths_test.go`, `syspool_coverage_test.go`) exercising less-common branches (scan errors, `sysPool` fallback paths) not otherwise reachable from the main flow tests.
-- **E2E** (`test/e2e/`, `-tags=e2e`, requires Docker + LocalStack for SNS/SQS/S3): full-stack tests against a real server process — `TestE2E_UserLifecycle`, `TestE2E_RLSCrossTenantIsolation`, `TestE2E_PatchIdentity_OverrideFlags`, and the event-publishing suite (`TestE2E_EventPublishing_OutboxPipeline`/`_GlueEncoding`/`_OutboxSubjectAndActor`/`_FullPipeline`, `TestE2E_SNSFilterPolicies_QueueRouting`, `TestE2E_DLQ_PoisonMessage_E2E13`). The DLQ test accounts for LocalStack evaluating a queue's `RedrivePolicy` lazily — only when a receive is next attempted against the source queue — unlike real AWS SQS's background sweep.
+- **E2E** (`test/e2e/`, `-tags=e2e`, requires Docker + floci for SNS/SQS/S3): full-stack tests against a real server process — `TestE2E_UserLifecycle`, `TestE2E_RLSCrossTenantIsolation`, `TestE2E_PatchIdentity_OverrideFlags`, and the event-publishing suite (`TestE2E_EventPublishing_OutboxPipeline`/`_GlueEncoding`/`_OutboxSubjectAndActor`/`_FullPipeline`, `TestE2E_SNSFilterPolicies_QueueRouting`, `TestE2E_DLQ_PoisonMessage_E2E13`). The DLQ test accounts for floci evaluating a queue's `RedrivePolicy` lazily — only when a receive is next attempted against the source queue — unlike real AWS SQS's background sweep.
 - **Smoke** (`make test-smoke`, CI only, `.github/scripts/smoke-tests.sh`) — inspects the CI-built image (`/healthz` 200) without making an HTTP request against a live deployment; builds the image locally first when run outside CI.
 
 Coverage is measured over `./internal/...` and `./pkg/...` only (`-coverpkg`), merged across the unit, postgres, and integration suites (`scripts/merge_coverage.py`, max-count-per-block strategy across the three profiles — e2e is excluded from the gate) into one `coverage.out`. The CI gate (`coverage-gate.sh`) fails the build below **95%** combined statement coverage. `make test` runs unit + postgres + integration in parallel for local development (~60 s wall-clock vs. ~120 s sequential); `make test-ci` additionally runs with `-race` and coverage-gates — used by `make ci`.
