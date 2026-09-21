@@ -97,10 +97,13 @@ and permanently corrupts the audit trail for the duration.
 
 ## Local development
 
-`scripts/init-floci.sh` registers the four schemas under the same
-PascalCase names into floci's Glue registry. No Pro licence required —
-Glue; without it the script logs and continues, and the app must run with
-`GLUE_REGISTRY_NAME=""` (NoopCodec).
+`scripts/init-floci.sh` registers the four schemas under the same PascalCase
+names into floci's Glue emulation. Unlike LocalStack Community (which gated
+Glue behind a Pro licence), floci includes Glue Schema Registry in its free
+tier, so `GLUE_REGISTRY_NAME=iam-events` is the `.env-example` default and the
+real `GlueCodec` wire format runs in local dev out of the box. Set
+`GLUE_REGISTRY_NAME=""` only to fall back to `NoopCodec` for a quick local
+run without the wire-format encoding.
 
 ## Adding a new event type
 

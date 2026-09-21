@@ -26,7 +26,7 @@
 
 **Idempotency-Key (endpoint 15):** `POST /internal/users` accepts an optional `Idempotency-Key` header (max 128 chars). The first successful response is cached in Valkey for 24h; retries with the same key return the original response byte-for-byte without re-executing. Concurrent races are serialised via `SetNX` on `provision:lock:{key}`; the loser gets **409 `duplicate_request`** if the winner has not yet written the cached response, or the cached response otherwise.
 
-**Key endpoints (19 total):**
+**Key endpoints (18 total):**
 
 | # | Method | Path | Purpose |
 |---|--------|------|---------|
@@ -48,7 +48,6 @@
 | 16 | `PATCH` | `/internal/users/:id` | Event Consumer — apply Keycloak-derived change; accepts optional `event_time` (RFC 3339); recency guard compares against `last_idp_sync_at` and skips (no-op, 200) if the event is older. **Rejects `status="deleted"` with 422 `invalid_status_transition`** — deletion must use endpoint 17. |
 | 17 | `DELETE` | `/internal/users/:id` | Event Consumer — soft-delete + PII scrub (GDPR). **Returns 200 OK** (LLD §8.8.17, not 204). Idempotent — repeated deletes for the same user id also return 200. |
 | 18 | `PUT` | `/internal/users/:id/availability` | Delegation Service (`iam-delegation`) — set OOO with delegation |
-| 19 | `DELETE` | `/internal/users/:id/availability/delegate` | Delegation Service / system — clear only the `delegate_id` pointer (Gap 3B); status and OOO window are preserved. 204 No Content. Idempotent. |
 
 **Error envelope shape (LLD §17):** Every 4xx/5xx response uses a hybrid `ErrorResponse` that carries both the LLD-mandated `gincommon.ErrorResponse` fields AND the legacy fields for client backwards compatibility:
 
@@ -132,10 +131,8 @@ In production each consuming service owns its queue; `init-floci.sh` creates the
 
 **Consuming:**
 - **Primary provisioning path is HTTP, not SQS** — Event Consumer calls endpoints 15/16 directly (LLD §7.1).
-- **Two live SQS subscriptions:**
-  1. `TenantOffboarded` on `iam.tenant.events` (produced by the Realm Provisioner), received on `tenant-lifecycle-user-profile-q` (DLQ `-dlq`), dispatched to `ProvisioningService.ScrubTenant` by `internal/adapter/inbound/consumer/user_event_consumer.go`. Drives the tenant-wide GDPR PII scrub (LLD §8.7a) — every not-already-deleted `users` row for the tenant is scrubbed in the same terminal state as a per-user delete, with no per-user `UserDeleted` fan-out. All other event types on that consumer are a no-op.
-  2. `DelegationEnded` on `iam.delegation.events` (produced by `iam-delegation`), received on `delegation-events-user-profile-q` (env var `DELEGATION_EVENTS_QUEUE_URL`), dispatched to `AvailabilityService.ClearDelegatePointer` by `internal/adapter/inbound/consumer/delegation_event_consumer.go`. Implements Gap 7 Option C — self-heals stale `delegate_id` when iam-delegation ends a delegation and the fire-and-forget HTTP clear (endpoint 19, Gap 3B) fails or is missed. An empty `DELEGATION_EVENTS_QUEUE_URL` idles the consumer. All other event types on that consumer are a no-op.
-- Idempotency via `processed_events` table keyed on `(id, consumer)` — `consumer` is `domain.ProcessedEventsConsumer` (`internal/core/domain/events.go`), a typed string enum with two values: `domain.ConsumerTenantLifecycle = "user_event_consumer"` (tenant lifecycle queue) and `domain.ConsumerDelegationEvents = "delegation_events_consumer"` (delegation events queue). `port.ProcessedEventsStore{IsProcessed, MarkProcessed}` (`internal/core/port/processed_events.go`) is the multi-consumer-shaped dedup port — both consumers share the table, partitioned by the `consumer` column. Non-handled event types on either consumer are acked (not error-retried) via `internal/adapter/inbound/consumer/dedup.go`'s `ackUnknown`, which marks processed unconditionally (no pre-check — there's no business logic to duplicate) and increments `iam_user_profile_unknown_event_acknowledged_total{consumer, event_type}`.
+- **One live SQS subscription:** `TenantOffboarded` on `iam.tenant.events` (produced by the Realm Provisioner), received on `tenant-lifecycle-user-profile-q` (DLQ `-dlq`), dispatched to `ProvisioningService.ScrubTenant` by `internal/adapter/inbound/consumer/user_event_consumer.go`. Drives the tenant-wide GDPR PII scrub (LLD §8.7a) — every not-already-deleted `users` row for the tenant is scrubbed in the same terminal state as a per-user delete, with no per-user `UserDeleted` fan-out. All other event types on that consumer are a no-op. This is the service's only inbound event; a future `billing.events` locale/currency projection would add a second queue (`billing-user-profile-q`) the same way.
+- Idempotency via `processed_events` table keyed on `(id, consumer)` — `consumer` is `domain.ProcessedEventsConsumer` (`internal/core/domain/events.go`), a typed string enum; the sole value today is `domain.ConsumerTenantLifecycle = "user_event_consumer"`. `port.ProcessedEventsStore{IsProcessed, MarkProcessed}` (`internal/core/port/processed_events.go`) is the multi-consumer-shaped dedup port — the column/key design already supports more than one consumer sharing the table, even though only one is wired today. Non-`TenantOffboarded` deliveries are acked (not error-retried) via `internal/adapter/inbound/consumer/dedup.go`'s `ackUnknown`, which marks processed unconditionally (no pre-check — there's no business logic to duplicate) and increments `iam_unknown_event_acknowledged_total{consumer, event_type}`.
 
 # AsyncAPI Contract
 
@@ -146,7 +143,7 @@ In production each consuming service owns its queue; `init-floci.sh` creates the
 - `type` — PascalCase event type string (e.g. `UserProvisioned`); also set as SNS `MessageAttribute` `EventType` for filter policies — same string, no translation
 - `time` — ISO 8601 UTC, when the event envelope was created (CloudEvents `time` field)
 - `specversion` — always `"1"` (semantic version; CloudEvents `specversion` field; set by publisher unconditionally)
-- `dataschema` — Glue schema version UUID; **absent in dev** (NoopCodec path, `GLUE_REGISTRY_NAME` unset; CloudEvents `dataschema` field)
+- `dataschema` — Glue schema version UUID; **present in local dev too** now that `.env-example` defaults `GLUE_REGISTRY_NAME=iam-events` (floci provisions Glue for free via `scripts/init-floci.sh`); absent only on the `NoopCodec` path when `GLUE_REGISTRY_NAME` is left blank (CloudEvents `dataschema` field)
 - `tenant_id` — RFC 4122 UUID; always present
 - `subject` — the entity the event is about (usually the target `user_id`); set via `events.WithSubject`
 - `actor` — UUID of the user/system that triggered the event; always present
@@ -156,7 +153,7 @@ In production each consuming service owns its queue; `init-floci.sh` creates the
 
 # Glue Schema Registry Wire Format
 
-**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type. **Schema names in the registry are PascalCase** — `UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` — used verbatim as the domain event type constant, with no translation layer (`domain.GlueSchemaName` was removed; LLD rev 0.46). The source JSON schema filenames under `internal/eventschema/` remain snake_case (`user_provisioned.json`, etc.) and are the input to `schema-gov extract`/`register` — file naming is an independent convention from the wire-level event type. Schema version 1 (initial). Local dev: `init-floci.sh` also uses `iam-events` as the registry name, but Glue is only available in floci; the real GlueCodec runs locally when `GLUE_REGISTRY_NAME=iam-events` (set by default in .env-example).
+**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type. **Schema names in the registry are PascalCase** — `UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` — used verbatim as the domain event type constant, with no translation layer (`domain.GlueSchemaName` was removed; LLD rev 0.46). The source JSON schema filenames under `internal/eventschema/` remain snake_case (`user_provisioned.json`, etc.) and are the input to `schema-gov extract`/`register` — file naming is an independent convention from the wire-level event type. Schema version 1 (initial). Local dev: `scripts/init-floci.sh` also registers under `iam-events` — floci (unlike LocalStack Community, which gated Glue behind Pro) includes Glue Schema Registry in its free tier, so the real `GlueCodec` wire format runs locally by default; the `NoopCodec` path is used only when `GLUE_REGISTRY_NAME` is explicitly left blank.
 
 **Wire format (18-byte header prepended to JSON payload):**
 ```
@@ -177,7 +174,7 @@ json.Marshal(payload) → enqueueCodec.Encode(ctx, eventType, rawJSON) [validate
 `outbox.Enqueue` (called directly — no local wrapper) takes the envelope's payload as `events.Envelope[json.RawMessage]`, so pgx never has a `[]byte` to mis-encode as bytea hex (`\x…`) under PgBouncer simple-protocol mode. This was a real bug upstream in `platform-events/pkg/outbox` before v1.3.1; this service used to work around it with a local `insertEnvelope` function, but that workaround was removed once the fix landed upstream — `outbox.Enqueue` is called as-is today. Because encoding now happens at SNS-publish time (platform-events v1.4.0's `events.WithCodec` hook), `outbox_events.payload` always contains plain, schema-validated JSON — never a Glue-encoded binary header — regardless of whether `GLUE_REGISTRY_NAME` is set.
 
 **Codec selection at startup (`cmd/server/main.go` + `wiring.go`):** two independent `events.Codec` values are built, never to be swapped:
-- `enqueueCodec := eventbus.NewValidatingCodec(eventbus.NoopCodec{})` — schema-validation-only, passed to `eventbus.New("iam-user-profile", enqueueCodec)` for the outbox `Publisher`. Always the same regardless of `GLUE_REGISTRY_NAME`.
+- `enqueueCodec := eventbus.NewValidatingCodec(events.NoopCodec{})` — schema-validation-only, passed to `eventbus.New("iam-user-profile", enqueueCodec)` for the outbox `Publisher`. Always the same regardless of `GLUE_REGISTRY_NAME`.
 - `snsCodec := buildGlueCodec(ctx, glueClient, os.Getenv("GLUE_REGISTRY_NAME"), schemaNames, log)` — `GLUE_REGISTRY_NAME` set → real `GlueCodec` (fetches latest schema version IDs from Glue at startup; fails fast if any lookup fails, refreshed every 5 min via `StartRefresher`); unset → `events.NoopCodec{}` (payload passes through unchanged, empty schema ID). Passed to `buildSNSPublisher(snsCodec, log)` → `events.NewSNSPublisher(..., events.WithCodec(snsCodec))` — used only at SNS-publish time.
 - Enqueue-time validation is independent of the Glue choice: `enqueueCodec` always validates the plain-JSON payload against its JSON Schema (`eventschema.ByEventType`) before the outbox INSERT, whether or not a Glue codec is configured for the SNS side.
 

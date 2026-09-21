@@ -13,6 +13,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -205,7 +206,7 @@ func TestRLSOnAvailability_CrossTenantPUT(t *testing.T) {
 	userRepo := pgadapter.NewUserRepository(pool)
 	availRepo := pgadapter.NewAvailabilityRepository(pool)
 	cache := &noopCache{}
-	publisher := eventbusadapter.New("iam-user-profile", eventbusadapter.NoopCodec{})
+	publisher := eventbusadapter.New("iam-user-profile", events.NoopCodec{})
 	txRunner := pgadapter.NewTxRunner(pool, publisher)
 	svc := service.NewAvailabilityService(availRepo, userRepo, cache, nil, txRunner)
 

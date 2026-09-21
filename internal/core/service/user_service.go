@@ -42,7 +42,7 @@ type UserService struct {
 	avail port.AvailabilityRepository
 	prefs port.PreferencesRepository
 	cache port.Cache
-	db    TxRunner
+	db    port.TxRunner
 	log   port.Logger // optional — see WithLogger
 }
 
@@ -51,15 +51,15 @@ func NewUserService(
 	avail port.AvailabilityRepository,
 	prefs port.PreferencesRepository,
 	cache port.Cache,
-	db TxRunner,
+	db port.TxRunner,
 ) *UserService {
 	return &UserService{users: users, avail: avail, prefs: prefs, cache: cache, db: db}
 }
 
 // WithLogger attaches log so cache-degraded-path warnings route through the
 // same Zap-backed sink as the rest of the service (see logCtx). Optional —
-// nil is a valid value (the default), in which case those warnings fall
-// back to slog.Default().
+// nil is a no-op (never slog.Default()); production always injects
+// platform-gincommon's logger.NewLogger.
 func (s *UserService) WithLogger(log port.Logger) *UserService {
 	s.log = log
 	return s

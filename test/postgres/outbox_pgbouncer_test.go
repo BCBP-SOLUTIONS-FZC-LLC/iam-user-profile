@@ -12,6 +12,7 @@ import (
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
 	pgmigrate "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/migrate"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
@@ -98,19 +99,17 @@ func setupOutboxPGBouncerTestDB(t *testing.T) (simplePool *pgcommon.Pool, rawPoo
 }
 
 // TestEventbusPublisher_Enqueue_UnderPGBouncerSimpleProtocol is a regression test
-// for the SQLSTATE 22P02 failure that platform-events' outbox.Enqueue hits under
-// PgBouncer transaction pooling: passing a plain []byte payload to pgx in
-// QueryExecModeSimpleProtocol gets encoded as bytea, which is not valid input for
-// a JSONB column. eventbus.Publisher.Enqueue (internal/adapter/outbound/eventbus/
-// publisher.go) exists specifically to avoid platform-events' outbox.Enqueue and
-// insert with json.RawMessage instead — this test proves that path actually works
-// end-to-end under the exact protocol mode production uses, and would fail if the
-// workaround were ever reverted to a plain []byte payload.
+// for SQLSTATE 22P02 under PgBouncer transaction pooling: a plain []byte payload
+// passed to pgx in QueryExecModeSimpleProtocol is encoded as bytea, which is not
+// valid input for a JSONB column. platform-events' outbox.Enqueue (used by
+// eventbus.Publisher.Enqueue) inserts json.RawMessage so the payload stays JSON.
+// This test proves that path works end-to-end under the protocol mode production
+// uses.
 func TestEventbusPublisher_Enqueue_UnderPGBouncerSimpleProtocol(t *testing.T) {
 	simplePool, rawPool := setupOutboxPGBouncerTestDB(t)
 	ctx := context.Background()
 
-	pub := eventbusadapter.New("iam-user-profile-test", eventbusadapter.NoopCodec{})
+	pub := eventbusadapter.New("iam-user-profile-test", events.NoopCodec{})
 
 	userID := uuid.New()
 	tenantID := uuid.New()

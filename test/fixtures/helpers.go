@@ -303,8 +303,8 @@ func (c *MockCache) RateLimitIncr(_ context.Context, key string, window time.Dur
 // ── Failing Mock Cache ────────────────────────────────────────────────────────
 
 // FailingMockCache wraps MockCache but returns a caller-supplied error on Delete
-// or Set so tests can exercise the slog.Warn / non-fatal cache-failure branches
-// in service methods without requiring a real Valkey connection.
+// or Set so tests can exercise the Warn / non-fatal cache-failure branches in
+// service methods without requiring a real Valkey connection.
 type FailingMockCache struct {
 	*MockCache
 	DeleteErr error

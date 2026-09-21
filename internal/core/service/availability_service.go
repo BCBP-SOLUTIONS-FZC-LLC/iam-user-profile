@@ -23,7 +23,7 @@ type AvailabilityService struct {
 	users port.UserRepository
 	cache port.Cache
 	pub   port.EventPublisher // used by SweepExpiredOOO for per-row atomic enqueue; may be nil in tests
-	db    TxRunner
+	db    port.TxRunner
 	log   port.Logger // optional — see WithLogger
 }
 
@@ -32,15 +32,15 @@ func NewAvailabilityService(
 	users port.UserRepository,
 	cache port.Cache,
 	pub port.EventPublisher,
-	db TxRunner,
+	db port.TxRunner,
 ) *AvailabilityService {
 	return &AvailabilityService{avail: avail, users: users, cache: cache, pub: pub, db: db}
 }
 
 // WithLogger attaches log so cache-degraded-path warnings route through the
 // same Zap-backed sink as the rest of the service (see logCtx). Optional —
-// nil is a valid value (the default), in which case those warnings fall
-// back to slog.Default().
+// nil is a no-op (never slog.Default()); production always injects
+// platform-gincommon's logger.NewLogger.
 func (s *AvailabilityService) WithLogger(log port.Logger) *AvailabilityService {
 	s.log = log
 	return s

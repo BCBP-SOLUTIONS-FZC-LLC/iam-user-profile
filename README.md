@@ -91,7 +91,6 @@ Base path: `/api/v1` · Developer tools (non-production only): Swagger UI at `GE
 | `GET` | `/internal/users/:id/llm-context` | Composed LLM context snapshot (consumed by RAG service) |
 | `GET` | `/internal/users/:id/signature` | Presigned GET URL (consumed by Approver service) |
 | `PUT` | `/internal/users/:id/availability` | Admin/system availability override |
-| `DELETE` | `/internal/users/:id/availability/delegate` | Clear delegate pointer (Gap 3B — Delegation Service callback; idempotent, 204) |
 
 ---
 
@@ -147,13 +146,13 @@ iam-user-profile/
 │   └── adapter/
 │       ├── inbound/
 │       │   ├── http/                  # Gin handlers, DTOs, middleware; also serves /asyncapi and /swagger UI
-│       │   └── consumer/              # SQS consumers — TenantOffboarded → ScrubTenant (tenant-wide GDPR scrub); DelegationEnded → ClearDelegatePointer (Gap 7 self-healing)
+│       │   └── consumer/              # SQS consumer — TenantOffboarded -> ScrubTenant (tenant-wide GDPR scrub); other event types no-op
 │       └── outbound/
 │           ├── postgres/              # Repository implementations + golang-migrate migrations + MaintenanceSweeper
 │           ├── valkey/                # Cache (go-redis/v9)
 │           ├── eventbus/              # ValidatingCodec (aka SchemaValidator) → Publisher (transactional outbox, plain JSON); GlueCodec/NoopCodec used later, at SNS-publish time via events.WithCodec
 │           ├── s3/                    # Signature object store (aws-sdk-go-v2)
-│           └── metrics/               # Custom Prometheus counters (iam_user_profile_*, Tier 2/3 per Observability Standard)
+│           └── metrics/               # Custom Prometheus counters (iam_users_*, iam_signatures_*, …)
 ├── pkg/requestctx/                    # Typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}
 ├── api/
 │   ├── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas, plus the one inbound TenantOffboarded subscription (tagged `published`/`consumed`)
@@ -192,7 +191,7 @@ Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, 
 | **Cache** | Valkey (Redis-compatible) | User profiles cached 5 min ± 30 s jitter; invalidated on write |
 | **Events** | AWS SNS + transactional outbox | `platform-events` — outbox runner polls every 500 ms |
 | **Signature storage** | AWS S3 | Tenant-scoped prefix `<tenant_id>/`; presigned PUT URLs expire in 300 s |
-| **Message queue** | AWS SQS | Two active inbound subscriptions: `tenant-lifecycle-user-profile-q` (`TenantOffboarded` from the Realm Provisioner's `iam.tenant.events` → tenant-wide GDPR scrub) and `delegation-events-user-profile-q` (`DelegationEnded` from the Delegation Service → Gap 7 Option C self-healing via `ClearDelegatePointer`) |
+| **Message queue** | AWS SQS | One active inbound subscription — `tenant-lifecycle-user-profile-q` (`TenantOffboarded` from the Realm Provisioner's `iam.tenant.events`), driving the tenant-wide GDPR scrub |
 
 ### Shared library dependencies
 
@@ -376,15 +375,14 @@ x-tenant-roles: iam-system
 Content-Type:   application/json
 
 {
-  "status":      "ooo",
-  "ooo_from":    "2026-07-01T00:00:00Z",
-  "ooo_until":   "2026-07-14T23:59:59Z",
-  "delegate_id": "b2c3d4e5-...",
-  "note":        "Annual leave"
+  "status":           "ooo",
+  "ooo_from":         "2026-07-01T00:00:00Z",
+  "ooo_until":        "2026-07-14T23:59:59Z",
+  "delegate_id":      "b2c3d4e5-...",
+  "note":             "Annual leave",
+  "expected_version": 3
 }
 ```
-
-> **Note on `expected_version`:** System callers such as the Delegation Service omit this field — they have no prior `GET` to obtain a version number and rely on last-writer-wins semantics, which is safe for system-driven writes. Pass `expected_version` only when you have read the current version from a preceding `GET /users/:id/availability` response.
 
 **Call order is critical:**
 1. The Delegation service validates delegate (active, same tenant).
@@ -431,7 +429,7 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
 | Event type | Data fields | When to consume |
 |------------|---------------|-----------------|
 | `UserProvisioned` | `user_id`, `email`, `username` | Seed user records in other services (Audit, AuthZ cache warmup) |
-| `UserUpdated` | `user_id`, `changed_fields[]`, `email?`, `status?` | Invalidate downstream caches; re-enrich AuthZ context if `email` present; `status?` is included only when `"status"` appears in `changed_fields` — value is `active` \| `disabled` \| `deleted`; consumers that react to user-disable events (e.g. Delegation Service) must read this field |
+| `UserUpdated` | `user_id`, `changed_fields[]`, `email?` | Invalidate downstream caches; re-enrich AuthZ context if `email` is present in the data |
 | `UserAvailabilityChanged` | `user_id`, `status`, `delegate_user_id?` | Trigger workflow reassignment; update routing tables |
 | `UserDeleted` | `user_id` | Hard-delete or anonymise references in your own tables |
 
@@ -561,7 +559,7 @@ Two background workers run independently of the HTTP path and are worth knowing 
 ```bash
 make setup    # copies .env-example → .env and installs .githooks/pre-commit (run once before anything else)
 make tidy     # go mod tidy
-make docker-up  # start PostgreSQL + Valkey via docker-compose
+make docker-up  # start PostgreSQL + Valkey + floci via docker-compose
 ```
 
 ### Common commands
@@ -590,7 +588,7 @@ make docker-up  # start PostgreSQL + Valkey via docker-compose
 | `make swag-check` | Fail if regenerating Swagger docs would change `docs/swagger/` |
 | `make install-hooks` | Install local git hooks (`.githooks/` → `.git/hooks/`); also run by `make setup` |
 | `make ci` | `tidy` + `vet` + `lint` + `test-ci` + `build` (full pipeline) |
-| `make docker-up` | Start PostgreSQL + PgBouncer + Valkey + floci (SNS/SQS/Glue, always free) + floci-ui web console |
+| `make docker-up` | Start PostgreSQL + PgBouncer + Valkey + floci + floci-ui |
 | `make docker-down` | Stop containers |
 | `make clean` | Remove `bin/` artefacts |
 | `make extract-schemas` | Derive `internal/eventschema/*.json` from `api/asyncapi.yaml` (runs Docker) |
@@ -683,7 +681,7 @@ service layer  ──(same tx)──▶  outbox_events (Postgres)
                                       │
                                SNS fan-out to: user-audit-q, user-authz-q, user-wf-q   (floci)
                                       │
-                               your consumer / curl / floci-ui (http://localhost:4500)
+                               your consumer / curl / floci-ui
 ```
 
 The outbox insert is atomic with the business write — if the HTTP request succeeds (2xx) an event **will** appear in `outbox_events`. The runner delivers it to SNS within one poll interval (default 500 ms).
@@ -694,67 +692,73 @@ The outbox insert is atomic with the business write — if the HTTP request succ
 make docker-up
 ```
 
-`docker-compose.yml` starts PostgreSQL, PgBouncer, Valkey, and floci. The floci init script (`scripts/init-floci.sh`) automatically creates:
+`docker-compose.yml` starts PostgreSQL, PgBouncer, Valkey, and **floci** — an open-source (MIT), always-free AWS emulator (drop-in LocalStack replacement). Unlike LocalStack Community, floci includes Glue Schema Registry in its free tier, so the real `GlueCodec` wire format runs locally out of the box (`GLUE_REGISTRY_NAME=iam-events` is the `.env-example` default). The floci init script (`scripts/init-floci.sh`) automatically creates:
 
 | Resource | Type | ARN / URL |
 |----------|------|-----------|
 | `iam-user-events` | SNS topic | `arn:aws:sns:ap-south-1:000000000000:iam-user-events` |
-| `user-audit-q` | SQS queue (all events) | `http://floci:4566/000000000000/user-audit-q` |
-| `user-authz-q` | SQS queue (UserUpdated, UserAvailabilityChanged, UserDeleted) | `http://floci:4566/000000000000/user-authz-q` |
-| `user-wf-q` | SQS queue (UserAvailabilityChanged, UserDeleted) | `http://floci:4566/000000000000/user-wf-q` |
-| `tenant-lifecycle-user-profile-q` | SQS queue — **inbound**, this service's own consumer (`SQS_QUEUE_URL`) | `http://floci:4566/000000000000/tenant-lifecycle-user-profile-q` |
-| `delegation-events-user-profile-q` | SQS queue — **inbound**, `DelegationEventConsumer` (`DELEGATION_EVENTS_QUEUE_URL`) | `http://floci:4566/000000000000/delegation-events-user-profile-q` |
+| `user-audit-q` | SQS queue (all events) | `http://localhost:4566/000000000000/user-audit-q` |
+| `user-authz-q` | SQS queue (UserUpdated, UserAvailabilityChanged, UserDeleted) | `http://localhost:4566/000000000000/user-authz-q` |
+| `user-wf-q` | SQS queue (UserAvailabilityChanged, UserDeleted) | `http://localhost:4566/000000000000/user-wf-q` |
+| `tenant-lifecycle-user-profile-q` | SQS queue — **inbound**, this service's own consumer (`SQS_QUEUE_URL`) | `http://localhost:4566/000000000000/tenant-lifecycle-user-profile-q` |
 
-The outbound queues (`user-audit-q`, `user-authz-q`, `user-wf-q`) are subscribed to the topic with `RawMessageDelivery=true` — SQS bodies are plain JSON envelopes, not wrapped in an SNS notification object.
+The queue is subscribed to the topic with `RawMessageDelivery=true` — SQS bodies are plain JSON envelopes, not wrapped in an SNS notification object.
 
-The two inbound queues (`tenant-lifecycle-user-profile-q`, `delegation-events-user-profile-q`) are different from the three above: they are not fan-out subscribers to `iam-user-events` — they are queues *this service* consumes from. There is no local SNS topic or subscription for either, since there is no local producer for their respective upstream topics (`iam.tenant.events` and `iam.delegation.events`); see Step 4a below to exercise them directly.
+`tenant-lifecycle-user-profile-q` is different from the three queues above it: it's not a fan-out subscriber to `iam-user-events` — it's the one queue *this service* consumes from (`TenantOffboarded`, produced in real environments by the Realm Provisioner on `iam.tenant.events`). There's no local SNS topic or subscription for it, since there's no local producer for `iam.tenant.events`; see Step 4a below to exercise it directly.
 
 #### Step 2 — Verify SNS/SQS exist
 
-Use the standard `aws` CLI via `docker compose exec floci` (no local AWS CLI install needed):
+Use the plain `aws` CLI inside the floci container (no local AWS CLI install needed):
 
 ```bash
 # List SNS topics
-docker compose exec floci aws --region ap-south-1 \
-  aws --region ap-south-1 sns list-topics --region ap-south-1
+docker compose exec floci \
+  aws --region ap-south-1 sns list-topics
 
 # List SQS queues
-docker compose exec floci aws --region ap-south-1 \
-  aws --region ap-south-1 sqs list-queues --region ap-south-1
+docker compose exec floci \
+  aws --region ap-south-1 sqs list-queues
 
 # Check queue depth (does not consume messages)
-docker compose exec floci aws --region ap-south-1 \
+docker compose exec floci \
   aws --region ap-south-1 sqs get-queue-attributes \
     --queue-url http://floci:4566/000000000000/user-audit-q \
-    --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible \
-    --region ap-south-1
+    --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible
 ```
 
-If the init script failed (check with `docker compose logs floci | grep ERROR`), create the resources manually:
+If the init script failed (check with `docker compose logs floci | grep -i error`), create the resources manually:
 
 ```bash
 # Create SNS topic
-docker compose exec floci aws --region ap-south-1 \
-  aws --region ap-south-1 sns create-topic --name iam-user-events --region ap-south-1
+docker compose exec floci \
+  aws --region ap-south-1 sns create-topic --name iam-user-events
 
 TOPIC_ARN=arn:aws:sns:ap-south-1:000000000000:iam-user-events
 
 # Create user-audit-q (all events) and subscribe it
-QUEUE_URL=$(docker compose exec floci aws --region ap-south-1 \
+QUEUE_URL=$(docker compose exec floci \
   aws --region ap-south-1 sqs create-queue --queue-name user-audit-q \
-    --region ap-south-1 --query QueueUrl --output text)
+    --query QueueUrl --output text)
 
-QUEUE_ARN=$(docker compose exec floci aws --region ap-south-1 \
+QUEUE_ARN=$(docker compose exec floci \
   aws --region ap-south-1 sqs get-queue-attributes \
     --queue-url "$QUEUE_URL" --attribute-names QueueArn \
-    --query 'Attributes.QueueArn' --output text --region ap-south-1)
+    --query 'Attributes.QueueArn' --output text)
 
-docker compose exec floci aws --region ap-south-1 \
+docker compose exec floci \
   aws --region ap-south-1 sns subscribe \
     --topic-arn "$TOPIC_ARN" \
     --protocol sqs --notification-endpoint "$QUEUE_ARN" \
-    --attributes '{"RawMessageDelivery":"true"}' --region ap-south-1
+    --attributes RawMessageDelivery=true
 ```
+
+#### Step 2b — Verify event delivery in the browser (floci-ui)
+
+`make docker-up` also starts **floci-ui**, a web console for floci, at **http://localhost:4503**. It's a faster way to confirm an event landed on the right queue than shelling into the CLI each time:
+
+1. Open **http://localhost:4503** → sidebar → **Integration → SQS**. You'll see all the queues `init-floci.sh` provisioned (`user-audit-q`, `user-authz-q`, `user-wf-q`, `tenant-lifecycle-user-profile-q`, ...), each with a **Messages** column.
+2. Trigger an event (Step 4 below), then refresh — the matching queue's **Messages** count increments.
+3. The UI shows queue metadata (message counts, ARN, retention) only, not message bodies or SNS topics/subscriptions — see Steps 5 and 2 above for the CLI equivalents.
 
 #### Step 3 — Start the service
 
@@ -809,11 +813,10 @@ curl -s -X DELETE http://localhost:8080/api/v1/internal/users/$USER_ID \
 Everything above is the *outbound* direction (this service publishing). This service also **consumes** exactly one event — `TenantOffboarded` — on the `tenant-lifecycle-user-profile-q` queue created in Step 1. There's no local SNS topic for it (no local producer), so exercise the consumer by sending directly to the queue:
 
 ```bash
-docker compose exec floci aws --region ap-south-1 \
+docker compose exec floci \
   aws --region ap-south-1 sqs send-message \
     --queue-url http://floci:4566/000000000000/tenant-lifecycle-user-profile-q \
-    --message-body "{\"id\":\"$(python3 -c 'import uuid; print(uuid.uuid4())')\",\"type\":\"TenantOffboarded\",\"source\":\"iam-realm-provisioner\",\"specversion\":\"1\",\"tenant_id\":\"$TENANT_ID\",\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"data\":{\"tenant_id\":\"$TENANT_ID\"}}" \
-    --region ap-south-1
+    --message-body "{\"id\":\"$(python3 -c 'import uuid; print(uuid.uuid4())')\",\"type\":\"TenantOffboarded\",\"source\":\"iam-realm-provisioner\",\"specversion\":\"1\",\"tenant_id\":\"$TENANT_ID\",\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"data\":{\"tenant_id\":\"$TENANT_ID\"}}"
 ```
 
 The service's SQS consumer picks this up, dedups on `id` against `processed_events`, and scrubs every not-already-deleted `users` row for `tenant_id` to the same PII-erased state as a per-user GDPR delete (LLD §8.7a) — no per-user `UserDeleted` event is emitted for this path. Confirm with:
@@ -828,11 +831,10 @@ docker compose exec postgres \
 
 ```bash
 # Receive up to 10 messages (makes them invisible for 30 s, does NOT delete them)
-docker compose exec floci aws --region ap-south-1 \
+docker compose exec floci \
   aws --region ap-south-1 sqs receive-message \
     --queue-url http://floci:4566/000000000000/user-audit-q \
-    --max-number-of-messages 10 \
-    --region ap-south-1 | jq '.Messages[].Body | fromjson'
+    --max-number-of-messages 10 | jq '.Messages[].Body | fromjson'
 ```
 
 Example output for a `UserProvisioned` event:
@@ -862,16 +864,16 @@ Example output for a `UserProvisioned` event:
 To delete a message after inspecting it (so it does not reappear after the visibility timeout):
 
 ```bash
-RECEIPT=$(docker compose exec floci aws --region ap-south-1 \
+RECEIPT=$(docker compose exec floci \
   aws --region ap-south-1 sqs receive-message \
     --queue-url http://floci:4566/000000000000/user-audit-q \
-    --max-number-of-messages 1 --region ap-south-1 \
+    --max-number-of-messages 1 \
     --query 'Messages[0].ReceiptHandle' --output text)
 
-docker compose exec floci aws --region ap-south-1 \
+docker compose exec floci \
   aws --region ap-south-1 sqs delete-message \
     --queue-url http://floci:4566/000000000000/user-audit-q \
-    --receipt-handle "$RECEIPT" --region ap-south-1
+    --receipt-handle "$RECEIPT"
 ```
 
 #### Step 6 — Inspect the outbox in Postgres
@@ -903,15 +905,9 @@ docker compose exec postgres \
 | `last_error` | Last SNS error string (e.g. `404 NotFound` when topic missing) |
 | Row in `outbox_dead_letters` | Exhausted `OUTBOX_MAX_ATTEMPTS` (default 5); requires manual reprocessing |
 
-#### Step 7 — (Optional) floci-ui web console
+#### Step 7 — Browse resources in floci-ui
 
-`make docker-up` also starts **floci-ui** at **http://localhost:4500** — a faster way to confirm an event landed on the right queue than shelling into the CLI:
-
-1. Open **http://localhost:4500** → sidebar → **Integration → SQS**. You'll see all queues `init-floci.sh` provisioned (`user-audit-q`, `user-authz-q`, `user-wf-q`, `tenant-lifecycle-user-profile-q`, `delegation-events-user-profile-q`).
-2. Trigger an event (exercise a real endpoint or publish directly — see Step 4 above).
-3. Refresh the SQS list. The **Messages** count should increase on queues whose filter policy matches.
-
-Note: floci-ui shows queue metadata and message counts; use the CLI (Steps 2–5 above) to read message payloads.
+See Step 2b above — floci-ui at **http://localhost:4503** is the visual resource browser for this stack (no licence or auth token needed; floci is always free). Use `docker exec ... aws` (Steps 2–5 above) for anything floci-ui doesn't show yet (message bodies, SNS topics/subscriptions).
 
 #### Troubleshooting events
 
@@ -921,7 +917,8 @@ Note: floci-ui shows queue metadata and message counts; use the CLI (Steps 2–5
 | `outbox_events` row has `last_error` containing `404 NotFound` | Topic ARN in `SNS_TOPIC_ARN` does not match the created topic | Verify topic exists; recreate with Step 2 commands |
 | `outbox_events` is empty after a write | Event was published and the row was pruned, **or** the write did not go through | Re-check the HTTP response code; a `2xx` guarantees the outbox row was committed |
 | Messages keep reappearing after `receive-message` | Normal — `receive-message` only hides messages (visibility timeout). Use `delete-message` to remove them permanently |
-| `NewGlueCodec` fails at startup with `prefetch glue schema ... EntityNotFoundException` | The Glue registry does not have the expected schema registered (common when `GLUE_REGISTRY_NAME` is set but `init-floci.sh` did not complete) | Run `docker compose logs floci | grep ERROR`, or `make schema-verify` to confirm the four expected schemas exist. `GLUE_REGISTRY_NAME=iam-events` is set by default in `.env-example` — floci always has Glue |
+| `NewGlueCodec` fails at startup with `prefetch glue schema ... EntityNotFoundException` | The Glue registry does not have the expected schema registered (common when `GLUE_REGISTRY_NAME` is set but floci hasn't finished its ready-hook yet, or a schema was renamed without updating `scripts/init-floci.sh`) | Run `scripts/init-floci.sh` (dev) or `make schema-verify` (any env) to confirm the four expected schemas exist, or leave `GLUE_REGISTRY_NAME` empty to use `NoopCodec` |
+| `floci` never reports healthy / `app`'s `depends_on` hangs | `init-floci.sh` is still provisioning (~50 sequential `aws` CLI round-trips) or failed partway | Check `docker compose logs floci`; the healthcheck polls for the last resource the script creates (the `UserDeleted` Glue schema), so a slow but successful run just needs more time before retries are exhausted |
 
 ---
 
@@ -966,17 +963,16 @@ Note: floci-ui shows queue metadata and message counts; use the CLI (Steps 2–5
 | `PG_SLOW_QUERY_THRESHOLD` | `200ms` | `200ms` | Log queries slower than this |
 | `VALKEY_URL` | `rediss://localhost:6379` | — | Valkey / Redis connection string. **Must use `rediss://` scheme in `production` and `staging`** — plaintext URL causes startup failure in those environments. |
 | `SNS_TOPIC_ARN` | `arn:aws:sns:...` | — | SNS topic for `iam-user-events` |
-| `SQS_QUEUE_URL` | `https://sqs...` | — | SQS queue URL for `tenant-lifecycle-user-profile-q` (`TenantOffboarded` consumer; empty = consumer idle) |
-| `DELEGATION_EVENTS_QUEUE_URL` | `https://sqs...` | — | SQS queue URL for `delegation-events-user-profile-q` (`DelegationEnded` consumer — Gap 7 Option C; empty = consumer idle) |
+| `SQS_QUEUE_URL` | `https://sqs...` | — | SQS queue URL (empty = consumer idle at MVP) |
 | `SQS_CONCURRENCY` | `2` | `2` | Concurrent message handler goroutines |
 | `SQS_MAX_MESSAGES` | `10` | `10` | Messages per `ReceiveMessage` poll |
 | `SQS_WAIT_SECONDS` | `20` | `20` | Long-poll wait time |
 | `SQS_VISIBILITY_TIMEOUT` | `30s` | `30s` | Message visibility timeout while a handler runs |
 | `AWS_REGION` | `ap-south-1` | `ap-south-1` | AWS region |
-| `AWS_ACCESS_KEY_ID | `test` | — | AWS credentials (use IRSA in production — reference IAM policy, Terraform snippet, and setup guide live under [`deploy/iam/`](deploy/iam/)) |
+| `AWS_ACCESS_KEY_ID` | `test` | — | AWS credentials (use IRSA in production — reference IAM policy, Terraform snippet, and setup guide live under [`deploy/iam/`](deploy/iam/)) |
 | `AWS_SECRET_ACCESS_KEY` | `test` | — | AWS credentials |
 | `AWS_ENDPOINT_URL` | `http://localhost:4566` | — | floci endpoint (leave unset in production) |
-| `GLUE_REGISTRY_NAME` | `iam-user-profile-registry` | — | AWS Glue Schema Registry name; omit in dev (falls back to `NoopCodec`) |
+| `GLUE_REGISTRY_NAME` | `iam-events` | `iam-events` (local dev) | AWS Glue Schema Registry name; leave blank to fall back to `NoopCodec` |
 | `GLUE_REGISTRY_ARN` | `arn:aws:glue:...` | — | Glue registry ARN for IAM policy scoping (required in production) |
 | `S3_BUCKET` | `user-profile-signatures` | — | S3 bucket for signature images |
 | `S3_PRESIGN_EXPIRY_SECONDS` | `300` | `300` | Presigned URL TTL |
@@ -993,6 +989,7 @@ Note: floci-ui shows queue metadata and message counts; use the CLI (Steps 2–5
 | `OUTBOX_PUBLISH_TIMEOUT` | `10s` | (platform default) | Per-message publish timeout for SNS calls |
 | `OUTBOX_STARTUP_JITTER` | `2s` | `0` | Random delay before the first outbox poll cycle (prevents thundering herd on deployment) |
 | `OUTBOX_CLAIM_LEASE_DURATION` | `10m` | `10m` | How long the outbox runner leases a batch before another runner can claim it |
+| `OUTBOX_RETENTION_DAYS` | `8` | `8` | Days to retain published `outbox_events` rows before `PrunePublished` deletes them. Independent of `PROCESSED_EVENTS_TTL_DAYS` — one is the outbox's own retention, the other is the SQS consumer's dedup ledger |
 | `SIGNATURE_ERASURE_RECONCILE_BATCH` | `100` | `100` | Max user rows processed per signature-erasure reconcile tick |
 | `PROCESSED_EVENTS_TTL_DAYS` | `8` | `8` | Days to retain processed SQS event IDs in `processed_events` before pruning (PE-1: strictly > 7-day SQS lifetime) |
 | `CACHE_TTL_SECONDS` | `300` | `300` | Base TTL in seconds for Valkey cache entries (actual TTL = base ± 30 s jitter) |
@@ -1027,20 +1024,21 @@ Note: floci-ui shows queue metadata and message counts; use the CLI (Steps 2–5
 
 GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 
-**`validate-test` job** (single job — every step below runs in sequence, so a race-detector failure or a coverage-gate failure both block everything downstream):
+**`validate-test` job** (single job — every step below runs in sequence, so a race-detector failure, an e2e failure, or a coverage-gate failure all block everything downstream):
 1. Race detector + coverage — unit + postgres + integration with `-race`, then merge coverage profiles
 2. Coverage gate — combined statement coverage must be **≥ 95%**; uploads `coverage.out` as an artifact and emits a `pct` output consumed by the PR summary
-3. Architecture lint — `go-arch-lint` (binary cached) enforces Clean Architecture dependency rules
-4. Swagger staleness check — `make swag` + assert `docs/swagger/` is up to date
-5. Event schema sync — `schema-gov extract --check` verifies `internal/eventschema/*.json` matches `api/asyncapi.yaml`
+3. E2E — `make test-e2e` (full-stack, real HTTP server + Postgres/LocalStack testcontainers, no external dependency beyond Docker). Writes no coverage profile, so it doesn't feed the gate above; `TestE2E_EventPublishing_GlueEncoding` self-skips since LocalStack Community has no Glue API
+4. Architecture lint — `go-arch-lint` (binary cached) enforces Clean Architecture dependency rules
+5. Swagger staleness check — `make swag` + assert `docs/swagger/` is up to date
+6. Event schema sync — `schema-gov extract --check` verifies `internal/eventschema/*.json` matches `api/asyncapi.yaml`
 
 **`validate-quality` job:**
-6. Format — `gofmt`
-7. Tidy drift — `go mod tidy` + diff check
-8. Vet — `go vet ./...`
-9. Lint — `golangci-lint` (with inline GHA annotations)
-10. Vulnerability scan — `govulncheck`
-11. Module integrity — `go mod verify`
+7. Format — `gofmt`
+8. Tidy drift — `go mod tidy` + diff check
+9. Vet — `go vet ./...`
+10. Lint — `golangci-lint` (with inline GHA annotations)
+11. Vulnerability scan — `govulncheck`
+12. Module integrity — `go mod verify`
 
 **Additional CI jobs:**
 - `build-image` — lints the Dockerfile (Hadolint + `.dockerignore` check) as its first steps, then a Docker Buildx build cached to GHA + GHCR registry cache (fork-safe); `linux/amd64` only. A lint failure exits before the build starts — no separate lint job/job-minute.
@@ -1077,14 +1075,14 @@ The Helm CronJob template runs the same image with a `command: ["/reconciler"]` 
 | `postgres` | `postgres:17-alpine` | `5432` | Primary store with RLS (direct connections for migrations) |
 | `pgbouncer` | `edoburu/pgbouncer` | `5433` | Connection pooler (transaction mode) — app connects here |
 | `redis` | `valkey/valkey:8-alpine` | `6379` | Cache (Valkey is Redis-compatible) |
-| `floci` | `floci/floci:2.1.0-compat` | `4566` | SNS, SQS, S3, Glue Schema Registry (all free, no Pro licence) |
-| `floci-ui` | `floci/floci-ui:0.5.0` | `4500` | Web console — http://localhost:4500 |
+| `floci` | `floci/floci:2.1.0-compat` | `4566` | S3, SNS, SQS, Glue Schema Registry — real `GlueCodec` locally, no Pro tier needed |
+| `floci-ui` | `floci/floci-ui:0.5.0` | `4503 → 4500` | Web console for `floci` — http://localhost:4503 |
 
-> **Glue Schema Registry is included free in floci.** `GLUE_REGISTRY_NAME=iam-events` is set by default in `.env-example` and `init-floci.sh` registers all four event schemas on startup — GlueCodec wire format runs locally with no licence token.
+> **floci vs LocalStack:** floci is an open-source (MIT), always-free drop-in LocalStack replacement. Unlike LocalStack Community, it includes Glue Schema Registry in its free tier, so `GLUE_REGISTRY_NAME=iam-events` is the `.env-example` default and the service runs with the real `GlueCodec` wire format locally out of the box — no Pro licence or auth token needed. Set `GLUE_REGISTRY_NAME=""` to fall back to `NoopCodec` (plain JSON, no wire-format header) instead.
 
 ```bash
-# Start all infrastructure containers (PostgreSQL + PgBouncer + Valkey + floci + floci-ui)
-make docker-up        # equivalent to: docker compose up -d postgres pgbouncer redis floci floci-ui
+# Start all infrastructure containers
+make docker-up        # equivalent to: docker compose up -d
 
 # Stop and remove containers (data volumes preserved)
 make docker-down
@@ -1093,7 +1091,7 @@ make docker-down
 docker compose down -v
 ```
 
-The floci init script (`scripts/init-floci.sh`) automatically creates the `user-profile-signatures` S3 bucket, the `iam-user-events` SNS topic, all fan-out SQS queues (`user-audit-q`, `user-authz-q`, `user-wf-q`, `tenant-lifecycle-user-profile-q`, `delegation-events-user-profile-q`) with DLQs and SNS filter subscriptions, and the `iam-events` Glue registry with all four event schemas — no Pro licence needed.
+The floci init script (`scripts/init-floci.sh`) automatically creates the `user-profile-signatures` S3 bucket, the `iam-user-events` SNS topic, three fan-out SQS queues (`user-audit-q`, `user-authz-q`, `user-wf-q`) with DLQs and SNS filter subscriptions, the inbound `tenant-lifecycle-user-profile-q`, and the `iam-events` Glue registry + all 4 schemas on first start.
 
 ---
 
@@ -1153,13 +1151,11 @@ services:
       retries: 5
 
   iam-floci:
+    # Floci — open-source (MIT), always-free AWS emulator; drop-in
+    # LocalStack replacement, Glue Schema Registry included for free.
     image: floci/floci:2.1.0-compat
-    environment:
-      FLOCI_DEFAULT_REGION: ap-south-1
-      FLOCI_DEFAULT_ACCOUNT_ID: "000000000000"
-      FLOCI_HOSTNAME: iam-floci
     healthcheck:
-      test: ["CMD", "aws", "--endpoint-url=http://localhost:4566", "--region", "ap-south-1", "s3", "ls"]
+      test: ["CMD", "aws", "--region", "ap-south-1", "s3", "ls"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -1251,7 +1247,7 @@ If the repos are side-by-side and you only need the infrastructure (not the serv
 ```yaml
 # your-service/docker-compose.yml
 include:
-  - path: ../iam-user-profile/docker-compose.yml   # starts postgres, redis, floci
+  - path: ../iam-user-profile/docker-compose.yml   # starts postgres, redis, floci, floci-ui
 
 services:
   your-service:
@@ -1287,6 +1283,7 @@ When calling from the **host machine** (e.g., `curl`, Go tests, your IDE):
 | PgBouncer (app connections) | `localhost` | `5433` |
 | Valkey | `localhost` | `6379` |
 | floci | `localhost` | `4566` |
+| floci-ui | `localhost` | `4503` |
 
 ---
 
@@ -1360,56 +1357,6 @@ SNS_TOPIC_ARN=arn:aws:sns:ap-south-1:000000000000:iam-user-events
 ```
 
 If `SNS_TOPIC_ARN` is empty, the outbox runner is a no-op — events accumulate in `outbox_events` but are not published. This is intentional for local development when you don't need downstream consumers.
-
----
-
-## Cross-service dependencies
-
-Most read endpoints (`GET /users/:id`, `POST /users:batch`, `GET /internal/users/:id/llm-context`, availability and preferences reads) have **no** synchronous cross-service dependency — served from Postgres + Valkey only. Signature operations are the exception (see table below).
-
-### Outbound sync dependencies (this service calls)
-
-| Operation | Sync dependency | Posture | On failure |
-|---|---|---|---|
-| LLM preference write — model name validation | RAG & Generation Service (`RAG_SERVICE_URL`) — `startModelFetcher` polls in the background on a 5-minute TTL; **not** a per-request call | fail-open | Falls back to `FALLBACK_LLM_MODELS` built-in allow-list; preference write succeeds with cached or built-in model list |
-| Signature presign (`POST /users/:id/signature`) | AWS S3 — presigned PUT URL generation | fail-closed | `503`; no presigned URL returned, upload cannot proceed |
-| Signature confirm (`PUT /users/:id/signature`) | AWS S3 — `GetObject` streamed for server-side SHA-256 verification | fail-closed | `503`; upload not confirmed, `signature_key` not written to the user row |
-| Signature GET (`GET /internal/users/:id/signature`) | AWS S3 — presigned GET URL generation | fail-closed | `503`; Approver workflow service cannot render the signature |
-| Signature erasure (`DELETE /users/:id/signature`, CronJob reconciler) | AWS S3 — `DeleteAllVersions` across primary bucket (+ `S3_REPLICA_BUCKET` when set) | fail-open + durable retry | Sets / leaves `signature_erasure_pending = true`; CronJob reconciler retries every 5 min until S3 confirms full version deletion |
-
-### Services that depend on this service (inbound callers)
-
-| Caller | Endpoint(s) | Call posture | On this service being down |
-|---|---|---|---|
-| IAM Event Consumer (Keycloak `user.created`) | `POST /internal/users` | Sync HTTP, `iam-system` role | Caller retries; provisioning is idempotent — safe to replay at-least-once |
-| IAM Event Consumer (Keycloak `user.updated`) | `PATCH /internal/users/:id` | Sync HTTP, `iam-system` role | Caller retries; `event_time` recency guard prevents stale overwrites on recovery |
-| IAM Event Consumer (Keycloak `user.deleted`) | `DELETE /internal/users/:id` | Sync HTTP, `iam-system` role | Caller retries; GDPR scrub is delayed but not lost |
-| Delegation Service — Create immediate (DLG-2) | `PUT /internal/users/:id/availability` (DEL-6) — delegate OOO check + set pointer; **call order is critical**: User Profile succeeds before Delegation commits its row or emits `DelegationStarted` | Sync HTTP, `iam-system` role | **fail-closed** — `503 user_profile_unavailable`; no delegation written |
-| Delegation Service — Create future-dated (DLG-2, `scheduled`) | `PUT /internal/users/:id/availability` (DEL-6) — **not called at create time**; deferred until the `delegation-activation` CronJob promotes the row once `starts_at` is reached | — | — |
-| Delegation Service — Cancel (DLG-3) | `PUT /internal/users/:id/availability` (DEL-6) — clear delegate pointer | Sync HTTP, `iam-system` role | fail-open — cancel commits; pointer-clear omitted |
-| Delegation Service — Reassign end-leg (DLG-5) | `PUT /internal/users/:id/availability` (DEL-6) — clear old delegate's pointer | Sync HTTP, `iam-system` role | fail-open — end-leg commits; pointer-clear omitted |
-| Delegation Service — Reassign create-leg (DLG-5) | `PUT /internal/users/:id/availability` (DEL-6) — membership check + set new delegate's pointer | Sync HTTP, `iam-system` role | **fail-closed** — `503`; full reassign rolled back |
-| Delegation Service — `delegation-activation` CronJob | `PUT /internal/users/:id/availability` (DEL-6) — flip `scheduled` → `active` once `starts_at` reached | Sync HTTP, `iam-system` role | **fail-closed** — row stays `scheduled`; retried at next `*/5` run |
-| Delegation Service — `delegation-expiry` CronJob | `PUT /internal/users/:id/availability` (DEL-6) — clear pointer on expiry | Sync HTTP, `iam-system` role | self-retrying — row stays `active`; retried at next `*/5` run |
-| RAG & Generation Service (per generation request) | `GET /internal/users/:id/llm-context` | Sync HTTP, `iam-system` role; served from Valkey projection key (TTL 300 s) | RAG service should degrade to a generic system prompt; Valkey cache buffers brief outages |
-| Approver Workflow Service (document render) | `GET /internal/users/:id/signature` | Sync HTTP, `iam-system` role | Approver renders a placeholder; `404` is a valid "no signature uploaded yet" signal — not an error |
-| Any service or UI resolving user display | `GET /api/v1/users/:id`, `POST /api/v1/users:batch` | Sync HTTP; gateway-scoped roles | Callers handle `404` as "no profile yet" (default display name, assume available); batch returns `missing[]` for unknown IDs rather than `404` |
-
-### Async consumers of this service's events
-
-Services that subscribe to `iam-user-events` via SQS filter policy — not a sync dependency, but break if events stop publishing:
-
-| Subscriber queue | Events consumed | Consumer |
-|---|---|---|
-| `user-audit-q` | All four event types (catch-all, no filter) | Audit Log Service |
-| `user-authz-q` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` | AuthZ Enrichment (cache invalidation) |
-| `user-wf-q` | `UserAvailabilityChanged`, `UserDeleted` | Workflow / Delegation Service (reassignment triggers) |
-
-This service also **consumes** two events itself:
-- `TenantOffboarded` from `iam.tenant.events` (produced by Realm Provisioner), delivered via `tenant-lifecycle-user-profile-q` and driving the tenant-wide GDPR scrub (`ScrubTenant`).
-- `DelegationEnded` from `iam.delegation.events` (produced by the Delegation Service), delivered via `delegation-events-user-profile-q` and driving the Gap 7 Option C self-healing: `DelegationEventConsumer` calls `AvailabilityService.ClearDelegatePointer` to clear stale `delegate_id` pointers when a delegation ends.
-
-Neither queue is a sync dependency — at-least-once SQS delivery retries until each operation commits.
 
 ---
 

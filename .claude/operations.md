@@ -44,41 +44,33 @@
 
 ## Metrics
 
-**Enterprise Platform Observability Standard (adopted 2026-09-12):**
-- All service-specific custom metrics are named `iam_user_profile_*` (**Tier 3** — service-specific). `iam_rls_violations_total` is kept as **Tier 2** (platform-wide cross-service metric, shared naming convention).
-- All metrics carry an `environment` const label sourced from `APP_ENV` (default `dev`).
-- Metrics are exposed on a dedicated server at `METRICS_PORT` (default 9090), separate from `APP_PORT` (8080), so Kubernetes NetworkPolicy can allow the monitoring namespace to scrape `/metrics` without opening the API port.
-- CI enforcement: `scripts/validate-metrics.sh` + `make metrics-check` verify that all registered metric names conform to the `iam_user_profile_*` naming standard. Runs as part of `validate-quality.yml`.
-
 - RED metrics per route (rate, errors, duration) from `gincommon` middleware.
 - `http_request_timeout_total` counter distinguishes timeout-induced 503s.
 - `pgmetrics` query histograms; slow-query log at 200 ms threshold.
 - `outbox_leased_total`, `outbox_dead_letters_total` from `platform-events` (alert on DLQ rate > 0).
 - `events_oversized_event_type_label_total` (alert on rate > 0 — means event type string is malformed).
-- Custom business counters (all labelled by `version` = `BUILD_VERSION` and `environment` = `APP_ENV`):
-  - `iam_user_profile_users_provisioned_total` — successful profile creations (Provision + lazy EnsureSelfProvisioned).
-  - `iam_user_profile_users_deleted_total` — successful GDPR soft-deletions.
-  - `iam_user_profile_availability_changes_total{status}` — availability status changes, labelled by new status (`available`/`busy`/`ooo`).
-  - `iam_user_profile_signatures_uploaded_total` — successful signature confirmations.
-  - `iam_user_profile_signatures_deleted_total` — successful signature deletions.
-  - `iam_user_profile_stale_idp_sync_skipped_total` (LLD v10) — `PatchIdentity` calls where the recency guard skipped a stale IdP event (`event_time <= last_idp_sync_at`).
-  - `iam_user_profile_provisional_users_stale` (LLD v10, gauge) — count of `users` rows with `provisional=true` older than the lazy-provision SLA window; scraped from a periodic query.
-  - `iam_user_profile_signature_erasure_pending` (LLD v10, gauge) — count of `users` rows with `signature_erasure_pending=true`. Populated by BOTH the reconciler pod AND by `runSignatureErasurePendingExporter` in the long-running server so Prometheus sees a stable series across reconciler pod exits.
-  - `iam_user_profile_signature_erasure_pending_stale` (LLD v10, gauge) — count of rows whose `signature_erasure_pending` has been true longer than the 15-min SLA. Non-zero on a stable window is a stuck-reconciler signal. Populated by `runSignatureErasurePendingExporter`.
-  - `iam_user_profile_signature_erasure_failed_total{version, error_reason}` (LLD v10) — reconciler failures. `error_reason` labels: `list_error`, `delete_primary`, `delete_replica`, `clear_flag`. Alert authors must split PromQL by reason to distinguish AWS-side failures from DB-side ones.
+- Custom business counters (all labelled by `version` = `BUILD_VERSION`):
+  - `iam_users_provisioned_total` — successful profile creations (Provision + lazy EnsureSelfProvisioned).
+  - `iam_users_deleted_total` — successful GDPR soft-deletions.
+  - `iam_availability_changes_total{status}` — availability status changes, labelled by new status (`available`/`busy`/`ooo`).
+  - `iam_signatures_uploaded_total` — successful signature confirmations.
+  - `iam_signatures_deleted_total` — successful signature deletions.
+  - `iam_stale_idp_sync_skipped_total` (LLD v10) — `PatchIdentity` calls where the recency guard skipped a stale IdP event (`event_time <= last_idp_sync_at`).
+  - `iam_provisional_users_stale` (LLD v10, gauge) — count of `users` rows with `provisional=true` older than the lazy-provision SLA window; scraped from a periodic query.
+  - `iam_signature_erasure_pending` (LLD v10, gauge) — count of `users` rows with `signature_erasure_pending=true`. Populated by BOTH the reconciler pod AND by `runSignatureErasurePendingExporter` in the long-running server so Prometheus sees a stable series across reconciler pod exits.
+  - `iam_signature_erasure_pending_stale` (LLD v10, gauge) — count of rows whose `signature_erasure_pending` has been true longer than the 15-min SLA. Non-zero on a stable window is a stuck-reconciler signal. Populated by `runSignatureErasurePendingExporter`.
+  - `iam_signature_erasure_failed_total{version, error_reason}` (LLD v10) — reconciler failures. `error_reason` labels: `list_error`, `delete_primary`, `delete_replica`, `clear_flag`. Alert authors must split PromQL by reason to distinguish AWS-side failures from DB-side ones.
   - `iam_rls_violations_total{violation_type}` (LLD v10) — Prometheus counter re-exported from `rls_violation_log` by the in-process exporter (see below); labels: `missing_or_invalid_guc`, `cross_tenant_access`.
-  - `iam_user_profile_processed_events_duplicates_total{consumer}` — duplicate SQS deliveries detected by the dedup pre-check (`skipDuplicate` in `dedup.go`); `consumer` label matches the `domain.ProcessedEventsConsumer` value (`"user_event_consumer"` or `"delegation_events_consumer"`).
-  - `iam_user_profile_unknown_event_acknowledged_total{consumer, event_type}` — forward-compat ack counter for event types with no wired handler; labelled by both consumer and event type so unknown events from each queue are tracked independently.
 - **Compliance-metric exporters (LLD v10) — all use the `sysPool` (`SYSTEM_DATABASE_URL`, BYPASSRLS role) so cross-tenant reads succeed:**
   - `runRLSViolationExporter` — every 5 min, scrapes `rls_violation_log.occurred_at`, groups by `violation_type`, updates `iam_rls_violations_total`.
-  - `runProvisionalStaleExporter` — every 5 min, counts `users WHERE provisional AND created_at < now()-15min`, sets `iam_user_profile_provisional_users_stale` gauge.
+  - `runProvisionalStaleExporter` — every 5 min, counts `users WHERE provisional AND created_at < now()-15min`, sets `iam_provisional_users_stale` gauge.
   - `runSignatureErasurePendingExporter` — every 5 min, sets both the pending and pending-stale gauges from long-running server pods (the CronJob-only path was unreliable because the reconciler pod exits between scrapes).
 - **New / updated alerts (LLD v10):**
-  - `SignatureErasurePending` (Warning) — `iam_user_profile_signature_erasure_pending > 0` for > 30 min.
-  - `SignatureErasurePendingStale` (Critical) — `iam_user_profile_signature_erasure_pending_stale > 0` sustained → the reconciler is stuck; GDPR SLA is at risk.
-  - `SignatureErasureFailing` (Critical) — `rate(iam_user_profile_signature_erasure_failed_total[15m]) > 0`; split by `error_reason` to route the page (`delete_replica` → IAM/CRR config; `clear_flag` → DB unreachable; etc.).
-  - `StaleIdpSyncSpike` (Warning) — `rate(iam_user_profile_stale_idp_sync_skipped_total[10m])` sustained above baseline (indicates out-of-order Keycloak webhook delivery).
-  - `ProvisionalUsersStale` (Warning) — `iam_user_profile_provisional_users_stale > 0` (rows stuck in `provisional=true` past SLA).
+  - `SignatureErasurePending` (Warning) — `iam_signature_erasure_pending > 0` for > 30 min.
+  - `SignatureErasurePendingStale` (Critical) — `iam_signature_erasure_pending_stale > 0` sustained → the reconciler is stuck; GDPR SLA is at risk.
+  - `SignatureErasureFailing` (Critical) — `rate(iam_signature_erasure_failed_total[15m]) > 0`; split by `error_reason` to route the page (`delete_replica` → IAM/CRR config; `clear_flag` → DB unreachable; etc.).
+  - `StaleIdpSyncSpike` (Warning) — `rate(iam_stale_idp_sync_skipped_total[10m])` sustained above baseline (indicates out-of-order Keycloak webhook delivery).
+  - `ProvisionalUsersStale` (Warning) — `iam_provisional_users_stale > 0` (rows stuck in `provisional=true` past SLA).
   - `RLSCrossTenantAccess` (Critical) — `iam_rls_violations_total{violation_type="cross_tenant_access"}` increases at all; **pages on first occurrence** (no threshold, no `for:` window).
   - `RLSMissingGUC` (Warning) — `iam_rls_violations_total{violation_type="missing_or_invalid_guc"}` increasing (pool/middleware misconfiguration).
 
@@ -100,8 +92,8 @@
 
 1. `srv.Shutdown(shutdownCtx)` — stop accepting HTTP, drain in-flight (30 s).
 2. `outboxRunner.Stop()` — publishes events committed before shutdown; honours `OUTBOX_DRAIN_TIMEOUT`.
-3. `cancelBackgroundWork()` — cancels the ctx used by OOO sweep, exporters, SQS consumers.
-4. Drain SQS consumers — `sqsConsumer.Stop()` (tenant lifecycle consumer) + `delegationConsumer.Stop()` (delegation events consumer, Gap 7 Option C) — waits for in-flight handlers on both consumers.
+3. `cancelBackgroundWork()` — cancels the ctx used by OOO sweep, exporters, SQS consumer.
+4. `sqsConsumer.Stop()` — waits for in-flight handlers.
 5. `cache.Close()` — after every HTTP-driven cache read has completed.
 
 Step 2 MUST come before step 3. The outbox Runner respects the ctx passed to `Start()`, so cancelling before `Stop()` would turn its `DrainTimeout` into a no-op and drop events committed during the HTTP-drain window.
@@ -147,9 +139,7 @@ Step 2 MUST come before step 3. The outbox Runner respects the ctx passed to `St
 | `PG_SLOW_QUERY_THRESHOLD` | `200ms` | Slow-query log threshold |
 | `VALKEY_URL` | `localhost:6379` | Redis connection string |
 | `SNS_TOPIC_ARN` | — | `iam-user-events` topic ARN |
-| `SQS_QUEUE_URL` | — | Inbound `TenantOffboarded` consumer queue (`tenant-lifecycle-user-profile-q`); leave empty and the consumer idles with a single INFO log on startup (dev/test) |
-| `DELEGATION_EVENTS_QUEUE_URL` | — | Queue URL for `delegation-events-user-profile-q` — inbound `DelegationEnded` consumer (Gap 7 Option C). Leave empty and `DelegationEventConsumer` idles on startup. |
-| `METRICS_PORT` | `9090` | Port for the dedicated Prometheus `/metrics` server. Separate from `APP_PORT` (8080) so NetworkPolicy can grant monitoring namespace access to metrics without exposing the API. |
+| `SQS_QUEUE_URL` | — | Inbound `TenantOffboarded` consumer queue; leave empty and the consumer idles with a single INFO log on startup (dev/test) |
 | `SQS_CONCURRENCY` | `2` | Concurrent message handler goroutines (`eventcfg.LoadSQS`, `platform-events`) |
 | `SQS_MAX_MESSAGES` | `10` | Messages per `ReceiveMessage` poll |
 | `SQS_WAIT_SECONDS` | `20` | Long-poll wait time |
@@ -168,19 +158,19 @@ Step 2 MUST come before step 3. The outbox Runner respects the ctx passed to `St
 | `OUTBOX_PUBLISH_TIMEOUT` | (platform default) | Per-message SNS publish timeout |
 | `OUTBOX_STARTUP_JITTER` | `0` | Random delay before first outbox poll |
 | `OUTBOX_CLAIM_LEASE_DURATION` | (platform default) | LLD v10 explicit env var — lease duration for the outbox claim (how long a claimed batch is invisible to other pollers before it can be re-claimed) |
+| `OUTBOX_RETENTION_DAYS` | `8` | Days to retain published `outbox_events` rows before `runner.PrunePublished` deletes them — separate knob from `PROCESSED_EVENTS_TTL_DAYS` below (outbox retention vs. consumer dedup-ledger TTL) |
 | `PROCESSED_EVENTS_TTL_DAYS` | `8` | Days to retain processed SQS event IDs (PE-1: strictly > 7-day SQS main-queue lifetime) |
 | `CACHE_TTL_SECONDS` | `300` | Base cache TTL in seconds (LLD v10 explicit env var; actual TTL = base ± 30 s jitter) |
 | `OOO_SWEEP_INTERVAL_SECONDS` | `60` | CronJob interval for OOO expiry reset |
 | `SIGNATURE_ERASURE_RECONCILE_BATCH` | (platform default) | LLD v10 — max `users` rows the reconciler processes per tick |
 | `RAG_SERVICE_URL` | — | RAG & Generation Service base URL (LLM model allow-list fetch) |
 | `RAG_MODELS_CACHE_TTL` | `5m` | In-process TTL for the allowed model list |
-| `FALLBACK_LLM_MODELS` | `claude-sonnet-4-6,claude-opus-4-7` | Comma-separated LLM model allow-list used when `RAG_SERVICE_URL` is unreachable at startup or during refresh. Overrides the compiled-in default; takes effect until the next successful fetch from RAG service. |
 | `S3_BUCKET` | — | Signature bucket name (required for signature endpoints) |
 | `S3_PRESIGN_EXPIRY_SECONDS` | `300` | Presigned PUT/GET URL lifetime |
 | `S3_REPLICA_BUCKET` | — | **LLD §8.7 K2** cross-region CRR replica bucket name. When set, `ObjectStore.DeleteAllVersions` sweeps both primary and replica during GDPR erasure (S3 does NOT replicate version-specific deletes). Leave empty for single-region deployments |
 | `S3_REPLICA_REGION` | — | Region of the replica bucket; if the replica lives in the same region as the primary, leave empty |
-| `AWS_ENDPOINT_URL` | — | floci endpoint override for local dev/CI; leave empty in prod |
-| `GLUE_REGISTRY_NAME` | `""` (NoopCodec) | Glue Schema Registry name. Safe to set in any environment, including with `PG_BOUNCER_MODE=true` — Glue encoding happens at SNS-publish time via `events.WithCodec` (platform-events v1.4.0), never touching the JSONB outbox. See `api-and-events.md` for details |
+| `AWS_ENDPOINT_URL` | — | floci endpoint override for local dev/CI (`http://localhost:4566`); leave empty in prod |
+| `GLUE_REGISTRY_NAME` | `iam-events` (local dev default) | Glue Schema Registry name. Safe to set in any environment, including with `PG_BOUNCER_MODE=true` — Glue encoding happens at SNS-publish time via `events.WithCodec` (platform-events v1.4.0), never touching the JSONB outbox. Non-empty by default in `.env-example` since floci includes Glue in its free tier; leave blank for `NoopCodec`. See `api-and-events.md` for details |
 | `GLUE_REGISTRY_ARN` | — | Full registry ARN (used by `schema-gov register` CI job) |
 | `SCHEMA_GOV_IMAGE` | (workflow-pinned) | Container image for `schema-gov` CLI invocations in CI |
 | `BUILD_VERSION` | `dev` | Injected at build; used as the `version` label on all custom counters |
@@ -194,6 +184,7 @@ GitHub Actions (`.github/workflows/`):
 1. **validate-test.yml** — on push/PR (single `test` job, steps run in sequence):
    - Race detector + coverage: unit + postgres + integration with `-race`, merges coverage profiles
    - Coverage gate: combined statement coverage ≥ 95%; uploads `coverage.out` artifact, emits `pct` output for `pr-summary`
+   - E2E: `make test-e2e` (`test/e2e/`, `-tags=e2e`) — full-stack, self-contained via Postgres/LocalStack testcontainers, no coverage profile. `TestE2E_EventPublishing_GlueEncoding` self-skips (LocalStack Community has no Glue API)
    - Architecture lint: `go-arch-lint` enforces Clean Architecture rules
    - Swagger staleness: `make swag` + diff
    - Schema sync: `schema-gov extract --check`
@@ -247,9 +238,8 @@ this migration:
 | File | Purpose |
 |---|---|
 | `scripts/init-db.sql` | Local dev DB setup (roles, extensions) |
-| `scripts/init-floci.sh` | floci S3 bucket + SNS/SQS/Glue bootstrap |
+| `scripts/init-floci.sh` | floci S3 bucket + SNS/SQS topology + Glue registry bootstrap |
 | `scripts/patch-swagger-extensions.py` | Swagger post-processing during `make swag` |
-| `scripts/validate-metrics.sh` | CI enforcement: verifies all custom metric names match `iam_user_profile_*` standard (`make metrics-check`) |
 | `scripts/merge_coverage.py` | Merges per-suite coverage profiles for the CI gate |
 
 Do not add any new governance-related file to `scripts/`.

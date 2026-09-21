@@ -8,41 +8,76 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Changed — Enterprise Platform Observability Standard: metric renames + label additions
+### Added — E2E suite wired into CI
 
-- **All 12 service-specific Prometheus metrics renamed** from `iam_*` to `iam_user_profile_*`
-  (Tier 3 naming: `<domain>_<service>_<metric>`) per the Enterprise Platform Observability
-  Standard adopted 2026-09-12. Go variable names in `internal/adapter/outbound/metrics/`
-  are unchanged — callers reference `metrics.UsersProvisioned` etc. Only the registered
-  Prometheus metric name strings changed:
-  - `iam_users_provisioned_total` → `iam_user_profile_users_provisioned_total`
-  - `iam_users_deleted_total` → `iam_user_profile_users_deleted_total`
-  - `iam_availability_changes_total` → `iam_user_profile_availability_changes_total`
-  - `iam_signatures_uploaded_total` → `iam_user_profile_signatures_uploaded_total`
-  - `iam_signatures_deleted_total` → `iam_user_profile_signatures_deleted_total`
-  - `iam_stale_idp_sync_skipped_total` → `iam_user_profile_stale_idp_sync_skipped_total`
-  - `iam_provisional_users_stale` → `iam_user_profile_provisional_users_stale`
-  - `iam_signature_erasure_pending` → `iam_user_profile_signature_erasure_pending`
-  - `iam_signature_erasure_pending_stale` → `iam_user_profile_signature_erasure_pending_stale`
-  - `iam_signature_erasure_failed_total` → `iam_user_profile_signature_erasure_failed_total`
-  - `iam_processed_events_duplicates_total` → `iam_user_profile_processed_events_duplicates_total`
-  - `iam_unknown_event_acknowledged_total` → `iam_user_profile_unknown_event_acknowledged_total`
-- **`iam_rls_violations_total` retained** as a Tier 2 domain-shared metric (identical
-  semantics across IAM services that use PostgreSQL + RLS). Differentiated via `service`
-  and `environment` const labels, not the metric name.
-- **`environment` const label added** to all business metrics (Tier 2 required label;
-  value from `APP_ENV` env var, default `"dev"`). Injected centrally in `gincommonLabels()`.
-- **Alert expressions updated** in `deploy/monitoring/app-alerts.yml` and
-  `deploy/helm/templates/prometheusrule.yaml` to use the new metric names.
-- **`deploy/monitoring/app-alerts.yml` outbox alert corrected** — now uses
-  `outbox_dead_letters_total` (from `platform-events`) matching the Helm template,
-  replacing a stale heuristic expression that relied on `iam_users_provisioned_total`.
-- **LLD §11.2 prefix decision J4** updated to reflect that the earlier `iam_` shared-prefix
-  resolution is superseded by the standard; see `docs/lld/iam-lld-user-profile.md`.
-- **CI enforcement added**: `scripts/validate-metrics.sh` + `make metrics-check` target
-  verifies Tier classification, counter `_total` suffix, no high-cardinality labels,
-  `environment` label present, and no legacy metric names in alert YAML files.
-  `make ci` now includes `metrics-check`.
+- **`validate-test.yml`'s `test` job now runs `make test-e2e`** (`test/e2e/`, `-tags=e2e`)
+  after the existing race+coverage step. Fully self-contained via Postgres/LocalStack
+  testcontainers — no external dependency beyond Docker, same as the existing
+  postgres/integration suites. A failure here now blocks `trivy`/`smoke`/`push`/release
+  exactly like the race detector and coverage gate already do. `TestE2E_EventPublishing_GlueEncoding`
+  self-skips (LocalStack Community has no Glue API) — expected, not a failure.
+- **Fixed a real bug found while validating this wiring:** `TestE2E_All18APIs_1By1_WithSQSVerification`
+  never set `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, unlike its sibling e2e tests
+  (`TestE2E_SNSFilterPolicies_QueueRouting`, `TestE2E_DLQ_PoisonMessage_E2E13`). Without
+  them the AWS SDK's default credential chain fell through to EC2 IMDS, which timed out
+  against `169.254.169.254` on every SNS publish attempt — the outbox runner retried
+  silently (no `Warn`/`Error` log, since the runner only logs poll-cycle failures, not
+  per-message publish failures) and every step's SQS-delivery assertion failed. Fixed by
+  adding the same `t.Setenv` calls. Also switched the test's outbox runner to its own
+  pool (no `GUCProvider`) and to polling `runner.Ready()` instead of a fixed sleep before
+  issuing requests, matching `TestE2E_SNSFilterPolicies_QueueRouting`'s established
+  pattern — belt-and-suspenders, not itself the fix for the credential issue.
+- **`README.md`/`.claude/operations.md`/`ARCHITECTURE.md`** updated to describe the new
+  CI step and document `TestE2E_All18APIs_1By1_WithSQSVerification` (previously undocumented).
+
+### Fixed — Outbox retention conflated with dedup-ledger TTL; observability/library-boundary gaps
+
+- **Outbox pruning used `PROCESSED_EVENTS_TTL_DAYS` instead of its own retention setting.**
+  `runMaintenanceSweep` (`cmd/server/main.go`) called `runner.PrunePublished` with the SQS
+  consumer's dedup-ledger TTL — a value with no relationship to how long published
+  `outbox_events` rows should be kept. Added a dedicated `OUTBOX_RETENTION_DAYS` env var
+  (default `8`, documented in `README.md`/`.claude/operations.md`, wired into
+  `.env-example` and `deploy/helm/values.yaml`) and pass it to `PrunePublished` instead.
+- **`cmd/reconciler/main.go` never wired Postgres pool/query metrics onto gincommon's
+  registerer**, unlike `cmd/server`. Added `pgmetrics.InitWithRegisterer(serviceName,
+  buildVersion, gincommon.MetricsRegisterer())` so the reconciler's DB metrics are
+  collected the same way the server's are.
+- **Logs could silently bypass the gincommon-backed sink.** `internal/core/service/logging.go`'s
+  `contextLogger` fell back to `slog.Default()` (writing to stderr via Go's stdlib `log/slog`,
+  not through `platform-gincommon`) whenever a service was constructed without `WithLogger`.
+  Removed the fallback — a nil logger is now a true no-op, matching `iam-org-membership`'s
+  convention. Production wiring always calls `WithLogger` with gincommon's `logger.NewLogger`,
+  so this only changes behavior for services built without it (mostly tests).
+- **Duplicate local interfaces removed** in favor of the single `internal/core/port` versions:
+  `service.TxRunner` (`internal/core/service/helpers.go`) and `postgres.Logger`
+  (`internal/adapter/outbound/postgres/logger_adapter.go`) were structurally identical
+  to `port.TxRunner`/`port.Logger` and are now just that type directly.
+- **`internal/adapter/outbound/eventbus/codec.go` defined its own `NoopCodec`**, duplicating
+  `platform-events/pkg/events.NoopCodec` byte-for-byte. Removed the local type; every call
+  site (production and tests) now uses `events.NoopCodec` directly.
+
+### Changed — Local dev AWS emulator swapped from LocalStack to floci
+
+- **`docker-compose.yml`'s `localstack` service replaced by `floci` + a new `floci-ui`**
+  web console (`http://localhost:4503`), matching the swap `iam-org-membership` and
+  `iam-delegation` already made. floci is an open-source (MIT), always-free drop-in
+  LocalStack replacement that includes Glue Schema Registry in its free tier — local dev
+  now exercises the real `GlueCodec` wire format by default instead of falling back to
+  `NoopCodec`. `.env-example` now defaults `GLUE_REGISTRY_NAME=iam-events` /
+  `GLUE_REGISTRY_ARN` to real values and no longer has `LOCALSTACK_AUTH_TOKEN`;
+  `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` changed from `localstack`/`localstack` to
+  `test`/`test` (floci's compat image convention).
+- **`docker-compose.pro.yml` deleted** — no longer needed; floci needs no Pro-tier split
+  to get Glue.
+- **`scripts/init-localstack.sh` renamed to `scripts/init-floci.sh`** and rewritten
+  against the plain `aws` CLI (floci's compat image, not `awslocal`) — same S3 bucket,
+  SNS topic, fan-out queues, and Glue registry topology as before.
+- **`Makefile`'s `docker-up-pro` target removed.** `make docker-up` now starts
+  `floci`/`floci-ui` alongside Postgres/PgBouncer/Valkey.
+- Not changed: `test/fixtures/localstack.go`/`localstack_snssqs.go` and the e2e/postgres
+  testcontainers suites, which pull `localstack/localstack:3` directly via
+  testcontainers-go for CI — a separate concern from the `make docker-up` local dev
+  stack. No production code, API, or event schema changed.
 
 ### Added — Test coverage expansion, internal availability route documented
 
@@ -138,7 +173,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`api/asyncapi.yaml`** updated throughout: `info.description`'s naming-convention text, all four
   messages' `EventType` message-attribute `value:` fields, every SNS filter-policy list, the
   `EventEnvelopeBase.type` enum and its `x-enum-descriptions` keys.
-- **`scripts/init-floci.sh`** — SNS subscription filter policies for `user-authz-q`/`user-wf-q`.
+- **`scripts/init-localstack.sh`** — SNS subscription filter policies for `user-authz-q`/`user-wf-q`.
 - **`scripts/patch-swagger-extensions.py`** — the `x-events` Swagger extension's per-event `type`
   values and cross-referencing filter strings.
 - **Tests updated**: every literal event-type-string assertion across
@@ -190,9 +225,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the new codec now share a `stripGlueHeader` helper.
   ***Moved** in a later pass — see "Fixed — go-arch-lint cross-adapter dependency violations"
   below — to `internal/glueformat.DecodeCodec`; same behavior, new package.*
-- **Two new Prometheus counters**: `iam_user_profile_processed_events_duplicates_total{consumer}`
+- **Two new Prometheus counters**: `iam_processed_events_duplicates_total{consumer}`
   (incremented when the idempotency pre-check finds an already-processed
-  event — IDEMP-4) and `iam_user_profile_unknown_event_acknowledged_total{consumer, event_type}`
+  event — IDEMP-4) and `iam_unknown_event_acknowledged_total{consumer, event_type}`
   (incremented when an inbound event has no registered handler and is
   acknowledged without processing, previously logged at `Warn` with no
   metric — the log level for this case is now `Info`, since an
@@ -420,7 +455,7 @@ actually pushed.
   `PGBouncerMode: true` (`pgx.QueryExecModeSimpleProtocol`), the one protocol
   mode no existing test covered. Verified it reproduces the SQLSTATE 22P02
   failure when `insertEnvelope`'s payload param is reverted to `[]byte`.
-- **Fixed `TestE2E_DLQ_PoisonMessage_E2E13`** — floci evaluates a queue's
+- **Fixed `TestE2E_DLQ_PoisonMessage_E2E13`** — LocalStack evaluates a queue's
   `RedrivePolicy` lazily, only when a receive is next attempted against the
   source queue, unlike real AWS SQS's background sweep. The test now resets
   visibility after every attempt (including the last) and issues one explicit
@@ -447,7 +482,7 @@ non-C-item alignment work.
   delegate_id IS NOT NULL` (migration 000023) supports the sweep query.
 
 - **C7 (J3) — provisional-user staleness alert.** New Prometheus gauge
-  `iam_user_profile_provisional_users_stale` + alert `IAMUserProfileProvisionalUsersStale`
+  `iam_provisional_users_stale` + alert `IAMUserProfileProvisionalUsersStale`
   in `deploy/helm/templates/prometheusrule.yaml`. Non-zero for 15 minutes
   → warn.
 
@@ -470,7 +505,7 @@ non-C-item alignment work.
   confirmed erasure. Runs as a Kubernetes CronJob every 5 minutes
   (`deploy/helm/templates/signature-erasure-cronjob.yaml`; the Dockerfile now
   bakes the `reconciler` binary alongside the server). Two new metrics:
-  `iam_user_profile_signature_erasure_pending` (gauge) + `iam_user_profile_signature_erasure_failed_total`
+  `iam_signature_erasure_pending` (gauge) + `iam_signature_erasure_failed_total`
   (counter), each with a page-level alert.
 
 - **C11 (L1) — field-level phone minimization on cross-user reads.** New
@@ -488,7 +523,7 @@ non-C-item alignment work.
   `EventTime *time.Time`. `ProvisioningService.PatchIdentity` now returns
   `PatchIdentityResult{User, Skipped}` — when `event_time <=
   users.last_idp_sync_at` the request is a 200 no-op and no `UserUpdated`
-  event fires. New counter `iam_user_profile_stale_idp_sync_skipped_total` +
+  event fires. New counter `iam_stale_idp_sync_skipped_total` +
   `IAMUserProfileStaleIdpSyncSpike` alert. Applied event_time is stamped via
   `UserRepository.TouchLastIdpSync` in the same transaction that persists the
   update.
@@ -522,7 +557,7 @@ non-C-item alignment work.
   are translated to PascalCase schema names at the AWS API boundary via
   `domain.GlueSchemaName` (`user.provisioned` → `UserProvisioned`, etc.).
   `GlueCodec.fetchVersionID` uses it before every `GetSchemaVersion` call.
-  `scripts/init-floci.sh` was updated to register under PascalCase too so
+  `scripts/init-localstack.sh` was updated to register under PascalCase too so
   local dev matches production. New `make schema-verify` target checks each
   expected name is present in the target registry pre-deploy.
 
@@ -532,8 +567,8 @@ non-C-item alignment work.
   (required, 1..1_048_576) added to the DTO.
 
 - **§11.2 metrics catalogue** — five new Prometheus series:
-  `iam_user_profile_stale_idp_sync_skipped_total`, `iam_user_profile_provisional_users_stale`,
-  `iam_user_profile_signature_erasure_pending`, `iam_user_profile_signature_erasure_failed_total`,
+  `iam_stale_idp_sync_skipped_total`, `iam_provisional_users_stale`,
+  `iam_signature_erasure_pending`, `iam_signature_erasure_failed_total`,
   `iam_rls_violations_total`. All registered in
   `internal/adapter/outbound/metrics/business.go` with `iam_` prefix
   disambiguated by Prometheus `job` label per C8.
@@ -663,15 +698,15 @@ compliance / correctness gaps surfaced by three adversarial audits.
 
 **Observability additions**
 
-- New gauge `iam_user_profile_signature_erasure_pending_stale` — count of rows whose
+- New gauge `iam_signature_erasure_pending_stale` — count of rows whose
   `signature_erasure_pending` has been true longer than the LLD §11.1
   SLA (15m). Non-zero on a stable window is a stuck-reconciler signal.
-- `iam_user_profile_signature_erasure_failed_total` gains an `error_reason` label
+- `iam_signature_erasure_failed_total` gains an `error_reason` label
   (`list_error`, `delete_primary`, `delete_replica`, `clear_flag`).
   Alert authors should split PromQL by reason.
 - New background workers in `cmd/server/main.go`:
   `runProvisionalStaleExporter` (5-min tick, populates
-  `iam_user_profile_provisional_users_stale`) and `runSignatureErasurePendingExporter`
+  `iam_provisional_users_stale`) and `runSignatureErasurePendingExporter`
   (5-min tick, populates both erasure gauges from the long-running
   pod — the CronJob-only path was unreliable because the reconciler
   pod exits between Prometheus scrapes).

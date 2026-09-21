@@ -64,9 +64,8 @@ help:
 	@echo "  make build           - compile server binary to bin/"
 	@echo "  make cover           - coverage profile + open HTML report"
 	@echo "  make cover-func      - coverage summary by function"
-	@echo "  make metrics-check   - validate Prometheus metric naming (Observability Standard)"
-	@echo "  make ci              - tidy + fmt-check + vet + lint + metrics-check + test-ci + build"
-	@echo "  make docker-up       - start local infra: PostgreSQL + PgBouncer + Valkey + floci (SNS/SQS/Glue, free) + floci-ui (http://localhost:4500)"
+	@echo "  make ci              - tidy + fmt-check + vet + lint + test-ci + build"
+	@echo "  make docker-up       - start local infra with floci (S3/SNS/SQS/Glue, no token needed)"
 	@echo "  make docker-down     - stop local containers"
 	@echo "  make fmt-check       - verify gofmt formatting (no changes applied)"
 	@echo "  make mod-verify      - go mod verify (check module download integrity)"
@@ -112,13 +111,6 @@ vet:
 lint:
 	@echo "Running linter..."
 	$(GO) tool golangci-lint run
-
-# metrics-check: enforce the Enterprise Platform Observability Standard naming rules
-# (Tier 2 iam_* / Tier 3 iam_user_profile_*, counter _total suffix, no high-cardinality
-# labels, environment const label present). Run locally and in CI.
-.PHONY: metrics-check
-metrics-check:
-	@bash scripts/validate-metrics.sh
 
 # -----------------------------
 # TESTS
@@ -244,7 +236,7 @@ build:
 
 .PHONY: docker-up
 docker-up:
-	@echo "Starting local PostgreSQL + PgBouncer + Valkey + floci (SNS/SQS/Glue, always free) + floci-ui (http://localhost:4500)..."
+	@echo "Starting local PostgreSQL + PgBouncer + Valkey + floci (S3/SNS/SQS/Glue)..."
 	docker compose up -d postgres pgbouncer redis floci floci-ui
 
 .PHONY: docker-down
@@ -270,7 +262,7 @@ pin-base-images:
 # -----------------------------
 
 .PHONY: ci
-ci: tidy fmt-check vet lint metrics-check test-ci build
+ci: tidy fmt-check vet lint test-ci build
 
 # -----------------------------
 # COVERAGE

@@ -5,6 +5,7 @@ import (
 	"embed"
 	"io/fs"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	pgmigrate "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/migrate"
 )
 
@@ -16,7 +17,7 @@ var migrationsFS embed.FS
 // provided, each migration step is logged through it via LoggerAdapter
 // instead of going nowhere (pgmigrate.Runner.Logger, like Config.Logger,
 // only became externally implementable in pgcommon v1.2.0).
-func RunMigrations(ctx context.Context, dsn string, log ...Logger) error {
+func RunMigrations(ctx context.Context, dsn string, log ...port.Logger) error {
 	// fs.Sub on an embedded FS with a known directory path is infallible;
 	// an error here would be a programming mistake caught at build time.
 	sub, _ := fs.Sub(migrationsFS, "migrations")

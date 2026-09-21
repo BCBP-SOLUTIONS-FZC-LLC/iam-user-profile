@@ -1,5 +1,6 @@
 // Package eventbus_test provides unit tests for the eventbus adapter:
-// NoopCodec, SchemaValidator, and Publisher.
+// SchemaValidator and Publisher. NoopCodec is platform-events' own type
+// (events.NoopCodec), used here only as a stand-in codec.
 // Tests are fast, in-memory only — no Docker, no AWS, no Postgres.
 package eventbus_test
 
@@ -14,6 +15,7 @@ import (
 	eventbus "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -53,54 +55,6 @@ func (f failingCodec) Decode(context.Context, string, []byte) (json.RawMessage, 
 
 func validTime() time.Time {
 	return time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-}
-
-// ── NoopCodec ─────────────────────────────────────────────────────────────────
-
-// EB-01: NoopCodec returns the payload byte-for-byte and an empty version ID.
-func TestNoopCodec_Encode_ReturnsPayloadUnchanged(t *testing.T) {
-	codec := eventbus.NoopCodec{}
-	payload := []byte(`{"user_id":"abc"}`)
-
-	encoded, versionID, err := codec.Encode(context.Background(), "UserProvisioned", payload)
-
-	require.NoError(t, err)
-	assert.Equal(t, payload, encoded, "NoopCodec must return the original payload unchanged")
-	assert.Empty(t, versionID, "NoopCodec must return an empty schema version ID")
-}
-
-// EB-02: NoopCodec handles an empty payload without error.
-func TestNoopCodec_Encode_EmptyPayload(t *testing.T) {
-	codec := eventbus.NoopCodec{}
-
-	encoded, versionID, err := codec.Encode(context.Background(), "any.event", []byte{})
-
-	require.NoError(t, err)
-	assert.Equal(t, []byte{}, encoded, "NoopCodec must return the empty payload unchanged")
-	assert.Empty(t, versionID)
-}
-
-// EB-03: NoopCodec does not care about the schema name — any string is accepted.
-func TestNoopCodec_Encode_ArbitrarySchemaName(t *testing.T) {
-	codec := eventbus.NoopCodec{}
-	payload := []byte(`{"key":"value"}`)
-
-	encoded, _, err := codec.Encode(context.Background(), "totally.unknown.schema", payload)
-
-	require.NoError(t, err)
-	assert.Equal(t, payload, encoded)
-}
-
-// TestNoopCodec_Decode_ReturnsPayloadUnchanged: NoopCodec.Decode is the
-// identity function — it returns encoded bytes unchanged as json.RawMessage.
-func TestNoopCodec_Decode_ReturnsPayloadUnchanged(t *testing.T) {
-	codec := eventbus.NoopCodec{}
-	someBytes := []byte(`{"user_id":"abc"}`)
-
-	decoded, err := codec.Decode(context.Background(), "", someBytes)
-
-	require.NoError(t, err)
-	assert.Equal(t, json.RawMessage(someBytes), decoded)
 }
 
 // ── SchemaValidator ───────────────────────────────────────────────────────────
@@ -235,14 +189,14 @@ func TestSchemaValidator_Validate_UserAvailabilityChanged_ValidPayload(t *testin
 
 // EB-14: New returns a non-nil Publisher.
 func TestPublisher_New_NotNil(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", events.NoopCodec{})
 
 	assert.NotNil(t, pub, "New must return a non-nil Publisher")
 }
 
 // EB-15: Enqueue inserts into the outbox_events table on the happy path.
 func TestPublisher_Enqueue_Success(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", events.NoopCodec{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -285,7 +239,7 @@ func TestPublisher_Enqueue_ValidationError(t *testing.T) {
 
 // EB-17: Enqueue propagates the tx.Exec error back to the caller.
 func TestPublisher_Enqueue_TxExecError(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", events.NoopCodec{})
 	tx := &mockTx{execErr: fmt.Errorf("tx exec failed")}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -320,7 +274,7 @@ func (f *fakeLogger) Error(msg string, _ map[string]any) { f.errorMsg = msg }
 // emits a Debug trace, not an Error one.
 func TestPublisher_WithLogger_Enqueue_Success_LogsDebug(t *testing.T) {
 	log := &fakeLogger{}
-	pub := eventbus.New("test-service", eventbus.NoopCodec{}).WithLogger(log)
+	pub := eventbus.New("test-service", events.NoopCodec{}).WithLogger(log)
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -346,7 +300,7 @@ func TestPublisher_WithLogger_Enqueue_Success_LogsDebug(t *testing.T) {
 // Enqueue (tx.Exec error) logs through Error when a Logger is attached.
 func TestPublisher_WithLogger_Enqueue_TxExecError_LogsError(t *testing.T) {
 	log := &fakeLogger{}
-	pub := eventbus.New("test-service", eventbus.NoopCodec{}).WithLogger(log)
+	pub := eventbus.New("test-service", events.NoopCodec{}).WithLogger(log)
 	tx := &mockTx{execErr: fmt.Errorf("tx exec failed")}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -368,7 +322,7 @@ func TestPublisher_WithLogger_Enqueue_TxExecError_LogsError(t *testing.T) {
 // TestPublisher_NoLogger_Enqueue_DoesNotPanic verifies Enqueue is safe to
 // call without ever attaching a Logger (the pre-existing, most common path).
 func TestPublisher_NoLogger_Enqueue_DoesNotPanic(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", events.NoopCodec{})
 	tx := &mockTx{execErr: fmt.Errorf("tx exec failed")}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -388,7 +342,7 @@ func TestPublisher_NoLogger_Enqueue_DoesNotPanic(t *testing.T) {
 
 // EB-18: Enqueue returns an error when the event payload cannot be marshaled to JSON.
 func TestPublisher_Enqueue_UnmarshalablePayload_Error(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", events.NoopCodec{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,
@@ -407,7 +361,7 @@ func TestPublisher_Enqueue_UnmarshalablePayload_Error(t *testing.T) {
 // EB-19: Enqueue returns an error when the envelope exceeds 240 KB (SNS hard limit).
 // outbox.Enqueue enforces a 240 KB guard before the INSERT.
 func TestPublisher_Enqueue_OversizedEnvelope_Error(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", events.NoopCodec{})
 	tx := &mockTx{}
 
 	// 250 KB string embedded in Data ensures the marshaled envelope exceeds 240 KB.
@@ -430,7 +384,7 @@ func TestPublisher_Enqueue_OversizedEnvelope_Error(t *testing.T) {
 
 // EB-20: Enqueue with optional IPAddress and UserAgent does not panic.
 func TestPublisher_Enqueue_WithOptionalFields_NoError(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", events.NoopCodec{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:      domain.EventUserUpdated,
@@ -453,7 +407,7 @@ func TestPublisher_Enqueue_WithOptionalFields_NoError(t *testing.T) {
 
 // EB-21: Two sequential Enqueue calls on independent mockTx values each INSERT once.
 func TestPublisher_Enqueue_TwoCalls_BothInsert(t *testing.T) {
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", events.NoopCodec{})
 
 	for i := 0; i < 2; i++ {
 		tx := &mockTx{}
@@ -479,7 +433,7 @@ func TestPublisher_Enqueue_WithOtelSpan_PopulatesTraceIDs(t *testing.T) {
 	ctx, span := tracer.Start(context.Background(), "test-operation")
 	defer span.End()
 
-	pub := eventbus.New("test-service", eventbus.NoopCodec{})
+	pub := eventbus.New("test-service", events.NoopCodec{})
 	tx := &mockTx{}
 	event := &domain.DomainEvent{
 		Type:     domain.EventUserProvisioned,

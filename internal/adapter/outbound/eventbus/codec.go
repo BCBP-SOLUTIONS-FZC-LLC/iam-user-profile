@@ -14,10 +14,12 @@ import (
 	gluetypes "github.com/aws/aws-sdk-go-v2/service/glue/types"
 )
 
-// GlueCodec and NoopCodec implement platform-events' events.Codec directly
+// GlueCodec implements platform-events' events.Codec directly
 // (github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events) — no local
-// Codec interface is defined here. They are injected via events.WithCodec at
-// the SNS-publish step (see cmd/server/main.go), not at outbox-enqueue time:
+// Codec interface is defined here. The no-op case uses platform-events' own
+// events.NoopCodec directly rather than a local duplicate. GlueCodec is
+// injected via events.WithCodec at the SNS-publish step (see
+// cmd/server/main.go), not at outbox-enqueue time:
 // the transactional outbox always stores plain, validated JSON regardless of
 // which codec is configured; wire-format encoding (e.g. the Glue header) is
 // applied transiently by the SNS publisher immediately before publish.
@@ -175,18 +177,4 @@ func (g *GlueCodec) StartRefresher(ctx context.Context, interval time.Duration) 
 			}
 		}
 	}()
-}
-
-// NoopCodec returns payloads unchanged. Used when no Glue registry is configured
-// (dev/test environments without AWS).
-type NoopCodec struct{}
-
-var _ events.Codec = NoopCodec{}
-
-func (NoopCodec) Encode(_ context.Context, _ string, payload json.RawMessage) ([]byte, string, error) {
-	return payload, "", nil
-}
-
-func (NoopCodec) Decode(_ context.Context, _ string, encoded []byte) (json.RawMessage, error) {
-	return json.RawMessage(encoded), nil
 }

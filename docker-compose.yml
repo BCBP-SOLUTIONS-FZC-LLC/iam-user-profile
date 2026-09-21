@@ -21,19 +21,18 @@ services:
       MIGRATION_DATABASE_URL: postgres://user_profile_app:devpassword@postgres:5432/user_profile?sslmode=disable
       VALKEY_URL: redis:6379
       SNS_TOPIC_ARN: arn:aws:sns:ap-south-1:000000000000:iam-user-events
-      # tenant-lifecycle-user-profile-q — inbound TenantOffboarded consumer
-      # (GAP-02) -> ProvisioningService.ScrubTenant.
+      # tenant-lifecycle-user-profile-q, created by init-floci.sh —
+      # carries TenantOffboarded (GAP-02) -> ProvisioningService.ScrubTenant.
       SQS_QUEUE_URL: http://floci:4566/000000000000/tenant-lifecycle-user-profile-q
-      # delegation-events-user-profile-q — inbound DelegationEnded consumer
-      # (Gap 7 Option C) — self-healing stale delegate pointer clear.
-      DELEGATION_EVENTS_QUEUE_URL: http://floci:4566/000000000000/delegation-events-user-profile-q
       AWS_REGION: ap-south-1
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
       AWS_ENDPOINT_URL: http://floci:4566
-      # Glue Schema Registry — Floci includes Glue in its free tier (unlike
-      # LocalStack Community which gated it behind Pro), so GlueCodec wire
-      # format runs locally without a licence token.
+      # Glue Schema Registry (LLD §7.3.1) — floci provisions the iam-events
+      # registry + all 4 schemas on start via scripts/init-floci.sh, so the
+      # real GlueCodec wire format runs locally instead of falling back to
+      # NoopCodec (floci includes Glue Schema Registry in its free tier,
+      # unlike LocalStack Community which gated it behind Pro).
       GLUE_REGISTRY_NAME: iam-events
       GLUE_REGISTRY_ARN: arn:aws:glue:ap-south-1:000000000000:registry/iam-events
       S3_BUCKET: user-profile-signatures
@@ -114,52 +113,78 @@ services:
 
   floci:
     # Floci — open-source (MIT), always-free AWS emulator; drop-in LocalStack
-    # replacement. Unlike LocalStack Community, Glue Schema Registry ships in
-    # the free tier — scripts/init-floci.sh provisions the iam-events Glue
-    # registry and all four event schemas (UserProvisioned, UserUpdated,
-    # UserAvailabilityChanged, UserDeleted) alongside the SNS/SQS/S3 topology,
-    # so GlueCodec wire format runs locally with no Pro licence needed.
+    # replacement (iam-org-membership/iam-delegation use the same image).
+    # Unlike LocalStack Community, Glue Schema Registry ships in floci's free
+    # tier, so this single service covers S3 + SNS + SQS + Glue with no Pro
+    # tier / auth token needed — scripts/init-floci.sh provisions the
+    # user-profile-signatures S3 bucket, the iam-user-events SNS topic, the
+    # inbound tenant-lifecycle-user-profile-q, the three fan-out queues, and
+    # the iam-events Glue registry + all 4 schemas.
     image: floci/floci:2.1.0-compat
     ports:
+      # Host 4566 — this repo's traditional emulator port; sibling IAM
+      # services' own docker-compose.yml files pick their floci ports
+      # starting at 4567 specifically to leave this one free.
       - "4566:4566"
     environment:
       FLOCI_DEFAULT_REGION: ap-south-1
       FLOCI_DEFAULT_ACCOUNT_ID: "000000000000"
-      # Rewrites the host in SQS QueueUrl / SNS TopicArn responses so
-      # floci-ui can resolve them from inside its own container.
+      # Rewrites the host in SQS QueueUrl / SNS TopicArn responses (e.g.
+      # http://floci:4566/... instead of http://localhost:4566/...) so the
+      # floci-ui container below — which resolves those URLs directly,
+      # AWS-SDK-console fashion — can actually reach them from inside its
+      # own container. Without this, floci-ui's queue list loads fine but
+      # every per-queue attribute (message counts included) silently comes
+      # back empty.
       FLOCI_HOSTNAME: floci
-      # init-floci.sh makes sequential aws CLI round-trips (S3 bucket, Glue
-      # registry + 4 schemas, SNS topic, ~10 queues + subscriptions). Give
-      # real headroom beyond the default 30s hook timeout.
-      FLOCI_INIT_HOOKS_TIMEOUT_SECONDS: "90"
     volumes:
       - floci_data:/app/data
       - ./scripts/init-floci.sh:/etc/floci/init/ready.d/init-floci.sh
-      # Event schema JSON files — read by init-floci.sh to register Glue schemas.
-      # Stays in sync with source-of-truth JSON automatically.
       - ./internal/eventschema:/etc/floci/init/schemas:ro
     healthcheck:
-      # Check for the last Glue schema init-floci.sh registers (UserDeleted)
-      # so app's depends_on only unblocks after GlueCodec's startup prefetch
-      # can find all four schemas — not just after SNS reachability.
+      # The compat image's AWS CLI defaults to region us-east-1 regardless of
+      # FLOCI_DEFAULT_REGION — floci treats region as an isolation boundary,
+      # so --region must be explicit here. Checks for the LAST resource
+      # init-floci.sh creates (the UserDeleted Glue schema), not just S3/SNS
+      # reachability — the bucket and topic exist seconds into the script
+      # while Glue registration is still running, so a shallow `s3 ls` check
+      # would report "healthy" (and unblock app's depends_on) before
+      # GLUE_REGISTRY_NAME's schemas actually exist, crashing GlueCodec's
+      # startup prefetch.
       test: ["CMD", "aws", "--region", "ap-south-1", "glue", "get-schema",
              "--schema-id", "RegistryName=iam-events,SchemaName=UserDeleted"]
       interval: 5s
       timeout: 5s
       retries: 20
+      start_period: 5s
 
   floci-ui:
-    # Web console for floci — browse SNS/SQS/Glue/S3 resources at
-    # http://localhost:4500. Useful for confirming events land in the right
-    # queue during manual testing without needing the aws CLI.
+    # Web console for floci — browse S3/SNS/SQS/Glue resources at
+    # http://localhost:4503 instead of the aws CLI. Talks to `floci` over
+    # the compose network. Shows queue/topic metadata including live message
+    # counts — good for visually confirming an event landed in the right
+    # queue — but does not (yet) show message bodies or SNS
+    # topics/subscriptions; see README.md's "Testing domain events locally"
+    # for the CLI cookbook.
     image: floci/floci-ui:0.5.0
     ports:
-      - "4500:4500"
+      # Host 4503 → container 4500. 4500/4501/4502 are claimed by
+      # iam-org-membership's/iam-delegation's/iam-token-service's own
+      # floci-ui instances so all can run side-by-side.
+      - "4503:4500"
     environment:
       AWS_REGION: ap-south-1
       AWS_ACCESS_KEY_ID: test
-      AWS_SECRET_ACCESS_KEY: test
+      # NOT the same as AWS_ENDPOINT_URL below. The AWS SDK clients that
+      # actually list/describe resources pick AWS_ENDPOINT_URL up on their
+      # own (standard SDK env support), but floci-ui's own connectivity
+      # probe and "Connected"/"Not connected" banner read this separate,
+      # floci-ui-specific var. Leaving it unset makes the console probe
+      # localhost:4566 from *inside its own container* — itself, not
+      # `floci` — so it always shows "Not connected" regardless of whether
+      # resource listing actually works.
       FLOCI_ENDPOINT: http://floci:4566
+      AWS_SECRET_ACCESS_KEY: test
       AWS_ENDPOINT_URL: http://floci:4566
       PORT: "4500"
     depends_on:
