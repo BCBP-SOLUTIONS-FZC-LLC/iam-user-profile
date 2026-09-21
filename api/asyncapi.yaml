@@ -309,9 +309,39 @@ servers:
     security:
       - $ref: '#/components/securitySchemes/iamRole'
 
-  # ── Inbound: the one event this service consumes (LLD §7.1) ────────────────
-  # Owned by this service (iam-user-profile), NOT by the producer. Subscribed to
-  # iam.tenant.events, which is owned and published by the Realm Provisioner.
+  sqsDelegationCascade:
+    host: "sqs.ap-south-1.amazonaws.com"
+    protocol: sqs
+    description: |
+      SQS queue for the Delegation Service delegate-disabled cascade consumer.
+      Queue: delegation-cascade-q  |  DLQ: delegation-cascade-q-dlq  (maxReceiveCount=5)
+      Owned and managed by: Delegation Service (iam-delegation)
+      SNS subscription filter: EventType = UserUpdated
+        AND changed_fields contains "status"
+        (Delegation ends any active delegation where the disabled user is the delegate,
+         emitting DelegationEnded with ended_reason=delegate_disabled — LLD §8.8.16,
+         Bug 2/DLG-D26, rev 0.44)
+    security:
+      - $ref: '#/components/securitySchemes/iamRole'
+
+  # ── Inbound: queues this service consumes from (LLD §7.1) ──────────────────
+  # These are owned by this service (iam-user-profile), NOT by the producers.
+  sqsDelegationEvents:
+    host: "sqs.ap-south-1.amazonaws.com"
+    protocol: sqs
+    description: |
+      SQS queue owned and managed by this service, subscribed to the
+      iam.delegation.events SNS topic (owned by iam-delegation).
+      Queue: delegation-ended-user-profile-q  |  DLQ: delegation-ended-user-profile-q-dlq
+        (maxReceiveCount=5)
+      SNS subscription filter: EventType = DelegationEnded
+        (no other iam.delegation.events type is delivered to this queue)
+      Env var: DELEGATION_EVENTS_QUEUE_URL
+      Handler: DelegationEventConsumer (internal/adapter/inbound/consumer/delegation_event_consumer.go)
+      Purpose: Gap 7 Option C — self-heals stale delegate_id in user_availability
+        when iam-delegation ends a delegation and the fire-and-forget DEL-6 HTTP
+        call to this service fails or this service was temporarily down.
+
   sqsTenantLifecycle:
     host: "sqs.ap-south-1.amazonaws.com"
     protocol: sqs
@@ -425,9 +455,10 @@ channels:
 
       Consumer          Queue             DLQ                   Filter (EventType MessageAttribute)
       ──────────────────────────────────────────────────────────────────────────────
-      Audit Log         user-audit-q      user-audit-q-dlq      (all event types)
-      AuthZ Enrichment  user-authz-q      user-authz-q-dlq      UserUpdated, UserAvailabilityChanged, UserDeleted
-      Workflow Service  user-wf-q         user-wf-q-dlq         UserAvailabilityChanged, UserDeleted
+      Audit Log         user-audit-q         user-audit-q-dlq         (all event types)
+      AuthZ Enrichment  user-authz-q         user-authz-q-dlq         UserUpdated, UserAvailabilityChanged, UserDeleted
+      Workflow Service  user-wf-q            user-wf-q-dlq            UserAvailabilityChanged, UserDeleted
+      Delegation Svc    delegation-cascade-q delegation-cascade-q-dlq UserUpdated (changed_fields contains "status")
 
       All queues: maxReceiveCount=5, standard (non-FIFO).
       See servers.sqsAuditLog / sqsAuthZEnrichment / sqsWorkflowService and the
@@ -563,16 +594,49 @@ channels:
               name: user-wf-q-dlq
             maxReceiveCount: 5
 
-  # ── Inbound consumption channel (LLD §7.1) ─────────────────────────────────
-  # This is the only channel in this spec that this service RECEIVES from rather
-  # than publishes to. Canonical schema ownership sits with the Realm Provisioner's
-  # own AsyncAPI spec for iam.tenant.events — the message/schema definitions below
-  # are this service's consumer-side documentation and must be kept in sync with
-  # the upstream contract, not treated as authoritative for it.
+  delegationCascadeQueue:
+    address: "delegation-cascade-q"
+    servers:
+      - $ref: '#/servers/sqsDelegationCascade'
+    description: |
+      SQS queue subscribed to UserUpdated where changed_fields contains "status".
+      Owned and managed by the Delegation Service (iam-delegation).
+      When a user's status transitions to "disabled", the Delegation Service ends
+      any active delegation where that user is the delegate, emitting DelegationEnded
+      with ended_reason=delegate_disabled (Bug 2 fix / DLG-D26, LLD §8.8.16, rev 0.44).
+      This prevents a disabled user from remaining an active approver on another user's
+      workflow tasks. The UserUpdated payload carries status in the optional status? field
+      (populated only when "status" appears in changed_fields) — the Delegation Service
+      reads this field to react specifically to disable transitions.
+      SNS subscription filter policy:
+        { "EventType": ["UserUpdated"] }
+      (Consumer-side filtering on changed_fields and status value done in the handler;
+       SNS filter policies cannot introspect JSON payload fields in standard queues.)
+    messages:
+      UserUpdated:
+        $ref: '#/components/messages/UserUpdated'
+    bindings:
+      sqs:
+        queue:
+          name: delegation-cascade-q
+          fifoQueue: false
+          receiveMessageWaitTime: 20
+          messageRetentionPeriod: 345600    # 4 days (seconds)
+          visibilityTimeout: 30
+          redrivePolicy:
+            deadLetterQueue:
+              name: delegation-cascade-q-dlq
+            maxReceiveCount: 5
+
+  # ── Inbound consumption channels (LLD §7.1) ────────────────────────────────
+  # The channels below are ones this service RECEIVES from rather than publishes
+  # to. Canonical schema ownership for each sits with the producing service's own
+  # AsyncAPI spec — the definitions below are this service's consumer-side
+  # documentation and must be kept in sync with the upstream contract.
   delegationEndedQueue:
     address: "delegation-ended-user-profile-q"
     servers:
-      - $ref: '#/servers/sqsTenantLifecycle'
+      - $ref: '#/servers/sqsDelegationEvents'
     description: |
       SQS queue this service consumes from. Produced by iam-delegation on
       iam.delegation.events whenever any delegation ends (expired, cancelled,
@@ -904,6 +968,51 @@ operations:
     messages:
       - $ref: '#/channels/tenantOffboardedQueue/messages/TenantOffboarded'
 
+  consumeDelegationEnded:
+    action: receive
+    channel:
+      $ref: '#/channels/delegationEndedQueue'
+    tags:
+      - $ref: '#/components/tags/consumed'
+    summary: Consume DelegationEnded — self-heal stale delegate pointer (Gap 7 Option C)
+    description: |
+      Consumer: this service (iam-user-profile), handler DelegationEventConsumer
+      Producer: iam-delegation, on iam.delegation.events
+      Queue   : delegation-ended-user-profile-q  |  DLQ: delegation-ended-user-profile-q-dlq
+      Filter  : EventType = DelegationEnded
+      Env var : DELEGATION_EVENTS_QUEUE_URL (empty → idleConsumer, no polling)
+
+      Why this consumer exists (Gap 7 Option C): when iam-delegation ends any
+      delegation it also fires a fire-and-forget HTTP call (DEL-6) to clear the
+      delegator's delegate_id in user_availability. If that HTTP call fails — because
+      this service was restarting, deploying, or experiencing a transient error — the
+      pointer stays stale indefinitely. This consumer is the durable self-healing path:
+      it receives DelegationEnded via SQS (at-least-once, retried automatically) and
+      calls AvailabilityService.ClearDelegatePointer regardless of whether DEL-6 ever
+      succeeded. The two paths are fully idempotent: if DEL-6 already cleared the
+      pointer, ClearDelegatePointer is a no-op.
+
+      On receipt of DelegationEnded:
+        1. Validate envelope id (UUID) and tenant_id — malformed fields are logged
+           and acked without retry (nilerr: re-delivery cannot fix a structurally
+           bad message).
+        2. Dedup on (id, consumer="delegation_events_consumer") in processed_events —
+           skip (ack) if already applied.
+        3. Parse delegator_id from payload.
+        4. Call AvailabilityService.ClearDelegatePointer(tenantID, delegatorID):
+             a. Confirm delegator exists (ErrUserNotFound → log + ack, no-op).
+             b. RunInTx: UPSERT user_availability SET delegate_id=NULL
+                (status/ooo_from/ooo_until/note preserved) + outbox.Enqueue
+                UserAvailabilityChanged.
+             c. Post-commit: evict up:user:{tenant}:{id} and up:llmctx:{tenant}:{id}.
+        5. Mark processed_events in the same tx as step 4b.
+
+      Non-DelegationEnded event types (forward-compat): acked via dedup.ackUnknown
+      (logs, increments iam_user_profile_unknown_event_acknowledged_total, marks
+      processed — unconditionally, no pre-check).
+    messages:
+      - $ref: '#/channels/delegationEndedQueue/messages/DelegationEnded'
+
 components:
   securitySchemes:
     iamRole:
@@ -925,13 +1034,21 @@ components:
     consumed:
       name: consumed
       description: |
-        This service is the consumer, not the producer. Per LLD §7.1, User Profile
-        does not appear as a consumer in the HLD §9.1 SNS/SQS topology except for
-        this one subscription: TenantOffboarded on iam.tenant.events, which drives
-        the tenant-wide GDPR PII scrub (LLD §8.7a). Canonical schema ownership for
-        anything tagged consumed sits with the producing service's own spec, not
-        this file — treat these definitions as this service's consumer-side
-        documentation, kept in sync with upstream, not as the source of truth.
+        This service is the consumer, not the producer. User Profile has two active
+        inbound SQS subscriptions (LLD §7.1, rev 0.51):
+
+        1. TenantOffboarded on iam.tenant.events (queue: tenant-lifecycle-user-profile-q,
+           producer: iam-realm-provisioner) — drives the tenant-wide GDPR PII scrub
+           (LLD §8.7a). Handler: UserEventConsumer.
+
+        2. DelegationEnded on iam.delegation.events (queue: delegation-ended-user-profile-q,
+           producer: iam-delegation) — self-heals stale delegate_id pointers in
+           user_availability when Delegation's fire-and-forget DEL-6 HTTP call fails
+           (Gap 7 Option C, LLD §8.8.19, §8.9 Path A). Handler: DelegationEventConsumer.
+
+        Canonical schema ownership for anything tagged consumed sits with the producing
+        service's own spec, not this file — treat these definitions as this service's
+        consumer-side documentation, kept in sync with upstream, not as the source of truth.
 
   messageTraits:
     glueWireFormat:
@@ -1100,10 +1217,59 @@ components:
               dataType: String
               description: Dynamic — set from envelope.subject at publish time (the user_id this event is about). Enables per-subject SNS filter policies (v1.3.0 addition).
 
-    # ── Consumed message (LLD §7.1) ──────────────────────────────────────────
-    # Producer is the Realm Provisioner, not this service. Documented here as
-    # this service's consumer-side contract — see the "consumed" tag description
-    # and the tenantOffboardedQueue channel note for the ownership caveat.
+    # ── Consumed messages (LLD §7.1) ─────────────────────────────────────────
+    # Producers are external services (iam-delegation, iam-realm-provisioner).
+    # Documented here as this service's consumer-side contract. Canonical schema
+    # ownership sits with the producing service's own AsyncAPI spec — keep in
+    # sync with upstream; never treat these as authoritative for the producer.
+
+    DelegationEnded:
+      name: DelegationEnded
+      title: Delegation Ended
+      summary: |
+        Consumed by this service (not published). Produced by iam-delegation on
+        iam.delegation.events whenever any delegation ends (expired, cancelled,
+        reassigned, delegate_removed, review_expired, or delegate_disabled).
+        Drives Gap 7 Option C: this service self-heals a stale delegate_id pointer
+        in user_availability by calling AvailabilityService.ClearDelegatePointer
+        for the delegator, emitting UserAvailabilityChanged, and evicting the
+        Valkey cache — without depending on Delegation's fire-and-forget DEL-6
+        HTTP call succeeding (LLD §7.1, §8.8.19, §8.9 Path A).
+      x-lifecycle:
+        status: active    # active | deprecated | retired
+      x-owner:
+        team: team-delegation   # producing team — NOT team-user-platform
+        slack: "#delegation-events"
+      tags:
+        - $ref: '#/components/tags/consumed'
+      contentType: application/json
+      traits:
+        - $ref: '#/components/messageTraits/glueWireFormat'
+      payload:
+        $ref: '#/components/schemas/DelegationEndedEnvelope'
+      bindings:
+        sns:
+          messageAttributes:
+            EventType:
+              dataType: String
+              value: DelegationEnded
+              description: |
+                Set by the producer (iam-delegation). This is the value this
+                service's SNS filter policy on delegation-ended-user-profile-q
+                matches against.
+            TenantID:
+              dataType: String
+              description: Dynamic — the tenant the delegation belongs to. Matches envelope.tenant_id.
+            Source:
+              dataType: String
+              description: Publishing service identifier — expected "iam-delegation".
+            EventID:
+              dataType: String
+              description: |
+                Dynamic — envelope id. This service uses it as the processed_events
+                dedup key (consumer="delegation_events_consumer",
+                domain.ConsumerDelegationEvents).
+
     TenantOffboarded:
       name: TenantOffboarded
       title: Tenant Offboarded
@@ -1566,6 +1732,74 @@ components:
     # self-contained envelope instead. Canonical ownership is the Realm
     # Provisioner's own AsyncAPI spec — treat this as consumer-side documentation
     # to be kept in sync with upstream, not as the source of truth for it.
+    # ── Consumed message schemas (LLD §7.1) ──────────────────────────────────
+    # These schemas document the subset of the upstream payload that this service
+    # reads. additionalProperties: true on both so schema-gov register treats
+    # this service's local copies as open/compatible, not competing definitions.
+
+    DelegationEndedEnvelope:
+      type: object
+      required:
+        - id
+        - type
+        - tenant_id
+        - source
+        - time
+        - data
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: |
+            Producer-assigned envelope id. This service uses it as the
+            processed_events dedup key (consumer="delegation_events_consumer",
+            domain.ConsumerDelegationEvents) — redelivery with a previously-seen
+            id is a safe no-op (skipDuplicate returns true, message acked).
+        type:
+          type: string
+          const: DelegationEnded
+        tenant_id:
+          type: string
+          format: uuid
+          description: |
+            The tenant the delegation belongs to. Used to set the RLS GUC
+            (withTenantGUC) before calling ClearDelegatePointer — malformed or
+            nil UUID causes the message to be logged and acked without retry.
+        source:
+          type: string
+          description: Publishing service identifier — expected "iam-delegation".
+          example: "iam-delegation"
+        time:
+          type: string
+          format: date-time
+          description: UTC time the envelope was emitted by iam-delegation.
+        data:
+          $ref: '#/components/schemas/DelegationEndedPayload'
+
+    DelegationEndedPayload:
+      type: object
+      required:
+        - delegator_id
+      additionalProperties: true
+      description: |
+        Consumer-side subset of iam-delegation's DelegationEndedPayload. This
+        service only reads delegator_id (the user whose availability pointer must
+        be cleared); all other fields present in the full upstream payload are
+        ignored (no DisallowUnknownFields in the Go decoder). Keeping
+        additionalProperties: true ensures schema-gov register treats this copy
+        as open/compatible with the upstream definition rather than a competing
+        narrower schema. Canonical ownership: iam-delegation's own asyncapi.yaml.
+      properties:
+        delegator_id:
+          type: string
+          format: uuid
+          description: |
+            UUID of the user who delegated (the delegator). This service calls
+            AvailabilityService.ClearDelegatePointer(tenantID, delegatorID) to
+            null their delegate_id in user_availability. Malformed or nil UUID
+            causes the message to be logged and acked without retry.
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+
     TenantOffboardedEnvelope:
       type: object
       required:
