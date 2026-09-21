@@ -468,6 +468,62 @@ const docTemplate = `{
                 ]
             }
         },
+        "/internal/users/{id}/availability/delegate": {
+            "delete": {
+                "description": "Clears only the delegate_id field on the user's availability record. Status, OOO window, and note are preserved. Idempotent — safe to retry.",
+                "tags": [
+                    "Internal"
+                ],
+                "summary": "Clear delegate pointer (internal)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "User UUID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "caller lacks the iam-system role",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    }
+                },
+                "security": [
+                    {
+                        "UserID": []
+                    },
+                    {
+                        "TenantID": []
+                    }
+                ]
+            }
+        },
         "/internal/users/{id}/llm-context": {
             "get": {
                 "description": "Returns a denormalised snapshot combining identity, availability, and LLM preference fields. Consumed by the RAG \u0026 Generation Service to build personalised system prompts.",
