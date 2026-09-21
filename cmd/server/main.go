@@ -238,7 +238,7 @@ func main() {
 	// The replica may live in a different region — build a second S3 client with
 	// that region if S3_REPLICA_REGION is set, otherwise reuse the primary
 	// client's region resolver (works when replica is in the same region under
-	// a different bucket name, or when running against LocalStack).
+	// a different bucket name, or when running against floci).
 	if replicaBucket := os.Getenv("S3_REPLICA_BUCKET"); replicaBucket != "" {
 		replicaClient := s3Client
 		if replicaRegion := os.Getenv("S3_REPLICA_REGION"); replicaRegion != "" {
@@ -269,7 +269,7 @@ func main() {
 		WithTenantScrubbing(userRepo)
 
 	// 8. Background workers — probe the queue before creating the consumer.
-	// A missing queue (LocalStack not yet initialised, wrong URL) would cause the
+	// A missing queue (floci not yet initialised, wrong URL) would cause the
 	// consumer to spam error logs in a tight loop; degrade to idle with one warning.
 	sqsQueueURL := os.Getenv("SQS_QUEUE_URL")
 	if sqsQueueURL != "" {
@@ -282,7 +282,7 @@ func main() {
 			var qne *sqstypes.QueueDoesNotExist
 			missingQ := errors.As(probeErr, &qne)
 			if !missingQ {
-				// LocalStack surfaces this as a generic smithy error with a legacy code.
+				// floci surfaces this as a generic smithy error with a legacy code.
 				type coder interface{ ErrorCode() string }
 				var c coder
 				if errors.As(probeErr, &c) {
@@ -302,7 +302,7 @@ func main() {
 	sqsEnv := eventcfg.LoadSQS()
 	eventcfg.LogWarningsTo(log, sqsEnv.Warnings)
 	// Probe may have cleared the URL; keep that override so a missing
-	// LocalStack queue idles instead of spinning.
+	// floci queue idles instead of spinning.
 	sqsEnv.QueueURL = sqsQueueURL
 	sqsConsumer, err := consumer.New(sqsClient, sqsEnv, log, processedEventsRepo, txRunner, provSvc)
 	if err != nil {

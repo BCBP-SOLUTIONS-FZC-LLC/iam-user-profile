@@ -1,40 +1,47 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+# Floci ready-hook — provisions this service's AWS messaging topology
+# (S3, SNS, SQS, Glue). Runs automatically on container start via the
+# volume mount to /etc/floci/init/ready.d/.
+#
+# Uses floci/floci:2.1.0-compat — Glue Schema Registry is available in
+# the free tier (no Pro licence required), so GlueCodec wire format works
+# locally without any auth token.
+set -euo pipefail
+
+AWS_REGION=ap-south-1
+ENDPOINT="--endpoint-url=http://localhost:4566"
+awslocal() { aws $ENDPOINT --region "$AWS_REGION" "$@"; }
 
 # ── S3 ────────────────────────────────────────────────────────────────────────
 awslocal s3 mb s3://user-profile-signatures
 echo "Bucket user-profile-signatures created"
 
 # ── Glue Schema Registry ──────────────────────────────────────────────────────
-# Best-effort: Glue requires LocalStack Pro. If unavailable the script continues
-# so SNS/SQS are always created.
-# Schema definitions are read from /etc/localstack/init/schemas/ (mounted from
-# internal/eventschema/ in docker-compose.yml) so local dev stays in sync with
-# the source-of-truth JSON files automatically.
-SCHEMA_DIR="/etc/localstack/init/schemas"
-# Register schemas under the PascalCase names LLD §7.3.1 prescribes — matching
-# what production Glue holds (see docs/runbook-schema-registry.md). The JSON
-# filenames on disk stay snake_case (schema-gov coverage-rule convention);
-# only the registered Glue schema name is PascalCase.
-if awslocal glue create-registry --registry-name iam-events 2>/dev/null; then
-  echo "Glue registry iam-events created"
-  register_schema() {
-    local FILE="$1" NAME="$2"
-    awslocal glue create-schema \
-      --registry-id "RegistryName=iam-events" \
-      --schema-name "$NAME" \
-      --data-format JSON \
-      --compatibility BACKWARD \
-      --schema-definition "$(cat "$FILE")"
-    echo "Glue schema $NAME created (from $(basename "$FILE"))"
-  }
-  register_schema "${SCHEMA_DIR}/user_provisioned.json"          UserProvisioned
-  register_schema "${SCHEMA_DIR}/user_updated.json"              UserUpdated
-  register_schema "${SCHEMA_DIR}/user_availability_changed.json" UserAvailabilityChanged
-  register_schema "${SCHEMA_DIR}/user_deleted.json"              UserDeleted
-else
-  echo "Glue not available — skipping registry setup (GLUE_REGISTRY_NAME must remain empty)"
-fi
+# Floci includes Glue in its free tier — schema registration always runs here.
+# Schema JSON files are read from /etc/floci/init/schemas/ (mounted from
+# internal/eventschema/ in docker-compose.yml) so local dev stays in sync
+# with the source-of-truth JSON files automatically.
+# Schema names are PascalCase per LLD §7.3.1 — matching production Glue.
+# JSON filenames on disk stay snake_case (schema-gov convention).
+SCHEMA_DIR="/etc/floci/init/schemas"
+awslocal glue create-registry --registry-name iam-events
+echo "Glue registry iam-events created"
+
+register_schema() {
+  local FILE="$1" NAME="$2"
+  awslocal glue create-schema \
+    --registry-id "RegistryName=iam-events" \
+    --schema-name "$NAME" \
+    --data-format JSON \
+    --compatibility BACKWARD \
+    --schema-definition "$(cat "$FILE")"
+  echo "Glue schema $NAME created (from $(basename "$FILE"))"
+}
+
+register_schema "${SCHEMA_DIR}/user_provisioned.json"          UserProvisioned
+register_schema "${SCHEMA_DIR}/user_updated.json"              UserUpdated
+register_schema "${SCHEMA_DIR}/user_availability_changed.json" UserAvailabilityChanged
+register_schema "${SCHEMA_DIR}/user_deleted.json"              UserDeleted
 
 # ── SNS topic ─────────────────────────────────────────────────────────────────
 # Name matches api/asyncapi.yaml channels.iamUserEvents.address.
@@ -42,12 +49,8 @@ TOPIC_ARN=$(awslocal sns create-topic --name iam-user-events --query TopicArn --
 echo "SNS topic iam-user-events created: $TOPIC_ARN"
 
 # ── subscribe_queue ────────────────────────────────────────────────────────────
-# Creates DLQ, then main queue (redrive → DLQ, maxReceiveCount=5), then subscribes
-# the main queue to iam-user-events with RawMessageDelivery=true.
-#
-# NOTE: --attributes for sqs create-queue and sns subscribe both accept a JSON blob
-# where values are strings.  The RedrivePolicy and FilterPolicy values must themselves
-# be JSON-encoded strings (JSON inside JSON), so the inner quotes are escaped with sed.
+# Creates DLQ, then main queue (redrive → DLQ, maxReceiveCount=5), then
+# subscribes the main queue to iam-user-events with RawMessageDelivery=true.
 #
 # $1 = queue name   $2 = DLQ name   $3 = FilterPolicy JSON object (empty = no filter)
 subscribe_queue() {
@@ -62,8 +65,7 @@ subscribe_queue() {
     --query 'Attributes.QueueArn' --output text)
   echo "  DLQ $DLQ_NAME: $DLQ_ARN"
 
-  # 2. Main queue — RedrivePolicy value is a JSON-encoded string, so the inner
-  #    quotes must be escaped before embedding in the outer JSON blob.
+  # 2. Main queue with redrive policy.
   local REDRIVE REDRIVE_ESC QUEUE_ATTRS
   REDRIVE=$(printf '{"deadLetterTargetArn":"%s","maxReceiveCount":"5"}' "$DLQ_ARN")
   REDRIVE_ESC=$(printf '%s' "$REDRIVE" | sed 's/"/\\"/g')
@@ -80,7 +82,7 @@ subscribe_queue() {
     --query 'Attributes.QueueArn' --output text)
   echo "  Queue $NAME: $QUEUE_URL"
 
-  # 3. SNS subscription — FilterPolicy value is also a JSON-encoded string.
+  # 3. SNS subscription with optional filter policy.
   local SUB_ATTRS
   if [ -n "$FILTER" ]; then
     local FILTER_ESC
@@ -100,14 +102,15 @@ subscribe_queue() {
 
 # ── Fan-out queues (HLD §9.1 / api/asyncapi.yaml) ─────────────────────────────
 # In production these queues are created and owned by each consuming service.
-# Created here so the full publish → fan-out pipeline works in local dev without
-# running the consuming services.
+# Created here so the full publish → fan-out pipeline works in local dev
+# without running the consuming services.
 #
-#  Consumer          Queue           DLQ                   Filter (EventType MessageAttribute)
-#  ─────────────────────────────────────────────────────────────────────────────
-#  Audit Log         user-audit-q    user-audit-q-dlq      (all event types)
-#  AuthZ Enrichment  user-authz-q    user-authz-q-dlq      UserUpdated, UserAvailabilityChanged, UserDeleted
-#  Workflow Service  user-wf-q       user-wf-q-dlq         UserAvailabilityChanged, UserDeleted
+#  Consumer          Queue                   DLQ                         Filter (EventType)
+#  ────────────────────────────────────────────────────────────────────────────────────────
+#  Audit Log         user-audit-q            user-audit-q-dlq            (all event types)
+#  AuthZ Enrichment  user-authz-q            user-authz-q-dlq            UserUpdated, UserAvailabilityChanged, UserDeleted
+#  Workflow Service  user-wf-q               user-wf-q-dlq               UserAvailabilityChanged, UserDeleted
+#  Delegation Svc    delegation-cascade-q    delegation-cascade-q-dlq    UserUpdated  ← GAP-DEL-3 fix
 
 echo "Creating fan-out queues..."
 subscribe_queue "user-audit-q" "user-audit-q-dlq" ""
@@ -118,17 +121,20 @@ subscribe_queue "user-authz-q" "user-authz-q-dlq" \
 subscribe_queue "user-wf-q" "user-wf-q-dlq" \
   '{"EventType":["UserAvailabilityChanged","UserDeleted"]}'
 
+# GAP-DEL-3: delegation service consumes UserUpdated{status:disabled} to
+# auto-end active delegations when a delegate's account is disabled (DLG-D26).
+# Filter: UserUpdated only — other event types are acked as no-ops by the
+# cascade consumer, but filtering here avoids unnecessary queue traffic.
+subscribe_queue "delegation-cascade-q" "delegation-cascade-q-dlq" \
+  '{"EventType":["UserUpdated"]}'
+
 # ── Inbound queue: TenantOffboarded (GAP-02) ──────────────────────────────────
-# This service's OWN inbound consumer (SQS_QUEUE_URL, internal/adapter/inbound/
-# consumer) — not a fan-out queue above. Populated in production by
-# iam-realm-provisioner's TenantOffboarded event, delivered via SNS→SQS the
-# same way iam-group-mapping's tenant-lifecycle-groupmap-q is (see that
-# service's api/asyncapi.yaml for the canonical envelope contract this
-# service consumes but does not own). No SNS topic/subscription exists for it
-# here since there is no local producer to publish it — send a message
-# directly to exercise the consumer:
-#   awslocal sqs send-message --queue-url <url> --message-body \
-#     '{"id":"...","type":"TenantOffboarded","source":"iam-realm-provisioner","specversion":"1","tenant_id":"...","time":"...","data":null}'
+# This service's OWN inbound consumer (SQS_QUEUE_URL) — not a fan-out queue.
+# Populated in production by iam-realm-provisioner's TenantOffboarded event.
+# No SNS subscription here — no local producer. Send directly to test:
+#   aws --endpoint-url=http://localhost:4566 --region ap-south-1 sqs send-message \
+#     --queue-url http://localhost:4566/000000000000/tenant-lifecycle-user-profile-q \
+#     --message-body '{"id":"...","type":"TenantOffboarded","source":"iam-realm-provisioner","specversion":"1","tenant_id":"...","time":"...","data":null}'
 echo "Creating inbound tenant-lifecycle queue..."
 TENANT_LIFECYCLE_QUEUE=tenant-lifecycle-user-profile-q
 TENANT_LIFECYCLE_DLQ="${TENANT_LIFECYCLE_QUEUE}-dlq"
@@ -145,12 +151,10 @@ echo "  Queue: $(awslocal sqs get-queue-url --queue-name "$TENANT_LIFECYCLE_QUEU
 echo "  DLQ:   $TL_DLQ_URL"
 
 # ── Inbound queue: DelegationEnded (Gap 7 Option C) ─────────────────────────
-# Self-healing delegate pointer clear — User Profile reacts to DelegationEnded
-# events from iam-delegation (DELEGATION_EVENTS_QUEUE_URL) and calls
-# ClearDelegatePointer so a stale delegate_id in user_availability is fixed
-# even when Delegation's own fire-and-forget HTTP call failed.
+# Self-healing delegate pointer clear — UP reacts to DelegationEnded events
+# from iam-delegation (DELEGATION_EVENTS_QUEUE_URL).
 # The SNS subscription (iam-delegation-events → this queue) is provisioned in
-# iam-delegation's init-localstack.sh, which owns that topic.
+# iam-delegation's init-floci.sh, which owns that topic.
 echo "Creating inbound delegation-events queue..."
 DEL_EVENTS_QUEUE=delegation-events-user-profile-q
 DEL_EVENTS_DLQ="${DEL_EVENTS_QUEUE}-dlq"
@@ -166,4 +170,7 @@ awslocal sqs create-queue --queue-name "$DEL_EVENTS_QUEUE" --attributes "$DE_QUE
 echo "  Queue: $(awslocal sqs get-queue-url --queue-name "$DEL_EVENTS_QUEUE" --output text)"
 echo "  DLQ:   $DE_DLQ_URL"
 
-echo "LocalStack initialisation complete."
+echo "Floci initialisation complete."
+echo "  SNS_TOPIC_ARN=$TOPIC_ARN"
+echo "  Glue registry: iam-events (UserProvisioned, UserUpdated, UserAvailabilityChanged, UserDeleted)"
+echo "  S3 bucket: user-profile-signatures"
