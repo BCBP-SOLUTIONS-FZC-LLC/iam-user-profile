@@ -20,6 +20,10 @@ type ProvisionInput struct {
 	JobTitle    string
 	Source      domain.UserSource
 	Credentials map[string]string
+	// EventTime seeds last_idp_sync_at at provision time so PatchIdentity's
+	// recency guard is effective from the very first provision (EC-4 fix).
+	// Forwarded by iam-event-consumer from the Keycloak webhook envelope.
+	EventTime *time.Time
 }
 
 type PatchIdentityInput struct {
@@ -160,6 +164,17 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	// Seed last_idp_sync_at when the caller supplies event_time (EC-4 fix).
+	// Non-fatal: the provision row is already committed; a TouchLastIdpSync failure
+	// just leaves last_idp_sync_at NULL, degrading to first-write-wins on out-of-order
+	// webhooks rather than hard-failing the provision.
+	if input.EventTime != nil {
+		if err := s.users.TouchLastIdpSync(ctx, input.TenantID, input.UserID, *input.EventTime); err != nil {
+			logCtx(ctx, s.log).Warn("TouchLastIdpSync failed at provision — recency guard unseeded",
+				"user_id", input.UserID, "error", err.Error())
+		}
 	}
 
 	if err := s.cache.Delete(ctx, s.cache.UserKey(input.TenantID, input.UserID)); err != nil {
