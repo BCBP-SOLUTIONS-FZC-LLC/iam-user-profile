@@ -19,7 +19,7 @@ const delegationEndedEventType = "DelegationEnded"
 
 // delegationEndedPayload is the subset of iam-delegation's DelegationEndedPayload
 // that User Profile needs — only delegator_id to clear the stale pointer.
-// Other fields are ignored by encoding/json (no DisallowUnknownFields).
+// Other fields are silently ignored — the decoder uses lenient (non-strict) mode.
 type delegationEndedPayload struct {
 	DelegatorID string `json:"delegator_id"`
 }
