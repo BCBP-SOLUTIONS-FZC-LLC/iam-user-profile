@@ -34,7 +34,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
 )
 
@@ -333,15 +332,12 @@ func registerMetrics() {
 	}
 	RLSViolations.WithLabelValues("missing_or_invalid_guc")
 	RLSViolations.WithLabelValues("cross_tenant_access")
-	// Use domain constants (not raw strings) so a future rename of the wire
-	// value stays in sync automatically. Both consumers must be pre-inited so
-	// the legacy compat counter shows zero-baseline from the first scrape —
-	// including for the delegation consumer, which was omitted originally.
-	for _, c := range []domain.ProcessedEventsConsumer{
-		domain.ConsumerTenantLifecycle,
-		domain.ConsumerDelegationEvents,
-	} {
-		ProcessedEventsDuplicates.WithLabelValues(string(c))
+	// Pre-init both consumer labels so the legacy compat counter shows
+	// zero-baseline from the first scrape — including the delegation consumer,
+	// which was omitted originally. Raw strings used intentionally: observability
+	// must not import internal/core/domain (arch rule: observability anyVendorDeps only).
+	for _, c := range []string{"user_event_consumer", "delegation_events_consumer"} {
+		ProcessedEventsDuplicates.WithLabelValues(c)
 	}
 	for _, s := range []string{"available", "busy", "ooo"} {
 		AvailabilityChanges.WithLabelValues(s)
