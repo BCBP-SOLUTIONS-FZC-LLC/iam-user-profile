@@ -8,6 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Schema governance: delegation_ended.json committed, false-positive Pass 6 warning silenced
+
+- **`internal/eventschema/delegation_ended.json` was never staged after being created locally.**
+  The file existed on disk but was untracked — CI's fresh checkout meant it was absent when
+  `schema-gov validate` ran its Pass 7 coverage check, causing exit code 1. Committed the file
+  (consumer-side governance artifact for `DelegationEnded`, mirroring `tenant_offboarded.json`).
+- **`delegation_event_consumer.go` comment triggered a false-positive in schema-gov Pass 6.**
+  The comment described the *absence* of strict decoding ("no DisallowUnknownFields") but
+  schema-gov's text scan matched the literal string regardless of context. Reworded to
+  "lenient (non-strict) mode" — no behaviour change.
+- **`Makefile` schema-gov targets now pass `--platform linux/amd64`** to all `docker run`
+  invocations. The `platform-schemagov` image is published amd64-only; without the flag the
+  schema-pull and validate steps silently chose the wrong architecture on Apple Silicon.
+
 ### Added — E2E suite wired into CI
 
 - **`validate-test.yml`'s `test` job now runs `make test-e2e`** (`test/e2e/`, `-tags=e2e`)
