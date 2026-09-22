@@ -253,7 +253,7 @@ const docTemplate = `{
         },
         "/internal/users/{id}": {
             "delete": {
-                "description": "Soft-deletes the user profile and replaces PII fields with anonymous placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted event. Returns 200 OK per LLD §8.8.17 (idempotent — repeated deletes for the same user id also return 200).",
+                "description": "Soft-deletes the user profile and replaces PII fields with anonymous placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted event. Returns 200 OK per LLD §8.8.17 (idempotent — repeated deletes for the same or a non-existent user id also return 200; 404 is never returned).",
                 "produces": [
                     "application/json"
                 ],
@@ -273,7 +273,7 @@ const docTemplate = `{
                 ],
                 "responses": {
                     "200": {
-                        "description": "OK"
+                        "description": "OK — deleted, or already deleted/non-existent (idempotent)"
                     },
                     "400": {
                         "description": "Bad Request",
@@ -283,12 +283,6 @@ const docTemplate = `{
                     },
                     "403": {
                         "description": "caller lacks the iam-system role",
-                        "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
-                        }
-                    },
-                    "404": {
-                        "description": "Not Found",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -439,6 +433,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "403": {
+                        "description": "caller lacks the iam-system role",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "409": {
                         "description": "Conflict",
                         "schema": {
@@ -447,6 +447,65 @@ const docTemplate = `{
                     },
                     "422": {
                         "description": "input validation failed (ooo_window)",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    }
+                },
+                "security": [
+                    {
+                        "UserID": []
+                    },
+                    {
+                        "TenantID": []
+                    },
+                    {
+                        "TenantRoles": []
+                    }
+                ]
+            }
+        },
+        "/internal/users/{id}/availability/delegate": {
+            "delete": {
+                "description": "Clears only the delegate_id field on the user's availability record. Status, OOO window, and note are preserved. Idempotent — safe to retry.",
+                "tags": [
+                    "Internal"
+                ],
+                "summary": "Clear delegate pointer (internal)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "User UUID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "caller lacks the iam-system role",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -497,6 +556,12 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "caller lacks the iam-system role",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -556,6 +621,12 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "caller lacks the iam-system role",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -887,6 +958,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "403": {
+                        "description": "non-admin caller attempting to read another user's preferences",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -1021,6 +1098,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "403": {
+                        "description": "non-admin caller attempting to read another user's preferences",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "Not Found",
                         "schema": {
@@ -1118,7 +1201,7 @@ const docTemplate = `{
         },
         "/users/{id}/signature": {
             "put": {
-                "description": "Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. Returns 201 on first upload, 200 on replace. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix. Content-Type enforcement is handled by S3 at upload time (see PresignSignature); this endpoint re-reads the object to compute the hash, so any content that reached S3 has already passed the MIME check.",
+                "description": "Verifies the SHA-256 hash of the uploaded object against the server-side hash, then records the signature key on the user profile. Returns 201 on first upload, 200 on replace. signature_image_hash must be 64 lowercase hex chars (SHA-256). object_key must be scoped under the caller's tenant prefix. Content-Type enforcement is handled by S3 at upload time (see PresignSignature); this endpoint re-reads the object to compute the hash, so any content that reached S3 has already passed the MIME check. expected_version is an optional optimistic-concurrency token — if supplied and it does not match the current record_version the request is rejected with 409.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1139,7 +1222,7 @@ const docTemplate = `{
                         "required": true
                     },
                     {
-                        "description": "Object key and expected hash",
+                        "description": "Object key, expected hash, and optional expected_version for optimistic concurrency",
                         "name": "request",
                         "in": "body",
                         "required": true,
@@ -2017,6 +2100,12 @@ const docTemplate = `{
                     "type": "string",
                     "maxLength": 254,
                     "example": "alice.smith@acmecorp.com"
+                },
+                "event_time": {
+                    "description": "EventTime is the Keycloak webhook envelope timestamp forwarded by iam-event-consumer.\nWhen provided, it seeds users.last_idp_sync_at so the recency guard in PatchIdentity\nis effective from the very first provision (EC-4 fix). Optional — direct callers\n(manual tests, ad-hoc integrations) should omit it.",
+                    "type": "string",
+                    "format": "date-time",
+                    "example": "2026-06-01T12:00:00Z"
                 },
                 "job_title": {
                     "type": "string",

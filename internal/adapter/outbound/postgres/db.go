@@ -210,7 +210,7 @@ func wrapConnErr(err error) error {
 	if errors.As(err, &de) {
 		return err
 	}
-	if pgcommon.IsConnectionException(err) || pgcommon.IsInsufficientResources(err) || isOperatorOrSystemErrorSQLState(err) || errors.Is(err, puddle.ErrClosedPool) {
+	if pgcommon.IsConnectionException(err) || pgcommon.IsInsufficientResources(err) || isOperatorOrSystemErrorSQLState(err) || isClosedPool(err) {
 		return domain.NewError(domain.ErrDependencyUnavailable, "database unavailable")
 	}
 	return err
@@ -226,4 +226,29 @@ func isOperatorOrSystemErrorSQLState(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "SQLSTATE 57") || strings.Contains(msg, "SQLSTATE 58")
+}
+
+// isNoRows reports whether err is the pgx "no rows" sentinel.
+//
+// pgcommon v1.3.0 does not re-export pgx.ErrNoRows, so this thin wrapper
+// lives here to keep the pgx import confined to the postgres adapter package.
+// No code outside internal/adapter/outbound/postgres/ should import pgx
+// directly; call sites within this package use isNoRows instead of
+// errors.Is(err, pgx.ErrNoRows) so the pgx dependency boundary is visible
+// in one place.
+func isNoRows(err error) bool {
+	return errors.Is(err, pgx.ErrNoRows)
+}
+
+// isClosedPool reports whether err is the puddle "closed pool" sentinel.
+//
+// puddle.ErrClosedPool is surfaced by pgcommon's Pool when Acquire/BeginTx
+// is called after the pool has been closed (e.g. during graceful shutdown
+// or after a test teardown). pgcommon v1.3.0 does not expose a public
+// IsClosedPool helper, so this wrapper keeps the puddle import isolated to
+// this file. puddle/v2 is a direct module dependency (go.mod, without
+// //indirect) because pgcommon's pool management exposes it at the package
+// boundary via the sentinel error.
+func isClosedPool(err error) bool {
+	return errors.Is(err, puddle.ErrClosedPool)
 }

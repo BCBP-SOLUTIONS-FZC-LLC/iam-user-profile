@@ -1,6 +1,6 @@
 // Package s3_test — additional unit tests for the S3 ObjectStore adapter.
 // This file covers construction (New) and the exported MaxSignatureSizeBytes
-// constant. Tests that exercise real AWS/LocalStack endpoints live in test/e2e/.
+// constant. Tests that exercise real AWS/floci endpoints live in test/e2e/.
 package s3_test
 
 import (

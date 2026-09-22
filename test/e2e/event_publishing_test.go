@@ -134,7 +134,7 @@ func TestE2E_EventPublishing_OutboxPipeline(t *testing.T) {
 
 // ── TestE2E_EventPublishing_GlueEncoding ─────────────────────────────────────
 //
-// Validates the GlueCodec encoding contract against a real LocalStack Glue
+// Validates the GlueCodec encoding contract against a real floci Glue
 // Schema Registry. For each domain event type it verifies:
 //   - The 18-byte Glue wire-format header is prepended (magic 0x03, compression 0x00)
 //   - The 16-byte schema version UUID in the header matches the version stored in
@@ -142,10 +142,10 @@ func TestE2E_EventPublishing_OutboxPipeline(t *testing.T) {
 //   - The JSON payload after the header is byte-identical to the input
 func TestE2E_EventPublishing_GlueEncoding(t *testing.T) {
 	ctx := context.Background()
-	ls := fixtures.NewLocalStackGlue(ctx, t)
+	ls := fixtures.NewFlociGlue(ctx, t)
 
 	codec, err := eventbusadapter.NewGlueCodec(ctx, ls.GlueClient, fixtures.GlueRegistryName, fixtures.GlueEventSchemas)
-	require.NoError(t, err, "GlueCodec must initialise from LocalStack registry")
+	require.NoError(t, err, "GlueCodec must initialise from floci registry")
 
 	cases := []struct {
 		schemaName string
@@ -276,11 +276,11 @@ func queryOutboxByType(ctx context.Context, t *testing.T, rawPool *dbseed.Pool, 
 //
 // End-to-end test of the complete event delivery pipeline:
 //
-//	service call → outbox_events (DB) → outbox runner → SNS (LocalStack) → SQS → verify
+//	service call → outbox_events (DB) → outbox runner → SNS (floci) → SQS → verify
 //
 // Two testcontainers are started: one for PostgreSQL (test DB) and one for
-// LocalStack (SNS + SQS). The outbox runner polls outbox_events using the same
-// app pool as the services and publishes to LocalStack SNS. The SQS queue is
+// floci (SNS + SQS). The outbox runner polls outbox_events using the same
+// app pool as the services and publishes to floci SNS. The SQS queue is
 // subscribed with RawMessageDelivery=true so the message body is the raw
 // envelope JSON. After the runner signals it has completed its first poll cycle
 // (runner.Ready()), we drain SQS to confirm the events arrived.
@@ -288,7 +288,7 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 	ctx := context.Background()
 
 	// Supply static credentials so events.NewSNSPublisher / awsconfig.LoadDefaultConfig
-	// has something to sign with — LocalStack does not validate credentials.
+	// has something to sign with — floci does not validate credentials.
 	t.Setenv("AWS_ACCESS_KEY_ID", "test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
 
@@ -305,7 +305,7 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 	require.NoError(t, runnerPoolErr, "must create runner pool")
 	defer runnerPool.Close()
 
-	ls := fixtures.NewLocalStackSNSSQS(ctx, t)
+	ls := fixtures.NewFlociSNSSQS(ctx, t)
 
 	// ── Wire up services with a schema validator (plain JSON outbox writes). ──
 	// The eventbus publisher validates and writes JSON envelopes to
@@ -351,7 +351,7 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 	require.NoError(t, rawPool.QueryRow(ctx, `SELECT COUNT(*) FROM outbox_events WHERE published_at IS NULL`).Scan(&outboxCount))
 	require.Equal(t, 2, outboxCount, "expected 2 unpublished outbox events after provision+update")
 
-	// ── Create SNS publisher pointing at LocalStack. ──────────────────────────
+	// ── Create SNS publisher pointing at floci. ──────────────────────────
 	// events.NewSNSPublisher loads AWS config from the environment; the Setenv
 	// calls above ensure credentials are present.
 	snsPublisher, err := events.NewSNSPublisher(events.SNSConfig{
@@ -359,10 +359,10 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 		Region:      ls.Region,
 		EndpointURL: ls.EndpointURL,
 	})
-	require.NoError(t, err, "must construct SNS publisher for LocalStack")
+	require.NoError(t, err, "must construct SNS publisher for floci")
 
 	// ── Create outbox runner: reads outbox_events → publishes to SNS. ────────
-	// PublishTimeout is set to 5s per record so the runner can tolerate LocalStack
+	// PublishTimeout is set to 5s per record so the runner can tolerate floci
 	// warm-up latency without holding the test for the full 10s default.
 	runner, err := outbox.NewRunner(outbox.Config{
 		Pool:           runnerPool,
@@ -452,7 +452,7 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 	require.NoError(t, snsFitlerRunnerPoolErr, "must create runner pool")
 	defer snsFitlerRunnerPool.Close()
 
-	ls := fixtures.NewLocalStackSNSSQS(ctx, t)
+	ls := fixtures.NewFlociSNSSQS(ctx, t)
 
 	validator, verr := eventbusadapter.NewSchemaValidator()
 	require.NoError(t, verr, "must construct schema validator")
@@ -492,7 +492,7 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 	err = provSvc.SoftDelete(appCtx, tenantID, userID)
 	require.NoError(t, err)
 
-	// Wire outbox runner → LocalStack SNS.
+	// Wire outbox runner → floci SNS.
 	snsPublisher, err := events.NewSNSPublisher(events.SNSConfig{
 		TopicARN:    ls.TopicARN,
 		Region:      ls.Region,
@@ -611,7 +611,7 @@ func extractEventTypes(t *testing.T, bodies []string) map[string]bool {
 // The test:
 //  1. Sends a raw "poison" JSON message directly to user-audit-q (bypassing SNS).
 //  2. Receives it 5 times WITHOUT deleting it — each receive increments the
-//     ApproximateReceiveCount attribute. After the 5th receive, SQS/LocalStack
+//     ApproximateReceiveCount attribute. After the 5th receive, SQS/floci
 //     moves it to user-audit-q-dlq automatically.
 //  3. Uses ChangeMessageVisibility(0) after each receive to make the message
 //     immediately visible again (avoids waiting for the default 30s timeout).
@@ -623,7 +623,7 @@ func TestE2E_DLQ_PoisonMessage_E2E13(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
 
-	ls := fixtures.NewLocalStackSNSSQS(ctx, t)
+	ls := fixtures.NewFlociSNSSQS(ctx, t)
 
 	// ── 1. Resolve the DLQ URL for user-audit-q-dlq ───────────────────────────
 	dlqOut, err := ls.SQSClient.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{
@@ -641,7 +641,7 @@ func TestE2E_DLQ_PoisonMessage_E2E13(t *testing.T) {
 	require.NoError(t, err, "E2E-13: must send poison message to audit queue")
 
 	// ── 3. Receive message 5 times without deleting (simulates consumer failure) ─
-	// After maxReceiveCount=5 receives, SQS/LocalStack moves it to the DLQ.
+	// After maxReceiveCount=5 receives, SQS/floci moves it to the DLQ.
 	const maxReceiveCount = 5
 	var receiptHandle *string
 	for attempt := 1; attempt <= maxReceiveCount; attempt++ {
@@ -661,7 +661,7 @@ func TestE2E_DLQ_PoisonMessage_E2E13(t *testing.T) {
 
 		// Make the message immediately visible again rather than waiting out the
 		// timeout — including after the final attempt. Unlike real AWS SQS,
-		// LocalStack does not run a background sweep that redrives a message
+		// floci does not run a background sweep that redrives a message
 		// once it becomes visible again; it only evaluates the RedrivePolicy
 		// lazily, when something next attempts to receive it from the source
 		// queue. So the redrive still needs one more explicit receive below.
@@ -673,8 +673,8 @@ func TestE2E_DLQ_PoisonMessage_E2E13(t *testing.T) {
 		require.NoError(t, visErr, "E2E-13: must reset visibility for next attempt")
 	}
 
-	// ── 4. Trigger LocalStack's redrive evaluation ────────────────────────────
-	// ReceiveCount is now at maxReceiveCount; LocalStack only checks it against
+	// ── 4. Trigger floci redrive evaluation ────────────────────────────
+	// ReceiveCount is now at maxReceiveCount; floci only checks it against
 	// the RedrivePolicy when a receive is attempted against the source queue,
 	// so issue one more receive here. It must come back empty — the message
 	// should be redirected to the DLQ instead of being redelivered.

@@ -167,6 +167,11 @@ type ProvisionRequest struct {
 	Source         string            `json:"source"           binding:"omitempty"                            example:"local"`
 	Credentials    map[string]string `json:"credentials"      example:"department:Engineering,employee_id:E-1042,org:BCBP"`
 	SamlAttributes map[string]string `json:"saml_attributes"` // accepted and ignored (LLD §5.4 #15)
+	// EventTime is the Keycloak webhook envelope timestamp forwarded by iam-event-consumer.
+	// When provided, it seeds users.last_idp_sync_at so the recency guard in PatchIdentity
+	// is effective from the very first provision (EC-4 fix). Optional — direct callers
+	// (manual tests, ad-hoc integrations) should omit it.
+	EventTime *time.Time `json:"event_time" format:"date-time" example:"2026-06-01T12:00:00Z"`
 }
 
 // PatchIdentityRequest updates Keycloak-sourced identity fields on an existing profile.
@@ -180,7 +185,7 @@ type ProvisionRequest struct {
 // callers (manual API tests, ad-hoc integrations) should OMIT event_time — when
 // supplied but <= users.last_idp_sync_at, the patch is silently accepted as a
 // no-op (HTTP 200 with the unchanged record + response header
-// X-IdP-Sync-Skipped: true; iam_stale_idp_sync_skipped_total is incremented).
+// X-IdP-Sync-Skipped: true; iam_user_profile_stale_idp_sync_skipped_total is incremented).
 type PatchIdentityRequest struct {
 	Email             *string           `json:"email"                binding:"omitempty,max=254"               example:"alice.smith@acmecorp.com"`
 	Username          *string           `json:"username"            binding:"omitempty,min=3,max=64"         example:"alice_smith"`

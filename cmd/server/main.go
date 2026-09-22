@@ -21,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	_ "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/docs/swagger"
@@ -241,7 +242,7 @@ func main() {
 	// The replica may live in a different region — build a second S3 client with
 	// that region if S3_REPLICA_REGION is set, otherwise reuse the primary
 	// client's region resolver (works when replica is in the same region under
-	// a different bucket name, or when running against LocalStack).
+	// a different bucket name, or when running against floci).
 	if replicaBucket := os.Getenv("S3_REPLICA_BUCKET"); replicaBucket != "" {
 		replicaClient := s3Client
 		if replicaRegion := os.Getenv("S3_REPLICA_REGION"); replicaRegion != "" {
@@ -272,7 +273,7 @@ func main() {
 		WithTenantScrubbing(userRepo)
 
 	// 8. Background workers — probe the queue before creating the consumer.
-	// A missing queue (LocalStack not yet initialised, wrong URL) would cause the
+	// A missing queue (floci not yet initialised, wrong URL) would cause the
 	// consumer to spam error logs in a tight loop; degrade to idle with one warning.
 	sqsQueueURL := os.Getenv("SQS_QUEUE_URL")
 	if sqsQueueURL != "" {
@@ -285,7 +286,7 @@ func main() {
 			var qne *sqstypes.QueueDoesNotExist
 			missingQ := errors.As(probeErr, &qne)
 			if !missingQ {
-				// LocalStack surfaces this as a generic smithy error with a legacy code.
+				// floci surfaces this as a generic smithy error with a legacy code.
 				type coder interface{ ErrorCode() string }
 				var c coder
 				if errors.As(probeErr, &c) {
@@ -305,11 +306,23 @@ func main() {
 	sqsEnv := eventcfg.LoadSQS()
 	eventcfg.LogWarningsTo(log, sqsEnv.Warnings)
 	// Probe may have cleared the URL; keep that override so a missing
-	// LocalStack queue idles instead of spinning.
+	// floci queue idles instead of spinning.
 	sqsEnv.QueueURL = sqsQueueURL
 	sqsConsumer, err := consumer.New(sqsClient, sqsEnv, log, processedEventsRepo, txRunner, provSvc)
 	if err != nil {
 		panic(fmt.Sprintf("create SQS consumer: %v", err))
+	}
+
+	// Gap 7 Option C — DelegationEnded consumer (delegation-ended-user-profile-q).
+	// Clears stale delegate pointers when iam-delegation ends a delegation,
+	// regardless of whether Delegation's own fire-and-forget DEL-6 call succeeded.
+	delEventsEnv := eventcfg.SQSConfigEnv{
+		QueueURL: os.Getenv("DELEGATION_EVENTS_QUEUE_URL"),
+		Region:   envOr("AWS_REGION", "ap-south-1"),
+	}
+	delegationConsumer, err := consumer.NewDelegationConsumer(sqsClient, delEventsEnv, log, processedEventsRepo, txRunner, availSvc)
+	if err != nil {
+		panic(fmt.Sprintf("create delegation events consumer: %v", err))
 	}
 
 	go func() {
@@ -339,6 +352,14 @@ func main() {
 		go func() {
 			if err := sqsConsumer.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				log.Error("SQS consumer stopped", map[string]interface{}{"error": err.Error()})
+			}
+		}()
+	}
+	// Gap 7 Option C: start the DelegationEnded consumer when the queue URL is set.
+	if os.Getenv("DELEGATION_EVENTS_QUEUE_URL") != "" {
+		go func() {
+			if err := delegationConsumer.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Error("delegation events consumer stopped", map[string]interface{}{"error": err.Error()})
 			}
 		}()
 	}
@@ -418,8 +439,23 @@ func main() {
 	// access without also granting it access to the tenant-facing/gateway
 	// API surface. Mirrors iam-org-membership's and iam-tender-acl's
 	// identical split.
+	//
+	// HandlerFor uses gincommon.MetricsRegisterer() (cast to Gatherer — safe
+	// because both prometheus.DefaultRegisterer and the isolated registry
+	// created by InitWithRegisterer implement prometheus.Gatherer) so the
+	// /metrics endpoint serves from the same registry that all business metrics
+	// (metrics.Register), gincommon middleware metrics, pgcommon, and
+	// platform-events all register into. This is the "pass through
+	// platform-gincommon" contract for metric serving.
+	metricsGatherer, ok := metricsReg.(prometheus.Gatherer)
+	if !ok {
+		panic("gincommon.MetricsRegisterer() does not implement prometheus.Gatherer — upgrade platform-gincommon")
+	}
 	metricsMux := http.NewServeMux()
-	metricsMux.Handle("/metrics", promhttp.Handler())
+	metricsMux.Handle("/metrics", promhttp.HandlerFor(
+		metricsGatherer,
+		promhttp.HandlerOpts{EnableOpenMetrics: true},
+	))
 	metricsServer := &http.Server{
 		Addr:              ":" + envOr("METRICS_PORT", "9090"),
 		Handler:           metricsMux,
@@ -483,9 +519,12 @@ func main() {
 	// 3. Cancel background goroutines (OOO sweep, model fetcher, exporters).
 	cancelBackgroundWork()
 
-	// 4. Drain SQS consumer — waits for any in-flight handlers to finish.
+	// 4. Drain SQS consumers — wait for any in-flight handlers to finish.
 	if err := sqsConsumer.Stop(); err != nil {
 		log.Error("SQS consumer stop error", map[string]interface{}{"error": err.Error()})
+	}
+	if err := delegationConsumer.Stop(); err != nil {
+		log.Error("delegation events consumer stop error", map[string]interface{}{"error": err.Error()})
 	}
 
 	// 5. Close Valkey client — drains the connection pool after all cache reads

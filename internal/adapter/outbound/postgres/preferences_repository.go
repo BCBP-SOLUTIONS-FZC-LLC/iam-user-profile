@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -40,7 +39,7 @@ func (r *PreferencesRepository) FindLLMPrefs(ctx context.Context, tenantID, user
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if isNoRows(err) {
 			return &domain.LLMPreferences{
 				UserID:    userID,
 				TenantID:  tenantID,

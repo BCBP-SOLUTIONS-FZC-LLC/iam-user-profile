@@ -36,11 +36,16 @@ const (
 type ProcessedEventsConsumer string
 
 const (
-	// ConsumerTenantLifecycle is the sole inbound consumer today (GAP-02:
-	// TenantOffboarded from iam-realm-provisioner). The legacy wire value
-	// "user_event_consumer" is retained so existing processed_events rows
-	// remain valid across deploys.
+	// ConsumerTenantLifecycle is the TenantOffboarded consumer (GAP-02:
+	// from iam-realm-provisioner). The legacy wire value "user_event_consumer"
+	// is retained so existing processed_events rows remain valid.
 	ConsumerTenantLifecycle ProcessedEventsConsumer = "user_event_consumer"
+
+	// ConsumerDelegationEvents is the DelegationEnded consumer — handles
+	// iam.delegation.events via delegation-ended-user-profile-q so User
+	// Profile self-heals stale delegate pointers when a delegation ends
+	// (Gap 7 Option C fix).
+	ConsumerDelegationEvents ProcessedEventsConsumer = "delegation_events_consumer"
 )
 
 // ChangedField constants are the canonical values for UserUpdatedPayload.ChangedFields.

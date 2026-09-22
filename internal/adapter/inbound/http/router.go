@@ -284,4 +284,5 @@ func registerAPIRoutes(r *gin.Engine, cfg RouterConfig) {
 	i.PATCH("/users/:id", internalH.PatchIdentity)
 	i.DELETE("/users/:id", internalH.DeleteUser)
 	i.PUT("/users/:id/availability", availH.PutAvailability)
+	i.DELETE("/users/:id/availability/delegate", availH.InternalDeleteDelegatePointer)
 }

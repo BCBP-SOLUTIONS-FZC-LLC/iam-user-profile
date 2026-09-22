@@ -4,7 +4,7 @@
 // with signature_erasure_pending=true, deletes every S3 version + delete
 // marker of their signature object (primary + CRR replica via bucket
 // replication), and clears the flag. Exits 0 on completion regardless of
-// per-row failures — those are surfaced via the iam_signature_erasure_failed_total
+// per-row failures — those are surfaced via the iam_user_profile_signature_erasure_failed_total
 // counter and re-attempted on the next tick.
 package main
 

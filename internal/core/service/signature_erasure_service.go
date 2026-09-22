@@ -13,7 +13,7 @@ import (
 //  2. For each row, deletes every version + delete marker of the S3 object.
 //  3. Clears signature_erasure_pending only after S3 deletion succeeds.
 //
-// Failures on individual rows are logged and counted (via metrics.SignatureErasureFailed)
+// Failures on individual rows are logged and counted (via metrics.SignatureErasureFailed / iam_user_profile_signature_erasure_failed_total)
 // but do not abort the batch — the row remains pending and will be retried on the
 // next tick.
 type SignatureErasureService struct {

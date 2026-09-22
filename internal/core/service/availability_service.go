@@ -263,6 +263,50 @@ func (s *AvailabilityService) ActivatePendingOOO(ctx context.Context) (int64, er
 	return int64(count), err
 }
 
+// ClearDelegatePointer clears the delegate_id pointer on the delegator's
+// availability record without changing their status, OOO window, or note.
+// Called by the Delegation Service when a delegation ends — this preserves
+// whatever status the delegator had pre-delegation instead of forcing them
+// back to "available" (Gap 3 Option B fix).
+func (s *AvailabilityService) ClearDelegatePointer(ctx context.Context, tenantID, userID uuid.UUID) error {
+	if _, err := s.users.FindByID(ctx, tenantID, userID); err != nil {
+		return err
+	}
+	current, err := s.avail.FindByUserID(ctx, tenantID, userID)
+	if err != nil {
+		return err
+	}
+	avail := &domain.Availability{
+		UserID:        userID,
+		TenantID:      tenantID,
+		Status:        current.Status,
+		OOOFrom:       current.OOOFrom,
+		OOOUntil:      current.OOOUntil,
+		DelegateID:    nil, // explicit clear — do not touch status
+		Note:          current.Note,
+		RecordVersion: current.RecordVersion,
+	}
+	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
+		if err := s.avail.Upsert(txCtx, avail, nil); err != nil {
+			return err
+		}
+		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
+			return pub.Enqueue(txCtx, buildUserAvailabilityChangedEvent(txCtx, avail))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if cacheErr := s.cache.Delete(ctx,
+		s.cache.UserKey(tenantID, userID),
+		s.cache.LLMContextKey(tenantID, userID),
+	); cacheErr != nil {
+		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "delegate_pointer_clear", "error", cacheErr.Error())
+	}
+	return nil
+}
+
 // validateOOOWindow enforces that until is after from and the window does not
 // exceed 180 days. Called at the service layer in addition to HTTP handler
 // validation to protect against direct internal callers.

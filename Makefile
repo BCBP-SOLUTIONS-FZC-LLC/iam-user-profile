@@ -346,9 +346,11 @@ godoc:
 SCHEMA_GOV_IMAGE ?= ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:0.4
 
 # schema-pull: pull the platform-schemagov Docker image.
+# Image is published linux/amd64 only (platform-schemagov CI); --platform forces
+# emulation on Apple Silicon (requires Rosetta emulation enabled in Docker Desktop).
 .PHONY: schema-pull
 schema-pull:
-	docker pull "$(SCHEMA_GOV_IMAGE)"
+	docker pull --platform linux/amd64 "$(SCHEMA_GOV_IMAGE)"
 
 # schema-validate: validate AsyncAPI spec + event schemas — 8 passes:
 # (1) structure, (2) draft-07, (3) enum drift, (4) lifecycle annotations,
@@ -356,7 +358,7 @@ schema-pull:
 # No AWS credentials needed.
 .PHONY: schema-validate
 schema-validate: extract-schemas
-	docker run --rm \
+	docker run --rm --platform linux/amd64 \
 	  -v "$(CURDIR)":/workspace \
 	  "$(SCHEMA_GOV_IMAGE)" validate \
 	  --asyncapi   api/asyncapi.yaml \
@@ -371,7 +373,7 @@ schema-diff:
 	  echo "Usage: make schema-diff CURRENT=<current.json> PROPOSED=<proposed.json> [SCHEMA_NAME=<name>]"; \
 	  exit 1; \
 	}
-	docker run --rm \
+	docker run --rm --platform linux/amd64 \
 	  -v "$(CURDIR)":/workspace \
 	  "$(SCHEMA_GOV_IMAGE)" diff \
 	  --current     "$(CURRENT)" \
@@ -387,7 +389,7 @@ schema-prune:
 	  echo "GLUE_REGISTRY_NAME is not set — add it to .env or pass on the command line"; \
 	  exit 1; \
 	}
-	docker run --rm \
+	docker run --rm --platform linux/amd64 \
 	  -v "$(CURDIR)":/workspace \
 	  -e AWS_ACCESS_KEY_ID \
 	  -e AWS_SECRET_ACCESS_KEY \
@@ -405,7 +407,7 @@ schema-register:
 	  echo "GLUE_REGISTRY_NAME is not set — add it to .env or pass on the command line"; \
 	  exit 1; \
 	}
-	docker run --rm \
+	docker run --rm --platform linux/amd64 \
 	  -v "$(CURDIR)":/workspace \
 	  -e AWS_ACCESS_KEY_ID \
 	  -e AWS_SECRET_ACCESS_KEY \

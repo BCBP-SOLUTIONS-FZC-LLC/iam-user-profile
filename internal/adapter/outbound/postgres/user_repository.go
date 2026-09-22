@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -13,7 +12,6 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // UserRepository is the postgres-backed implementation of port.UserRepository.
@@ -62,7 +60,7 @@ func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUI
 		return scanUser(row, &u)
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if isNoRows(err) {
 			return nil, domain.NewError(domain.ErrUserNotFound, fmt.Sprintf("user %s not found", userID))
 		}
 		return nil, err
@@ -181,10 +179,11 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 			user.CreatedAt, user.UpdatedAt,
 		)
 		if err != nil {
-			var pgErr *pgconn.PgError
 			// unique_violation on the active-email index → surface as a domain conflict
 			// so handleError returns 409 instead of leaking a raw DB message as 500.
-			if errors.As(err, &pgErr) && pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "email") {
+			// pgcommon.IsUniqueViolation + pgcommon.ConstraintName replace the direct
+			// *pgconn.PgError inspection so this package never imports pgconn directly.
+			if pgcommon.IsUniqueViolation(err) && strings.Contains(pgcommon.ConstraintName(err), "email") {
 				return domain.NewError(domain.ErrUserAlreadyExists, "a user with this email already exists in this tenant")
 			}
 			return err

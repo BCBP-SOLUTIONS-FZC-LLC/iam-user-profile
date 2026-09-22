@@ -83,11 +83,11 @@ func TestE2E_All18APIs_1By1_WithSQSVerification(t *testing.T) {
 	// Register Gin custom validators (username, phone, event_type)
 	httpadapter.RegisterValidators()
 
-	// 1. Setup Test DB & LocalStack SNS/SQS
+	// 1. Setup Test DB & Floci SNS/SQS
 	pool, rawPool, cleanupDB := fixtures.NewTestDB(ctx, t)
 	defer cleanupDB()
 
-	ls := fixtures.NewLocalStackSNSSQS(ctx, t)
+	ls := fixtures.NewFlociSNSSQS(ctx, t)
 
 	validator, err := eventbusadapter.NewSchemaValidator()
 	require.NoError(t, err)

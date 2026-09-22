@@ -393,6 +393,15 @@ definitions:
         example: alice.smith@acmecorp.com
         maxLength: 254
         type: string
+      event_time:
+        description: |-
+          EventTime is the Keycloak webhook envelope timestamp forwarded by iam-event-consumer.
+          When provided, it seeds users.last_idp_sync_at so the recency guard in PatchIdentity
+          is effective from the very first provision (EC-4 fix). Optional — direct callers
+          (manual tests, ad-hoc integrations) should omit it.
+        example: "2026-06-01T12:00:00Z"
+        format: date-time
+        type: string
       job_title:
         example: Senior Engineer
         maxLength: 200
@@ -715,7 +724,7 @@ paths:
       description: Soft-deletes the user profile and replaces PII fields with anonymous
         placeholders (GDPR right to erasure). Triggered by a Keycloak user-deleted
         event. Returns 200 OK per LLD §8.8.17 (idempotent — repeated deletes for the
-        same user id also return 200).
+        same or a non-existent user id also return 200; 404 is never returned).
       parameters:
       - description: User UUID
         format: uuid
@@ -727,17 +736,13 @@ paths:
       - application/json
       responses:
         "200":
-          description: OK
+          description: OK — deleted, or already deleted/non-existent (idempotent)
         "400":
           description: Bad Request
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "403":
           description: caller lacks the iam-system role
-          schema:
-            $ref: '#/definitions/http.ErrorResponse'
-        "404":
-          description: Not Found
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "500":
@@ -841,6 +846,10 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: caller lacks the iam-system role
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "409":
           description: Conflict
           schema:
@@ -856,7 +865,44 @@ paths:
       security:
       - UserID: []
       - TenantID: []
+      - TenantRoles: []
       summary: Set user availability (internal)
+      tags:
+      - Internal
+  /internal/users/{id}/availability/delegate:
+    delete:
+      description: Clears only the delegate_id field on the user's availability record.
+        Status, OOO window, and note are preserved. Idempotent — safe to retry.
+      parameters:
+      - description: User UUID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: caller lacks the iam-system role
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - UserID: []
+      - TenantID: []
+      summary: Clear delegate pointer (internal)
       tags:
       - Internal
   /internal/users/{id}/llm-context:
@@ -880,6 +926,10 @@ paths:
             $ref: '#/definitions/http.LLMContextResponse'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: caller lacks the iam-system role
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "404":
@@ -917,6 +967,10 @@ paths:
             $ref: '#/definitions/http.SignatureURLResponse'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: caller lacks the iam-system role
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "404":
@@ -1136,6 +1190,10 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: non-admin caller attempting to read another user's preferences
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "404":
           description: Not Found
           schema:
@@ -1223,6 +1281,10 @@ paths:
             $ref: '#/definitions/http.NotifPrefsListResponse'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: non-admin caller attempting to read another user's preferences
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "404":
@@ -1414,7 +1476,9 @@ paths:
         (SHA-256). object_key must be scoped under the caller's tenant prefix. Content-Type
         enforcement is handled by S3 at upload time (see PresignSignature); this endpoint
         re-reads the object to compute the hash, so any content that reached S3 has
-        already passed the MIME check.
+        already passed the MIME check. expected_version is an optional optimistic-concurrency
+        token — if supplied and it does not match the current record_version the request
+        is rejected with 409.
       parameters:
       - description: User UUID
         format: uuid
@@ -1422,7 +1486,8 @@ paths:
         name: id
         required: true
         type: string
-      - description: Object key and expected hash
+      - description: Object key, expected hash, and optional expected_version for
+          optimistic concurrency
         in: body
         name: request
         required: true

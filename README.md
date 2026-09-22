@@ -146,13 +146,13 @@ iam-user-profile/
 │   └── adapter/
 │       ├── inbound/
 │       │   ├── http/                  # Gin handlers, DTOs, middleware; also serves /asyncapi and /swagger UI
-│       │   └── consumer/              # SQS consumer — TenantOffboarded -> ScrubTenant (tenant-wide GDPR scrub); other event types no-op
+│       │   └── consumer/              # SQS consumers — TenantOffboarded → ScrubTenant; DelegationEnded → ClearDelegatePointer; handleWithMetrics wrapper emits Tier 1 platform_* metrics for all consumers
 │       └── outbound/
 │           ├── postgres/              # Repository implementations + golang-migrate migrations + MaintenanceSweeper
 │           ├── valkey/                # Cache (go-redis/v9)
 │           ├── eventbus/              # ValidatingCodec (aka SchemaValidator) → Publisher (transactional outbox, plain JSON); GlueCodec/NoopCodec used later, at SNS-publish time via events.WithCodec
 │           ├── s3/                    # Signature object store (aws-sdk-go-v2)
-│           └── metrics/               # Custom Prometheus counters (iam_users_*, iam_signatures_*, …)
+│           └── metrics/               # Tier 1 platform_* + Tier 2 iam_* + Tier 3 iam_user_profile_* Prometheus counters (Enterprise Platform Observability Standard)
 ├── pkg/requestctx/                    # Typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}
 ├── api/
 │   ├── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas, plus the one inbound TenantOffboarded subscription (tagged `published`/`consumed`)
@@ -197,9 +197,62 @@ Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, 
 
 | Library | Version | Purpose |
 |---------|---------|---------|
-| `platform-gincommon` | v1.3.0 | HTTP middleware, Zap logging, OTel tracing, Prometheus metrics |
-| `platform-pgcommon` | v1.2.1 | pgx/v5 pool, RLS GUC injection, migrations, error helpers |
-| `platform-events` | v1.4.0 | Transactional outbox, SNS publisher, SQS consumer |
+| `platform-gincommon` | v1.3.0 | HTTP middleware, Zap logging (`logger.NewLogger`), OTel tracing (`InitTracingFromEnv`), Prometheus registry (`MetricsRegisterer`) — all logs/metrics/traces route through this library only |
+| `platform-pgcommon` | v1.3.0 | pgx/v5 pool (`NewPool`, `ConfigFromEnv`), RLS GUC injection, migrations, error helpers (`IsUniqueViolation`, `ConstraintName`, `IsConnectionException`, etc.) — all DB connections/config/operations route through this library only |
+| `platform-events` | v1.4.0 | Transactional outbox (`outbox.Enqueue`, `outbox.Runner`), SNS publisher (`events.NewSNSPublisher`), SQS consumer (`events.NewSQSConsumerWithClient`), codec (`events.Codec`, `events.NoopCodec`) — all event/outbox operations route through this library only |
+
+---
+
+## Cross-service dependencies
+
+### 1. Synchronous outbound calls (this service → other services)
+
+Read endpoints (`GET /users/:id`, `GET /users:batch`, `GET /users/:id/availability`, `GET /users/:id/llm-context`, `GET /users/:id/signature`) have **no** synchronous cross-service dependency — Postgres + Valkey only.
+
+| Operation | Dependency | Adapter package | Posture | On failure |
+|---|---|---|---|---|
+| Signature presign (`POST /users/:id/signature`) | AWS S3 | `outbound/s3/` | fail-closed | `503 dependency_unavailable` — no presigned URL returned |
+| Signature confirm (`PUT /users/:id/signature`) | AWS S3 (hash verification) | `outbound/s3/` | fail-closed | `422 hash_mismatch` or `503 dependency_unavailable` |
+| GDPR signature erasure (CronJob reconciler) | AWS S3 (primary + optional CRR replica) | `outbound/s3/` | fail-open, retried next tick | `signature_erasure_pending` flag stays set; retried on next CronJob cycle |
+
+### 2. Inbound callers (other services → this service)
+
+| Caller | Endpoints used | Purpose |
+|---|---|---|
+| **RAG & Generation Service** | `GET /internal/users/:id/llm-context` | Fetch personalised LLM context (model, tone, templates, context docs) for system-prompt assembly |
+| **Approver Service** | `GET /internal/users/:id/signature` | Fetch presigned S3 URL to render the user's signature in approval documents |
+| **Delegation Service** | `GET /users/:id/availability`, `PUT /internal/users/:id/availability`, `DELETE /internal/users/:id/availability/delegate` | OOO pre-flight check; set delegator to OOO with delegate pointer; clear delegate pointer on delegation end |
+| **Event Consumer** (`iam-event-consumer`) | `POST /internal/users`, `PATCH /internal/users/:id`, `DELETE /internal/users/:id` | Keycloak webhook bridge — provisions, patches, and soft-deletes user rows based on Keycloak events (`REGISTER`, `USER-UPDATE`, `USER-DELETE`) |
+| **Realm Provisioner** | — (event producer only) | Publishes `TenantOffboarded` on `iam-tenant-events`; this service consumes it to run tenant-wide GDPR PII scrub (`ScrubTenant`) |
+
+### 3. Async event dependencies
+
+**Events this service consumes:**
+
+| Queue | Producer | Events | Action |
+|---|---|---|---|
+| `tenant-lifecycle-user-profile-q` | Realm Provisioner | `TenantOffboarded` | Scrubs all user PII for the offboarded tenant (`ScrubTenant`) |
+| `delegation-ended-user-profile-q` | Delegation Service | `DelegationEnded` | Self-heals stale `delegate_id` pointer in `user_availability` (Gap 7 Option C) |
+
+**Events this service produces** (via `iam-user-events` SNS) and their downstream consumers:
+
+| Consumer | Queue | Events consumed | Purpose |
+|---|---|---|---|
+| **Audit Log Service** | `user-audit-q` | All 4 event types (no filter) | Immutable audit trail |
+| **AuthZ Enrichment** | `user-authz-q` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` | Cache invalidation for authorization context |
+| **Workflow Service** | `user-wf-q` | `UserAvailabilityChanged`, `UserDeleted` | Task rerouting on OOO; safety-net on user deletion |
+| **Delegation Service** | `delegation-cascade-q` | `UserUpdated` (filter: `status=disabled`) | Ends active delegations where the disabled user is the delegate |
+
+### 4. Infrastructure dependencies
+
+| System | Role |
+|---|---|
+| **PostgreSQL** (`iam_user_profile` DB, PgBouncer transaction pooling) | Primary store — `users`, `user_availability`, `llm_preferences`, `notification_preferences`, `outbox_events`, `processed_events`; `FORCE ROW LEVEL SECURITY` on all tenant-scoped tables |
+| **Valkey** (Redis-compatible) | Profile cache (`up:user:{tenant}:{user}`, 300 s ± jitter); LLM context cache; notification prefs cache; presign rate-limit counters |
+| **AWS SNS** | `iam-user-events` topic — 4 event types published via transactional outbox + `platform-events` v1.4.0 |
+| **AWS SQS** | `tenant-lifecycle-user-profile-q` + DLQ (inbound, TenantOffboarded); `delegation-ended-user-profile-q` + DLQ (inbound, DelegationEnded) |
+| **AWS S3** | Signature object store — presigned PUT/GET, versioned deletion for GDPR reconciler; optional CRR replica bucket |
+| **AWS Glue Schema Registry** | `iam-events` registry — 4 schemas (`UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted`); wire-format validation at publish time |
 
 ---
 
@@ -819,7 +872,7 @@ docker compose exec floci \
     --message-body "{\"id\":\"$(python3 -c 'import uuid; print(uuid.uuid4())')\",\"type\":\"TenantOffboarded\",\"source\":\"iam-realm-provisioner\",\"specversion\":\"1\",\"tenant_id\":\"$TENANT_ID\",\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"data\":{\"tenant_id\":\"$TENANT_ID\"}}"
 ```
 
-The service's SQS consumer picks this up, dedups on `id` against `processed_events`, and scrubs every not-already-deleted `users` row for `tenant_id` to the same PII-erased state as a per-user GDPR delete (LLD §8.7a) — no per-user `UserDeleted` event is emitted for this path. Confirm with:
+The service's SQS consumer picks this up, dedups on `id` against `processed_events`, and scrubs every not-already-deleted `users` row for `tenant_id` to the same PII-erased state as a per-user GDPR delete (LLD §8.7a) — a `UserDeleted` event is emitted per affected user via the transactional outbox, so downstream services (Audit, AuthZ, Workflow) react to each deletion exactly as they would for an individual user delete. Confirm with:
 
 ```bash
 docker compose exec postgres \

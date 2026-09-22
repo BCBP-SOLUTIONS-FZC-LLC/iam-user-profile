@@ -1,7 +1,7 @@
 package handler_test
 
 // LLD v10 T-52: PATCH /internal/users/:id with stale event_time skips the
-// update AND increments iam_stale_idp_sync_skipped_total. Exercises the
+// update AND increments iam_user_profile_stale_idp_sync_skipped_total. Exercises the
 // handler-level metric emission branch (internal_handler.go:279-281).
 //
 // Also asserts the X-IdP-Sync-Skipped response header — an additive extension

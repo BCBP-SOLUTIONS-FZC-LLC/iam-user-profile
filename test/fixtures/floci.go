@@ -3,7 +3,6 @@ package fixtures
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -16,7 +15,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-// GlueRegistryName is the name of the Glue registry created in LocalStack.
+// GlueRegistryName is the name of the Glue registry created in floci.
 const GlueRegistryName = "iam-events"
 
 // GlueEventSchemas lists the domain event schema names that must be registered
@@ -28,27 +27,27 @@ var GlueEventSchemas = []string{
 	"UserDeleted",
 }
 
-// LocalStackGlue holds a running LocalStack container pre-populated with the
+// FlociGlue holds a running floci container pre-populated with the
 // iam-events Glue registry and one schema version per domain event type.
-type LocalStackGlue struct {
+type FlociGlue struct {
 	Container   testcontainers.Container
 	EndpointURL string
 	GlueClient  *glue.Client
 }
 
-// NewLocalStackGlue starts a LocalStack 3 container with the Glue service,
+// NewFlociGlue starts a floci container with the Glue service,
 // creates the iam-events registry, and registers all four domain event schemas.
 // The container is terminated automatically when t.Cleanup runs.
-func NewLocalStackGlue(ctx context.Context, t *testing.T) *LocalStackGlue {
+// Glue is included in floci's free tier — no Pro licence needed.
+func NewFlociGlue(ctx context.Context, t *testing.T) *FlociGlue {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping e2e test — requires Docker (-short skips)")
 	}
 
 	req := testcontainers.ContainerRequest{
-		Image:        "localstack/localstack:3",
+		Image:        "floci/floci:2.1.0-compat",
 		ExposedPorts: []string{"4566/tcp"},
-		Env:          map[string]string{"SERVICES": "glue"},
 		WaitingFor: wait.ForLog("Ready.").
 			WithOccurrence(1).
 			WithStartupTimeout(90 * time.Second),
@@ -58,34 +57,34 @@ func NewLocalStackGlue(ctx context.Context, t *testing.T) *LocalStackGlue {
 		Started:          true,
 	})
 	if err != nil {
-		t.Fatalf("NewLocalStackGlue: start container: %v", err)
+		t.Fatalf("NewFlociGlue: start container: %v", err)
 	}
 	t.Cleanup(func() { _ = container.Terminate(context.Background()) })
 
 	host, err := container.Host(ctx)
 	if err != nil {
-		t.Fatalf("NewLocalStackGlue: host: %v", err)
+		t.Fatalf("NewFlociGlue: host: %v", err)
 	}
 	mappedPort, err := container.MappedPort(ctx, "4566")
 	if err != nil {
-		t.Fatalf("NewLocalStackGlue: port: %v", err)
+		t.Fatalf("NewFlociGlue: port: %v", err)
 	}
 	endpointURL := fmt.Sprintf("http://%s:%s", host, mappedPort.Port())
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
-		awsconfig.WithRegion("us-east-1"),
+		awsconfig.WithRegion("ap-south-1"),
 		awsconfig.WithCredentialsProvider(
 			credentials.NewStaticCredentialsProvider("test", "test", ""),
 		),
 	)
 	if err != nil {
-		t.Fatalf("NewLocalStackGlue: aws config: %v", err)
+		t.Fatalf("NewFlociGlue: aws config: %v", err)
 	}
 	glueClient := glue.NewFromConfig(awsCfg, func(o *glue.Options) {
 		o.BaseEndpoint = aws.String(endpointURL)
 	})
 
-	ls := &LocalStackGlue{
+	ls := &FlociGlue{
 		Container:   container,
 		EndpointURL: endpointURL,
 		GlueClient:  glueClient,
@@ -94,17 +93,13 @@ func NewLocalStackGlue(ctx context.Context, t *testing.T) *LocalStackGlue {
 	return ls
 }
 
-func (ls *LocalStackGlue) createRegistryAndSchemas(ctx context.Context, t *testing.T) {
+func (ls *FlociGlue) createRegistryAndSchemas(ctx context.Context, t *testing.T) {
 	t.Helper()
 
 	if _, err := ls.GlueClient.CreateRegistry(ctx, &glue.CreateRegistryInput{
 		RegistryName: aws.String(GlueRegistryName),
 	}); err != nil {
-		// Glue is a LocalStack Pro feature. Skip gracefully in community edition.
-		if isLocalStackProRequired(err) {
-			t.Skipf("skipping: Glue API not available in LocalStack community edition (%v)", err)
-		}
-		t.Fatalf("NewLocalStackGlue: CreateRegistry: %v", err)
+		t.Fatalf("NewFlociGlue: CreateRegistry: %v", err)
 	}
 
 	// Minimal JSON Schema — content is irrelevant for encode/decode testing;
@@ -120,7 +115,7 @@ func (ls *LocalStackGlue) createRegistryAndSchemas(ctx context.Context, t *testi
 			Compatibility:    gluetypes.CompatibilityNone,
 			SchemaDefinition: aws.String(schemaDef),
 		}); err != nil {
-			t.Fatalf("NewLocalStackGlue: CreateSchema %q: %v", name, err)
+			t.Fatalf("NewFlociGlue: CreateSchema %q: %v", name, err)
 		}
 	}
 }
@@ -128,7 +123,7 @@ func (ls *LocalStackGlue) createRegistryAndSchemas(ctx context.Context, t *testi
 // SchemaVersionID returns the Glue schema version UUID for the given schema
 // name. Used in tests to verify that the UUID embedded in the Glue wire-format
 // header matches the version registered in the registry.
-func (ls *LocalStackGlue) SchemaVersionID(ctx context.Context, t *testing.T, schemaName string) string {
+func (ls *FlociGlue) SchemaVersionID(ctx context.Context, t *testing.T, schemaName string) string {
 	t.Helper()
 	out, err := ls.GlueClient.GetSchemaVersion(ctx, &glue.GetSchemaVersionInput{
 		SchemaId: &gluetypes.SchemaId{
@@ -143,14 +138,4 @@ func (ls *LocalStackGlue) SchemaVersionID(ctx context.Context, t *testing.T, sch
 		t.Fatalf("SchemaVersionID %q: %v", schemaName, err)
 	}
 	return aws.ToString(out.SchemaVersionId)
-}
-
-// isLocalStackProRequired returns true when err indicates a LocalStack Pro-only feature
-// (HTTP 501 with "not yet implemented or pro feature" in the error message).
-func isLocalStackProRequired(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "501") || strings.Contains(msg, "pro feature") || strings.Contains(msg, "not yet implemented")
 }

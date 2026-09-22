@@ -14,9 +14,11 @@
 #     outbox
 #
 #   DOWNSTREAM SUBSCRIBERS (owned by other services; created here for local dev):
-#   - user-audit-q / -dlq   — Audit Log Service          (all event types)
-#   - user-authz-q / -dlq   — AuthZ Enrichment            filter: UserUpdated, UserAvailabilityChanged, UserDeleted
-#   - user-wf-q / -dlq      — Workflow Service            filter: UserAvailabilityChanged, UserDeleted
+#   - user-audit-q / -dlq         — Audit Log Service        (all event types)
+#   - user-authz-q / -dlq         — AuthZ Enrichment          filter: UserUpdated, UserAvailabilityChanged, UserDeleted
+#   - user-wf-q / -dlq            — Workflow Service          filter: UserAvailabilityChanged, UserDeleted
+#   - delegation-cascade-q / -dlq — Delegation Service        filter: UserUpdated (INFRA-1 fix — DLG-D26,
+#       disabled-delegate cascade; subscription owned here because iam-user-events is this service's topic)
 #
 #   INBOUND (this service consumes):
 #   - tenant-lifecycle-user-profile-q / -dlq — TenantOffboarded (GAP-02),
@@ -27,6 +29,10 @@
 #           --queue-url <tenant-lifecycle-q-url> --message-body \
 #           '{"id":"...","type":"TenantOffboarded","source":"iam-realm-provisioner",
 #             "specversion":"1","tenant_id":"...","time":"...","data":null}'
+#   - delegation-ended-user-profile-q / -dlq — DelegationEnded (Gap 7 Option C),
+#       published in production by iam-delegation on iam.delegation.events — SNS
+#       subscription is provisioned by iam-delegation (topic owner); queue created
+#       here so the DelegationEventConsumer can be exercised locally (INFRA-2 fix).
 #
 #   GLUE SCHEMA REGISTRY (LLD §7.3.1):
 #   - iam-events registry — 4 schemas, one per published event type,
@@ -136,10 +142,19 @@ echo "Bucket user-profile-signatures created"
 TOPIC_ARN=$(aws sns create-topic --name iam-user-events --query TopicArn --output text)
 echo "SNS topic: $TOPIC_ARN"
 
-# ── Inbound queue (this service consumes) ─────────────────────────────────────
+# ── Inbound queues (this service consumes) ────────────────────────────────────
 echo ""
 echo "==> Inbound (this service consumes):"
+
+# TenantOffboarded from iam-realm-provisioner (GAP-02 / ScrubTenant).
+# SNS subscription provisioned by iam-realm-provisioner (topic owner).
 provision_queue "tenant-lifecycle-user-profile-q"
+
+# DelegationEnded from iam-delegation (Gap 7 Option C / DelegationEventConsumer).
+# SNS subscription provisioned by iam-delegation (topic owner, iam.delegation.events).
+# INFRA-2 fix: queue was wired in main.go (DELEGATION_EVENTS_QUEUE_URL) but never
+# created here, so DelegationEventConsumer could not be exercised in local dev.
+provision_queue "delegation-ended-user-profile-q"
 
 # ── Downstream fan-out subscribers ────────────────────────────────────────────
 # SNS filter policies use the EventType MessageAttribute (PascalCase) that the
@@ -158,6 +173,14 @@ provision_subscriber "user-authz-q" \
 # Workflow Service — reroute/hold on availability or deletion
 provision_subscriber "user-wf-q" \
   '{"EventType":["UserAvailabilityChanged","UserDeleted"]}'
+
+# Delegation Service — disabled-delegate cascade (INFRA-1 fix, DLG-D26 / Bug 2).
+# When a user is disabled, UP publishes UserUpdated with status=disabled.
+# DEL's CascadeService.EndForDisabledDelegate ends all active delegations where
+# the disabled user is the delegate. This subscription was missing — cascade
+# never fired. Provisioned here because iam-user-events is this service's topic.
+provision_subscriber "delegation-cascade-q" \
+  '{"EventType":["UserUpdated"]}'
 
 # ── Glue Schema Registry — registered LAST, deliberately ─────────────────────
 # The floci healthcheck (docker-compose.yml) polls for the last schema
@@ -182,7 +205,9 @@ echo "Resources:"
 echo "  S3 bucket    : user-profile-signatures"
 echo "  Glue registry: iam-events (4 schemas)"
 echo "  SNS topic    : $TOPIC_ARN"
-echo "  Inbound  q   : tenant-lifecycle-user-profile-q  (TenantOffboarded)"
-echo "  Subscriber   : user-audit-q   (all events — no filter)"
-echo "  Subscriber   : user-authz-q   (UserUpdated, UserAvailabilityChanged, UserDeleted)"
-echo "  Subscriber   : user-wf-q      (UserAvailabilityChanged, UserDeleted)"
+echo "  Inbound  q   : tenant-lifecycle-user-profile-q     (TenantOffboarded — from iam-realm-provisioner)"
+echo "  Inbound  q   : delegation-ended-user-profile-q     (DelegationEnded  — from iam-delegation)"
+echo "  Subscriber   : user-audit-q          (all events — no filter)"
+echo "  Subscriber   : user-authz-q          (UserUpdated, UserAvailabilityChanged, UserDeleted)"
+echo "  Subscriber   : user-wf-q             (UserAvailabilityChanged, UserDeleted)"
+echo "  Subscriber   : delegation-cascade-q  (UserUpdated — disabled-delegate cascade)"

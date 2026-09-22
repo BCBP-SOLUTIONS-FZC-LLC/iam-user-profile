@@ -19,25 +19,28 @@ import (
 
 // Queue and DLQ names match the fan-out registry in api/asyncapi.yaml.
 const (
-	SNSTopicName      = "iam-user-events"
-	AuditQueueName    = "user-audit-q"
-	AuditDLQName      = "user-audit-q-dlq"
-	AuthZQueueName    = "user-authz-q"
-	AuthZDLQName      = "user-authz-q-dlq"
-	WorkflowQueueName = "user-wf-q"
-	WorkflowDLQName   = "user-wf-q-dlq"
+	SNSTopicName           = "iam-user-events"
+	AuditQueueName         = "user-audit-q"
+	AuditDLQName           = "user-audit-q-dlq"
+	AuthZQueueName         = "user-authz-q"
+	AuthZDLQName           = "user-authz-q-dlq"
+	WorkflowQueueName      = "user-wf-q"
+	WorkflowDLQName        = "user-wf-q-dlq"
+	DelegationCascadeQueue = "delegation-cascade-q" // GAP-DEL-3: UserUpdated{status:disabled} → DLG-D26
+	DelegationCascadeDLQ   = "delegation-cascade-q-dlq"
 )
 
-// LocalStackSNSSQS holds a running LocalStack container pre-configured with the
-// iam-user-events SNS topic and the three fan-out SQS queues from the AsyncAPI spec,
+// FlociSNSSQS holds a running floci container pre-configured with the
+// iam-user-events SNS topic and the four fan-out SQS queues from the AsyncAPI spec,
 // each with its DLQ and SNS subscription filter policy:
 //
-//	user-audit-q   — all four event types (no filter)
-//	user-authz-q   — UserUpdated, UserAvailabilityChanged, UserDeleted
-//	user-wf-q      — UserAvailabilityChanged, UserDeleted
+//	user-audit-q        — all event types (no filter)
+//	user-authz-q        — UserUpdated, UserAvailabilityChanged, UserDeleted
+//	user-wf-q           — UserAvailabilityChanged, UserDeleted
+//	delegation-cascade-q — UserUpdated (GAP-DEL-3 / DLG-D26)
 //
-// Use NewLocalStackSNSSQS to construct; the container is terminated on t.Cleanup.
-type LocalStackSNSSQS struct {
+// Use NewFlociSNSSQS to construct; the container is terminated on t.Cleanup.
+type FlociSNSSQS struct {
 	Container   testcontainers.Container
 	EndpointURL string
 	Region      string
@@ -51,22 +54,25 @@ type LocalStackSNSSQS struct {
 	AuthZQueueURL string
 	// WorkflowQueueURL is the URL of user-wf-q (UserAvailabilityChanged, UserDeleted).
 	WorkflowQueueURL string
+	// DelegationCascadeQueueURL is the URL of delegation-cascade-q (UserUpdated only).
+	// Used by iam-delegation's cascade consumer (DLG-D26) to end active delegations
+	// when a delegate's account is disabled.
+	DelegationCascadeQueueURL string
 }
 
-// NewLocalStackSNSSQS starts a LocalStack 3 container with SNS+SQS enabled,
+// NewFlociSNSSQS starts a floci container with SNS+SQS enabled,
 // creates the iam-user-events topic and the three fan-out queues with their DLQs,
 // and subscribes each queue to the topic with RawMessageDelivery=true and the
 // correct SNS filter policy from api/asyncapi.yaml.
-func NewLocalStackSNSSQS(ctx context.Context, t *testing.T) *LocalStackSNSSQS {
+func NewFlociSNSSQS(ctx context.Context, t *testing.T) *FlociSNSSQS {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping e2e test — requires Docker (-short skips)")
 	}
 
 	req := testcontainers.ContainerRequest{
-		Image:        "localstack/localstack:3",
+		Image:        "floci/floci:2.1.0-compat",
 		ExposedPorts: []string{"4566/tcp"},
-		Env:          map[string]string{"SERVICES": "sns,sqs"},
 		WaitingFor: wait.ForLog("Ready.").
 			WithOccurrence(1).
 			WithStartupTimeout(90 * time.Second),
@@ -76,17 +82,17 @@ func NewLocalStackSNSSQS(ctx context.Context, t *testing.T) *LocalStackSNSSQS {
 		Started:          true,
 	})
 	if err != nil {
-		t.Fatalf("NewLocalStackSNSSQS: start container: %v", err)
+		t.Fatalf("NewFlociSNSSQS: start container: %v", err)
 	}
 	t.Cleanup(func() { _ = container.Terminate(context.Background()) })
 
 	host, err := container.Host(ctx)
 	if err != nil {
-		t.Fatalf("NewLocalStackSNSSQS: host: %v", err)
+		t.Fatalf("NewFlociSNSSQS: host: %v", err)
 	}
 	mappedPort, err := container.MappedPort(ctx, "4566")
 	if err != nil {
-		t.Fatalf("NewLocalStackSNSSQS: port: %v", err)
+		t.Fatalf("NewFlociSNSSQS: port: %v", err)
 	}
 	endpointURL := fmt.Sprintf("http://%s:%s", host, mappedPort.Port())
 
@@ -97,7 +103,7 @@ func NewLocalStackSNSSQS(ctx context.Context, t *testing.T) *LocalStackSNSSQS {
 		),
 	)
 	if err != nil {
-		t.Fatalf("NewLocalStackSNSSQS: aws config: %v", err)
+		t.Fatalf("NewFlociSNSSQS: aws config: %v", err)
 	}
 
 	snsClient := sns.NewFromConfig(awsCfg, func(o *sns.Options) {
@@ -112,11 +118,11 @@ func NewLocalStackSNSSQS(ctx context.Context, t *testing.T) *LocalStackSNSSQS {
 		Name: aws.String(SNSTopicName),
 	})
 	if err != nil {
-		t.Fatalf("NewLocalStackSNSSQS: CreateTopic: %v", err)
+		t.Fatalf("NewFlociSNSSQS: CreateTopic: %v", err)
 	}
 	topicARN := aws.ToString(topicOut.TopicArn)
 
-	ls := &LocalStackSNSSQS{
+	ls := &FlociSNSSQS{
 		Container:   container,
 		EndpointURL: endpointURL,
 		Region:      "ap-south-1",
@@ -136,6 +142,9 @@ func NewLocalStackSNSSQS(ctx context.Context, t *testing.T) *LocalStackSNSSQS {
 		{AuditQueueName, AuditDLQName, nil, &ls.AuditQueueURL},
 		{AuthZQueueName, AuthZDLQName, []string{"UserUpdated", "UserAvailabilityChanged", "UserDeleted"}, &ls.AuthZQueueURL},
 		{WorkflowQueueName, WorkflowDLQName, []string{"UserAvailabilityChanged", "UserDeleted"}, &ls.WorkflowQueueURL},
+		// GAP-DEL-3: delegation-cascade-q receives UserUpdated so the delegation
+		// service can end active delegations when a delegate is disabled (DLG-D26).
+		{DelegationCascadeQueue, DelegationCascadeDLQ, []string{"UserUpdated"}, &ls.DelegationCascadeQueueURL},
 	}
 	for _, spec := range specs {
 		*spec.dest = createQueueWithDLQAndSubscribe(ctx, t, snsClient, sqsClient, topicARN, spec.name, spec.dlqName, spec.filterTypes)
@@ -220,7 +229,7 @@ func createQueueWithDLQAndSubscribe(
 
 // DrainQueue receives and deletes all currently available messages from the given
 // SQS queue URL, returning each message body. Uses short-poll (WaitTimeSeconds=0).
-func (ls *LocalStackSNSSQS) DrainQueue(ctx context.Context, t *testing.T, queueURL string) []string {
+func (ls *FlociSNSSQS) DrainQueue(ctx context.Context, t *testing.T, queueURL string) []string {
 	t.Helper()
 	var bodies []string
 	for {
@@ -250,7 +259,7 @@ func (ls *LocalStackSNSSQS) DrainQueue(ctx context.Context, t *testing.T, queueU
 
 // PollQueue polls the given SQS queue URL until at least minCount messages arrive
 // or timeout is reached. Returns the collected message bodies.
-func (ls *LocalStackSNSSQS) PollQueue(ctx context.Context, t *testing.T, queueURL string, minCount int, timeout time.Duration) []string {
+func (ls *FlociSNSSQS) PollQueue(ctx context.Context, t *testing.T, queueURL string, minCount int, timeout time.Duration) []string {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	var bodies []string

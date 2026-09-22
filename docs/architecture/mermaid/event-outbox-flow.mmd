@@ -17,8 +17,8 @@ sequenceDiagram
     DB -->>- TX: row affected
 
     TX ->>+ SVC: pub.EnqueueCtx(txCtx, domainEvent)
-    SVC ->> Validator: codec.Encode(ctx, event.Type, jsonPayload)<br/>(Publisher discards the returned bytes — Encode is called for its<br/>validation side effect only; inner is always NoopCodec here)
-    Note over Validator: validates jsonPayload against the event's<br/>registered JSON Schema (draft-07) BEFORE the outbox INSERT — fail-closed:<br/>an invalid payload or unregistered event type returns an error here<br/>and nothing is written to the outbox (whole TX rolls back).<br/>No wire-format encoding happens here — the outbox always stores plain JSON<br/>(the *original* payload is marshaled into the envelope, not Encode's return value).
+    SVC ->> Validator: codec.Encode(ctx, event.Type, jsonPayload)
+    Note over Validator: Publisher calls Encode for its validation side effect only — returned bytes are discarded; inner codec is always NoopCodec here.<br/>Validates jsonPayload against the event's registered JSON Schema (draft-07) BEFORE the outbox INSERT — fail-closed:<br/>an invalid payload or unregistered event type returns an error here<br/>and nothing is written to the outbox (whole TX rolls back).<br/>No wire-format encoding happens here — the outbox always stores plain JSON<br/>(the *original* payload is marshaled into the envelope, not Encode's return value).
     alt schema validation fails
         Validator -->> SVC: error
         SVC -->>- TX: error

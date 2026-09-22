@@ -21,7 +21,7 @@
 2. **Terminal-state guard (EC-Q10 follow-up fix):** if the loaded row's `status == 'deleted'`, return `ErrUserNotFound` (404) — same idiom as `UserService.GetUser` (see "Soft-deleted user reads" below). `FindByID` returns soft-deleted rows by design (§5.4), and `PatchIdentity` previously had no check for this, unlike `Provision`'s explicit resurrection guard and `SoftDelete`'s own idempotency check. Without it, a reordered/replayed webhook — e.g. a stale `{"status":"active"}` PATCH delivered after the delete — would flip `status` away from `'deleted'` in `Update` while `deleted_at` stayed set, producing a partially-undead row. Fixed at two layers: the service-layer check here, plus a defense-in-depth `AND deleted_at IS NULL` added to `Update`'s SQL `WHERE` clause (mirroring `Upsert`'s existing resurrection guard) — a concurrent `SoftDelete` landing between `FindByID` and `Update` now makes `Update` a no-op (0 rows affected) that surfaces as the existing `ErrUserNotFound` ("user not found or already deleted") rather than silently reactivating the row.
 3. If `event_time` is present AND `event_time < users.last_idp_sync_at`, return `{User: current, Skipped: true}` — the patch is stale (out-of-order Keycloak webhook delivery).
 4. Otherwise apply the patch and `TouchLastIdpSync` (bumps `last_idp_sync_at`) in the same transaction.
-5. Handler translates `Skipped=true` into HTTP 200 with the current record and increments `iam_stale_idp_sync_skipped_total`; the client sees an idempotent no-op, not an error.
+5. Handler translates `Skipped=true` into HTTP 200 with the current record and increments `iam_user_profile_stale_idp_sync_skipped_total`; the client sees an idempotent no-op, not an error.
 
 ## Inbound-delegate sweep — transactional (LLD v10)
 
@@ -91,8 +91,8 @@ The signature S3 bucket has versioning enabled; deleting every historic version 
    1. `ListSignatureErasurePending(ctx, batch=SIGNATURE_ERASURE_RECONCILE_BATCH)` returns `[]port.PendingErasure{UserID, TenantID, SignatureKey}` from `sysPool`.
    2. For each row: `objectStore.DeleteAllVersions(ctx, signatureKey)` — walks `s3.ListObjectVersions(prefix=signatureKey)` (paginated), issues `DeleteObjects` per page against the **primary** bucket. When `S3_REPLICA_BUCKET` is set, repeats against the **replica** bucket. A replica-side failure is wrapped with the prefix `"replica bucket %q:"` so the reconciler classifies by `error_reason=delete_replica`.
    3. On both-buckets success: `ClearSignatureErasurePending(userID)` via `sysPool` — sets the flag to false.
-   4. On any failure: leave the flag set; the next tick retries. `iam_signature_erasure_failed_total{error_reason=...}` is incremented with the reason label (`list_error`, `delete_primary`, `delete_replica`, `clear_flag`).
-3. **Server-side gauge exporter** (`runSignatureErasurePendingExporter` in `cmd/server/main.go`, 5-min tick): scrapes `CountSignatureErasurePending` → sets `iam_signature_erasure_pending` gauge, and `CountSignatureErasurePendingStale` (default 15 min threshold) → sets `iam_signature_erasure_pending_stale` gauge. Both run from long-running server pods so Prometheus always sees a live series (the reconciler pod exits between scrapes, so scraping it directly would leave gaps).
+   4. On any failure: leave the flag set; the next tick retries. `iam_user_profile_signature_erasure_failed_total{error_reason=...}` is incremented with the reason label (`list_error`, `delete_primary`, `delete_replica`, `clear_flag`).
+3. **Server-side gauge exporter** (`runSignatureErasurePendingExporter` in `cmd/server/main.go`, 5-min tick): scrapes `CountSignatureErasurePending` → sets `iam_user_profile_signature_erasure_pending` gauge, and `CountSignatureErasurePendingStale` (default 15 min threshold) → sets `iam_user_profile_signature_erasure_pending_stale` gauge. Both run from long-running server pods so Prometheus always sees a live series (the reconciler pod exits between scrapes, so scraping it directly would leave gaps).
 
 The reconciler requires the v1.1 IAM SIDs `SignatureVersionedListRequiredByReconciler` (`s3:ListBucketVersions`) and `SignatureVersionedDeleteForGDPRErasure` (`s3:DeleteObjectVersion`, `s3:GetObjectVersion`) on the **primary** signature bucket, plus `SignatureReplicaListForGDPRErasure` + `SignatureReplicaDeleteForGDPRErasure` on the **replica** bucket ARN (scoped by `GDPRErasureReplica` tag condition — see `deploy/iam/policy.json`).
 
@@ -118,8 +118,8 @@ The reconciler bypasses even the LLD §5.4 read path — it uses `ListSignatureE
 
 Three server-side goroutines populate the compliance gauges from the long-running pods so Prometheus sees stable series:
 
-- `runProvisionalStaleExporter` (5-min tick, 15-min staleness threshold) → `iam_provisional_users_stale`.
-- `runSignatureErasurePendingExporter` (5-min tick, 15-min stale threshold) → `iam_signature_erasure_pending` + `iam_signature_erasure_pending_stale`.
+- `runProvisionalStaleExporter` (5-min tick, 15-min staleness threshold) → `iam_user_profile_provisional_users_stale`.
+- `runSignatureErasurePendingExporter` (5-min tick, 15-min stale threshold) → `iam_user_profile_signature_erasure_pending` + `iam_user_profile_signature_erasure_pending_stale`.
 - `runRLSViolationExporter` (5-min window) → `iam_rls_violations_total{violation_type}` counter.
 
 All three use the `sysPool` (`SYSTEM_DATABASE_URL`, BYPASSRLS role) so the queries see every tenant.
