@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/glue"
 
@@ -18,20 +17,15 @@ func eventschemaByType() map[string][]byte {
 	return eventschema.ByEventType
 }
 
-// buildGlueCodec returns a GlueCodec pre-fetching schemaNames from
-// registryName (refreshed every 5 minutes), or platform-events' NoopCodec
-// (plain JSON) when registryName is empty.
-func buildGlueCodec(ctx context.Context, glueClient *glue.Client, registryName string, schemaNames []string, log port.Logger) (events.Codec, error) {
+// buildGlueCodec returns a GlueCodec whose schema version UUIDs are
+// resolved once, by definition, from registryName — fixed for the life of
+// the process, so no refresher — or platform-events' NoopCodec (plain JSON)
+// when registryName is empty.
+func buildGlueCodec(ctx context.Context, glueClient *glue.Client, registryName string, schemaNames []string) (events.Codec, error) {
 	if registryName == "" {
 		return events.NoopCodec{}, nil
 	}
-	gc, err := eventbusadapter.NewGlueCodec(ctx, glueClient, registryName, schemaNames)
-	if err != nil {
-		return nil, err
-	}
-	gc.WithLogger(log)
-	gc.StartRefresher(ctx, 5*time.Minute)
-	return gc, nil
+	return eventbusadapter.NewGlueCodec(ctx, glueClient, registryName, schemaNames)
 }
 
 // buildSNSPublisher constructs the SNS publisher from platform-events

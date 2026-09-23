@@ -18,7 +18,7 @@ sequenceDiagram
 
     TX ->>+ SVC: pub.EnqueueCtx(txCtx, domainEvent)
     SVC ->> Validator: codec.Encode(ctx, event.Type, jsonPayload)
-    Note over Validator: Publisher calls Encode for its validation side effect only — returned bytes are discarded; inner codec is always NoopCodec here.<br/>Validates jsonPayload against the event's registered JSON Schema (draft-07) BEFORE the outbox INSERT — fail-closed:<br/>an invalid payload or unregistered event type returns an error here<br/>and nothing is written to the outbox (whole TX rolls back).<br/>No wire-format encoding happens here — the outbox always stores plain JSON<br/>(the *original* payload is marshaled into the envelope, not Encode's return value).
+    Note over Validator: Publisher calls Encode for its validation side effect only — returned bytes are discarded — inner codec is always NoopCodec here.<br/>Validates jsonPayload against the event's registered JSON Schema (draft-07) BEFORE the outbox INSERT — fail-closed:<br/>an invalid payload or unregistered event type returns an error here<br/>and nothing is written to the outbox (whole TX rolls back).<br/>No wire-format encoding happens here — the outbox always stores plain JSON<br/>(the *original* payload is marshaled into the envelope, not Encode's return value).
     alt schema validation fails
         Validator -->> SVC: error
         SVC -->>- TX: error
@@ -45,7 +45,7 @@ sequenceDiagram
 
             loop for each event
                 Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher, via events.WithCodec
-                Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID fetched from GLUE_REGISTRY_NAME at startup.<br/>Schema names are PascalCase (UserProvisioned, UserUpdated,<br/>UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
+                Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID resolved ONCE at startup by definition<br/>(glue:GetSchemaByDefinition with the embedded schema — never "latest",<br/>no refresher, no per-event Glue call).<br/>Schema names are PascalCase (UserProvisioned, UserUpdated,<br/>UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
                 Codec -->> Runner: (encoded bytes, schemaID)
                 Runner ->>+ SNS: Publish(<br/>  TopicArn: iam-user-events,<br/>  Message: JSON envelope,<br/>  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}<br/>)
                 SNS -->>- Runner: MessageID

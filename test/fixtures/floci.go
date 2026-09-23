@@ -13,6 +13,8 @@ import (
 	gluetypes "github.com/aws/aws-sdk-go-v2/service/glue/types"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/eventschema"
 )
 
 // GlueRegistryName is the name of the Glue registry created in floci.
@@ -104,15 +106,22 @@ func (ls *FlociGlue) createRegistryAndSchemas(ctx context.Context, t *testing.T)
 
 	// Minimal JSON Schema — content is irrelevant for encode/decode testing;
 	// the schema version UUID embedded in the Glue header is what matters.
-	const schemaDef = `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object"}`
+	// Register each schema's REAL embedded definition (the same file CI's
+	// schema-gov register uploads) — GlueCodec resolves versions by
+	// definition (GetSchemaByDefinition), so a placeholder definition would
+	// never match and NewGlueCodec would fail, exactly as it should in prod.
 	for _, name := range GlueEventSchemas {
+		schemaDef := string(eventschema.ByEventType[name])
+		if schemaDef == "" {
+			t.Fatalf("NewFlociGlue: no embedded schema for %q", name)
+		}
 		if _, err := ls.GlueClient.CreateSchema(ctx, &glue.CreateSchemaInput{
 			RegistryId: &gluetypes.RegistryId{
 				RegistryName: aws.String(GlueRegistryName),
 			},
 			SchemaName:       aws.String(name),
 			DataFormat:       gluetypes.DataFormatJson,
-			Compatibility:    gluetypes.CompatibilityNone,
+			Compatibility:    gluetypes.CompatibilityBackward,
 			SchemaDefinition: aws.String(schemaDef),
 		}); err != nil {
 			t.Fatalf("NewFlociGlue: CreateSchema %q: %v", name, err)

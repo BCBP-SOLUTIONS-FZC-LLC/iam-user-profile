@@ -205,7 +205,7 @@ func main() {
 	for name := range eventschemaByType() {
 		schemaNames = append(schemaNames, name)
 	}
-	snsCodec, err := buildGlueCodec(ctx, glueClient, os.Getenv("GLUE_REGISTRY_NAME"), schemaNames, log)
+	snsCodec, err := buildGlueCodec(ctx, glueClient, os.Getenv("GLUE_REGISTRY_NAME"), schemaNames)
 	if err != nil {
 		panic(fmt.Sprintf("init glue codec: %v", err))
 	}

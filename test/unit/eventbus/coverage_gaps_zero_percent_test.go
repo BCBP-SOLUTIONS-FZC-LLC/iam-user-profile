@@ -1,7 +1,6 @@
 package eventbus_test
 
 // Tests for functions that had 0% coverage:
-//   - GlueCodec.WithLogger — simple setter returning *GlueCodec
 //   - ValidatingCodec.Decode — delegates to inner.Decode
 
 import (
@@ -10,54 +9,10 @@ import (
 	"testing"
 
 	eventbus "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// ── GlueCodec.WithLogger ──────────────────────────────────────────────────────
-
-// glueNopLogger satisfies port.Logger for GlueCodec.WithLogger tests.
-type glueNopLogger struct{}
-
-func (glueNopLogger) Debug(_ string, _ map[string]any) {}
-func (glueNopLogger) Info(_ string, _ map[string]any)  {}
-func (glueNopLogger) Warn(_ string, _ map[string]any)  {}
-func (glueNopLogger) Error(_ string, _ map[string]any) {}
-
-var _ port.Logger = glueNopLogger{}
-
-// TestGlueCodec_WithLogger_ReturnsSelf verifies that WithLogger returns the
-// same *GlueCodec receiver (enabling method chaining) and does not panic.
-func TestGlueCodec_WithLogger_ReturnsSelf(t *testing.T) {
-	// Build a GlueCodec with no pre-fetched schemas (empty list avoids
-	// real AWS calls in the unit-test environment).
-	transport := &mockGlueTransport{
-		body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440000"),
-	}
-	client := newMockGlueClient(transport)
-	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{})
-	require.NoError(t, err)
-
-	returned := codec.WithLogger(glueNopLogger{})
-	require.NotNil(t, returned, "WithLogger must return a non-nil *GlueCodec")
-	assert.Same(t, codec, returned, "WithLogger must return the same receiver")
-}
-
-// TestGlueCodec_WithLogger_NilLogger does not panic when passed a nil logger.
-func TestGlueCodec_WithLogger_NilLogger(t *testing.T) {
-	transport := &mockGlueTransport{
-		body: validSchemaVersionBody("550e8400-e29b-41d4-a716-446655440000"),
-	}
-	client := newMockGlueClient(transport)
-	codec, err := eventbus.NewGlueCodec(context.Background(), client, "test-registry", []string{})
-	require.NoError(t, err)
-
-	assert.NotPanics(t, func() {
-		_ = codec.WithLogger(nil)
-	})
-}
 
 // ── ValidatingCodec.Decode ────────────────────────────────────────────────────
 

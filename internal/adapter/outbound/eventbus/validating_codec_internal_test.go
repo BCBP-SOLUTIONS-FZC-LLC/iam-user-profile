@@ -11,6 +11,8 @@ package eventbus
 //   - validating_codec.go:100   — newSchemaValidatorFromEntries: Compile error path
 
 import (
+	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/eventschema"
@@ -104,4 +106,47 @@ func TestNewValidatingCodec_SchemaCompileError(t *testing.T) {
 
 	_, err := NewValidatingCodec(events.NoopCodec{})
 	require.Error(t, err, "NewValidatingCodec must return error when a schema entry is invalid")
+}
+
+// ── registeredDefinition — byte-identical to schema-gov register ──────────
+
+func TestASCIIEscape_MatchesPythonEnsureASCII(t *testing.T) {
+	if got := asciiEscape([]byte(`{"d":"café — 😀"}`)); got != `{"d":"caf\u00e9 \u2014 \ud83d\ude00"}` {
+		t.Fatalf("asciiEscape = %s", got)
+	}
+}
+
+func TestRegisteredDefinition_InvalidJSONErrors(t *testing.T) {
+	if _, err := registeredDefinition([]byte("{not json")); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+// TestRegisteredDefinition_MatchesSchemaGov pins registeredDefinition to
+// the exact bytes schema-gov register uploads —
+// json.dumps(json.loads(file), separators=(",", ":")) — for every produced
+// schema. If this drifts, GetSchemaByDefinition may stop matching in real
+// AWS Glue and every pod fails startup.
+func TestRegisteredDefinition_MatchesSchemaGov(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	for name, raw := range eventschema.ByEventType {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), python, "-c", `import json,sys; sys.stdout.write(json.dumps(json.loads(sys.stdin.read()), separators=(",", ":")))`)
+			cmd.Stdin = strings.NewReader(string(raw))
+			want, err := cmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := registeredDefinition(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != string(want) {
+				t.Fatalf("definition drift for %s:\n got %s\nwant %s", name, got, want)
+			}
+		})
+	}
 }

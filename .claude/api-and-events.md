@@ -175,11 +175,11 @@ json.Marshal(payload) → enqueueCodec.Encode(ctx, eventType, rawJSON) [validate
 
 **Codec selection at startup (`cmd/server/main.go` + `wiring.go`):** two independent `events.Codec` values are built, never to be swapped:
 - `enqueueCodec := eventbus.NewValidatingCodec(events.NoopCodec{})` — schema-validation-only, passed to `eventbus.New("iam-user-profile", enqueueCodec)` for the outbox `Publisher`. Always the same regardless of `GLUE_REGISTRY_NAME`.
-- `snsCodec := buildGlueCodec(ctx, glueClient, os.Getenv("GLUE_REGISTRY_NAME"), schemaNames, log)` — `GLUE_REGISTRY_NAME` set → real `GlueCodec` (fetches latest schema version IDs from Glue at startup; fails fast if any lookup fails, refreshed every 5 min via `StartRefresher`); unset → `events.NoopCodec{}` (payload passes through unchanged, empty schema ID). Passed to `buildSNSPublisher(snsCodec, log)` → `events.NewSNSPublisher(..., events.WithCodec(snsCodec))` — used only at SNS-publish time.
+- `snsCodec := buildGlueCodec(ctx, glueClient, os.Getenv("GLUE_REGISTRY_NAME"), schemaNames)` — `GLUE_REGISTRY_NAME` set → real `GlueCodec` (resolves each schema's version ID once at startup **by definition** — `glue:GetSchemaByDefinition` with the embedded `eventschema.ByEventType` file in `schema-gov register`'s exact compact form, requiring `AVAILABLE`; fails fast if any definition isn't registered; fixed for the process lifetime — no refresher, never "latest"); unset → `events.NoopCodec{}` (payload passes through unchanged, empty schema ID). Passed to `buildSNSPublisher(snsCodec, log)` → `events.NewSNSPublisher(..., events.WithCodec(snsCodec))` — used only at SNS-publish time.
 - Enqueue-time validation is independent of the Glue choice: `enqueueCodec` always validates the plain-JSON payload against its JSON Schema (`eventschema.ByEventType`) before the outbox INSERT, whether or not a Glue codec is configured for the SNS side.
 
 **Pod IAM role** must have on `GLUE_REGISTRY_ARN`:
-- `glue:GetRegistry`, `glue:GetSchema`, `glue:GetSchemaVersion`, `glue:QuerySchemaVersionMetadata`
+- `glue:GetRegistry`, `glue:GetSchema`, `glue:GetSchemaVersion`, `glue:GetSchemaByDefinition` (the startup lookup), `glue:QuerySchemaVersionMetadata`
 - Schema registration (`glue:CreateSchema`, `glue:RegisterSchemaVersion`) is CD pipeline only.
 
 **Failure mode:** Schema version IDs are cached in memory after the first fetch. A cold-start failure (Glue unreachable) panics the process rather than silently dropping events. Alert on `outbox_dead_letters_total` for delivery failures after startup.

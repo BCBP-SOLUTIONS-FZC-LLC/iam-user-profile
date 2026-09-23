@@ -1,13 +1,15 @@
 package eventbus
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
-	"time"
+	"unicode/utf8"
 
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/eventschema"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/glueformat"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/aws/aws-sdk-go-v2/service/glue"
@@ -34,42 +36,43 @@ import (
 //
 //	[0x03][0x00][16-byte schema version UUID (big-endian)]
 //
-// Schema version IDs are fetched from Glue at startup and cached in memory.
-// A cache miss triggers a fresh lookup; the result is stored for subsequent calls.
-// log is optional — see WithLogger on GlueCodec.
+// Version resolution is by content, not recency: each schema's version UUID
+// is looked up with GetSchemaByDefinition using this binary's own embedded
+// schema (internal/eventschema.ByEventType), so every event is stamped with
+// the version this binary actually produces — never merely the registry's
+// latest, which runs ahead of the running code when a schema is registered
+// before deploy (or after a rollback) and behind it when a deploy races
+// schema-registry.yml. The UUID is fixed for the life of the process; there
+// is no background refresh.
 type GlueCodec struct {
 	client       *glue.Client
 	registryName string
+	definitions  map[string][]byte // schemaName → embedded JSON Schema
 	mu           sync.RWMutex
 	versionCache map[string]string // schemaName → schema version UUID string
-	log          port.Logger       // optional — see WithLogger
 }
 
 var _ events.Codec = (*GlueCodec)(nil)
 
-// WithLogger attaches log so StartRefresher's background refresh-failure
-// warnings route through the same Zap-backed sink as the rest of the
-// service. Optional — nil skips the refresh warning (tests).
-func (g *GlueCodec) WithLogger(log port.Logger) *GlueCodec {
-	g.log = log
-	return g
-}
-
-// NewGlueCodec creates a GlueCodec and pre-fetches the latest schema version ID for
-// each name in schemaNames. Fails fast at startup if any lookup fails — the alternative
-// is a silent publish failure on the first event of that type.
+// NewGlueCodec creates a GlueCodec and resolves, for each name in
+// schemaNames, the version whose definition matches this binary's embedded
+// schema. Fails fast at startup if any lookup fails — including a
+// definition not registered yet (a deploy that outran schema-registry.yml,
+// which self-heals on the first restart after registration lands). Starting
+// anyway would stamp events with a version that doesn't describe them.
 func NewGlueCodec(ctx context.Context, client *glue.Client, registryName string, schemaNames []string) (*GlueCodec, error) {
 	c := &GlueCodec{
 		client:       client,
 		registryName: registryName,
+		definitions:  eventschema.ByEventType,
 		versionCache: make(map[string]string, len(schemaNames)),
 	}
 	for _, name := range schemaNames {
 		id, err := c.fetchVersionID(ctx, name)
 		if err != nil {
 			return nil, fmt.Errorf(
-				"prefetch glue schema %q in registry %q: %w — "+
-					"run `make schema-verify` to confirm the four expected schemas exist",
+				"resolve glue schema %q in registry %q by definition: %w — "+
+					"this binary's schema version isn't registered yet: wait for schema-registry.yml to register it, or run `make schema-verify`",
 				name, registryName, err,
 			)
 		}
@@ -123,14 +126,20 @@ func (g *GlueCodec) fetchVersionID(ctx context.Context, schemaName string) (stri
 	// schemaName IS the Glue registry schema name — no translation. Event
 	// type constants (domain.EventUserProvisioned, etc.) are already
 	// PascalCase and used verbatim, same as iam-delegation's convention.
-	out, err := g.client.GetSchemaVersion(ctx, &glue.GetSchemaVersionInput{
+	raw, ok := g.definitions[schemaName]
+	if !ok {
+		return "", fmt.Errorf("no embedded schema for %q", schemaName)
+	}
+	definition, err := registeredDefinition(raw)
+	if err != nil {
+		return "", fmt.Errorf("schema %q: %w", schemaName, err)
+	}
+	out, err := g.client.GetSchemaByDefinition(ctx, &glue.GetSchemaByDefinitionInput{
 		SchemaId: &gluetypes.SchemaId{
 			SchemaName:   &schemaName,
 			RegistryName: &g.registryName,
 		},
-		SchemaVersionNumber: &gluetypes.SchemaVersionNumber{
-			LatestVersion: true,
-		},
+		SchemaDefinition: &definition,
 	})
 	if err != nil {
 		return "", err
@@ -138,43 +147,45 @@ func (g *GlueCodec) fetchVersionID(ctx context.Context, schemaName string) (stri
 	if out.SchemaVersionId == nil {
 		return "", fmt.Errorf("nil SchemaVersionId for schema %q in registry %q", schemaName, g.registryName)
 	}
+	if out.Status != gluetypes.SchemaVersionStatusAvailable {
+		return "", fmt.Errorf("schema %q version %s in registry %q is %s, not AVAILABLE", schemaName, *out.SchemaVersionId, g.registryName, out.Status)
+	}
 	return *out.SchemaVersionId, nil
 }
 
-// StartRefresher runs a background goroutine that re-fetches every cached schema
-// version ID at the given interval. This ensures that schema updates in the Glue
-// registry are picked up without requiring a pod restart. The goroutine exits when
-// ctx is cancelled. Fetch errors are non-fatal — the stale cached ID remains in use
-// until the next successful refresh.
-func (g *GlueCodec) StartRefresher(ctx context.Context, interval time.Duration) {
-	go func() {
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				g.mu.RLock()
-				names := make([]string, 0, len(g.versionCache))
-				for name := range g.versionCache {
-					names = append(names, name)
-				}
-				g.mu.RUnlock()
-				for _, name := range names {
-					if id, err := g.fetchVersionID(ctx, name); err == nil {
-						g.mu.Lock()
-						g.versionCache[name] = id
-						g.mu.Unlock()
-					} else if g.log != nil {
-						g.log.Warn("glue schema version refresh failed — using cached ID",
-							map[string]interface{}{"schema": name, "error": err.Error()})
-					}
-					// No slog.Default() fallback — production always calls
-					// WithLogger(log) with the gincommon Zap sink; tests that
-					// omit WithLogger simply skip the refresh warning.
-				}
-			}
+// registeredDefinition returns raw in exactly the form schema-gov register
+// uploads it: Python's json.dumps(schema, separators=(",", ":")) —
+// compact, key order preserved, non-ASCII escaped as \uXXXX (ensure_ascii
+// defaults to True). Sending the byte-identical string makes
+// GetSchemaByDefinition match whether or not Glue normalises JSON
+// definitions. TestRegisteredDefinition_MatchesSchemaGov pins this against
+// real Python for every produced schema.
+func registeredDefinition(raw []byte) (string, error) {
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil {
+		return "", fmt.Errorf("compact schema: %w", err)
+	}
+	return asciiEscape(compact.Bytes()), nil
+}
+
+// asciiEscape rewrites every non-ASCII rune as a JSON \uXXXX escape
+// (UTF-16 surrogate pairs above U+FFFF), matching Python's ensure_ascii.
+// Non-ASCII can only appear inside JSON strings, so this is always safe.
+func asciiEscape(b []byte) string {
+	var out strings.Builder
+	out.Grow(len(b))
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		b = b[size:]
+		switch {
+		case r < utf8.RuneSelf:
+			out.WriteRune(r)
+		case r > 0xFFFF:
+			r -= 0x10000
+			fmt.Fprintf(&out, "\\u%04x\\u%04x", 0xD800+(r>>10), 0xDC00+(r&0x3FF))
+		default:
+			fmt.Fprintf(&out, "\\u%04x", r)
 		}
-	}()
+	}
+	return out.String()
 }

@@ -13,12 +13,15 @@ import (
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/eventschema"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/glue"
+	gluetypes "github.com/aws/aws-sdk-go-v2/service/glue/types"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -700,4 +703,62 @@ func TestE2E_DLQ_PoisonMessage_E2E13(t *testing.T) {
 	mainQueueMessages := ls.DrainQueue(ctx, t, ls.AuditQueueURL)
 	assert.Empty(t, mainQueueMessages,
 		"E2E-13: main audit queue must be empty after DLQ redrive")
+}
+
+// ── TestE2E_GlueCodec_ResolvesOwnVersion_NotLatest ──────────────────────────
+//
+// GlueCodec resolves each schema's version by definition
+// (GetSchemaByDefinition with the embedded schema), not the registry's
+// latest: a build keeps stamping the version it ships even after a newer
+// version is registered — the rollback / registered-ahead-of-deploy case the
+// retired LatestVersion prefetch + 5-minute refresher got wrong.
+func TestE2E_GlueCodec_ResolvesOwnVersion_NotLatest(t *testing.T) {
+	ctx := context.Background()
+	ls := fixtures.NewFlociGlue(ctx, t)
+	name := domain.EventUserProvisioned
+	v1 := ls.SchemaVersionID(ctx, t, name)
+
+	// Register a BACKWARD-compatible v2 (annotation only).
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(eventschema.ByEventType[name], &doc))
+	doc["description"] = "v2"
+	v2Def, err := json.Marshal(doc)
+	require.NoError(t, err)
+	v2Out, err := ls.GlueClient.RegisterSchemaVersion(ctx, &glue.RegisterSchemaVersionInput{
+		SchemaId:         &gluetypes.SchemaId{RegistryName: aws.String(fixtures.GlueRegistryName), SchemaName: aws.String(name)},
+		SchemaDefinition: aws.String(string(v2Def)),
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, v1, aws.ToString(v2Out.SchemaVersionId))
+
+	codec, err := eventbusadapter.NewGlueCodec(ctx, ls.GlueClient, fixtures.GlueRegistryName, []string{name})
+	require.NoError(t, err)
+	_, got, err := codec.Encode(ctx, name, []byte(`{}`))
+	require.NoError(t, err)
+	assert.Equal(t, v1, got, "must stamp the version matching the embedded (v1) schema, not latest (v2)")
+}
+
+// ── TestE2E_GlueCodec_UnregisteredDefinition_FailsStartup ───────────────────
+//
+// A deploy that outruns schema registration fails startup instead of
+// stamping a wrong version: a registry holding a different definition for
+// the name never resolves.
+func TestE2E_GlueCodec_UnregisteredDefinition_FailsStartup(t *testing.T) {
+	ctx := context.Background()
+	ls := fixtures.NewFlociGlue(ctx, t)
+	registry := "iam-events-stale"
+	_, err := ls.GlueClient.CreateRegistry(ctx, &glue.CreateRegistryInput{RegistryName: aws.String(registry)})
+	require.NoError(t, err)
+	_, err = ls.GlueClient.CreateSchema(ctx, &glue.CreateSchemaInput{
+		RegistryId:       &gluetypes.RegistryId{RegistryName: aws.String(registry)},
+		SchemaName:       aws.String(domain.EventUserDeleted),
+		DataFormat:       gluetypes.DataFormatJson,
+		Compatibility:    gluetypes.CompatibilityBackward,
+		SchemaDefinition: aws.String(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","additionalProperties":true}`),
+	})
+	require.NoError(t, err)
+
+	_, err = eventbusadapter.NewGlueCodec(ctx, ls.GlueClient, registry, []string{domain.EventUserDeleted})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "isn't registered yet")
 }

@@ -27,20 +27,29 @@ info:
     UUID in the Glue wire-format header (bytes 2–17). The same UUID is echoed into
     the envelope JSON as dataschema so consumers that work with the decoded body
     can inspect or log it without re-parsing the binary header. The UUID is resolved
-    from the Glue registry at startup and cached; it changes automatically whenever
-    a new schema version is registered in Glue. In dev/test (NoopCodec) there is no
-    Glue header and dataschema is absent from the envelope.
+    once at startup by content — glue:GetSchemaByDefinition with this binary's own
+    embedded schema — so every event carries the version that actually describes
+    it, fixed for the life of the pod: registering a newer version does NOT change
+    what running pods stamp (and an older build, e.g. after a rollback, keeps
+    stamping its own); the new UUID appears once pods built with the new schema are
+    deployed. In dev/test (NoopCodec) there is no Glue header and dataschema is
+    absent from the envelope.
 
-    Failure mode: GlueCodec fetches each schema version ID from Glue exactly once
-    at startup (no retry). If any lookup fails, main.go panics — the pod crashes and
-    Kubernetes restarts it (CrashLoopBackoff). This is intentional: a pod that cannot
-    reach the Glue registry would silently produce malformed events rather than failing
-    visibly.
+    Failure mode: GlueCodec resolves each schema version ID by definition exactly
+    once at startup (no retry). If any lookup fails — registry unreachable, or this
+    binary's schema definition not registered yet (a deploy that outran
+    schema-registry.yml) — main.go panics and the pod CrashLoops. This is
+    intentional: stamping events with a version that doesn't describe them is worse
+    than not starting, and the race self-heals on the first restart after
+    registration lands.
 
     Resolution path:
-      1. Verify GLUE_REGISTRY_NAME is correct and the registry/schemas exist.
-      2. Verify the pod IAM role has glue:GetSchemaVersion on GLUE_REGISTRY_ARN.
-      3. Fix the root cause — the pod will recover automatically on the next restart.
+      1. Verify GLUE_REGISTRY_NAME is correct and the registry exists.
+      2. Confirm schema-registry.yml registered THIS commit's schemas (the error
+         names the schema); a definition that differs from every registered
+         version won't resolve.
+      3. Verify the pod IAM role has glue:GetSchemaByDefinition on GLUE_REGISTRY_ARN.
+      4. Fix the root cause — the pod will recover automatically on the next restart.
     Alert on outbox_dead_letters_total for events that fail after a successful startup.
 
     ── Message Size Limit ───────────────────────────────────────────────────────

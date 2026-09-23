@@ -34,7 +34,7 @@ S3 delete permissions in addition to the server's read/write set.
 | `kms:Decrypt` | KMS SSE on GET during ComputeHash + presigned GET | v1.0 |
 | `sns:Publish` | Outbox → SNS `iam-user-events` topic | v1.0 |
 | `sqs:ReceiveMessage` / `DeleteMessage` / `GetQueueAttributes` | SQS consumer (idle at MVP, but role must permit for future subscription) | v1.0 |
-| `glue:GetSchemaVersion` | GlueCodec pre-fetches schema version IDs at startup (LLD §7.3.1) | v1.0 |
+| `glue:GetSchemaByDefinition` (+ `glue:GetSchemaVersion`) | GlueCodec resolves each schema's version ID once at startup by definition — this build's embedded schema, no periodic refresh (LLD §7.3.1) | v1.0 |
 | `logs:CreateLogStream` / `PutLogEvents` | Container stdout to CloudWatch (if not using OTel collector for logs) | v1.0 |
 
 ## Rolling out the v1.1 changes

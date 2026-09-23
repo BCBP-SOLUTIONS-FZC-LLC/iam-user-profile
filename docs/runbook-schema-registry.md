@@ -2,11 +2,16 @@
 
 ## The contract
 
-The service reads its four event schemas from AWS Glue at startup
-(`eventbus.NewGlueCodec` pre-fetches every version ID). Startup fails fast if
-any schema is missing — the pod will not accept traffic. This is intentional;
-publishing an event whose header points at a non-existent Glue schema
-version silently poisons every consumer downstream.
+The service resolves its four event schemas' version IDs from AWS Glue once
+at startup **by definition** (`eventbus.NewGlueCodec` →
+`glue:GetSchemaByDefinition` with each embedded `internal/eventschema/*.json`
+file, sent in the exact compact form `schema-gov register` uploads). Each
+build therefore stamps the version that describes its own payloads — not the
+registry's latest — and the ID is fixed for the life of the pod (no
+refresher). Startup fails fast if any definition isn't registered (or isn't
+`AVAILABLE`) — the pod will not accept traffic. This is intentional;
+publishing an event whose header points at a version that doesn't describe
+it silently misleads every consumer downstream.
 
 The four expected schema names in the registry are **PascalCase**, matching the
 domain event type constant verbatim — no translation (`domain.GlueSchemaName`
@@ -74,7 +79,7 @@ Failure modes and fixes:
   the PascalCase schemas via `aws glue create-schema` before deploy.
 
 - The IAM role running `aws glue get-schema` returns AccessDenied.
-  Ensure the caller can `glue:GetSchemaVersion` (see
+  Ensure the caller can `glue:GetSchemaVersion` / `glue:GetSchemaByDefinition` (see
   `deploy/iam/policy.json` sid `GlueSchemaRegistryReadOnly`).
 
 ## What happens if a schema is missing at pod startup
@@ -82,16 +87,24 @@ Failure modes and fixes:
 `NewGlueCodec` returns an error of the form:
 
 ```
-prefetch glue schema "UserProvisioned" in registry "iam-user-events":
-<underlying AWS error> — run `make schema-verify` to confirm the four
-expected schemas exist
+resolve glue schema "UserProvisioned" in registry "iam-user-events" by
+definition: <underlying AWS error> — this binary's schema version isn't
+registered yet: wait for schema-registry.yml to register it, or run
+`make schema-verify`
 ```
+
+The most common cause is a deploy that outran `schema-registry.yml` for a
+release that changed a schema: the pod CrashLoops until registration lands,
+then starts on its own. A definition that differs from every registered
+version (an `internal/eventschema` file edited without `make
+extract-schemas`) never resolves.
 
 The pod exits before opening the HTTP port. Kubernetes will restart-loop it
 (CrashLoopBackOff). Nothing publishes to SNS during this state.
 
-**Mitigation:** roll back the Helm release with `helm rollback` and register
-the missing schema, then re-deploy. Do NOT set `GLUE_REGISTRY_NAME=""` in an
+**Mitigation:** if schema-registry.yml is still running for this release,
+wait — the pod recovers on its own. Otherwise register the missing schema
+(or `helm rollback`), then re-deploy. Do NOT set `GLUE_REGISTRY_NAME=""` in an
 attempt to fall through to the `NoopCodec` — that publishes unversioned JSON
 and permanently corrupts the audit trail for the duration.
 
@@ -112,7 +125,7 @@ run without the wire-format encoding.
    no separate translation to maintain.
 2. Add the JSON schema file to `internal/eventschema/` using the snake_case
    filename convention (e.g. `user_approver_promoted.json`).
-3. Register the schema in `eventschema.ByEventType` (`internal/eventschema/schemas.go`) — both the enqueue-time `ValidatingCodec` and `cmd/server/main.go`'s Glue pre-fetch `schemaNames` list derive from this one map, so there's no separate registration step in `eventbus/`.
+3. Register the schema in `eventschema.ByEventType` (`internal/eventschema/schemas.go`) — both the enqueue-time `ValidatingCodec` and `cmd/server/main.go`'s Glue by-definition `schemaNames` list derive from this one map, so there's no separate registration step in `eventbus/`.
 4. Update `scripts/init-floci.sh` with the new `register_schema` call.
 5. Run `make schema-validate` locally.
 6. Merge, then run `make schema-register` in every environment before the

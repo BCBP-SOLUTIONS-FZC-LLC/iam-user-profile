@@ -8,6 +8,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Glue schema versions resolved by definition, not "latest"; refresher removed
+
+- `GlueCodec` now resolves each produced schema's version ID once at startup
+  via `glue:GetSchemaByDefinition`, sending the embedded schema in exactly the
+  compact form `schema-gov register` uploads (parity-tested against Python),
+  and requires `AVAILABLE`. The `GetSchemaVersion(LatestVersion)` prefetch and
+  the 5-minute `StartRefresher` stamped events with whatever version was
+  newest — wrong during deploy/registration races, after rollbacks, and when a
+  schema was registered ahead of deploy. `StartRefresher`,
+  `GlueCodec.WithLogger` and `buildGlueCodec`'s logger parameter are removed;
+  a definition not registered yet fails startup until `schema-registry.yml`
+  registers it (LLD rev 0.53).
+- `test/fixtures/floci.go` registered a placeholder definition for all four
+  schemas; it now registers the real embedded schemas so the by-definition
+  lookup is exercised end to end. New e2e tests cover the rollout case (v1
+  still stamped after v2 is registered) and a stale definition failing startup.
+- `docs/architecture/mermaid/event-outbox-flow.mmd` failed to render (a `;`
+  inside a note is a Mermaid statement separator) — fixed, and its
+  `ARCHITECTURE.md` copy re-synced.
+
 ### Fixed — Schema governance: delegation_ended.json committed, false-positive Pass 6 warning silenced
 
 - **`internal/eventschema/delegation_ended.json` was never staged after being created locally.**

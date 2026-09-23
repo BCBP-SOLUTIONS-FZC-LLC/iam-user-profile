@@ -574,8 +574,8 @@ sequenceDiagram
     DB -->>- TX: row affected
 
     TX ->>+ SVC: pub.EnqueueCtx(txCtx, domainEvent)
-    SVC ->> Validator: codec.Encode(ctx, event.Type, jsonPayload)<br/>(Publisher discards the returned bytes — Encode is called for its<br/>validation side effect only; inner is always NoopCodec here)
-    Note over Validator: validates jsonPayload against the event's<br/>registered JSON Schema (draft-07) BEFORE the outbox INSERT — fail-closed:<br/>an invalid payload or unregistered event type returns an error here<br/>and nothing is written to the outbox (whole TX rolls back).<br/>No wire-format encoding happens here — the outbox always stores plain JSON<br/>(the *original* payload is marshaled into the envelope, not Encode's return value).
+    SVC ->> Validator: codec.Encode(ctx, event.Type, jsonPayload)
+    Note over Validator: Publisher calls Encode for its validation side effect only — returned bytes are discarded — inner codec is always NoopCodec here.<br/>Validates jsonPayload against the event's registered JSON Schema (draft-07) BEFORE the outbox INSERT — fail-closed:<br/>an invalid payload or unregistered event type returns an error here<br/>and nothing is written to the outbox (whole TX rolls back).<br/>No wire-format encoding happens here — the outbox always stores plain JSON<br/>(the *original* payload is marshaled into the envelope, not Encode's return value).
     alt schema validation fails
         Validator -->> SVC: error
         SVC -->>- TX: error
@@ -602,7 +602,7 @@ sequenceDiagram
 
             loop for each event
                 Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher, via events.WithCodec
-                Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID fetched from GLUE_REGISTRY_NAME at startup.<br/>Schema names are PascalCase (UserProvisioned, UserUpdated,<br/>UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
+                Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID resolved ONCE at startup by definition<br/>(glue:GetSchemaByDefinition with the embedded schema — never "latest",<br/>no refresher, no per-event Glue call).<br/>Schema names are PascalCase (UserProvisioned, UserUpdated,<br/>UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
                 Codec -->> Runner: (encoded bytes, schemaID)
                 Runner ->>+ SNS: Publish(<br/>  TopicArn: iam-user-events,<br/>  Message: JSON envelope,<br/>  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}<br/>)
                 SNS -->>- Runner: MessageID
@@ -979,7 +979,7 @@ Before a downstream service subscribes to `iam-user-events`, verify the followin
 
 **Decoding**
 - [ ] Strip the 18-byte Glue header before deserialising the `EventEnvelope` JSON
-- [ ] Use the 16-byte header UUID (bytes 2–17) with `glue:GetSchemaVersion` for schema lookup — `envelope.specversion` is always `"1"` (the message format semantic version); `envelope.dataschema` is the 16-byte Glue schema version UUID (absent in dev/NoopCodec)
+- [ ] Use the 16-byte header UUID (bytes 2–17) with `glue:GetSchemaVersion` for schema lookup — it is the version matching the **publishing build's** embedded schema (resolved by definition at its startup), not the registry's latest, so it changes only when a build with a changed schema is deployed — `envelope.specversion` is always `"1"` (the message format semantic version); `envelope.dataschema` is the 16-byte Glue schema version UUID (absent in dev/NoopCodec)
 - [ ] Handle unknown `event_type` values gracefully (log + skip, not error) — new types may be added in future releases
 - [ ] Ignore unknown JSON fields in the payload — backward-compatible updates add fields without bumping `event_type`
 
