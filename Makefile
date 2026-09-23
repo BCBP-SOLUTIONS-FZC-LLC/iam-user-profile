@@ -415,6 +415,7 @@ schema-prune:
 	  -e AWS_SECRET_ACCESS_KEY \
 	  -e AWS_SESSION_TOKEN \
 	  -e AWS_REGION="$(AWS_REGION)" \
+	  -e AWS_ENDPOINT_URL="$(AWS_ENDPOINT_URL)" \
 	  "$(SCHEMA_GOV_IMAGE)" prune \
 	  --registry   "$(GLUE_REGISTRY_NAME)" \
 	  --schema-dir .tmp/glue-schemas \
