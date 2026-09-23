@@ -24,8 +24,9 @@ make setup           # Copy .env-example → .env (run once before anything else
 make tidy            # go mod tidy
 make fmt             # go fmt ./...
 make fmt-check       # Verify gofmt formatting without modifying files (mirrors CI)
-make vet             # go vet ./...
-make lint            # golangci-lint (via go tool golangci-lint)
+make vet             # go vet ./... — default build + every test build tag (integration,e2e)
+make lint            # golangci-lint (via go tool) — default build + every test build tag
+make arch-lint       # go-arch-lint against .go-arch-lint.yml (same script CI runs)
 make mod-verify      # go mod verify (check module download integrity)
 make vuln-check      # govulncheck ./internal/... ./pkg/...
 make test            # All tests (unit + postgres + integration, requires Docker)
@@ -35,12 +36,12 @@ make test-postgres   # Postgres + RLS integration tests (via testcontainers)
 make test-e2e        # End-to-end tests
 make race            # All tests with -race flag
 make run             # Run server locally (sources .env, kills port 8080 first)
-make build           # Compile to bin/iam-user-profile
+make build           # Compile both binaries to bin/ (iam-user-profile, iam-user-profile-reconciler)
 make cover           # Coverage HTML report (measures ./internal/... ./pkg/...)
 make cover-func      # Coverage summary by function (terminal)
-make ci              # tidy + vet + lint + test-ci + build (full CI pipeline)
+make ci              # tidy + fmt-check + vet + lint + arch-lint + test-ci + build (full CI pipeline)
 make swag            # Generate Swagger docs from handler annotations → docs/swagger/
-make schema-verify   # Pre-deploy check: verifies Glue registry schema names/versions match api/asyncapi.yaml (via schema-gov)
+make schema-verify   # Pre-deploy check: each produced schema definition registered + AVAILABLE (get-schema-by-definition, the pod's startup lookup)
 make godoc           # Serve package docs locally via pkgsite (http://localhost:8080)
 make docker-up       # Start PostgreSQL + PgBouncer + Valkey + floci (Docker required)
 make docker-down     # Stop containers

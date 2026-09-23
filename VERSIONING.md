@@ -107,7 +107,7 @@ helm upgrade iam-user-profile ./deploy/helm \
 
 4. **Run `make ci` locally** to confirm everything is green before tagging:
    ```bash
-   make ci   # tidy + vet + lint + test-ci (race, coverage) + build
+   make ci   # tidy + fmt-check + vet + lint + arch-lint + test-ci (race, coverage) + build
    ```
 
 5. **Create and push an annotated tag** — this triggers the release workflow automatically:

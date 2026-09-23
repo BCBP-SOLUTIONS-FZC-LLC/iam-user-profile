@@ -623,11 +623,12 @@ make docker-up  # start PostgreSQL + Valkey + floci via docker-compose
 | `make tidy` | `go mod tidy` |
 | `make fmt` | `go fmt ./...` |
 | `make fmt-check` | Verify formatting without modifying files (mirrors CI) |
-| `make vet` | `go vet ./...` |
-| `make lint` | `golangci-lint run` |
+| `make vet` | `go vet ./...` — default build plus every test build tag |
+| `make lint` | `golangci-lint run` — default build plus every test build tag |
+| `make arch-lint` | `go-arch-lint` against `.go-arch-lint.yml` (the same script CI runs) |
 | `make mod-verify` | `go mod verify` — check module download integrity |
 | `make vuln-check` | `govulncheck ./internal/... ./pkg/...` |
-| `make build` | Compile to `bin/iam-user-profile` |
+| `make build` | Compile both binaries to `bin/` (`iam-user-profile`, `iam-user-profile-reconciler`) |
 | `make test` | All tests (unit + postgres + integration, requires Docker) |
 | `make test-ci` | Unit + postgres + integration with `-race` + coverage (CI) |
 | `make test-unit` | Unit tests only — no Docker |
@@ -640,7 +641,7 @@ make docker-up  # start PostgreSQL + Valkey + floci via docker-compose
 | `make swag` | Regenerate Swagger docs from handler annotations → `docs/swagger/` |
 | `make swag-check` | Fail if regenerating Swagger docs would change `docs/swagger/` |
 | `make install-hooks` | Install local git hooks (`.githooks/` → `.git/hooks/`); also run by `make setup` |
-| `make ci` | `tidy` + `vet` + `lint` + `test-ci` + `build` (full pipeline) |
+| `make ci` | `tidy` + `fmt-check` + `vet` + `lint` + `arch-lint` + `test-ci` + `build` (full pipeline) |
 | `make docker-up` | Start PostgreSQL + PgBouncer + Valkey + floci + floci-ui |
 | `make docker-down` | Stop containers |
 | `make clean` | Remove `bin/` artefacts |
@@ -648,8 +649,8 @@ make docker-up  # start PostgreSQL + Valkey + floci via docker-compose
 | `make schema-pull` | Pull the `platform-schemagov` Docker image (`0.4`) |
 | `make schema-validate` | Validate AsyncAPI + event schemas — 8 passes, no AWS credentials needed |
 | `make schema-diff CURRENT=… PROPOSED=…` | Show compatibility diff between two schema files |
-| `make schema-register` | Register event schemas to Glue (requires `GLUE_REGISTRY_NAME`) |
-| `make schema-verify` | Pre-deploy check that every expected PascalCase Glue schema exists in the target registry |
+| `make schema-register` | Register the produced schemas (PascalCase staged copy) to Glue (requires `GLUE_REGISTRY_NAME`) |
+| `make schema-verify` | Pre-deploy check that every produced schema definition is registered and `AVAILABLE` — the same lookup the pod runs at startup |
 | `make schema-prune` | Dry-run: list orphaned Glue schemas; add `EXECUTE=true` to delete |
 
 ### Running a single test

@@ -186,7 +186,7 @@ targeting anything other than `main`.
 
 ## Pull request checklist
 
-- [ ] `make ci` passes locally — runs `tidy` + `fmt-check` + `vet` + `lint` + `test-ci` (which includes `-race`) + `build`, mirroring CI exactly
+- [ ] `make ci` passes locally — runs `tidy` + `fmt-check` + `vet` + `lint` + `arch-lint` + `test-ci` (which includes `-race`) + `build`, mirroring CI exactly
 - [ ] **`make race` passes with zero data races detected** — CI blocks merging if any race is found
 - [ ] New exported symbols have godoc comments
 - [ ] New behaviour is covered by tests in the appropriate layer (`test/unit/`, `test/postgres/`, `test/integration/`)

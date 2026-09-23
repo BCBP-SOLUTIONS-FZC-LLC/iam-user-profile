@@ -472,7 +472,7 @@ waitReady:
 
 			resp, doErr := client.Do(req)
 			require.NoError(t, doErr)
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 
 			fmt.Printf("🌐 HTTP Response Status: %d %s\n", resp.StatusCode, http.StatusText(resp.StatusCode))
 			assert.Equal(t, st.expectedStatus, resp.StatusCode, "HTTP status code must match expected")

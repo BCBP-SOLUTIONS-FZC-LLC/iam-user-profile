@@ -33,6 +33,11 @@ TEST_INTERNAL_PKGS := ./internal/adapter/inbound/http/... \
 # Uses tr+sed instead of paste -sd, because macOS BSD paste rejects combined flags.
 COVER_PKG_LIST := $(shell $(GO) list ./internal/... ./pkg/... | tr '\n' ',' | sed 's/,$$//')
 
+# Every build tag a test file here declares (integration: test/integration + test/postgres, e2e: test/e2e). vet and lint run a
+# second pass with all of them — CI's quality gate calls `make vet` /
+# `make lint`, so without it the tagged test files were never checked.
+ALL_TEST_TAGS := integration,e2e
+
 # -----------------------------
 # SETUP
 # -----------------------------
@@ -51,8 +56,9 @@ help:
 	@echo "  make setup           - copy .env-example to .env if missing; install .githooks/pre-commit"
 	@echo "  make tidy            - go mod tidy"
 	@echo "  make fmt             - go fmt ./..."
-	@echo "  make vet             - go vet all packages"
-	@echo "  make lint            - run golangci-lint"
+	@echo "  make vet             - go vet (default build + every test build tag)"
+	@echo "  make lint            - run golangci-lint (default build + every test build tag)"
+	@echo "  make arch-lint       - run go-arch-lint against .go-arch-lint.yml"
 	@echo "  make test            - unit + postgres + integration tests (requires Docker)"
 	@echo "  make test-ci         - test with race detector + coverage (used in CI)"
 	@echo "  make test-unit       - unit tests only (no Docker required)"
@@ -61,10 +67,10 @@ help:
 	@echo "  make test-smoke      - smoke tests against a running APP_URL (via .github/scripts/smoke-tests.sh)"
 	@echo "  make race            - all tests with -race flag"
 	@echo "  make run             - run the server locally (go run)"
-	@echo "  make build           - compile server binary to bin/"
+	@echo "  make build           - compile both binaries (server + reconciler) to bin/"
 	@echo "  make cover           - coverage profile + open HTML report"
 	@echo "  make cover-func      - coverage summary by function"
-	@echo "  make ci              - tidy + fmt-check + vet + lint + test-ci + build"
+	@echo "  make ci              - tidy + fmt-check + vet + lint + arch-lint + test-ci + build"
 	@echo "  make docker-up       - start local infra with floci (S3/SNS/SQS/Glue, no token needed)"
 	@echo "  make docker-down     - stop local containers"
 	@echo "  make fmt-check       - verify gofmt formatting (no changes applied)"
@@ -83,7 +89,7 @@ help:
 	@echo "  make schema-validate  - validate AsyncAPI + event schemas — 8 passes (no AWS required)"
 	@echo "  make schema-diff      - diff two schema files: CURRENT=<path> PROPOSED=<path>"
 	@echo "  make schema-register  - register event schemas to Glue (requires AWS/floci)"
-	@echo "  make schema-verify    - pre-deploy check: fail if PascalCase schemas are missing (requires AWS)"
+	@echo "  make schema-verify    - pre-deploy check: each produced schema definition registered + AVAILABLE (requires AWS)"
 	@echo "  make schema-prune     - dry-run: list orphaned Glue schemas (requires AWS)"
 
 # -----------------------------
@@ -102,6 +108,7 @@ fmt:
 .PHONY: vet
 vet:
 	$(GO) vet ./...
+	$(GO) vet -tags=$(ALL_TEST_TAGS) ./...
 
 # -----------------------------
 # LINT
@@ -110,7 +117,14 @@ vet:
 .PHONY: lint
 lint:
 	@echo "Running linter..."
-	$(GO) tool golangci-lint run
+	$(GO) tool golangci-lint run ./...
+	$(GO) tool golangci-lint run --build-tags=$(ALL_TEST_TAGS) ./...
+
+# arch-lint: enforce .go-arch-lint.yml component boundaries — the same script
+# CI runs (validate-test.yml).
+.PHONY: arch-lint
+arch-lint:
+	bash .github/scripts/arch-lint.sh
 
 # -----------------------------
 # TESTS
@@ -224,9 +238,10 @@ run:
 
 .PHONY: build
 build:
-	@echo "Building binary..."
+	@echo "Building binaries..."
 	@mkdir -p bin
-	$(GO) build -ldflags "-X main.version=$(BUILD_VERSION)" -o bin/$(APP_NAME) ./cmd/server
+	$(GO) build -ldflags "-X main.buildVersion=$(BUILD_VERSION)" -o bin/$(APP_NAME) ./cmd/server
+	$(GO) build -ldflags "-X main.buildVersion=$(BUILD_VERSION)" -o bin/$(APP_NAME)-reconciler ./cmd/reconciler
 	@echo "Verifying library packages compile..."
 	$(GO) build ./internal/... ./pkg/...
 
@@ -262,7 +277,7 @@ pin-base-images:
 # -----------------------------
 
 .PHONY: ci
-ci: tidy fmt-check vet lint test-ci build
+ci: tidy fmt-check vet lint arch-lint test-ci build
 
 # -----------------------------
 # COVERAGE
@@ -343,14 +358,17 @@ godoc:
 # -----------------------------
 # SCHEMA GOVERNANCE
 # -----------------------------
-SCHEMA_GOV_IMAGE ?= ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:0.4
+SCHEMA_GOV_IMAGE    ?= ghcr.io/bcbp-solutions-fzc-llc/platform-schemagov:0.4
+# Force linux/amd64 for all schema-gov docker invocations — the image has no arm64 manifest.
+# Docker Desktop's Rosetta 2 emulation on Apple Silicon runs amd64 containers transparently.
+SCHEMA_GOV_PLATFORM ?= linux/amd64
 
 # schema-pull: pull the platform-schemagov Docker image.
 # Image is published linux/amd64 only (platform-schemagov CI); --platform forces
 # emulation on Apple Silicon (requires Rosetta emulation enabled in Docker Desktop).
 .PHONY: schema-pull
 schema-pull:
-	docker pull --platform linux/amd64 "$(SCHEMA_GOV_IMAGE)"
+	docker pull --platform "$(SCHEMA_GOV_PLATFORM)" "$(SCHEMA_GOV_IMAGE)"
 
 # schema-validate: validate AsyncAPI spec + event schemas — 8 passes:
 # (1) structure, (2) draft-07, (3) enum drift, (4) lifecycle annotations,
@@ -358,7 +376,7 @@ schema-pull:
 # No AWS credentials needed.
 .PHONY: schema-validate
 schema-validate: extract-schemas
-	docker run --rm --platform linux/amd64 \
+	docker run --rm --platform "$(SCHEMA_GOV_PLATFORM)" \
 	  -v "$(CURDIR)":/workspace \
 	  "$(SCHEMA_GOV_IMAGE)" validate \
 	  --asyncapi   api/asyncapi.yaml \
@@ -373,7 +391,7 @@ schema-diff:
 	  echo "Usage: make schema-diff CURRENT=<current.json> PROPOSED=<proposed.json> [SCHEMA_NAME=<name>]"; \
 	  exit 1; \
 	}
-	docker run --rm --platform linux/amd64 \
+	docker run --rm --platform "$(SCHEMA_GOV_PLATFORM)" \
 	  -v "$(CURDIR)":/workspace \
 	  "$(SCHEMA_GOV_IMAGE)" diff \
 	  --current     "$(CURRENT)" \
@@ -389,7 +407,9 @@ schema-prune:
 	  echo "GLUE_REGISTRY_NAME is not set — add it to .env or pass on the command line"; \
 	  exit 1; \
 	}
-	docker run --rm --platform linux/amd64 \
+	@rm -rf .tmp/glue-schemas
+	@bash .github/scripts/stage-produced-event-schemas.sh .tmp/glue-schemas
+	docker run --rm --platform "$(SCHEMA_GOV_PLATFORM)" \
 	  -v "$(CURDIR)":/workspace \
 	  -e AWS_ACCESS_KEY_ID \
 	  -e AWS_SECRET_ACCESS_KEY \
@@ -397,8 +417,14 @@ schema-prune:
 	  -e AWS_REGION="$(AWS_REGION)" \
 	  "$(SCHEMA_GOV_IMAGE)" prune \
 	  --registry   "$(GLUE_REGISTRY_NAME)" \
+	  --schema-dir .tmp/glue-schemas \
 	  $(if $(filter true,$(EXECUTE)),--execute,)
 
+# schema-register / schema-prune / schema-verify all read a PascalCase,
+# produced-only copy staged by .github/scripts/stage-produced-event-schemas.sh:
+# schema-gov names each schema after its file stem, internal/eventschema is
+# snake_case, and it also holds consumed schemas this service must never
+# register (or have prune treat live schemas as orphans).
 # schema-register: register event schemas to Glue (requires AWS credentials or floci).
 # Set AWS_ENDPOINT_URL=http://localhost:4566 in .env for floci.
 .PHONY: schema-register
@@ -407,7 +433,9 @@ schema-register:
 	  echo "GLUE_REGISTRY_NAME is not set — add it to .env or pass on the command line"; \
 	  exit 1; \
 	}
-	docker run --rm --platform linux/amd64 \
+	@rm -rf .tmp/glue-schemas
+	@bash .github/scripts/stage-produced-event-schemas.sh .tmp/glue-schemas
+	docker run --rm --platform "$(SCHEMA_GOV_PLATFORM)" \
 	  -v "$(CURDIR)":/workspace \
 	  -e AWS_ACCESS_KEY_ID \
 	  -e AWS_SECRET_ACCESS_KEY \
@@ -416,32 +444,43 @@ schema-register:
 	  -e AWS_ENDPOINT_URL="$(AWS_ENDPOINT_URL)" \
 	  "$(SCHEMA_GOV_IMAGE)" register \
 	  --registry   "$(GLUE_REGISTRY_NAME)" \
-	  --schema-dir internal/eventschema
+	  --schema-dir .tmp/glue-schemas
 
-# schema-verify: fail if any of the four expected PascalCase schema names is
-# missing from the Glue registry. Names match domain.GlueSchemaName + LLD
-# §7.3.1 registry-layout table. Surfaces a mismatch pre-deploy rather than at
-# first-event publish. Requires GLUE_REGISTRY_NAME and AWS credentials.
+# schema-verify: fail unless every produced schema has an AVAILABLE version
+# whose definition matches this checkout's file — the exact lookup GlueCodec
+# does at startup (GetSchemaByDefinition, compact + ASCII-escaped like
+# schema-gov register uploads it). Reads the same PascalCase staged copy
+# schema-register uploads, so it covers exactly the produced schemas. Surfaces
+# "pod would CrashLoop on NewGlueCodec" pre-deploy, which a name-only
+# get-schema check cannot. Requires GLUE_REGISTRY_NAME, AWS credentials (or
+# AWS_ENDPOINT_URL for floci) and python3.
 .PHONY: schema-verify
 schema-verify:
 	@test -n "$(GLUE_REGISTRY_NAME)" || { \
 	  echo "GLUE_REGISTRY_NAME is not set — add it to .env or pass on the command line"; \
 	  exit 1; \
 	}
-	@missing=""; \
-	for name in UserProvisioned UserUpdated UserAvailabilityChanged UserDeleted; do \
-	  if ! aws glue get-schema \
+	@rm -rf .tmp/glue-schemas-verify
+	@bash .github/scripts/stage-produced-event-schemas.sh .tmp/glue-schemas-verify >/dev/null
+	@failed=""; count=0; \
+	for file in .tmp/glue-schemas-verify/*.json; do \
+	  name=$$(basename "$$file" .json); count=$$((count + 1)); \
+	  def=$$(python3 -c 'import json,sys; sys.stdout.write(json.dumps(json.load(open(sys.argv[1])), separators=(",", ":")))' "$$file"); \
+	  status=$$(aws glue get-schema-by-definition \
 	      --schema-id "RegistryName=$(GLUE_REGISTRY_NAME),SchemaName=$$name" \
-	      --region "$(AWS_REGION)" >/dev/null 2>&1; then \
-	    missing="$$missing $$name"; \
+	      --schema-definition "$$def" \
+	      --region "$(AWS_REGION)" --query Status --output text 2>/dev/null); \
+	  if [ "$$status" != "AVAILABLE" ]; then \
+	    failed="$$failed $$name($${status:-not-registered})"; \
 	  fi; \
 	done; \
-	if [ -n "$$missing" ]; then \
-	  echo "FAIL: missing Glue schemas in registry '$(GLUE_REGISTRY_NAME)':$$missing"; \
-	  echo "     run 'make schema-register' to create them"; \
+	rm -rf .tmp/glue-schemas-verify; \
+	if [ -n "$$failed" ]; then \
+	  echo "FAIL: this checkout's schema definition is not registered+AVAILABLE in '$(GLUE_REGISTRY_NAME)':$$failed"; \
+	  echo "     run 'make schema-register' (or wait for schema-registry.yml) to register it"; \
 	  exit 1; \
 	fi; \
-	echo "OK: all four schemas present in registry '$(GLUE_REGISTRY_NAME)'"
+	echo "OK: all $$count iam-user-profile schema definitions registered and AVAILABLE in '$(GLUE_REGISTRY_NAME)'"
 
 # -----------------------------
 # CHECKS (mirror what CI runs; safe to call locally before pushing)

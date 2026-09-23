@@ -142,7 +142,20 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ vars.AWS_REGION }}
 
-      # Dry-run prune: lists Glue schemas without a local repo file.
+      # Every name-bearing step below (prune, usage-check, diff, register) reads a
+      # PascalCase, produced-only copy: schema-gov takes a schema's name from
+      # its file stem, internal/eventschema/*.json is snake_case, and GlueCodec
+      # / the asyncapi message names / the EventType metric label are
+      # PascalCase. The consumed schemas (DelegationEnded, TenantOffboarded)
+      # are skipped so they are never registered here. Before this, register
+      # created snake_case schemas the codec never looks up, diff always saw
+      # "first registration", and lifecycle enforcement never matched.
+      - name: Stage produced schemas under their Glue names
+        run: |
+          rm -rf .tmp/glue-schemas
+          bash .github/scripts/stage-produced-event-schemas.sh .tmp/glue-schemas
+
+      # Dry-run prune: lists Glue schemas without a local (staged, PascalCase) file.
       # Never blocks CI — orphan remediation is a manual operator action via schema-prune.yml.
       - name: Detect orphaned schemas
         run: |
@@ -154,6 +167,7 @@ jobs:
             -e GITHUB_ACTIONS \
             "${{ env.SCHEMA_GOV_IMAGE }}" prune \
             --registry "${{ vars.GLUE_REGISTRY_NAME }}" \
+            --schema-dir .tmp/glue-schemas \
             --env      staging \
             --output   /tmp/schema-prune-metrics.json
 
@@ -176,7 +190,7 @@ jobs:
             -e AWS_REGION="${{ vars.AWS_REGION }}" \
             -e GITHUB_ACTIONS \
             "${{ env.SCHEMA_GOV_IMAGE }}" usage-check \
-            --schema-dir  internal/eventschema \
+            --schema-dir  .tmp/glue-schemas \
             ${SOURCE_FLAGS} \
             --metric-name "${{ vars.USAGE_METRIC_NAME || 'EventsPublished' }}" \
             --dimension   "${{ vars.USAGE_METRIC_DIMENSION || 'EventType' }}" \
@@ -237,7 +251,7 @@ jobs:
                 -e GITHUB_ACTIONS \
                 "${{ env.SCHEMA_GOV_IMAGE }}" diff \
                 --current    "/diff/${SCHEMA_NAME}.current.json" \
-                --proposed   "internal/eventschema/${SCHEMA_NAME}.json" \
+                --proposed   ".tmp/glue-schemas/${SCHEMA_NAME}.json" \
                 --schema-name "${SCHEMA_NAME}" \
               && echo "ok" > "$STATUS" || echo "breaking" > "$STATUS"
             ) > "$OUT" 2>&1
@@ -245,7 +259,7 @@ jobs:
 
           MAX_PARALLEL="${MAX_PARALLEL:-5}"
           PIDS=(); NAMES=(); _active=0
-          for FILE in internal/eventschema/*.json; do
+          for FILE in .tmp/glue-schemas/*.json; do
             [ -f "$FILE" ] || continue
             SCHEMA_NAME=$(basename "$FILE" .json)
             NAMES+=("$SCHEMA_NAME")
@@ -292,7 +306,7 @@ jobs:
             -e GITHUB_ACTIONS \
             "${{ env.SCHEMA_GOV_IMAGE }}" register \
             --registry    "${{ vars.GLUE_REGISTRY_NAME }}" \
-            --schema-dir  internal/eventschema \
+            --schema-dir  .tmp/glue-schemas \
             --output      /tmp/schema-versions.json \
             $FORCE_FLAG
 
@@ -407,6 +421,21 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ vars.AWS_REGION }}
 
+      # Every name-bearing step below (prune, usage-check, diff, register) reads a
+      # PascalCase, produced-only copy: schema-gov takes a schema's name from
+      # its file stem, internal/eventschema/*.json is snake_case, and GlueCodec
+      # / the asyncapi message names / the EventType metric label are
+      # PascalCase. The consumed schemas (DelegationEnded, TenantOffboarded)
+      # are skipped so they are never registered here. Before this, register
+      # created snake_case schemas the codec never looks up, diff always saw
+      # "first registration", and lifecycle enforcement never matched.
+      - name: Stage produced schemas under their Glue names
+        run: |
+          rm -rf .tmp/glue-schemas
+          bash .github/scripts/stage-produced-event-schemas.sh .tmp/glue-schemas
+
+      # Dry-run prune: lists Glue schemas without a local (staged, PascalCase) file.
+      # Never blocks CI — orphan remediation is a manual operator action via schema-prune.yml.
       - name: Detect orphaned schemas
         run: |
           docker run --rm \
@@ -417,6 +446,7 @@ jobs:
             -e GITHUB_ACTIONS \
             "${{ env.SCHEMA_GOV_IMAGE }}" prune \
             --registry "${{ vars.GLUE_REGISTRY_NAME }}" \
+            --schema-dir .tmp/glue-schemas \
             --env      production \
             --output   /tmp/schema-prune-metrics.json
 
@@ -439,7 +469,7 @@ jobs:
             -e AWS_REGION="${{ vars.AWS_REGION }}" \
             -e GITHUB_ACTIONS \
             "${{ env.SCHEMA_GOV_IMAGE }}" usage-check \
-            --schema-dir  internal/eventschema \
+            --schema-dir  .tmp/glue-schemas \
             ${SOURCE_FLAGS} \
             --metric-name "${{ vars.USAGE_METRIC_NAME || 'EventsPublished' }}" \
             --dimension   "${{ vars.USAGE_METRIC_DIMENSION || 'EventType' }}" \
@@ -497,7 +527,7 @@ jobs:
                 -e GITHUB_ACTIONS \
                 "${{ env.SCHEMA_GOV_IMAGE }}" diff \
                 --current    "/diff/${SCHEMA_NAME}.current.json" \
-                --proposed   "internal/eventschema/${SCHEMA_NAME}.json" \
+                --proposed   ".tmp/glue-schemas/${SCHEMA_NAME}.json" \
                 --schema-name "${SCHEMA_NAME}" \
               && echo "ok" > "$STATUS" || echo "breaking" > "$STATUS"
             ) > "$OUT" 2>&1
@@ -505,7 +535,7 @@ jobs:
 
           MAX_PARALLEL="${MAX_PARALLEL:-5}"
           PIDS=(); NAMES=(); _active=0
-          for FILE in internal/eventschema/*.json; do
+          for FILE in .tmp/glue-schemas/*.json; do
             [ -f "$FILE" ] || continue
             SCHEMA_NAME=$(basename "$FILE" .json)
             NAMES+=("$SCHEMA_NAME")
@@ -551,7 +581,7 @@ jobs:
             -e GITHUB_ACTIONS \
             "${{ env.SCHEMA_GOV_IMAGE }}" register \
             --registry    "${{ vars.GLUE_REGISTRY_NAME }}" \
-            --schema-dir  internal/eventschema \
+            --schema-dir  .tmp/glue-schemas \
             --output      /tmp/schema-versions.json \
             $FORCE_FLAG
 
@@ -673,6 +703,19 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ vars.AWS_REGION }}
 
+      # Every name-bearing step below (diff) reads a
+      # PascalCase, produced-only copy: schema-gov takes a schema's name from
+      # its file stem, internal/eventschema/*.json is snake_case, and GlueCodec
+      # / the asyncapi message names / the EventType metric label are
+      # PascalCase. The consumed schemas (DelegationEnded, TenantOffboarded)
+      # are skipped so they are never registered here. Before this, register
+      # created snake_case schemas the codec never looks up, diff always saw
+      # "first registration", and lifecycle enforcement never matched.
+      - name: Stage produced schemas under their Glue names
+        run: |
+          rm -rf .tmp/glue-schemas
+          bash .github/scripts/stage-produced-event-schemas.sh .tmp/glue-schemas
+
       - name: Diff schemas against staging registry
         if: steps.aws_check.outputs.configured == 'true'
         env:
@@ -714,7 +757,7 @@ jobs:
                 -e GITHUB_ACTIONS \
                 "${{ env.SCHEMA_GOV_IMAGE }}" diff \
                 --current    "/diff/${SCHEMA_NAME}.current.json" \
-                --proposed   "internal/eventschema/${SCHEMA_NAME}.json" \
+                --proposed   ".tmp/glue-schemas/${SCHEMA_NAME}.json" \
                 --schema-name "${SCHEMA_NAME}" \
               && echo "ok" > "$STATUS" || echo "breaking" > "$STATUS"
             ) > "$OUT" 2>&1
@@ -722,7 +765,7 @@ jobs:
 
           MAX_PARALLEL="${MAX_PARALLEL:-5}"
           PIDS=(); NAMES=(); _active=0
-          for FILE in internal/eventschema/*.json; do
+          for FILE in .tmp/glue-schemas/*.json; do
             [ -f "$FILE" ] || continue
             SCHEMA_NAME=$(basename "$FILE" .json)
             NAMES+=("$SCHEMA_NAME")

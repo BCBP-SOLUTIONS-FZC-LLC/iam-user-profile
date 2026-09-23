@@ -27,29 +27,34 @@ undeployed, LLD rev 0.46):
 
 Note: the **JSON filenames** in `internal/eventschema/` (`user_provisioned.json`,
 etc.) are snake_case to satisfy `schema-gov validate`'s Pass 7 coverage rule
-(CHANGELOG.md). That is a source-file convention only and does not dictate the
-registered Glue schema name.
+(CHANGELOG.md). They do not dictate the registered Glue schema name — but
+schema-gov takes a schema's name from its **file stem** in every command
+(`register`, `diff`, `usage-check`, `prune`). So every one of those steps,
+in `schema-registry.yml`, `schema-prune.yml` and the Makefile, reads a
+PascalCase, produced-only copy staged by
+`.github/scripts/stage-produced-event-schemas.sh` into `.tmp/glue-schemas`.
+Before this, `register` created `user_provisioned` etc. (names the codec
+never looks up, so every pod would fail startup), `diff` always saw "first
+registration", lifecycle enforcement never matched an event, and `prune`
+listed **every live schema as an orphan** — its `--execute` mode would have
+archived and deleted all four.
 
-**A fifth file, `tenant_offboarded.json`, also lives in `internal/eventschema/` — it is not
-one of "the four" above.** `TenantOffboarded` is a *consumed* event (produced by the Realm
-Provisioner); this service never publishes it, never embeds its schema via `//go:embed`, and
-never validates against it at runtime — `eventschema.ByEventType` (`schemas.go`) only covers
-the four published events. The file exists solely because `schema-gov extract` (LLD rev 0.48)
-derives a schema file for every message in `api/asyncapi.yaml`, published or consumed alike,
-with no filter — and `schema-gov register` then loads *every* file in `--schema-dir`
-unconditionally, so this file also gets pushed to the shared `iam-events` Glue registry on
-every `schema-registry.yml` run. It is kept deliberately structurally equivalent to
-`iam-realm-provisioner`'s own `TenantOffboardedPayload` so that push is always an
-UNCHANGED/compatible no-op against the real owner's registration, never a competing
-definition. **If you ever see `TenantOffboarded [NEW VERSION]` in a `schema-registry.yml` run
-against this repo, stop and investigate** — it means this file has drifted from the real
-owner's shape (or the owner's shape changed and this file wasn't updated to match) before
-being registered.
+**Two consumed schemas also live in `internal/eventschema/`:**
+`tenant_offboarded.json` (`TenantOffboarded`, produced by Realm Provisioner)
+and `delegation_ended.json` (`DelegationEnded`, produced by Delegation).
+`schema-gov extract` derives a file for every message in `api/asyncapi.yaml`,
+published or consumed alike, and validate's Pass 7 requires them. The
+staging script skips both by name, so they are **never** registered in this
+service's registry, diffed, usage-classified or pruned — their producers own
+them. A file that is neither mapped nor listed as consumed fails the script.
 
 ## Pre-deploy checklist
 
 Run this once, in the target AWS account, before every promotion to a new
-environment. Fails loudly if any schema is missing.
+environment. Runs the exact lookup the pod runs at startup —
+`get-schema-by-definition` with each staged schema file (serialized the way
+`schema-gov register` uploads it), requiring `AVAILABLE` — so it also catches
+a schema registered from a *different* commit. Needs `aws` and `python3`.
 
 ```bash
 export GLUE_REGISTRY_NAME=iam-user-events   # or the env-specific name
@@ -60,26 +65,26 @@ make schema-verify
 Expected output:
 
 ```
-OK: all four schemas present in registry 'iam-user-events'
+OK: all 4 iam-user-profile schema definitions registered and AVAILABLE in 'iam-user-events'
 ```
 
 Failure modes and fixes:
 
-- `missing Glue schemas ... UserProvisioned UserUpdated ...`
-  The registry does not yet have the schemas. Register them:
+- `... not registered+AVAILABLE in 'iam-user-events': UserProvisioned(not-registered) ...`
+  No version has this checkout's definition (schema missing, or registered
+  from a different commit). Register them:
 
   ```bash
   make schema-register
   make schema-verify   # re-check
   ```
 
-  If `schema-gov register` names schemas after the filename stem (snake_case),
-  the outputs will not match the LLD-expected PascalCase names — coordinate
-  with the platform-schemagov team to add a name-override flag OR pre-create
-  the PascalCase schemas via `aws glue create-schema` before deploy.
+  (`schema-gov register` does name schemas after the file stem — which is
+  why `make schema-register` and CI register the PascalCase staged copy, not
+  `internal/eventschema/` itself. No manual `aws glue create-schema` needed.)
 
-- The IAM role running `aws glue get-schema` returns AccessDenied.
-  Ensure the caller can `glue:GetSchemaVersion` / `glue:GetSchemaByDefinition` (see
+- The IAM role running `aws glue get-schema-by-definition` returns AccessDenied.
+  Ensure the caller can `glue:GetSchemaByDefinition` / `glue:GetSchemaByDefinition` (see
   `deploy/iam/policy.json` sid `GlueSchemaRegistryReadOnly`).
 
 ## What happens if a schema is missing at pod startup
@@ -126,7 +131,10 @@ run without the wire-format encoding.
 2. Add the JSON schema file to `internal/eventschema/` using the snake_case
    filename convention (e.g. `user_approver_promoted.json`).
 3. Register the schema in `eventschema.ByEventType` (`internal/eventschema/schemas.go`) — both the enqueue-time `ValidatingCodec` and `cmd/server/main.go`'s Glue by-definition `schemaNames` list derive from this one map, so there's no separate registration step in `eventbus/`.
-4. Update `scripts/init-floci.sh` with the new `register_schema` call.
+4. Add the file stem → PascalCase name to `name_for` in
+   `.github/scripts/stage-produced-event-schemas.sh` (it fails loudly on an
+   unmapped file) and a `register_schema` call to `scripts/init-floci.sh`. A
+   new *consumed* schema goes in that script's consumed list instead.
 5. Run `make schema-validate` locally.
 6. Merge, then run `make schema-register` in every environment before the
    first pod that would publish the new event starts.
