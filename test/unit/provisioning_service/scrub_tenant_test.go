@@ -137,3 +137,81 @@ func TestScrubTenant_OneUserFails_ContinuesAndReturnsFirstError(t *testing.T) {
 	assert.NotEqual(t, domain.UserStatusDeleted, base.users[failFor].Status, "the failing user must not be marked deleted")
 	assert.Equal(t, domain.UserStatusDeleted, base.users[ids[2]].Status)
 }
+
+// LLD §8.7a (rev 0.54): ScrubTenant replays the per-user SoftDelete, so a
+// tenant offboarding emits one UserDeleted per scrubbed user plus one
+// UserAvailabilityChanged per still-live delegator whose pointer the J1 sweep
+// clears. Downstream queue sizing (user-audit-q etc.) relies on these counts.
+func TestScrubTenant_EmitsUserDeletedPerUser(t *testing.T) {
+	t.Parallel()
+	tenantID := uuid.New()
+	repo := newFakeUserRepo()
+	var ids []uuid.UUID
+	for range 3 {
+		u := fixtures.NewUser(tenantID, uuid.New())
+		repo.users[u.ID] = u
+		ids = append(ids, u.ID)
+	}
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(
+		repo,
+		fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	).WithTenantScrubbing(&fakeTenantUserLister{ids: ids})
+
+	_, err := svc.ScrubTenant(context.Background(), tenantID)
+	require.NoError(t, err)
+
+	deleted := map[string]int{}
+	for _, e := range pub.Events() {
+		require.Equal(t, domain.EventUserDeleted, e.Type, "no delegates configured — only UserDeleted expected")
+		deleted[e.Subject]++
+	}
+	require.Len(t, deleted, len(ids))
+	for _, id := range ids {
+		assert.Equal(t, 1, deleted[id.String()], "exactly one UserDeleted per scrubbed user")
+	}
+}
+
+func TestScrubTenant_J1SweepEmitsAvailabilityChangedForLiveDelegator(t *testing.T) {
+	t.Parallel()
+	tenantID := uuid.New()
+	delegate, delegator, other := uuid.New(), uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	for _, id := range []uuid.UUID{delegate, delegator, other} {
+		repo.users[id] = fixtures.NewUser(tenantID, id)
+	}
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	availRepo.Avails[delegator] = &domain.Availability{
+		UserID: delegator, TenantID: tenantID,
+		Status: domain.AvailabilityOOO, DelegateID: &delegate,
+	}
+	pub := fixtures.NewMockEventPublisher()
+	// The delegate is scrubbed before its delegator, so the delegator is still
+	// live when the sweep runs. (Scrubbed the other way round, the real
+	// SoftDelete deletes the delegator's availability row first and the sweep
+	// finds nothing.)
+	svc := service.NewProvisioningService(
+		repo, availRepo,
+		fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub},
+	).WithTenantScrubbing(&fakeTenantUserLister{ids: []uuid.UUID{delegate, delegator, other}})
+
+	_, err := svc.ScrubTenant(context.Background(), tenantID)
+	require.NoError(t, err)
+
+	types := map[string]int{}
+	for _, e := range pub.Events() {
+		types[e.Type]++
+		if e.Type == domain.EventUserAvailabilityChanged {
+			assert.Equal(t, delegator.String(), e.Subject)
+		}
+	}
+	assert.Equal(t, 3, types[domain.EventUserDeleted])
+	assert.Equal(t, 1, types[domain.EventUserAvailabilityChanged])
+	assert.Len(t, pub.Events(), 4)
+	assert.Nil(t, availRepo.Avails[delegator].DelegateID)
+}

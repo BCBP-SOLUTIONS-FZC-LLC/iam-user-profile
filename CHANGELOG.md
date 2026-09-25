@@ -8,6 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Docs: tenant offboarding's per-user event fan-out documented as built
+
+- LLD §8.7a, the §14 test matrix and §16 C14 said `TenantOffboarded` emits no
+  per-user `UserDeleted` and skips the J1 delegate sweep, contradicting rev
+  0.53's changelog and the code. `ScrubTenant` replays the per-user
+  `SoftDelete`, so it emits one `UserDeleted` per scrubbed user plus one
+  `UserAvailabilityChanged` per still-live delegator cleared — at most 2N
+  events for an N-user tenant. Kept deliberately; the LLD (rev 0.54),
+  `api/asyncapi.yaml`, `ARCHITECTURE.md` and `.claude/api-and-events.md` now
+  match. New unit tests pin both event counts. No behaviour change.
+
 ### Fixed — Glue schema versions resolved by definition, not "latest"; refresher removed
 
 - `GlueCodec` now resolves each produced schema's version ID once at startup

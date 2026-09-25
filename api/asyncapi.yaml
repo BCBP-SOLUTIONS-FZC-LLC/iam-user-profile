@@ -950,8 +950,8 @@ operations:
 
       This is a consume-side reaction, not a request/response call. On receipt:
         1. Dedup on the envelope id against processed_events — skip if already applied.
-        2. Batch-scrub (LIMIT 1000 loop, RLS-scoped to tenant_id) every not-already-
-           'deleted' users row for the tenant to the same PII-erased terminal state
+        2. List every not-already-'deleted' user id for the tenant (one RLS-scoped
+           query) and run the per-user SoftDelete on each, scrubbing every row to the same PII-erased terminal state
            as the per-user GDPR delete (LLD §8.7a): display_name, phone, job_title,
            credentials, email, username, timezone, and locale are reset; the
            user_availability / user_llm_preferences / user_notification_preferences /
@@ -969,9 +969,11 @@ operations:
       burst of UserDeleted events when a tenant is offboarded. TenantOffboarded is
       the authoritative tenant-lifecycle signal; UserDeleted per-user events are a
       side-effect that keeps downstream projections consistent.
-      Deliberately does NOT run the inbound-delegate-pointer sweep (J1) — delegation
-      pointers are tenant-scoped, so scrubbing the whole tenant leaves no surviving
-      delegator in another tenant to dangle.
+      SoftDelete also runs the inbound-delegate-pointer sweep (J1): when a scrubbed
+      user is still the delegate of a not-yet-scrubbed delegator, the pointer is
+      cleared and one UserAvailabilityChanged is emitted for that delegator.
+      Offboarding an N-user tenant therefore emits N UserDeleted plus 0..N
+      UserAvailabilityChanged — at most 2N events (LLD §8.7a, rev 0.54).
 
       Idempotency key: (id, consumer="user_event_consumer") in processed_events —
       the same consumer name this service's one inbound SQS consumer always

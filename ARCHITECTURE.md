@@ -648,7 +648,7 @@ This service is a producer for the four events above and, separately, a **consum
 
 | Type (`EventType` SNS attribute) | Producer | Queue this service owns | Data key fields | Drives |
 |------|------|------|--------------------|---------------|
-| `TenantOffboarded` | Realm Provisioner | `tenant-lifecycle-user-profile-q` (DLQ `-dlq`) | `tenant_id` | Tenant-wide GDPR PII scrub (LLD §8.7a) — batched, idempotent via `processed_events`, no per-user `UserDeleted` fan-out |
+| `TenantOffboarded` | Realm Provisioner | `tenant-lifecycle-user-profile-q` (DLQ `-dlq`) | `tenant_id` | Tenant-wide GDPR PII scrub (LLD §8.7a) — per-user `SoftDelete` for every active user, idempotent via `processed_events`; emits one `UserDeleted` per user plus J1 `UserAvailabilityChanged` for cleared delegators (≤ 2N events) |
 
 Canonical schema ownership for `TenantOffboarded` sits with the Realm Provisioner's own AsyncAPI spec, not this repo — the `TenantOffboardedEnvelope`/`TenantOffboardedPayload` schemas in `api/asyncapi.yaml` are this service's consumer-side documentation and must be kept in sync with the upstream contract manually; they deliberately do not extend `EventEnvelopeBase` (whose `type` enum is scoped to this service's own `user.*` events) for that reason.
 
