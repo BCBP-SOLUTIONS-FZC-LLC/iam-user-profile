@@ -8,6 +8,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — `UserStatusChanged` event; `delegation-cascade-q` filter migrated from `UserUpdated`
+
+- New event type `UserStatusChanged` (`UserStatusChangedPayload{user_id, previous_status, new_status}`)
+  emitted co-transactionally with `UserUpdated` whenever `status` changes in `PatchIdentity`.
+  `delegation-cascade-q` SNS filter migrated to `{"EventType":["UserStatusChanged"]}` — profile
+  edits (phone, job_title, preferred_model, etc.) are now dropped at the SNS level before reaching
+  the queue. No consumer-side `changed_fields` guard needed in `iam-delegation`.
+- Root cause investigated: `SNS FilterPolicyScope=MessageBody` is infeasible because `GlueCodec`
+  wire-encodes the payload into an opaque base64 string; `data.changed_fields` is never inspectable
+  at the SNS level. A dedicated event type is the correct fix.
+- `internal/eventschema/user_status_changed.json` added (draft-07, `additionalProperties: true`);
+  registered in `eventschema.ByEventType` and the Glue registry (`scripts/init-floci.sh`).
+- `provision_subscriber` in `scripts/init-floci.sh` gains an optional `$3 FilterPolicyScope`
+  parameter for future subscribers that may need `MessageBody` scope.
+- `domain.QueueDelegationCascade = "delegation-cascade-q"` constant added.
+- Contract tests: EVT-01/02/03/24 updated; EVT-25 (payload carries previous/new status),
+  EVT-26 (non-status patch emits no `UserStatusChanged`) added.
+- `api/asyncapi.yaml`, `README.md`, `ARCHITECTURE.md`, LLD (rev 0.55, C15), `.claude/CLAUDE.md`,
+  `.claude/api-and-events.md` all aligned. `docs/swagger/` regenerated.
+- **Downstream action — `iam-delegation`:** update `delegation-cascade-q` subscription filter to
+  `{"EventType":["UserStatusChanged"]}` and consumer handler to process `UserStatusChangedPayload`.
+  Audit Log Service (`user-audit-q`) will receive the new event type via the no-filter subscription.
+
 ### Fixed — Docs: tenant offboarding's per-user event fan-out documented as built
 
 - LLD §8.7a, the §14 test matrix and §16 C14 said `TenantOffboarded` emits no
