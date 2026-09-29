@@ -238,10 +238,10 @@ Read endpoints (`GET /users/:id`, `GET /users:batch`, `GET /users/:id/availabili
 
 | Consumer | Queue | Events consumed | Purpose |
 |---|---|---|---|
-| **Audit Log Service** | `user-audit-q` | All 4 event types (no filter) | Immutable audit trail |
+| **Audit Log Service** | `user-audit-q` | All 5 event types (no filter) | Immutable audit trail |
 | **AuthZ Enrichment** | `user-authz-q` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` | Cache invalidation for authorization context |
 | **Workflow Service** | `user-wf-q` | `UserAvailabilityChanged`, `UserDeleted` | Task rerouting on OOO; safety-net on user deletion |
-| **Delegation Service** | `delegation-cascade-q` | `UserUpdated` (filter: `status=disabled`) | Ends active delegations where the disabled user is the delegate |
+| **Delegation Service** | `delegation-cascade-q` | `UserStatusChanged` | Ends active delegations where the disabled user is the delegate |
 
 ### 4. Infrastructure dependencies
 
@@ -249,10 +249,10 @@ Read endpoints (`GET /users/:id`, `GET /users:batch`, `GET /users/:id/availabili
 |---|---|
 | **PostgreSQL** (`iam_user_profile` DB, PgBouncer transaction pooling) | Primary store — `users`, `user_availability`, `llm_preferences`, `notification_preferences`, `outbox_events`, `processed_events`; `FORCE ROW LEVEL SECURITY` on all tenant-scoped tables |
 | **Valkey** (Redis-compatible) | Profile cache (`up:user:{tenant}:{user}`, 300 s ± jitter); LLM context cache; notification prefs cache; presign rate-limit counters |
-| **AWS SNS** | `iam-user-events` topic — 4 event types published via transactional outbox + `platform-events` v1.4.0 |
+| **AWS SNS** | `iam-user-events` topic — 5 event types published via transactional outbox + `platform-events` v1.4.0 |
 | **AWS SQS** | `tenant-lifecycle-user-profile-q` + DLQ (inbound, TenantOffboarded); `delegation-ended-user-profile-q` + DLQ (inbound, DelegationEnded) |
 | **AWS S3** | Signature object store — presigned PUT/GET, versioned deletion for GDPR reconciler; optional CRR replica bucket |
-| **AWS Glue Schema Registry** | `iam-events` registry — 4 schemas (`UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted`); wire-format validation at publish time |
+| **AWS Glue Schema Registry** | `iam-events` registry — 5 schemas (`UserProvisioned`, `UserUpdated`, `UserStatusChanged`, `UserAvailabilityChanged`, `UserDeleted`); wire-format validation at publish time |
 
 ---
 
@@ -482,7 +482,8 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
 | Event type | Data fields | When to consume |
 |------------|---------------|-----------------|
 | `UserProvisioned` | `user_id`, `email`, `username` | Seed user records in other services (Audit, AuthZ cache warmup) |
-| `UserUpdated` | `user_id`, `changed_fields[]`, `email?` | Invalidate downstream caches; re-enrich AuthZ context if `email` is present in the data |
+| `UserUpdated` | `user_id`, `changed_fields[]`, `email?`, `status?` | Invalidate downstream caches; re-enrich AuthZ context if `email` is present in the data |
+| `UserStatusChanged` | `user_id`, `previous_status`, `new_status` | React to user status transitions — `delegation-cascade-q` subscribes to this event type only |
 | `UserAvailabilityChanged` | `user_id`, `status`, `delegate_user_id?` | Trigger workflow reassignment; update routing tables |
 | `UserDeleted` | `user_id` | Hard-delete or anonymise references in your own tables |
 
@@ -971,7 +972,7 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | `outbox_events` row has `last_error` containing `404 NotFound` | Topic ARN in `SNS_TOPIC_ARN` does not match the created topic | Verify topic exists; recreate with Step 2 commands |
 | `outbox_events` is empty after a write | Event was published and the row was pruned, **or** the write did not go through | Re-check the HTTP response code; a `2xx` guarantees the outbox row was committed |
 | Messages keep reappearing after `receive-message` | Normal — `receive-message` only hides messages (visibility timeout). Use `delete-message` to remove them permanently |
-| `NewGlueCodec` fails at startup with `resolve glue schema ... by definition` | The Glue registry has no version matching this build's embedded schema definition (common when `GLUE_REGISTRY_NAME` is set but floci hasn't finished its ready-hook yet, a schema file changed since floci started, or a schema was renamed without updating `scripts/init-floci.sh`) — versions are resolved by definition, never "latest" | Run `scripts/init-floci.sh` (dev) or `make schema-verify` (any env) to confirm the four expected schemas exist, or leave `GLUE_REGISTRY_NAME` empty to use `NoopCodec` |
+| `NewGlueCodec` fails at startup with `resolve glue schema ... by definition` | The Glue registry has no version matching this build's embedded schema definition (common when `GLUE_REGISTRY_NAME` is set but floci hasn't finished its ready-hook yet, a schema file changed since floci started, or a schema was renamed without updating `scripts/init-floci.sh`) — versions are resolved by definition, never "latest" | Run `scripts/init-floci.sh` (dev) or `make schema-verify` (any env) to confirm the five expected schemas exist, or leave `GLUE_REGISTRY_NAME` empty to use `NoopCodec` |
 | `floci` never reports healthy / `app`'s `depends_on` hangs | `init-floci.sh` is still provisioning (~50 sequential `aws` CLI round-trips) or failed partway | Check `docker compose logs floci`; the healthcheck polls for the last resource the script creates (the `UserDeleted` Glue schema), so a slow but successful run just needs more time before retries are exhausted |
 
 ---

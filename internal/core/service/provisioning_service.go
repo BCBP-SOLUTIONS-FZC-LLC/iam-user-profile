@@ -326,6 +326,11 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 			if err := pub.Enqueue(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields)); err != nil {
 				return err
 			}
+			if user.Status != prevStatus {
+				if err := pub.Enqueue(txCtx, buildUserStatusChangedEvent(txCtx, user, prevStatus)); err != nil {
+					return err
+				}
+			}
 		}
 		if sweepDelegates {
 			delegators, err := s.sweepInboundDelegatesTx(txCtx, input.TenantID, input.UserID, "patch_identity_disabled")

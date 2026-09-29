@@ -17,8 +17,8 @@
 #   - user-audit-q / -dlq         — Audit Log Service        (all event types)
 #   - user-authz-q / -dlq         — AuthZ Enrichment          filter: UserUpdated, UserAvailabilityChanged, UserDeleted
 #   - user-wf-q / -dlq            — Workflow Service          filter: UserAvailabilityChanged, UserDeleted
-#   - delegation-cascade-q / -dlq — Delegation Service        filter: UserUpdated (INFRA-1 fix — DLG-D26,
-#       disabled-delegate cascade; subscription owned here because iam-user-events is this service's topic)
+#   - delegation-cascade-q / -dlq — Delegation Service        filter: UserStatusChanged
+#       precise SNS-level filter — only status transitions reach delegation-cascade-q
 #
 #   INBOUND (this service consumes):
 #   - tenant-lifecycle-user-profile-q / -dlq — TenantOffboarded (GAP-02),
@@ -86,12 +86,22 @@ EOF
 }
 
 # ── Helper: provision queue + DLQ + SNS subscription with optional filter ─────
-# $1 = queue name   $2 = SNS filter policy JSON (empty string = no filter)
+# $1 = queue name
+# $2 = SNS filter policy JSON (empty string = no filter)
+# $3 = FilterPolicyScope: "MessageAttribute" (default) or "MessageBody"
+#      MessageAttribute (default): filter keys match SNS message attributes
+#        (EventType, TenantID, Source, EventID, Subject).
+#      MessageBody: filter keys match fields in the raw JSON envelope body
+#        (type, tenant_id, data.*, etc.). Use this when filtering on payload
+#        fields not promoted to message attributes (e.g. data.changed_fields).
+#        Requires RawMessageDelivery=true — the filter is applied to the same
+#        JSON the consumer receives, so the body IS the platform-events envelope.
 # RawMessageDelivery=true so consumers receive the event envelope directly,
 # not wrapped in an SNS notification object.
 provision_subscriber() {
   local queue="$1"
   local filter_policy="$2"
+  local filter_scope="${3:-}"
 
   provision_queue "$queue"
 
@@ -115,7 +125,13 @@ provision_subscriber() {
       --attribute-name FilterPolicy \
       --attribute-value "file://$attrs" >/dev/null
     rm -f "$attrs"
-    echo "  Subscribed: $queue  filter=$filter_policy"
+    if [ -n "$filter_scope" ]; then
+      aws sns set-subscription-attributes \
+        --subscription-arn "$sub_arn" \
+        --attribute-name FilterPolicyScope \
+        --attribute-value "$filter_scope" >/dev/null
+    fi
+    echo "  Subscribed: $queue  filter=$filter_policy${filter_scope:+ scope=$filter_scope}"
   else
     echo "  Subscribed: $queue  (no filter — receives all event types)"
   fi
@@ -175,12 +191,12 @@ provision_subscriber "user-wf-q" \
   '{"EventType":["UserAvailabilityChanged","UserDeleted"]}'
 
 # Delegation Service — disabled-delegate cascade (INFRA-1 fix, DLG-D26 / Bug 2).
-# When a user is disabled, UP publishes UserUpdated with status=disabled.
-# DEL's CascadeService.EndForDisabledDelegate ends all active delegations where
-# the disabled user is the delegate. This subscription was missing — cascade
-# never fired. Provisioned here because iam-user-events is this service's topic.
+# UserStatusChanged is emitted co-transactionally with UserUpdated whenever
+# status changes. delegation-cascade-q subscribes to UserStatusChanged only —
+# profile edits (phone, job_title, preferred_model, etc.) never produce this
+# event type, so SNS drops them before they reach the queue.
 provision_subscriber "delegation-cascade-q" \
-  '{"EventType":["UserUpdated"]}'
+  '{"EventType":["UserStatusChanged"]}'
 
 # ── Glue Schema Registry — registered LAST, deliberately ─────────────────────
 # The floci healthcheck (docker-compose.yml) polls for the last schema
@@ -195,6 +211,7 @@ echo "Glue registry iam-events created"
 
 register_schema user_provisioned.json          UserProvisioned
 register_schema user_updated.json              UserUpdated
+register_schema user_status_changed.json       UserStatusChanged
 register_schema user_availability_changed.json UserAvailabilityChanged
 register_schema user_deleted.json              UserDeleted
 
@@ -210,4 +227,4 @@ echo "  Inbound  q   : delegation-ended-user-profile-q     (DelegationEnded  —
 echo "  Subscriber   : user-audit-q          (all events — no filter)"
 echo "  Subscriber   : user-authz-q          (UserUpdated, UserAvailabilityChanged, UserDeleted)"
 echo "  Subscriber   : user-wf-q             (UserAvailabilityChanged, UserDeleted)"
-echo "  Subscriber   : delegation-cascade-q  (UserUpdated — disabled-delegate cascade)"
+echo "  Subscriber   : delegation-cascade-q  (UserStatusChanged — precise SNS-level filter)"

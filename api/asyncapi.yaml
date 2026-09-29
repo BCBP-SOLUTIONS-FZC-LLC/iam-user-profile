@@ -325,8 +325,7 @@ servers:
       SQS queue for the Delegation Service delegate-disabled cascade consumer.
       Queue: delegation-cascade-q  |  DLQ: delegation-cascade-q-dlq  (maxReceiveCount=5)
       Owned and managed by: Delegation Service (iam-delegation)
-      SNS subscription filter: EventType = UserUpdated
-        AND changed_fields contains "status"
+      SNS subscription filter: EventType = UserStatusChanged
         (Delegation ends any active delegation where the disabled user is the delegate,
          emitting DelegationEnded with ended_reason=delegate_disabled — LLD §8.8.16,
          Bug 2/DLG-D26, rev 0.44)
@@ -467,7 +466,7 @@ channels:
       Audit Log         user-audit-q         user-audit-q-dlq         (all event types)
       AuthZ Enrichment  user-authz-q         user-authz-q-dlq         UserUpdated, UserAvailabilityChanged, UserDeleted
       Workflow Service  user-wf-q            user-wf-q-dlq            UserAvailabilityChanged, UserDeleted
-      Delegation Svc    delegation-cascade-q delegation-cascade-q-dlq UserUpdated (changed_fields contains "status")
+      Delegation Svc    delegation-cascade-q delegation-cascade-q-dlq UserStatusChanged (precise SNS-level filter — no consumer-side guard needed)
 
       All queues: maxReceiveCount=5, standard (non-FIFO).
       See servers.sqsAuditLog / sqsAuthZEnrichment / sqsWorkflowService and the
@@ -608,22 +607,25 @@ channels:
     servers:
       - $ref: '#/servers/sqsDelegationCascade'
     description: |
-      SQS queue subscribed to UserUpdated where changed_fields contains "status".
+      SQS queue subscribed to UserStatusChanged only.
       Owned and managed by the Delegation Service (iam-delegation).
       When a user's status transitions to "disabled", the Delegation Service ends
       any active delegation where that user is the delegate, emitting DelegationEnded
       with ended_reason=delegate_disabled (Bug 2 fix / DLG-D26, LLD §8.8.16, rev 0.44).
       This prevents a disabled user from remaining an active approver on another user's
-      workflow tasks. The UserUpdated payload carries status in the optional status? field
-      (populated only when "status" appears in changed_fields) — the Delegation Service
-      reads this field to react specifically to disable transitions.
+      workflow tasks. The UserStatusChanged payload carries previous_status and new_status
+      so iam-delegation can react specifically to disable transitions without needing
+      a consumer-side guard on changed_fields.
       SNS subscription filter policy:
-        { "EventType": ["UserUpdated"] }
-      (Consumer-side filtering on changed_fields and status value done in the handler;
-       SNS filter policies cannot introspect JSON payload fields in standard queues.)
+        { "EventType": ["UserStatusChanged"] }
+      UserStatusChanged is emitted co-transactionally with UserUpdated whenever
+      status changes. Because it is a distinct event type, the SNS filter is
+      precise — profile edits (phone, job_title, preferred_model, etc.) never
+      produce UserStatusChanged, so they are dropped at the SNS level before
+      reaching this queue. No consumer-side guard is needed in iam-delegation.
     messages:
-      UserUpdated:
-        $ref: '#/components/messages/UserUpdated'
+      UserStatusChanged:
+        $ref: '#/components/messages/UserStatusChanged'
     bindings:
       sqs:
         queue:
@@ -1150,6 +1152,47 @@ components:
               dataType: String
               description: Dynamic — set from envelope.subject at publish time (the user_id this event is about). Enables per-subject SNS filter policies (v1.3.0 addition).
 
+    UserStatusChanged:
+      name: UserStatusChanged
+      title: User Status Changed
+      summary: |
+        Emitted co-transactionally with UserUpdated whenever a user's status
+        field transitions. Carries previous_status and new_status.
+        delegation-cascade-q subscribes to this event type only — no consumer-side
+        guard on changed_fields needed in iam-delegation.
+      x-lifecycle:
+        status: active
+      x-owner:
+        team: team-user-platform
+        slack: "#user-events"
+      tags:
+        - $ref: '#/components/tags/published'
+      contentType: application/json
+      traits:
+        - $ref: '#/components/messageTraits/glueWireFormat'
+      payload:
+        $ref: '#/components/schemas/UserStatusChangedEnvelope'
+      bindings:
+        sns:
+          messageAttributes:
+            EventType:
+              dataType: String
+              value: UserStatusChanged
+              description: PascalCase event type. Set by platform-events from envelope.type.
+            TenantID:
+              dataType: String
+              description: Dynamic — set from envelope.tenant_id at publish time.
+            Source:
+              dataType: String
+              value: iam-user-profile
+              description: Publishing service identifier.
+            EventID:
+              dataType: String
+              description: Dynamic — RFC 4122 UUID v7 echoed from envelope.id.
+            Subject:
+              dataType: String
+              description: Dynamic — set from envelope.subject at publish time (the user_id).
+
     UserAvailabilityChanged:
       name: UserAvailabilityChanged
       title: User Availability Changed
@@ -1352,6 +1395,7 @@ components:
           enum:
             - UserProvisioned
             - UserUpdated
+            - UserStatusChanged
             - UserAvailabilityChanged
             - UserDeleted
           x-enum-descriptions:
@@ -1362,6 +1406,12 @@ components:
               One or more user profile fields were updated. The changed_fields array
               in the payload lists exactly which fields changed. Consumers should
               branch on changed_fields values, not assume a full-record update.
+            UserStatusChanged: >-
+              A user's status field transitioned (active→disabled, disabled→active,
+              etc.). Emitted co-transactionally with UserUpdated when status changes.
+              Carries previous_status and new_status so consumers can react to the
+              exact transition without inspecting UserUpdated.changed_fields.
+              delegation-cascade-q subscribes to this event type only.
             UserAvailabilityChanged: >-
               The user's availability status, OOO window, or delegate pointer was
               updated. ooo_from / ooo_until / delegate_user_id presence depends on

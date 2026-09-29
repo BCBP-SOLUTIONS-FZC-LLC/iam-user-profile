@@ -43,7 +43,7 @@ graph TD
     subgraph core["Core  —  internal/core/"]
         service["service/\nUserService · AvailabilityService\nPreferencesService · LLMContextService\nProvisioningService\nvalidator.go — ValidateDisplayName · ValidatePhone\nValidateTimezone · ValidateLocale · ValidateCredentials\nValidateOOOWindow · ValidateLLMTone\nValidateContextDocuments · ValidateTemplates\n(+ ~10 more — see validator.go)"]
         port["port/\nUserRepository · AvailabilityRepository\nPreferencesRepository · Cache\nObjectStore · EventPublisher\nProcessedEventsStore{IsProcessed,MarkProcessed} · TxRunner"]
-        domain["domain/\nUser · Availability · LLMPreferences\nNotificationPreference · LLMContext\nDomainEvent · DomainError\nUserStatus · AvailabilityStatus\nUserProvisioned · UserUpdated\nUserAvailabilityChanged · UserDeleted"]
+        domain["domain/\nUser · Availability · LLMPreferences\nNotificationPreference · LLMContext\nDomainEvent · DomainError\nUserStatus · AvailabilityStatus\nUserProvisioned · UserUpdated · UserStatusChanged\nUserAvailabilityChanged · UserDeleted"]
     end
 
     subgraph pkg["Shared Packages  —  pkg/"]
@@ -602,7 +602,7 @@ sequenceDiagram
 
             loop for each event
                 Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher, via events.WithCodec
-                Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID resolved ONCE at startup by definition<br/>(glue:GetSchemaByDefinition with the embedded schema — never "latest",<br/>no refresher, no per-event Glue call).<br/>Schema names are PascalCase (UserProvisioned, UserUpdated,<br/>UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
+                Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID resolved ONCE at startup by definition<br/>(glue:GetSchemaByDefinition with the embedded schema — never "latest",<br/>no refresher, no per-event Glue call).<br/>Schema names are PascalCase (UserProvisioned, UserUpdated, UserStatusChanged,<br/>UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
                 Codec -->> Runner: (encoded bytes, schemaID)
                 Runner ->>+ SNS: Publish(<br/>  TopicArn: iam-user-events,<br/>  Message: JSON envelope,<br/>  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}<br/>)
                 SNS -->>- Runner: MessageID
@@ -618,7 +618,7 @@ sequenceDiagram
         end
     end
 
-    SNS ->>+ SQS: fan-out to three queues (filtered by EventType MessageAttribute)<br/>user-audit-q: all events<br/>user-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted<br/>user-wf-q: UserAvailabilityChanged · UserDeleted
+    SNS ->>+ SQS: fan-out to four queues (filtered by EventType MessageAttribute)<br/>user-audit-q: all events<br/>user-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted<br/>user-wf-q: UserAvailabilityChanged · UserDeleted<br/>delegation-cascade-q: UserStatusChanged
     SQS -->>- Consumer: SQS message
 
     Consumer ->>+ DB: INSERT processed_events(id, consumer, processed_at)<br/>ON CONFLICT DO NOTHING
@@ -636,7 +636,8 @@ sequenceDiagram
 | Type (`event_type` on the wire, IS the Glue schema name) | Data key fields | Key consumers |
 |------|--------------------|---------------|
 | `UserProvisioned` | `user_id, email, username` | Audit, AuthZ cache warmup |
-| `UserUpdated` | `user_id, changed_fields[], email?` | Audit, AuthZ enrichment |
+| `UserUpdated` | `user_id, changed_fields[], email?, status?` | Audit, AuthZ enrichment |
+| `UserStatusChanged` | `user_id, previous_status, new_status` | Delegation Service (`delegation-cascade-q`) — precise SNS-level filter, no consumer-side guard needed |
 | `UserAvailabilityChanged` | `user_id, status, delegate_user_id?` | Workflow Service, AuthZ |
 | `UserDeleted` | `user_id` | Audit, AuthZ, Workflow safety-net |
 
@@ -644,7 +645,7 @@ sequenceDiagram
 
 **Consumed event types:**
 
-This service is a producer for the four events above and, separately, a **consumer** for exactly one event on a different topic (`iam.tenant.events`, owned by the Realm Provisioner — LLD §7.1). The two directions are unrelated topics/registries and are kept visually distinct: `api/asyncapi.yaml` tags every message and operation `published` or `consumed` via `components.tags`, and the `GET /asyncapi` viewer renders them as separate "Published Messages" / "Consumed Messages" sections rather than one undifferentiated list (see Developer tools below).
+This service is a producer for the five events above and, separately, a **consumer** for exactly one event on a different topic (`iam.tenant.events`, owned by the Realm Provisioner — LLD §7.1). The two directions are unrelated topics/registries and are kept visually distinct: `api/asyncapi.yaml` tags every message and operation `published` or `consumed` via `components.tags`, and the `GET /asyncapi` viewer renders them as separate "Published Messages" / "Consumed Messages" sections rather than one undifferentiated list (see Developer tools below).
 
 | Type (`EventType` SNS attribute) | Producer | Queue this service owns | Data key fields | Drives |
 |------|------|------|--------------------|---------------|

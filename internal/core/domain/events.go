@@ -2,7 +2,7 @@ package domain
 
 import "time"
 
-// The four published event types, PascalCase — matching the HLD's Event
+// The five published event types, PascalCase — matching the HLD's Event
 // Catalog (§9.4) verbatim, and every sibling IAM service's convention
 // (iam-delegation's DelegationStarted, iam-realm-provisioner's
 // TenantOffboarded, etc.). The constant value IS the Glue schema name — no
@@ -12,6 +12,7 @@ import "time"
 const (
 	EventUserProvisioned         = "UserProvisioned"
 	EventUserUpdated             = "UserUpdated"
+	EventUserStatusChanged       = "UserStatusChanged"
 	EventUserAvailabilityChanged = "UserAvailabilityChanged"
 	EventUserDeleted             = "UserDeleted"
 )
@@ -110,6 +111,16 @@ type UserUpdatedPayload struct {
 	// what the status changed TO from ChangedFields alone, and status is not
 	// otherwise queryable from this event.
 	Status *UserStatus `json:"status,omitempty" validate:"omitempty,oneof=active disabled deleted"`
+}
+
+// UserStatusChangedPayload is emitted co-transactionally with UserUpdated
+// whenever a user's status field transitions. delegation-cascade-q subscribes
+// to this event type only, giving iam-delegation a precise SNS-level filter
+// with no consumer-side guard needed.
+type UserStatusChangedPayload struct {
+	UserID         UserID     `json:"user_id"          validate:"required"`
+	PreviousStatus UserStatus `json:"previous_status"  validate:"required,oneof=active disabled deleted"`
+	NewStatus      UserStatus `json:"new_status"        validate:"required,oneof=active disabled deleted"`
 }
 
 type UserAvailabilityChangedPayload struct {

@@ -85,10 +85,8 @@ help:
 	@echo "  make pin-base-images  - fetch SHA digests and pin Dockerfile base images"
 	@echo ""
 	@echo "Schema governance (platform-schemagov 0.4):"
-	@echo "  make schema-pull      - pull the schema-gov Docker image"
-	@echo "  make schema-validate  - validate AsyncAPI + event schemas — 8 passes (no AWS required)"
-	@echo "  make schema-diff      - diff two schema files: CURRENT=<path> PROPOSED=<path>"
-	@echo "  make schema-register  - register event schemas to Glue (requires AWS/floci)"
+	@echo " 
+	 - register event schemas to Glue (requires AWS/floci)"
 	@echo "  make schema-verify    - pre-deploy check: each produced schema definition registered + AVAILABLE (requires AWS)"
 	@echo "  make schema-prune     - dry-run: list orphaned Glue schemas (requires AWS)"
 

@@ -116,6 +116,7 @@ Return hits + DB rows in request order
 |------|--------------|----------------|
 | `UserProvisioned` | First-time user created (endpoint 15) | Audit |
 | `UserUpdated` | Profile/preferences changed | Audit; AuthZ Enrichment (if email changed) |
+| `UserStatusChanged` | Status field transitions (co-emitted with `UserUpdated`) | Delegation Service (`delegation-cascade-q`) |
 | `UserAvailabilityChanged` | Availability/OOO set | Workflow Service (reassignment), AuthZ |
 | `UserDeleted` | Soft-delete + PII scrub (endpoint 17) | Audit, AuthZ, Workflow (safety-net) |
 
@@ -126,6 +127,7 @@ Return hits + DB rows in request order
 | `user-audit-q` | `user-audit-q-dlq` | all event types (no filter) |
 | `user-authz-q` | `user-authz-q-dlq` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` |
 | `user-wf-q` | `user-wf-q-dlq` | `UserAvailabilityChanged`, `UserDeleted` |
+| `delegation-cascade-q` | `delegation-cascade-q-dlq` | `UserStatusChanged` |
 
 In production each consuming service owns its queue; `init-floci.sh` creates them so the full publish → fan-out pipeline works in local dev without running the consuming services.
 

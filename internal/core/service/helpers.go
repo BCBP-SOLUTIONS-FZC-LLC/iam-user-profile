@@ -107,6 +107,25 @@ func buildUserUpdatedEvent(ctx context.Context, u *domain.User, changedFields []
 	}
 }
 
+func buildUserStatusChangedEvent(ctx context.Context, u *domain.User, previousStatus domain.UserStatus) *domain.DomainEvent {
+	return &domain.DomainEvent{
+		ID:      uuid.New().String(),
+		Type:    domain.EventUserStatusChanged,
+		Subject: u.ID.String(),
+		Actor:   actorFromContext(ctx),
+		TenantID:   u.TenantID,
+		UserID:     u.ID,
+		OccurredAt: time.Now().UTC(),
+		Data: domain.UserStatusChangedPayload{
+			UserID:         u.ID,
+			PreviousStatus: previousStatus,
+			NewStatus:      u.Status,
+		},
+		IPAddress: ipAddressFromContext(ctx),
+		UserAgent: userAgentFromContext(ctx),
+	}
+}
+
 func buildUserProvisionedEvent(ctx context.Context, u *domain.User) *domain.DomainEvent {
 	return &domain.DomainEvent{
 		ID:         uuid.New().String(),
