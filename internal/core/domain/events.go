@@ -25,9 +25,10 @@ const ActorSystem = "iam-system"
 // These queues are owned by their respective consuming services; this service publishes
 // to the SNS topic only. Constants are informational — used in documentation and tests.
 const (
-	QueueAuditLog = "user-audit-q" // Audit Log Service — all four event types
-	QueueAuthZ    = "user-authz-q" // AuthZ Enrichment — UserUpdated, UserAvailabilityChanged, UserDeleted
-	QueueWorkflow = "user-wf-q"    // Workflow Service — UserAvailabilityChanged, UserDeleted
+	QueueAuditLog          = "user-audit-q"         // Audit Log Service — all five event types
+	QueueAuthZ             = "user-authz-q"         // AuthZ Enrichment — UserUpdated, UserAvailabilityChanged, UserDeleted
+	QueueWorkflow          = "user-wf-q"            // Workflow Service — UserAvailabilityChanged, UserDeleted
+	QueueDelegationCascade = "delegation-cascade-q" // Delegation Service — UserStatusChanged only
 )
 
 // ProcessedEventsConsumer is the frozen processed_events.consumer value for

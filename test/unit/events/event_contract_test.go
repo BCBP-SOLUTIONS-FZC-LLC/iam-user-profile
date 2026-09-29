@@ -28,6 +28,7 @@ func TestEventTypeConstants_MatchAsyncAPISpec(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, "UserProvisioned", domain.EventUserProvisioned)
 	assert.Equal(t, "UserUpdated", domain.EventUserUpdated)
+	assert.Equal(t, "UserStatusChanged", domain.EventUserStatusChanged)
 	assert.Equal(t, "UserAvailabilityChanged", domain.EventUserAvailabilityChanged)
 	assert.Equal(t, "UserDeleted", domain.EventUserDeleted)
 }
@@ -39,14 +40,16 @@ func TestQueueNameConstants_MatchAsyncAPIFanOut(t *testing.T) {
 	assert.Equal(t, "user-audit-q", domain.QueueAuditLog)
 	assert.Equal(t, "user-authz-q", domain.QueueAuthZ)
 	assert.Equal(t, "user-wf-q", domain.QueueWorkflow)
+	assert.Equal(t, "delegation-cascade-q", domain.QueueDelegationCascade)
 }
 
 // ── EVT-03: SNS filter routing — which queues receive each event type ──────────
 // Encodes the routing table from api/asyncapi.yaml:
 //
-//	user-audit-q   : ALL four event types (no filter)
-//	user-authz-q   : UserUpdated, UserAvailabilityChanged, UserDeleted
-//	user-wf-q      : UserAvailabilityChanged, UserDeleted
+//	user-audit-q          : ALL five event types (no filter)
+//	user-authz-q          : UserUpdated, UserAvailabilityChanged, UserDeleted
+//	user-wf-q             : UserAvailabilityChanged, UserDeleted
+//	delegation-cascade-q  : UserStatusChanged only
 //
 // This test documents the contract; actual SNS filter enforcement is validated
 // by TestE2E_SNSFilterPolicies_QueueRouting (e2e build tag, requires Docker).
@@ -55,10 +58,11 @@ func TestSNSFilterRouting_AuditQueue_ReceivesAllEventTypes(t *testing.T) {
 	allEventTypes := []string{
 		domain.EventUserProvisioned,
 		domain.EventUserUpdated,
+		domain.EventUserStatusChanged,
 		domain.EventUserAvailabilityChanged,
 		domain.EventUserDeleted,
 	}
-	// user-audit-q has NO filter — all four types must arrive
+	// user-audit-q has NO filter — all five types must arrive
 	for _, et := range allEventTypes {
 		assert.NotEmpty(t, et, "all event type strings must be non-empty for audit queue routing")
 	}
@@ -617,7 +621,8 @@ func TestPatchIdentity_Username_ChangedFieldsContainsUsername(t *testing.T) {
 	assert.Contains(t, payload.ChangedFields, domain.FieldUsername)
 }
 
-// ── EVT-24: PatchIdentity status disabled → changed_fields contains status ─────
+// ── EVT-24: PatchIdentity status disabled → UserUpdated with changed_fields=["status"] ──
+// AND co-emits UserStatusChanged (EVT-25). Status change produces exactly 2 events.
 func TestPatchIdentity_StatusDisabled_ChangedFieldsContainsStatus(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
@@ -636,16 +641,78 @@ func TestPatchIdentity_StatusDisabled_ChangedFieldsContainsStatus(t *testing.T) 
 	require.NoError(t, err)
 
 	events := pub.Events()
-	require.Len(t, events, 1)
+	require.Len(t, events, 2, "status change must emit exactly 2 events: UserUpdated + UserStatusChanged")
+
+	// First event: UserUpdated with status in changed_fields
+	require.Equal(t, domain.EventUserUpdated, events[0].Type)
 	payload, ok := events[0].Data.(domain.UserUpdatedPayload)
 	require.True(t, ok)
 	assert.Contains(t, payload.ChangedFields, domain.FieldStatus,
 		"changed_fields must contain status when user was disabled via PatchIdentity")
-	// Bug 2 contract gap: changed_fields alone only says status changed, not
-	// what it changed TO. A consumer (e.g. the Delegation Service reacting
-	// to a delegate being disabled) needs the new value itself.
 	require.NotNil(t, payload.Status, "payload.Status must carry the new value when status is in changed_fields")
 	assert.Equal(t, domain.UserStatusDisabled, *payload.Status)
+
+	// Second event: UserStatusChanged (for delegation-cascade-q precise filter)
+	require.Equal(t, domain.EventUserStatusChanged, events[1].Type)
+}
+
+// ── EVT-25: PatchIdentity status → UserStatusChanged payload has previous/new status ──
+// UserStatusChanged is the precise event delegation-cascade-q subscribes to.
+// Carries both previous_status and new_status so iam-delegation can react to
+// the transition without a consumer-side changed_fields guard.
+func TestPatchIdentity_StatusChange_UserStatusChangedPayload(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.Status = domain.UserStatusActive
+	repo.users[userID] = u
+
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(
+		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	status := domain.UserStatusDisabled
+	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, Status: &status,
+	})
+	require.NoError(t, err)
+
+	events := pub.Events()
+	require.Len(t, events, 2)
+	scPayload, ok := events[1].Data.(domain.UserStatusChangedPayload)
+	require.True(t, ok, "second event Data must be UserStatusChangedPayload")
+	assert.Equal(t, userID, scPayload.UserID)
+	assert.Equal(t, domain.UserStatusActive, scPayload.PreviousStatus,
+		"previous_status must be the status before the change")
+	assert.Equal(t, domain.UserStatusDisabled, scPayload.NewStatus,
+		"new_status must be the status after the change")
+}
+
+// ── EVT-26: Non-status PatchIdentity → no UserStatusChanged emitted ───────────
+// Only status field changes produce UserStatusChanged; phone/display_name/etc. must not.
+func TestPatchIdentity_NonStatusChange_NoUserStatusChangedEmitted(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(
+		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	newUsername := "newusername2"
+	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, Username: &newUsername,
+	})
+	require.NoError(t, err)
+
+	for _, e := range pub.Events() {
+		assert.NotEqual(t, domain.EventUserStatusChanged, e.Type,
+			"UserStatusChanged must not be emitted when only non-status fields change")
+	}
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
