@@ -50,7 +50,7 @@ info:
          version won't resolve.
       3. Verify the pod IAM role has glue:GetSchemaByDefinition on GLUE_REGISTRY_ARN.
       4. Fix the root cause — the pod will recover automatically on the next restart.
-    Alert on outbox_dead_letters_total for events that fail after a successful startup.
+    Alert on platform_dlq_messages_total{operation="outbox_publish"} for events that fail after a successful startup.
 
     ── Message Size Limit ───────────────────────────────────────────────────────
     SNS hard limit: 256 KB per message (total wire size including the 18-byte Glue
@@ -776,7 +776,7 @@ operations:
         The platform-events outbox runner retries failed SNS publishes with
         exponential backoff (initial 1 s, doubles each attempt, capped at 5 min).
         Events that exhaust all retries are moved to the outbox_dead_letters table
-        and increment the outbox_dead_letters_total Prometheus counter. Alert on
+        and increment the platform_dlq_messages_total{operation="outbox_publish"} Prometheus counter. Alert on
         this counter so dead-lettered events are investigated promptly.
 
       SNS → SQS subscriber:

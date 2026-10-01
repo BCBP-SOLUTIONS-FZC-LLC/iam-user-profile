@@ -1,15 +1,25 @@
 # Prometheus alerting rules for the iam-user-profile application.
 #
-# HTTP request metrics (http_request_duration_seconds, http_requests_total) are
-# emitted by platform-gincommon. Business event counters (iam_*_total) are
-# registered in internal/adapter/outbound/metrics/business.go.
+# HTTP request metrics (platform_http_request_duration_seconds,
+# platform_http_requests_total) are emitted by platform-gincommon. Outbox
+# metrics (platform_dlq_messages_total, platform_outbox_*) are emitted by
+# platform-events. Business event counters (iam_*_total) and the Tier 1
+# consumer counters (platform_messages_*) are registered in
+# internal/adapter/outbound/metrics/business.go.
 #
 # Deploy via PrometheusRule CRD (kube-prometheus-stack) or include in a
 # Prometheus --rule-files directory.
 #
-# Labels on all HTTP metrics (from platform-gincommon v1.3.0+):
+# Identity labels on every metric (Enterprise Platform Observability Standard):
+#   domain       — "iam"
 #   service      — "iam-user-profile"
-#   method       — HTTP method
+#   environment  — APP_ENV: local | dev | test | staging | prod
+# Aggregations keep {domain, service, environment} so the alerts stay
+# per-environment when one Prometheus scrapes several environments. There is
+# no `version` label (only on platform_build_info).
+#
+# Additional labels on the HTTP metrics:
+#   method       — HTTP method (non-standard methods are "OTHER")
 #   route        — route pattern (e.g. /api/v1/users/:id)
 #   status_class — aggregated HTTP status class: "2xx", "4xx", "5xx"
 #   error_class  — error class string (empty for 2xx)
@@ -56,14 +66,20 @@ groups:
       # ── HTTP 5xx error rate ───────────────────────────────────────────────────
       - alert: IAMUserProfileHighErrorRate
         expr: |
-          sum(rate(http_requests_total{job="iam-user-profile", status_class="5xx"}[5m]))
+          sum by (domain, service, environment) (
+            rate(platform_http_requests_total{job="iam-user-profile", domain="iam", status_class="5xx"}[5m])
+          )
             /
-          sum(rate(http_requests_total{job="iam-user-profile"}[5m]))
+          sum by (domain, service, environment) (
+            rate(platform_http_requests_total{job="iam-user-profile", domain="iam"}[5m])
+          )
           > 0.05
         for: 5m
         labels:
           severity: warning
           team: platform
+          # platform_http_* is status "proposed" in the Platform Observability Registry.
+          metric_status: proposed
         annotations:
           summary: iam-user-profile 5xx error rate above 5%
           description: >-
@@ -74,14 +90,20 @@ groups:
       # ── HTTP 5xx error rate — critical ────────────────────────────────────────
       - alert: IAMUserProfileCriticalErrorRate
         expr: |
-          sum(rate(http_requests_total{job="iam-user-profile", status_class="5xx"}[5m]))
+          sum by (domain, service, environment) (
+            rate(platform_http_requests_total{job="iam-user-profile", domain="iam", status_class="5xx"}[5m])
+          )
             /
-          sum(rate(http_requests_total{job="iam-user-profile"}[5m]))
+          sum by (domain, service, environment) (
+            rate(platform_http_requests_total{job="iam-user-profile", domain="iam"}[5m])
+          )
           > 0.20
         for: 2m
         labels:
           severity: critical
           team: platform
+          # platform_http_* is status "proposed" in the Platform Observability Registry.
+          metric_status: proposed
         annotations:
           summary: iam-user-profile 5xx error rate above 20%
           description: >-
@@ -96,14 +118,16 @@ groups:
       - alert: IAMUserProfileHighLatency
         expr: |
           histogram_quantile(0.99,
-            sum by (le) (
-              rate(http_request_duration_seconds_bucket{job="iam-user-profile"}[5m])
+            sum by (domain, service, environment, le) (
+              rate(platform_http_request_duration_seconds_bucket{job="iam-user-profile", domain="iam"}[5m])
             )
           ) > 2.0
         for: 10m
         labels:
           severity: warning
           team: platform
+          # platform_http_* is status "proposed" in the Platform Observability Registry.
+          metric_status: proposed
         annotations:
           summary: iam-user-profile p99 latency above 2s
           description: >-
@@ -116,14 +140,16 @@ groups:
       - alert: IAMUserProfileCriticalLatency
         expr: |
           histogram_quantile(0.99,
-            sum by (le) (
-              rate(http_request_duration_seconds_bucket{job="iam-user-profile"}[5m])
+            sum by (domain, service, environment, le) (
+              rate(platform_http_request_duration_seconds_bucket{job="iam-user-profile", domain="iam"}[5m])
             )
           ) > 25.0
         for: 5m
         labels:
           severity: critical
           team: platform
+          # platform_http_* is status "proposed" in the Platform Observability Registry.
+          metric_status: proposed
         annotations:
           summary: iam-user-profile p99 latency above 25s — approaching timeout
           description: >-
@@ -135,18 +161,32 @@ groups:
     rules:
 
       # ── Outbox events stuck ───────────────────────────────────────────────────
-      # Outbox events that have exceeded max attempts remain in the table indefinitely
-      # (dead-letter pattern). A growing count means SNS is unreachable or the
+      # Outbox events that have exceeded max attempts are moved to
+      # outbox_dead_letters (dead-letter pattern) and counted by platform-events
+      # as platform_dlq_messages_total{operation="outbox_publish",
+      # reason="max_attempts"}. A growing count means SNS is unreachable or the
       # outbox runner is not draining.
+      # The counter is keyed by event_type, so it cannot be pre-created at 0:
+      # the first dead-letter of an event_type since pod start is born at 1 and
+      # increase() alone reports 0 for it. The `unless last_over_time(...)`
+      # branch counts such newly-born series (platform-events' own pattern).
       - alert: IAMUserProfileOutboxStuck
         expr: |
-          increase(outbox_dead_letters_total[30m]) > 0
+          sum by (domain, service, environment) (
+            (
+              platform_dlq_messages_total{domain="iam", service="iam-user-profile", operation="outbox_publish"}
+                unless
+              last_over_time(platform_dlq_messages_total{domain="iam", service="iam-user-profile", operation="outbox_publish"}[1h] offset 30m)
+            )
+              or
+            increase(platform_dlq_messages_total{domain="iam", service="iam-user-profile", operation="outbox_publish"}[30m])
+          ) > 0
         for: 15m
         labels:
           severity: warning
           team: platform
         annotations:
-          summary: iam-user-profile outbox events moved to dead-letter queue
+          summary: iam-user-profile outbox events moved to dead-letter queue ({{ $labels.environment }})
           description: >-
             One or more outbox events have been moved to the dead-letter queue
             (max retry attempts exceeded). Check the outbox runner logs for SNS
@@ -179,7 +219,7 @@ groups:
       # Labels: domain="iam", service="iam-user-profile", environment, queue, event_type.
       - alert: IAMUserProfileConsumerHandlerFailing
         expr: |
-          sum by (queue, event_type) (
+          sum by (domain, service, environment, queue, event_type) (
             rate(platform_messages_failed_total{
               domain="iam",
               service="iam-user-profile"
@@ -203,14 +243,14 @@ groups:
       # Compares received vs processed over a 10-minute window.
       - alert: IAMUserProfileConsumerNotProcessing
         expr: |
-          sum by (queue) (
+          sum by (domain, service, environment, queue) (
             increase(platform_messages_received_total{
               domain="iam",
               service="iam-user-profile"
             }[10m])
           ) > 0
           and
-          sum by (queue) (
+          sum by (domain, service, environment, queue) (
             increase(platform_messages_processed_total{
               domain="iam",
               service="iam-user-profile"

@@ -68,7 +68,8 @@ signatureErasure:
       memory: "256Mi"
 
 env:
-  APP_ENV: "production"
+  APP_ENV: "prod"
+  OBSERVABILITY_DOMAIN: "iam"
   APP_PORT: "8080"
   METRICS_PORT: "9090"
   PG_SSLMODE: "require"

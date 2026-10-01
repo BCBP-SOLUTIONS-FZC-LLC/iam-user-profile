@@ -9,7 +9,7 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/trace"
@@ -196,7 +196,7 @@ func handleError(c *gin.Context, err error, log HandlerLogger) {
 	}
 	log.Error("unhandled error", errorLogFields(c, err, "internal_error", http.StatusInternalServerError))
 	msg := "an unexpected error occurred"
-	if appEnv := os.Getenv("APP_ENV"); appEnv == "dev" || appEnv == "development" || appEnv == "local" {
+	if appEnv := os.Getenv("APP_ENV"); appEnv == "dev" || appEnv == "local" {
 		msg = err.Error()
 	}
 	c.AbortWithStatusJSON(http.StatusInternalServerError, newErrorResponse(c, "internal_error", msg, nil))

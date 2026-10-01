@@ -35,14 +35,14 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 
-	eventcfg "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/config"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
+	eventcfg "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/config"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/outbox"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/logger"
-	pgmigrate "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/migrate"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgmetrics"
+	pgmigrate "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/migrate"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgmetrics"
 )
 
 func main() {
@@ -76,22 +76,45 @@ func main() {
 		Logger:       log,
 		ServiceName:  serviceName,
 		BuildVersion: buildVersion,
+		// Observability identity (Enterprise Platform Observability Standard):
+		// every collector carries {domain, service, environment}. Domain is
+		// fixed for every IAM service; Environment must be one of
+		// local/dev/test/staging/prod, or ObservabilityMiddlewares panics.
+		Domain:      metrics.ObservabilityDomain,
+		Environment: appEnv,
 	}
 	// ObservabilityMiddlewares is gincommon's public metrics-init API. Call
 	// it here (before any collector registration) so business / events /
 	// pgcommon metrics land on gincommon.MetricsRegisterer with matching
-	// {service, version} const labels. NewRouter applies the same middleware
-	// slice to the Gin engine; metrics.Init is sync.Once.
+	// {domain, service, environment} const labels. NewRouter applies the same
+	// middleware slice to the Gin engine; metrics.Init is sync.Once.
 	_ = gincommon.ObservabilityMiddlewares(cfg)
 
 	metrics.Register()
 
 	// platform-events outbox/publish/consume metrics and platform-pgcommon
 	// query/pool metrics share gincommon's registerer so a single /metrics
-	// scrape serves HTTP + business + outbox + pg collectors together.
+	// scrape serves HTTP + business + outbox + pg collectors together. Both
+	// libraries take the identity gincommon resolved, so all three report the
+	// same {domain, service, environment}. pgmetrics must be initialised before
+	// any pgcommon.NewPool call: NewPool registers the pool gauges only when
+	// the metrics are already initialised.
 	metricsReg := gincommon.MetricsRegisterer()
-	events.InitWithRegisterer(serviceName, buildVersion, metricsReg)
-	pgmetrics.InitWithRegisterer(serviceName, buildVersion, metricsReg)
+	identity := gincommon.MetricsConstLabels()
+	eventWarnings, err := events.InitMetrics(events.MetricsIdentityFromLabels(identity), metricsReg)
+	if err != nil {
+		panic(fmt.Sprintf("init platform-events metrics: %v", err))
+	}
+	for _, w := range eventWarnings {
+		log.Warn("platform-events metric not registered", map[string]interface{}{"metric": w.Metric, "error": w.Error()})
+	}
+	pgWarningsReg, err := pgmetrics.InitWithIdentity(pgmetrics.IdentityFromLabels(identity), metricsReg)
+	if err != nil {
+		panic(fmt.Sprintf("init platform-pgcommon metrics: %v", err))
+	}
+	for _, w := range pgWarningsReg {
+		log.Warn("platform-pgcommon metric not registered", map[string]interface{}{"metric": w.Metric, "error": w.Error()})
+	}
 
 	// 3. Database — pgcommon.ConfigFromEnv reads DATABASE_URL/PG_* directly so
 	// pool sizing, PgBouncer mode, and DSN assembly have exactly one
@@ -442,7 +465,7 @@ func main() {
 	//
 	// HandlerFor uses gincommon.MetricsRegisterer() (cast to Gatherer — safe
 	// because both prometheus.DefaultRegisterer and the isolated registry
-	// created by InitWithRegisterer implement prometheus.Gatherer) so the
+	// gincommon installs in tests implement prometheus.Gatherer) so the
 	// /metrics endpoint serves from the same registry that all business metrics
 	// (metrics.Register), gincommon middleware metrics, pgcommon, and
 	// platform-events all register into. This is the "pass through
@@ -689,7 +712,7 @@ func validateRequiredEnv(appEnv string) {
 		if os.Getenv(r.key) != "" {
 			continue
 		}
-		if r.devOK && (appEnv == "dev" || appEnv == "development" || appEnv == "local" || appEnv == "test") {
+		if r.devOK && (appEnv == "dev" || appEnv == "local" || appEnv == "test") {
 			continue
 		}
 		missing = append(missing, r.key+": "+r.reason)
@@ -712,7 +735,7 @@ func validateRequiredEnv(appEnv string) {
 
 	// Enforce TLS on the Valkey connection in production/staging. A plaintext
 	// connection exposes session tokens and idempotency keys on the network.
-	isProd := appEnv == "production" || appEnv == "staging"
+	isProd := appEnv == "prod" || appEnv == "staging"
 	if isProd {
 		if valkeyURL := os.Getenv("VALKEY_URL"); valkeyURL != "" && !strings.HasPrefix(valkeyURL, "rediss://") {
 			missing = append(missing, "VALKEY_URL: must use rediss:// scheme in production/staging for TLS — got a plaintext URL")

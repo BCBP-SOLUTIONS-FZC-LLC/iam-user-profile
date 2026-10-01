@@ -43,14 +43,20 @@ spec:
       rules:
         - alert: IAMUserProfileHighErrorRate
           expr: |
-            sum(rate(http_requests_total{job={{ include "iam-user-profile.fullname" . | quote }}, status_class="5xx"}[5m]))
+            sum by (domain, service, environment) (
+              rate(platform_http_requests_total{job={{ include "iam-user-profile.fullname" . | quote }}, domain="iam", status_class="5xx"}[5m])
+            )
               /
-            sum(rate(http_requests_total{job={{ include "iam-user-profile.fullname" . | quote }}}[5m]))
+            sum by (domain, service, environment) (
+              rate(platform_http_requests_total{job={{ include "iam-user-profile.fullname" . | quote }}, domain="iam"}[5m])
+            )
             > 0.05
           for: 5m
           labels:
             severity: warning
             team: platform
+            # platform_http_* is status "proposed" in the Platform Observability Registry.
+            metric_status: proposed
           annotations:
             summary: iam-user-profile 5xx error rate above 5%
             description: >-
@@ -60,14 +66,20 @@ spec:
 
         - alert: IAMUserProfileCriticalErrorRate
           expr: |
-            sum(rate(http_requests_total{job={{ include "iam-user-profile.fullname" . | quote }}, status_class="5xx"}[5m]))
+            sum by (domain, service, environment) (
+              rate(platform_http_requests_total{job={{ include "iam-user-profile.fullname" . | quote }}, domain="iam", status_class="5xx"}[5m])
+            )
               /
-            sum(rate(http_requests_total{job={{ include "iam-user-profile.fullname" . | quote }}}[5m]))
+            sum by (domain, service, environment) (
+              rate(platform_http_requests_total{job={{ include "iam-user-profile.fullname" . | quote }}, domain="iam"}[5m])
+            )
             > 0.20
           for: 2m
           labels:
             severity: critical
             team: platform
+            # platform_http_* is status "proposed" in the Platform Observability Registry.
+            metric_status: proposed
           annotations:
             summary: iam-user-profile 5xx error rate above 20%
             description: >-
@@ -80,14 +92,16 @@ spec:
         - alert: IAMUserProfileHighLatency
           expr: |
             histogram_quantile(0.99,
-              sum by (le) (
-                rate(http_request_duration_seconds_bucket{job={{ include "iam-user-profile.fullname" . | quote }}}[5m])
+              sum by (domain, service, environment, le) (
+                rate(platform_http_request_duration_seconds_bucket{job={{ include "iam-user-profile.fullname" . | quote }}, domain="iam"}[5m])
               )
             ) > 2.0
           for: 10m
           labels:
             severity: warning
             team: platform
+            # platform_http_* is status "proposed" in the Platform Observability Registry.
+            metric_status: proposed
           annotations:
             summary: iam-user-profile p99 latency above 2s
             description: >-
@@ -98,14 +112,16 @@ spec:
         - alert: IAMUserProfileCriticalLatency
           expr: |
             histogram_quantile(0.99,
-              sum by (le) (
-                rate(http_request_duration_seconds_bucket{job={{ include "iam-user-profile.fullname" . | quote }}}[5m])
+              sum by (domain, service, environment, le) (
+                rate(platform_http_request_duration_seconds_bucket{job={{ include "iam-user-profile.fullname" . | quote }}, domain="iam"}[5m])
               )
             ) > 25.0
           for: 5m
           labels:
             severity: critical
             team: platform
+            # platform_http_* is status "proposed" in the Platform Observability Registry.
+            metric_status: proposed
           annotations:
             summary: iam-user-profile p99 latency above 25s — approaching timeout
             description: >-
@@ -114,9 +130,22 @@ spec:
 
     - name: iam_user_profile_outbox
       rules:
+        # Outbox dead-letters are counted by platform-events as
+        # platform_dlq_messages_total{operation="outbox_publish", reason="max_attempts"}.
+        # Keyed by event_type, so a series is born at 1: the `unless
+        # last_over_time(...)` branch counts newly-born series that increase()
+        # alone would miss.
         - alert: IAMUserProfileOutboxStuck
           expr: |
-            increase(outbox_dead_letters_total[30m]) > 0
+            sum by (domain, service, environment) (
+              (
+                platform_dlq_messages_total{domain="iam", service={{ include "iam-user-profile.fullname" . | quote }}, operation="outbox_publish"}
+                  unless
+                last_over_time(platform_dlq_messages_total{domain="iam", service={{ include "iam-user-profile.fullname" . | quote }}, operation="outbox_publish"}[1h] offset 30m)
+              )
+                or
+              increase(platform_dlq_messages_total{domain="iam", service={{ include "iam-user-profile.fullname" . | quote }}, operation="outbox_publish"}[30m])
+            ) > 0
           for: 15m
           labels:
             severity: warning
@@ -285,7 +314,7 @@ spec:
       rules:
         - alert: IAMUserProfileConsumerHandlerFailing
           expr: |
-            sum by (queue, event_type) (
+            sum by (domain, service, environment, queue, event_type) (
               rate(platform_messages_failed_total{
                 domain="iam",
                 service={{ include "iam-user-profile.fullname" . | quote }}
@@ -306,14 +335,14 @@ spec:
 
         - alert: IAMUserProfileConsumerNotProcessing
           expr: |
-            sum by (queue) (
+            sum by (domain, service, environment, queue) (
               increase(platform_messages_received_total{
                 domain="iam",
                 service={{ include "iam-user-profile.fullname" . | quote }}
               }[10m])
             ) > 0
             and
-            sum by (queue) (
+            sum by (domain, service, environment, queue) (
               increase(platform_messages_processed_total{
                 domain="iam",
                 service={{ include "iam-user-profile.fullname" . | quote }}

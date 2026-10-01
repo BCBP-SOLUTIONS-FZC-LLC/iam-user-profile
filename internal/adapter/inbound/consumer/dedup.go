@@ -8,7 +8,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
 )
 
 // consumerMeta pairs a domain ProcessedEventsConsumer with its Tier 1
@@ -72,7 +72,7 @@ func handleWithMetrics(consumer domain.ProcessedEventsConsumer, envType string, 
 	q := queueLabel(consumer)
 	et := eventTypeLabel(consumer, envType)
 	if metrics.MessagesReceived != nil {
-		metrics.MessagesReceived.WithLabelValues(q, et).Inc()
+		metrics.MessagesReceived.WithLabelValues(q).Inc()
 	}
 	err := fn()
 	if err != nil {

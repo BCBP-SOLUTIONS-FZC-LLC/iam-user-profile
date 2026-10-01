@@ -33,7 +33,7 @@ graph TD
         valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only) · RateLimitIncr"]
         eventbus["eventbus/\nPublisher (port.EventPublisher, takes events.Codec) · ValidatingCodec (aka SchemaValidator)\nGlueCodec (events.Codec, wired via events.WithCodec at SNS-publish\ntime — the real Glue pair, distinct from Publisher's enqueue-time codec).\nNo-op case uses platform-events' own events.NoopCodec directly (no local duplicate)"]
         s3["s3/\nObjectStore — PresignPut · PresignGet · ComputeHash · Delete\nDeleteAllVersions (paginated, primary + replica)\nWithReplica(client, bucket) — LLD §8.7 K2 CRR erasure"]
-        metrics["metrics/\nbusiness.go — Enterprise Platform Observability Standard (3 tiers):\nTier 1 platform_* {domain=iam}: platform_messages_received_total · processed · failed · duplicate_messages\nTier 2 iam_*: iam_rls_violations_total{violation_type}\nTier 3 iam_user_profile_*: users_provisioned · users_deleted · availability_changes\nsignatures_uploaded · signatures_deleted · stale_idp_sync_skipped\nprovisional_users_stale (gauge) · signature_erasure_pending (gauge)\nsignature_erasure_pending_stale (gauge) · signature_erasure_failed{error_reason}\nAll carry {service,version,environment}; Tier 1 additionally {domain=iam}"]
+        metrics["metrics/\nbusiness.go — Enterprise Platform Observability Standard (3 tiers):\nTier 1 platform_* {domain=iam}: platform_messages_received_total · processed · failed · duplicate_messages\nTier 2 iam_*: iam_rls_violations_total{violation_type}\nTier 3 iam_user_profile_*: users_provisioned · users_deleted · availability_changes\nsignatures_uploaded · signatures_deleted · stale_idp_sync_skipped\nprovisional_users_stale (gauge) · signature_erasure_pending (gauge)\nsignature_erasure_pending_stale (gauge) · signature_erasure_failed{error_reason}\nAll carry {domain=iam,service,environment}"]
     end
 
     subgraph eventschema_grp["Generated Schemas  —  internal/eventschema/"]
@@ -680,20 +680,20 @@ Two observability concerns run per request: Prometheus metrics (synchronous, in-
 ```mermaid
 graph LR
     subgraph request["Per-request middleware"]
-        panic["PanicRecovery\n· defer recover()\n· log panic + stack\n· OTel error annotation\n· http_panic_total\n· return 500 JSON"]
+        panic["PanicRecovery\n· defer recover()\n· log panic + stack\n· OTel error annotation\n· platform_http_panics_total\n· return 500 JSON"]
         reqid["RequestID\n· read or generate UUID\n· echo X-Request-ID"]
         trace["Tracing\n· extract W3C traceparent\n· start OTel HTTP span\n· echo X-Trace-ID"]
-        metrics["Metrics\n· http_active_requests +1\n· defer: duration, sizes, status class"]
+        metrics["Metrics\n· platform_http_active_requests +1\n· defer: duration, sizes, status class"]
         logging["Logging\n· defer: http_request log\n· sanitize headers (≤256 bytes)"]
     end
 
     subgraph prom["Prometheus  →  /metrics"]
-        p1["http_requests_total"]
-        p2["http_request_duration_seconds"]
+        p1["platform_http_requests_total"]
+        p2["platform_http_request_duration_seconds"]
         p3["http_request/response_size_bytes"]
-        p4["http_active_requests"]
-        p5["http_panic_total"]
-        p6["build_info{service,version} = 1"]
+        p4["platform_http_active_requests"]
+        p5["platform_http_panics_total"]
+        p6["platform_build_info{version} = 1"]
         p7["iam_stale_idp_sync_skipped_total\n(PATCH /internal/users skipped\nbecause event_time <= last_idp_sync_at)"]
         p8["iam_provisional_users_stale\n(gauge — provisional=true rows\nolder than freshness threshold)"]
         p9["iam_signature_erasure_pending\n(gauge — rows with\nsignature_erasure_pending = true)"]
@@ -723,10 +723,10 @@ graph LR
 
 **Business metrics — Enterprise Platform Observability Standard (see `internal/adapter/outbound/metrics/business.go`):**
 
-All metrics carry `{service, version, environment}` const labels (injected centrally via `gincommonLabels()`). The `/metrics` endpoint is served via `promhttp.HandlerFor(gincommon.MetricsRegisterer(), ...)`.
+All metrics carry the `{domain, service, environment}` const labels (`domain="iam"`; injected centrally via `constLabels()` from `gincommon.MetricsConstLabels()`). The build version is only on `platform_build_info{version}`. The `/metrics` endpoint is served via `promhttp.HandlerFor(gincommon.MetricsRegisterer(), ...)`.
 
 **Tier 1 — `platform_*` (cross-domain, additionally carries `domain="iam"`):**
-- `platform_messages_received_total{queue, event_type}` — inbound SQS messages before dedup/dispatch. Emitted by `handleWithMetrics` in `consumer/dedup.go` for all consumers.
+- `platform_messages_received_total{queue}` — inbound SQS messages before dedup/dispatch. Emitted by `handleWithMetrics` in `consumer/dedup.go` for all consumers.
 - `platform_messages_processed_total{queue, event_type}` — handler completed successfully (incl. forward-compat acks).
 - `platform_messages_failed_total{queue, event_type, reason}` — handler error; `reason="handler_error"`.
 - `platform_duplicate_messages_total{queue, event_type}` — IDEMP-4 dedup hit; supersedes legacy Tier 3 counter during parallel-emit window.
@@ -1147,7 +1147,7 @@ STRIDE analysis of `iam-user-profile`. Threats marked **External** are dependenc
 
 ## Developer tools
 
-Two API documentation viewers are registered in `cmd/server/main.go` when `APP_ENV != "production"`. Both use the BCBP Solutions brand theme (purple→magenta→red gradient, Poppins font, dark/light mode toggle). Neither viewer imports from `core/` — they are pure inbound adapters.
+Two API documentation viewers are registered in `cmd/server/main.go` when `APP_ENV != "prod"`. Both use the BCBP Solutions brand theme (purple→magenta→red gradient, Poppins font, dark/light mode toggle). Neither viewer imports from `core/` — they are pure inbound adapters.
 
 | Handler | File | Route | Purpose |
 |---------|------|-------|---------|

@@ -27,18 +27,25 @@ type Pinger interface {
 }
 
 // DocsConfig controls whether — and how — the interactive docs surface
-// (Swagger UI, AsyncAPI catalog) is exposed. Outside production it's always
-// on; in production it's opt-in via Enabled and, if AuthToken is set, gated
+// (Swagger UI, AsyncAPI catalog) is exposed. Outside production
+// (APP_ENV=prod) it's always on; in production it's opt-in via Enabled and, if AuthToken is set, gated
 // behind a bearer token so the API surface isn't exposed to the open
 // internet by default.
 type DocsConfig struct {
+	// Environment is APP_ENV: one of local/dev/test/staging/prod (the
+	// platform observability vocabulary — gincommon rejects any other value).
 	Environment string
 	Enabled     bool
 	AuthToken   string
 }
 
+// envProd is the production APP_ENV value. "production" is not accepted by
+// platform-gincommon's observability identity, so the service cannot start
+// with it.
+const envProd = "prod"
+
 func (d DocsConfig) active() bool {
-	return d.Environment != "production" || d.Enabled
+	return d.Environment != envProd || d.Enabled
 }
 
 // RouterConfig bundles every dependency NewRouter needs: the already-built
@@ -202,7 +209,7 @@ func registerDocsRoutes(r *gin.Engine, cfg RouterConfig) {
 	}
 
 	var authMiddleware gin.HandlerFunc = func(c *gin.Context) { c.Next() }
-	if cfg.Docs.Environment == "production" {
+	if cfg.Docs.Environment == envProd {
 		// In production, gate docs behind a static bearer token. Leave
 		// AuthToken empty to skip the guard (logged as a warning — ensure
 		// the deployment is not internet-reachable).

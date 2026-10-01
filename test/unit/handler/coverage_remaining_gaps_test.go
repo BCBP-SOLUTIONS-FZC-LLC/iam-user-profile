@@ -142,7 +142,7 @@ func TestHandleError_DependencyUnavailable_Returns503(t *testing.T) {
 func productionDocsRouter(authToken string, logger gincommon.Config) inboundhttp.RouterConfig {
 	cfg := inboundhttp.RouterConfig{
 		Docs: inboundhttp.DocsConfig{
-			Environment: "production",
+			Environment: "prod",
 			Enabled:     true,
 			AuthToken:   authToken,
 		},
@@ -160,6 +160,7 @@ func TestProductionDocs_WithAuthToken_WrongToken_Returns401(t *testing.T) {
 	t.Parallel()
 
 	cfg := productionDocsRouter("super-secret", gincommon.Config{
+		Domain: "iam", Environment: "test",
 		ServiceName: "test", BuildVersion: "0.0.1",
 	})
 	router := inboundhttp.NewRouter(cfg)
@@ -181,6 +182,7 @@ func TestProductionDocs_WithAuthToken_CorrectToken_Returns200(t *testing.T) {
 
 	const token = "super-secret"
 	cfg := productionDocsRouter(token, gincommon.Config{
+		Domain: "iam", Environment: "test",
 		ServiceName: "test", BuildVersion: "0.0.1",
 	})
 	router := inboundhttp.NewRouter(cfg)
@@ -201,6 +203,7 @@ func TestProductionDocs_WithAuthToken_NoToken_Returns401(t *testing.T) {
 	t.Parallel()
 
 	cfg := productionDocsRouter("secret-token", gincommon.Config{
+		Domain: "iam", Environment: "test",
 		ServiceName: "test", BuildVersion: "0.0.1",
 	})
 	router := inboundhttp.NewRouter(cfg)
@@ -225,7 +228,7 @@ func TestProductionDocs_NoAuthToken_WithLogger_ServesUnauthenticated(t *testing.
 	// Since port.Logger is the same shape, we use a type that implements it.
 	cfg := inboundhttp.RouterConfig{
 		Docs: inboundhttp.DocsConfig{
-			Environment: "production",
+			Environment: "prod",
 			Enabled:     true,
 			AuthToken:   "", // no auth token → warn branch
 		},
@@ -233,6 +236,7 @@ func TestProductionDocs_NoAuthToken_WithLogger_ServesUnauthenticated(t *testing.
 		Cache:    &stubPinger{},
 		Outbox:   &stubPinger{},
 		GinConfig: gincommon.Config{
+			Domain: "iam", Environment: "test",
 			ServiceName:  "test",
 			BuildVersion: "0.0.1",
 			Logger:       nopLogger{}, // non-nil logger → triggers logger.Warn branch
@@ -258,7 +262,7 @@ func TestProductionDocs_NoAuthToken_NoLogger_ServesUnauthenticated(t *testing.T)
 
 	cfg := inboundhttp.RouterConfig{
 		Docs: inboundhttp.DocsConfig{
-			Environment: "production",
+			Environment: "prod",
 			Enabled:     true,
 			AuthToken:   "", // no auth token
 		},
@@ -266,6 +270,7 @@ func TestProductionDocs_NoAuthToken_NoLogger_ServesUnauthenticated(t *testing.T)
 		Cache:    &stubPinger{},
 		Outbox:   &stubPinger{},
 		GinConfig: gincommon.Config{
+			Domain: "iam", Environment: "test",
 			ServiceName:  "test",
 			BuildVersion: "0.0.1",
 			Logger:       nil, // nil → no warn logged

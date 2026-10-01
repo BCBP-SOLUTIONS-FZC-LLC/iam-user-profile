@@ -214,8 +214,8 @@ func TestRegister_Tier1_MessagesReceived_LabelSets(t *testing.T) {
 	for _, c := range cases {
 		q, et := c.queue, c.eventType
 		assert.NotPanics(t, func() {
-			metrics.MessagesReceived.WithLabelValues(q, et).Inc()
-		}, "MessagesReceived must accept queue=%q event_type=%q", q, et)
+			metrics.MessagesReceived.WithLabelValues(q).Inc()
+		}, "MessagesReceived must accept queue=%q (event_type %q is not a label)", q, et)
 	}
 }
 
@@ -254,7 +254,7 @@ func TestRegister_Tier1_MessagesFailed_LabelSets(t *testing.T) {
 }
 
 // TestRegister_Tier1_DuplicateMessages_LabelSets verifies DuplicateMessages
-// accepts the same {queue, event_type} pairs as MessagesReceived.
+// accepts the {queue, event_type} pairs the consumer wires.
 func TestRegister_Tier1_DuplicateMessages_LabelSets(t *testing.T) {
 	func() {
 		defer func() { recover() }() //nolint:errcheck

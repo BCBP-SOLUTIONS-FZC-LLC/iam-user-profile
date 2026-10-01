@@ -303,7 +303,10 @@ jobs:
             exit 0
           fi
           # status_class="5xx" matches the label emitted by platform-gincommon.
-          QUERY='sum(rate(http_requests_total{job=~".*iam-user-profile.*",status_class="5xx"}[2m]))/sum(rate(http_requests_total{job=~".*iam-user-profile.*"}[2m]))'
+          # platform_http_requests_total carries {domain, service, environment};
+          # the selector pins this service's production series (APP_ENV=prod).
+          # The metric is registry status "proposed" (metric_status: proposed).
+          QUERY='sum(rate(platform_http_requests_total{domain="iam",service="iam-user-profile",environment="prod",status_class="5xx"}[2m]))/sum(rate(platform_http_requests_total{domain="iam",service="iam-user-profile",environment="prod"}[2m]))'
           # Sleep AFTER confirming Prometheus is configured so the 2-minute window
           # only runs when there is actually something to measure.
           sleep 120

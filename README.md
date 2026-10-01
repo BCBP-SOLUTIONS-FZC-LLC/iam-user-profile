@@ -699,7 +699,7 @@ curl -i -X POST http://localhost:8080/api/v1/internal/users \
 
 ### Developer tools
 
-Two API documentation viewers are available when `APP_ENV` is not `production`. Both use the BCBP Solutions brand theme (gradient, Poppins font, dark/light mode toggle).
+Two API documentation viewers are available when `APP_ENV` is not `prod`. Both use the BCBP Solutions brand theme (gradient, Poppins font, dark/light mode toggle).
 
 | Tool | URL | Description |
 |------|-----|-------------|
@@ -998,7 +998,8 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | Variable | Example | Default | Purpose |
 |----------|---------|---------|---------|
 | `APP_NAME` | `iam-user-profile` | `iam-user-profile` | Prometheus label, OTel service name |
-| `APP_ENV` | `dev` / `prod` | `dev` | Zap log format; OTLP insecure default; controls whether dev tools (`/swagger`, `/asyncapi`) are served |
+| `APP_ENV` | `local` / `dev` / `test` / `staging` / `prod` | `dev` | Zap log format; OTLP insecure default; controls whether dev tools (`/swagger`, `/asyncapi`) are served; the `environment` label on every metric. Any other value (e.g. `production`, `development`) aborts startup |
+| `OBSERVABILITY_DOMAIN` | `iam` | `iam` (set in code) | `domain` label on every metric (Enterprise Platform Observability Standard); the code sets `Config.Domain="iam"` explicitly |
 | `ENV` | `dev` / `staging` / `prod` | (empty → `DEV`) | AsyncAPI viewer environment badge colour: green (`DEV`) / amber (`STAGING`) / red (`PROD`) |
 | `APP_PORT` | `8080` | `8080` | HTTP listen port (API) |
 | `METRICS_PORT` | `9090` | `9090` | `/metrics` listen port — a separate `http.Server` from `APP_PORT`, so a NetworkPolicy can grant Prometheus scrape access without also granting API access |
@@ -1015,7 +1016,7 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | `PG_MAX_CONNS` | `10` | `10` | Pool max connections |
 | `PG_MIN_CONNS` | `0` | `0` | Pool min idle connections |
 | `PG_SLOW_QUERY_THRESHOLD` | `200ms` | `200ms` | Log queries slower than this |
-| `VALKEY_URL` | `rediss://localhost:6379` | — | Valkey / Redis connection string. **Must use `rediss://` scheme in `production` and `staging`** — plaintext URL causes startup failure in those environments. |
+| `VALKEY_URL` | `rediss://localhost:6379` | — | Valkey / Redis connection string. **Must use `rediss://` scheme in `prod` and `staging` (`APP_ENV`)** — plaintext URL causes startup failure in those environments. |
 | `SNS_TOPIC_ARN` | `arn:aws:sns:...` | — | SNS topic for `iam-user-events` |
 | `SQS_QUEUE_URL` | `https://sqs...` | — | SQS queue URL (empty = consumer idle at MVP) |
 | `SQS_CONCURRENCY` | `2` | `2` | Concurrent message handler goroutines |
@@ -1051,8 +1052,8 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | `RAG_SERVICE_URL` | `http://localhost:8081` | — | RAG & Generation service (LLM model allow-list) |
 | `RAG_MODELS_CACHE_TTL` | `5m` | `5m` | Cache TTL for allowed model list |
 | `FALLBACK_LLM_MODELS` | `claude-sonnet-4-6,claude-haiku-4-5` | (built-in list) | Comma-separated override for the LLM model allow-list; used when RAG service is unavailable or returns no models |
-| `DOCS_AUTH_TOKEN` | `<random-secret>` | — | Bearer token required to access `/swagger` and `/asyncapi` in production (`APP_ENV=production`). If unset in production, developer tools are served unauthenticated (startup warning logged). |
-| `DOCS_ENABLED` | `true` / `false` | — | When `APP_ENV=production`, opt-in to serving `/swagger` and `/asyncapi` (requires `DOCS_AUTH_TOKEN` to be safe) |
+| `DOCS_AUTH_TOKEN` | `<random-secret>` | — | Bearer token required to access `/swagger` and `/asyncapi` in production (`APP_ENV=prod`). If unset in production, developer tools are served unauthenticated (startup warning logged). |
+| `DOCS_ENABLED` | `true` / `false` | — | When `APP_ENV=prod`, opt-in to serving `/swagger` and `/asyncapi` (requires `DOCS_AUTH_TOKEN` to be safe) |
 
 ---
 
@@ -1069,8 +1070,8 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | **Username normalisation** | Usernames are normalised to lowercase on ingest from the IdP. The service validator (`ValidateUsername`) enforces `[a-z0-9_-]{3,64}` after normalisation. |
 | **Credentials** | Credential values are stored as a comma-separated list with a restricted character set (`[a-zA-Z0-9\-/(). ]`). Values containing `@`, `+`, or control characters are rejected at the API layer. |
 | **Internal endpoints** | `/internal/*` routes require the `iam-system` role. Enforce this at the API gateway; never expose internal routes to the public internet. |
-| **Valkey TLS** | `VALKEY_URL` must use `rediss://` (TLS) scheme in `production` and `staging` environments. The service fails to start if a plaintext URL is detected in those environments. |
-| **Developer tools auth** | When `APP_ENV=production`, `/swagger` and `/asyncapi` routes require `Authorization: Bearer <DOCS_AUTH_TOKEN>`. If `DOCS_AUTH_TOKEN` is not set, a startup warning is logged and the routes are unauthenticated. Disable `DOCS_ENABLED` in production to eliminate the routes entirely. |
+| **Valkey TLS** | `VALKEY_URL` must use `rediss://` (TLS) scheme in `prod` and `staging` (`APP_ENV`) environments. The service fails to start if a plaintext URL is detected in those environments. |
+| **Developer tools auth** | When `APP_ENV=prod`, `/swagger` and `/asyncapi` routes require `Authorization: Bearer <DOCS_AUTH_TOKEN>`. If `DOCS_AUTH_TOKEN` is not set, a startup warning is logged and the routes are unauthenticated. Disable `DOCS_ENABLED` in production to eliminate the routes entirely. |
 
 ---
 

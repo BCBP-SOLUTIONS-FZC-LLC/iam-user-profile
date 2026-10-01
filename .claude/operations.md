@@ -44,17 +44,17 @@
 
 ## Metrics
 
-All metrics carry `{service, version, environment}` const labels injected centrally by `gincommonLabels()`. Tier 1 metrics additionally carry `domain="iam"` from `platformLabels()`. See `internal/adapter/outbound/metrics/business.go` for the full registry and the three-tier classification comment.
+All metrics carry the `{domain, service, environment}` const labels (`domain="iam"`) injected centrally by `constLabels()` from `gincommon.MetricsConstLabels()`; the build version is only on `platform_build_info{version}`. See `internal/adapter/outbound/metrics/business.go` for the full registry and the three-tier classification comment.
 
 - RED metrics per route (rate, errors, duration) from `gincommon` middleware.
-- `http_request_timeout_total` counter distinguishes timeout-induced 503s.
+- `platform_http_request_timeouts_total` counter distinguishes timeout-induced 503s.
 - `pgmetrics` query histograms; slow-query log at 200 ms threshold.
-- `outbox_leased_total`, `outbox_dead_letters_total` from `platform-events` (alert on DLQ rate > 0).
-- `events_oversized_event_type_label_total` (alert on rate > 0 — means event type string is malformed).
+- `platform_outbox_leased_events` and `platform_dlq_messages_total{operation="outbox_publish"}` from `platform-events` (alert on dead-letter increase > 0).
+- `platform_telemetry_label_overflow_total{label="event_type"}` (alert on rate > 0 — means an event type string is malformed or the event_type limit is too low).
 
 **Tier 1 — platform_\* (cross-domain, `{domain="iam", service, environment}`):**
 
-- `platform_messages_received_total{queue, event_type}` — inbound SQS messages pulled from a queue before dedup/dispatch. Labels: `queue` (`tenant_lifecycle`, `delegation_events`); `event_type` (wired type verbatim, else `"unknown"`).
+- `platform_messages_received_total{queue}` — inbound SQS messages pulled from a queue before dedup/dispatch. Label: `queue` (`tenant_lifecycle`, `delegation_events`) — the registry approves no `event_type` here.
 - `platform_messages_processed_total{queue, event_type}` — messages whose handler returned nil (includes forward-compat acks of unknown types).
 - `platform_messages_failed_total{queue, event_type, reason}` — messages whose handler returned an error and were left on the queue for redelivery. `reason="handler_error"` is the only value currently emitted (the `handleWithMetrics` wrapper hardcodes it; `dedup_lookup` and `mark_processed` are reserved for future differentiation).
 - `platform_duplicate_messages_total{queue, event_type}` — messages skipped because their envelope ID was already in `processed_events` (IDEMP-4). Supersedes the legacy Tier 3 counter during the parallel-emit window.

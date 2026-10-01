@@ -3,22 +3,21 @@
 //
 //   - Tier 1 (platform_*): cross-domain, identical semantics across IAM,
 //     Billing, Workflow, Tender Management, Notifications, Documents.
-//     Required labels: domain, service, environment (+ version from platform-gincommon).
 //     Example: platform_messages_processed_total{domain="iam", queue="tenant_lifecycle", event_type="TenantOffboarded"}.
 //
 //   - Tier 2 (iam_*): domain-shared, identical semantics across IAM services.
-//     Required labels: service, environment (+ version from platform-gincommon).
 //     Example: iam_rls_violations_total.
 //
 //   - Tier 3 (iam_user_profile_*): service-specific, owned by this team.
 //     Pattern: <domain>_<service>_<metric>.
 //     Example: iam_user_profile_users_provisioned_total.
 //
-// All metrics share the {service, version, environment} const labels injected
-// centrally via gincommonLabels(); Tier 1 metrics additionally carry domain="iam"
-// injected via platformLabels(). Instrumentation code cannot omit or misspell
-// those labels. HTTP request metrics (http_request_duration_seconds,
-// http_requests_total) are emitted separately by platform-gincommon.
+// Every tier carries the standard {domain, service, environment} const labels,
+// taken centrally from gincommon.MetricsConstLabels() (the identity
+// ObservabilityMiddlewares resolved), so instrumentation code cannot omit or
+// misspell them. The per-build version is only on platform_build_info. HTTP
+// request metrics (platform_http_request_duration_seconds,
+// platform_http_requests_total) are emitted separately by platform-gincommon.
 //
 // Backward compatibility: during the platform_duplicate_messages_total sunset
 // window, the legacy Tier 3 counter iam_user_profile_processed_events_duplicates_total
@@ -28,8 +27,6 @@
 package metrics
 
 import (
-	"maps"
-	"os"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -103,12 +100,14 @@ var (
 
 	// ── Tier 1 (platform_*) ────────────────────────────────────────────────────
 	// Cross-domain metrics with identical semantics platform-wide. Required
-	// labels: domain, service, environment (const, injected by platformLabels()).
+	// labels: domain, service, environment (const, injected by constLabels()).
 	// Additional labels come from the approved Platform Observability Registry.
 
 	// MessagesReceived counts inbound messages pulled off any subscribed queue,
 	// before any dedup or handler dispatch. `queue` is a stable short identifier
-	// (e.g. "tenant_lifecycle"); `event_type` is the envelope Type string.
+	// (e.g. "tenant_lifecycle"). The registry approves only `queue` for this
+	// metric (a message is counted before it is parsed), so there is no
+	// event_type label; break failures down via MessagesProcessed/MessagesFailed.
 	MessagesReceived *prometheus.CounterVec
 
 	// MessagesProcessed counts inbound messages that a handler processed to
@@ -131,51 +130,29 @@ var (
 	DuplicateMessages *prometheus.CounterVec
 )
 
-// domainIAM is the const `domain` label value stamped on every Tier 1
-// (platform_*) metric emitted by this service. All services in the IAM
-// subsystem MUST use "iam" so cross-service aggregation queries such as
+// ObservabilityDomain is the `domain` const label value of every metric this
+// service emits (gincommon.Config.Domain). All services in the IAM subsystem
+// MUST use "iam" so cross-service aggregation queries such as
 // sum by (domain) (rate(platform_messages_processed_total[5m])) remain valid.
-const domainIAM = "iam"
+const ObservabilityDomain = "iam"
 
-// gincommonLabels returns the platform const labels ({service, version} from
-// gincommon) extended with the required Tier 2/3 label `environment` (APP_ENV,
-// defaulting to "dev"). All business metrics use this set so label injection is
-// central and cannot be omitted by instrumentation code.
-// Returns nil (no const labels) when ObservabilityMiddlewares has not run yet —
-// unit tests that skip gincommon bootstrapping still register cleanly.
-func gincommonLabels() prometheus.Labels {
-	base := gincommon.MetricsConstLabels()
-	env := os.Getenv("APP_ENV")
-	if env == "" {
-		env = "dev"
+// constLabels returns gincommon's {domain, service, environment} const labels,
+// the same set every gincommon, platform-events and platform-pgcommon collector
+// carries. Before ObservabilityMiddlewares has run (unit tests that skip
+// gincommon bootstrapping) it returns only the domain label, so registration
+// still succeeds.
+func constLabels() prometheus.Labels {
+	labels := gincommon.MetricsConstLabels()
+	if len(labels) == 0 {
+		return prometheus.Labels{"domain": ObservabilityDomain}
 	}
-	if len(base) == 0 {
-		return prometheus.Labels{"environment": env}
-	}
-	labels := make(prometheus.Labels, len(base)+1)
-	maps.Copy(labels, base)
-	labels["environment"] = env
 	return labels
-}
-
-// platformLabels returns gincommonLabels() extended with the required Tier 1
-// `domain` label (fixed to "iam" for this service). Tier 1 platform_* metrics
-// MUST use this instead of gincommonLabels() so the {domain, service,
-// environment} triple is stamped centrally and cannot be omitted or misspelt
-// by instrumentation code.
-func platformLabels() prometheus.Labels {
-	base := gincommonLabels()
-	if base == nil {
-		return prometheus.Labels{"domain": domainIAM}
-	}
-	base["domain"] = domainIAM
-	return base
 }
 
 var registerOnce sync.Once
 
 // Register wires business metrics onto gincommon's Prometheus registerer
-// (same registry and {service, version, environment} const labels as HTTP metrics).
+// (same registry and {domain, service, environment} const labels as HTTP metrics).
 // Call once at startup AFTER ObservabilityMiddlewares has run and BEFORE
 // the /metrics endpoint is served. Idempotent.
 func Register() {
@@ -183,7 +160,7 @@ func Register() {
 }
 
 func registerMetrics() {
-	labels := gincommonLabels()
+	labels := constLabels()
 	registerer := gincommon.MetricsRegisterer()
 
 	// ── Tier 3: iam_user_profile_* ──────────────────────────────────────────────
@@ -272,16 +249,22 @@ func registerMetrics() {
 
 	// ── Tier 1: platform_* ──────────────────────────────────────────────────────
 	// Cross-domain metrics with identical semantics platform-wide. `domain` is
-	// stamped centrally via platformLabels() so aggregation across the fleet
+	// stamped centrally via constLabels() so aggregation across the fleet
 	// (IAM, Billing, Workflow, etc.) stays valid.
 
-	platform := platformLabels()
+	// platform-events registers the same four consumer metric names
+	// (received/processed/failed/duplicate) in events.InitMetrics. Register runs
+	// first, so this service owns them and events.InitMetrics reports those four
+	// as RegistrationWarnings (logged at startup) and disables its copies. That
+	// is deliberate: the help text differs, so the registry never hands
+	// platform-events these collectors and no message is counted twice.
+	platform := labels
 
 	MessagesReceived = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name:        "platform_messages_received_total",
-		Help:        "Total inbound messages pulled from a queue before dedup/dispatch, by queue and event type.",
+		Help:        "Total inbound messages pulled from a queue before dedup/dispatch, by queue.",
 		ConstLabels: platform,
-	}, []string{"queue", "event_type"})
+	}, []string{"queue"})
 
 	MessagesProcessed = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name:        "platform_messages_processed_total",
@@ -353,8 +336,8 @@ func registerMetrics() {
 		{"delegation_events", "DelegationEnded"},
 	}
 	for _, q := range queuePreinits {
+		MessagesReceived.WithLabelValues(q.queue)
 		for _, et := range []string{q.knownET, "unknown"} {
-			MessagesReceived.WithLabelValues(q.queue, et)
 			MessagesProcessed.WithLabelValues(q.queue, et)
 			DuplicateMessages.WithLabelValues(q.queue, et)
 			// "handler_error" is the only reason emitted by handleWithMetrics today.

@@ -8,6 +8,42 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — BREAKING (ops): migrated to the platform libraries' `platform_*` metrics contract
+
+The platform libraries (platform-gincommon, platform-events, platform-pgcommon;
+versions not chosen yet) removed every pre-standard metric name with no
+compatibility period, since none had been deployed.
+
+- **Observability identity.** `cmd/server` and `cmd/reconciler` set
+  `gincommon.Config{Domain: "iam", Environment: APP_ENV}`; platform-events
+  (`events.InitMetrics`) and platform-pgcommon (`pgmetrics.InitWithIdentity`,
+  called before any `pgcommon.NewPool` so the pool gauges register) take the
+  same identity from `gincommon.MetricsConstLabels()`. Registration warnings
+  are logged; an invalid identity aborts startup. Every metric now carries
+  `{domain, service, environment}`; `version` is only on `platform_build_info`.
+- **APP_ENV vocabulary.** Must be one of `local`, `dev`, `test`, `staging`,
+  `prod`. Helm `values.yaml` changes `APP_ENV` from `production` to `prod`
+  (and sets `OBSERVABILITY_DOMAIN: iam`); the production checks in
+  `validateRequiredEnv` (Valkey TLS) and the docs router (`DocsConfig`) now
+  test for `prod`. `.env-example` and docker-compose set `OBSERVABILITY_DOMAIN`.
+- **Business metrics** (`internal/adapter/outbound/metrics/business.go`) use
+  gincommon's `{domain, service, environment}` const labels for every tier.
+  `platform_messages_received_total` drops its `event_type` label (the
+  registry approves only `queue`). platform-events now also registers the four
+  consumer counters; this service registers them first, so platform-events
+  logs four `RegistrationWarning`s and disables its copies (no double count).
+- **Monitoring.** Alerts (`deploy/monitoring/app-alerts.yml`, Helm
+  `prometheusrule.yaml`), the prometheus-adapter rule and HPA
+  (`platform_http_requests_per_second`), and the release health gate query the
+  successors: `http_requests_total` → `platform_http_requests_total`,
+  `http_request_duration_seconds` → `platform_http_request_duration_seconds`,
+  `outbox_dead_letters_total` →
+  `platform_dlq_messages_total{operation="outbox_publish"}` (with a
+  born-at-1 series guard). Aggregations keep `domain, service, environment`;
+  alerts on `proposed` registry metrics carry `metric_status: proposed`.
+- **Tests:** `test/dbseed` rows implement `pgx.Rows.TypeMap()` (pgx v5.11,
+  via platform-pgcommon).
+
 ### Fixed — Docs: tenant offboarding's per-user event fan-out documented as built
 
 - LLD §8.7a, the §14 test matrix and §16 C14 said `TenantOffboarded` emits no

@@ -293,8 +293,8 @@ func TestDocsConfig_Active_NonProduction_AlwaysTrue(t *testing.T) {
 		env     string
 		enabled bool
 	}{
-		{"development", false},
-		{"development", true},
+		{"dev", false},
+		{"dev", true},
 		{"staging", false},
 		{"staging", true},
 		{"", false},
@@ -325,7 +325,7 @@ func TestDocsConfig_Active_Production_EnabledTrue_ServesSwagger(t *testing.T) {
 	t.Parallel()
 	cfg := inboundhttp.RouterConfig{
 		Docs: inboundhttp.DocsConfig{
-			Environment: "production",
+			Environment: "prod",
 			Enabled:     true,
 		},
 		Postgres: &stubPinger{},
@@ -353,7 +353,7 @@ func TestDocsConfig_Active_Production_DisabledFalse_NoSwagger(t *testing.T) {
 	t.Parallel()
 	cfg := inboundhttp.RouterConfig{
 		Docs: inboundhttp.DocsConfig{
-			Environment: "production",
+			Environment: "prod",
 			Enabled:     false,
 		},
 		Postgres: &stubPinger{},
@@ -542,12 +542,12 @@ func (p *stubPinger) Health(_ context.Context) error { return p.err }
 var _ inboundhttp.Pinger = (*stubPinger)(nil)
 
 // minimalRouterCfg returns a RouterConfig with healthy stub pingers and
-// minimal (but real) handler instances. Environment defaults to "development"
+// minimal (but real) handler instances. Environment defaults to "dev"
 // so docs routes are always registered.
 func minimalRouterCfg() inboundhttp.RouterConfig {
 	cfg := inboundhttp.RouterConfig{
 		Docs: inboundhttp.DocsConfig{
-			Environment: "development",
+			Environment: "dev",
 		},
 		Postgres: &stubPinger{},
 		Cache:    &stubPinger{},
@@ -586,6 +586,7 @@ func withMinimalHandlers(cfg inboundhttp.RouterConfig) inboundhttp.RouterConfig 
 	// GinConfig needs a logger to avoid nil-pointer dereferences in
 	// gincommon.ObservabilityMiddlewares — we supply a minimal no-op logger.
 	cfg.GinConfig = gincommon.Config{
+		Domain: "iam", Environment: "test",
 		ServiceName:  "test",
 		BuildVersion: "0.0.1-test",
 		Logger:       nil, // gincommon accepts nil; individual middleware guards are nil-safe

@@ -27,8 +27,8 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/logger"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgmetrics"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgmetrics"
 )
 
 func main() {
@@ -46,8 +46,8 @@ func main() {
 
 	serviceName := envOr("APP_NAME", "iam-user-profile-reconciler")
 	buildVersion := envOr("BUILD_VERSION", "dev")
-	// Prime gincommon's metrics-init API so Register() picks up
-	// {service, version} const labels, matching cmd/server and
+	// Prime gincommon's metrics-init API so Register() picks up the
+	// {domain, service, environment} const labels, matching cmd/server and
 	// iam-org-membership's reconciler. There is no /metrics listener
 	// on this CronJob; the collectors still have to exist because the
 	// job increments them.
@@ -55,11 +55,21 @@ func main() {
 		Logger:       log,
 		ServiceName:  serviceName,
 		BuildVersion: buildVersion,
+		Domain:       metrics.ObservabilityDomain,
+		Environment:  envOr("APP_ENV", "dev"),
 	})
 	metrics.Register()
-	// pgcommon pool/query metrics share gincommon's registerer (same as
-	// cmd/server and iam-org-membership reconciler).
-	pgmetrics.InitWithRegisterer(serviceName, buildVersion, gincommon.MetricsRegisterer())
+	// pgcommon pool/query metrics share gincommon's registerer and identity
+	// (same as cmd/server). Initialised before NewPool so the pool gauges
+	// register.
+	metricWarnings, err := pgmetrics.InitWithIdentity(
+		pgmetrics.IdentityFromLabels(gincommon.MetricsConstLabels()), gincommon.MetricsRegisterer())
+	if err != nil {
+		die("init platform-pgcommon metrics: %v", err)
+	}
+	for _, w := range metricWarnings {
+		log.Warn("platform-pgcommon metric not registered", map[string]interface{}{"metric": w.Metric, "error": w.Error()})
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()

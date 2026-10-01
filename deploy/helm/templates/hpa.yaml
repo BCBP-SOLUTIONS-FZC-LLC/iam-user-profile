@@ -31,10 +31,12 @@ spec:
     # the rule at deploy/monitoring/prometheus-adapter-rule.yaml. Without it this
     # metric is silently absent from the custom metrics API and HPA falls back to
     # CPU/memory only. See deploy/monitoring/README.md for setup instructions.
+    # platform_http_requests_total is registry status "proposed"
+    # (metric_status: proposed).
     - type: Pods
       pods:
         metric:
-          name: http_requests_per_second
+          name: platform_http_requests_per_second
         target:
           type: AverageValue
           averageValue: {{ .Values.autoscaling.targetRPSPerReplica }}
