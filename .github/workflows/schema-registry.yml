@@ -134,8 +134,12 @@ jobs:
             echo "::error title=Schema Registry Frozen::Registration is frozen for ${ENVIRONMENT}. Lift the freeze or re-trigger with force=true."
             exit 1
           fi
-          [ "${FORCE_REGISTRATION}" = "true" ] && [ "${SCHEMA_FREEZE:-}" = "true" ] && \
+          # An if, not an `[ … ] && [ … ] && echo` chain: as the script's last
+          # command such a chain exits 1 whenever force is not set, which failed
+          # this step — and every registration run — with no freeze in place.
+          if [ "${FORCE_REGISTRATION}" = "true" ] && [ "${SCHEMA_FREEZE:-}" = "true" ]; then
             echo "::warning title=Freeze Override::SCHEMA_FREEZE set on ${ENVIRONMENT} but force=true — proceeding."
+          fi
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6.2.3
@@ -377,8 +381,12 @@ jobs:
             echo "::error title=Schema Registry Frozen::Registration is frozen for ${ENVIRONMENT}. Lift the freeze or re-trigger with force=true."
             exit 1
           fi
-          [ "${FORCE_REGISTRATION}" = "true" ] && [ "${SCHEMA_FREEZE:-}" = "true" ] && \
+          # An if, not an `[ … ] && [ … ] && echo` chain: as the script's last
+          # command such a chain exits 1 whenever force is not set, which failed
+          # this step — and every registration run — with no freeze in place.
+          if [ "${FORCE_REGISTRATION}" = "true" ] && [ "${SCHEMA_FREEZE:-}" = "true" ]; then
             echo "::warning title=Freeze Override::SCHEMA_FREEZE set on ${ENVIRONMENT} but force=true — proceeding."
+          fi
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6.2.3

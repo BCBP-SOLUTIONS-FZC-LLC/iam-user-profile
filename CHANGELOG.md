@@ -8,6 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — schema registration never ran on `main`
+
+- The "Check schema freeze" step in `schema-registry.yml` (staging and
+  production jobs) ended with `[ force ] && [ freeze ] && echo …`. As the
+  script's last command, that chain exits 1 whenever `force` is not set. The
+  step therefore failed on every push to `main`, with no freeze in place.
+  Every "Register schemas → staging" run had failed this way since the
+  workflow was added, so CI never registered or updated the Glue schemas
+  (including `UserStatusChanged`).
+- Replaced with an `if` block. Only `SCHEMA_FREEZE=true` without `force`
+  blocks now; all four freeze/force combinations were checked under
+  `bash -e`.
+
 ### Added — tests for previously untested paths (coverage 95.4% → 98.0%)
 
 - **Migrations:** `RunMigrations` rollback tolerance against real Postgres.
