@@ -42,6 +42,38 @@ func TestDeleteAllVersions_DeleteObjectsError_Propagates(t *testing.T) {
 	require.Error(t, err, "DeleteObjects 500 must propagate as wrapped error")
 }
 
+// DeleteObjects returns 200 with per-version failures in <Error> elements
+// (Quiet mode). The erasure must report failure so the reconciler keeps
+// signature_erasure_pending set and retries, rather than clearing the flag
+// over a partially erased object.
+type deletePartialFailTransport struct{}
+
+func (t *deletePartialFailTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && strings.Contains(req.URL.RawQuery, "delete") {
+		return &http.Response{
+			StatusCode: 200,
+			Body: nopReadCloser{r: strings.NewReader(`<?xml version="1.0" encoding="UTF-8"?>
+<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Error><Key>t/u/signature</Key><VersionId>v1</VersionId><Code>AccessDenied</Code><Message>Access Denied</Message></Error>
+</DeleteResult>`)},
+			Header: http.Header{"Content-Type": []string{"application/xml"}},
+		}, nil
+	}
+	return &http.Response{
+		StatusCode: 200,
+		Body:       nopReadCloser{r: strings.NewReader(string(listVersionsXML("t/u/signature", []string{"v1"}, nil, false)))},
+		Header:     http.Header{"Content-Type": []string{"application/xml"}},
+	}, nil
+}
+
+func TestDeleteAllVersions_PerObjectErrors_FailTheErasure(t *testing.T) {
+	t.Parallel()
+	store := newAdapterWithTransport(&deletePartialFailTransport{}, "test-bucket")
+	err := store.DeleteAllVersions(context.Background(), "t/u/signature")
+	require.Error(t, err, "a per-version DeleteObjects error must fail the erasure")
+	assert.Contains(t, err.Error(), "AccessDenied")
+}
+
 // ── LLD-v10 T-49: PresignGet transport error propagates ──────────────────────
 //
 // PresignGet does not make a real HTTP call at presign time — it generates the

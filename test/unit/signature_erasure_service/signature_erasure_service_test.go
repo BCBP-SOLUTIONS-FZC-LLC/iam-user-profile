@@ -42,7 +42,7 @@ func newRepo(pending ...port.PendingErasure) *stubUserRepo {
 func (r *stubUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return r.pending, r.listErr
 }
-func (r *stubUserRepo) ClearSignatureErasurePending(_ context.Context, _, userID uuid.UUID) error {
+func (r *stubUserRepo) ClearSignatureErasurePending(_ context.Context, _, userID uuid.UUID, _ string) error {
 	if r.clearErr != nil {
 		return r.clearErr
 	}
@@ -256,4 +256,10 @@ func TestSignatureErasureService_Reconcile_BatchSizeZero_UsesDefault(t *testing.
 	res, err := svc.Reconcile(context.Background(), 0)
 	require.NoError(t, err)
 	assert.Equal(t, 0, res.Attempted, "zero pending → zero attempted regardless of batch size")
+}
+
+func (r *stubUserRepo) Insert(_ context.Context, _ *domain.User) (bool, error) { return true, nil }
+
+func (r *stubUserRepo) LockLive(_ context.Context, _, _ uuid.UUID, _ bool) (domain.UserStatus, error) {
+	return domain.UserStatusActive, nil
 }

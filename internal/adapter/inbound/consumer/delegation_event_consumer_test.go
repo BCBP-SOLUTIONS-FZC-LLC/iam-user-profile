@@ -3,48 +3,54 @@ package consumer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// fakeProcessedEventsStore implements port.ProcessedEventsStore in memory.
-type fakeProcessedEventsStore struct {
-	processed map[string]bool
+// fakeLedger implements inbox.Ledger in memory for one consumer.
+type fakeLedger struct {
+	consumer  string
+	processed map[uuid.UUID]bool
 }
 
-func newFakeProcessedEventsStore() *fakeProcessedEventsStore {
-	return &fakeProcessedEventsStore{processed: make(map[string]bool)}
+func newFakeLedger(consumer domain.ProcessedEventsConsumer) *fakeLedger {
+	return &fakeLedger{consumer: string(consumer), processed: make(map[uuid.UUID]bool)}
 }
 
-func (s *fakeProcessedEventsStore) IsProcessed(_ context.Context, consumer domain.ProcessedEventsConsumer, eventID string) (bool, error) {
-	key := string(consumer) + ":" + eventID
-	return s.processed[key], nil
+func (l *fakeLedger) IsProcessed(_ context.Context, eventID uuid.UUID) (bool, error) {
+	return l.processed[eventID], nil
 }
 
-func (s *fakeProcessedEventsStore) MarkProcessed(_ context.Context, consumer domain.ProcessedEventsConsumer, eventID string) error {
-	key := string(consumer) + ":" + eventID
-	s.processed[key] = true
+func (l *fakeLedger) MarkProcessed(_ context.Context, eventID uuid.UUID) error {
+	l.processed[eventID] = true
 	return nil
 }
 
-func setupConsumerTest() (*DelegationEventConsumer, *fixtures.FakeAvailabilityRepo, *fakeUserRepo, *fakeProcessedEventsStore) {
+func (l *fakeLedger) Consumer() string { return l.consumer }
+
+func (l *fakeLedger) isProcessed(eventID string) bool {
+	return l.processed[uuid.MustParse(eventID)]
+}
+
+func setupConsumerTest() (*DelegationEventConsumer, *fixtures.FakeAvailabilityRepo, *fakeUserRepo, *fakeLedger) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	userRepo := newFakeUserRepo()
 	cache := fixtures.NewMockCache()
 	txRunner := &fixtures.FakeTxRunner{}
-	dedup := newFakeProcessedEventsStore()
+	ledger := newFakeLedger(domain.ConsumerDelegationEvents)
 
 	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, nil, txRunner)
-	c := NewDelegationEventConsumer(availSvc, dedup, txRunner, testLogger{})
-	return c, availRepo, userRepo, dedup
+	c := NewDelegationEventConsumer(availSvc, ledger, nil, testLogger{})
+	return c, availRepo, userRepo, ledger
 }
 
 // TC-DEL-15: DelegationEnded → delegate pointer cleared
@@ -157,8 +163,7 @@ func TestDelegationEventConsumer_TC_DEL_17_DuplicateDelivery(t *testing.T) {
 	assert.Nil(t, availRepo.Avails[delegatorID].DelegateID)
 
 	// Check that dedup marked it
-	isProcessed, _ := dedup.IsProcessed(context.Background(), domain.ConsumerDelegationEvents, eventID)
-	assert.True(t, isProcessed)
+	assert.True(t, dedup.isProcessed(eventID))
 
 	// 2nd delivery (duplicate)
 	err = c.Handle(context.Background(), env)
@@ -180,8 +185,7 @@ func TestDelegationEventConsumer_TC_DEL_18_UnknownEventType(t *testing.T) {
 	err := c.Handle(context.Background(), env)
 	require.NoError(t, err, "unknown event must be acked silently without error")
 
-	isProcessed, _ := dedup.IsProcessed(context.Background(), domain.ConsumerDelegationEvents, eventID)
-	assert.True(t, isProcessed, "unknown event must be marked processed to prevent redelivery")
+	assert.True(t, dedup.isProcessed(eventID), "unknown event must be marked processed to prevent redelivery")
 }
 
 // TC-DEL-19: Delegator not found — safe no-op
@@ -205,8 +209,7 @@ func TestDelegationEventConsumer_TC_DEL_19_DelegatorNotFound(t *testing.T) {
 	err := c.Handle(context.Background(), env)
 	require.NoError(t, err, "missing delegator must be safely acknowledged without retry")
 
-	isProcessed, _ := dedup.IsProcessed(context.Background(), domain.ConsumerDelegationEvents, eventID)
-	assert.True(t, isProcessed, "event must be marked processed")
+	assert.True(t, dedup.isProcessed(eventID), "event must be marked processed")
 }
 
 // TC-DEL-20: Invalid delegator_id UUID — acked without retry
@@ -228,4 +231,68 @@ func TestDelegationEventConsumer_TC_DEL_20_InvalidDelegatorUUID(t *testing.T) {
 
 	err := c.Handle(context.Background(), env)
 	require.NoError(t, err, "malformed delegator_id must be acked to prevent redelivery loop")
+}
+
+// A malformed envelope ID cannot be deduplicated: the inbox returns an error
+// so the queue's RedrivePolicy dead-letters the message instead of it being
+// processed unguarded.
+func TestDelegationEventConsumer_InvalidEnvelopeID_ReturnsError(t *testing.T) {
+	c, _, _, dedup := setupConsumerTest()
+
+	env := events.Envelope[json.RawMessage]{
+		ID:       "not-a-uuid",
+		Type:     "DelegationEnded",
+		TenantID: uuid.New().String(),
+		Payload:  []byte(`{}`),
+	}
+
+	require.Error(t, c.Handle(context.Background(), env))
+	assert.Empty(t, dedup.processed)
+}
+
+// failingAvailRepo fails every Upsert so ClearDelegatePointer returns an error.
+type failingAvailRepo struct {
+	*fixtures.FakeAvailabilityRepo
+}
+
+func (failingAvailRepo) Upsert(context.Context, *domain.Availability, *int64) error {
+	return errors.New("db down")
+}
+
+// A failed handler must not be recorded, so the redelivery runs it again.
+func TestDelegationEventConsumer_HandlerError_NotMarkedProcessed(t *testing.T) {
+	availRepo := failingAvailRepo{fixtures.NewFakeAvailabilityRepo()}
+	userRepo := newFakeUserRepo()
+	ledger := newFakeLedger(domain.ConsumerDelegationEvents)
+	availSvc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	c := NewDelegationEventConsumer(availSvc, ledger, nil, testLogger{})
+
+	tenantID := uuid.New()
+	delegatorID, delegateID := uuid.New(), uuid.New()
+	userRepo.users[delegatorID] = newUser(tenantID, delegatorID)
+	// A delegate is set, so the clear is attempted (and its Upsert fails).
+	availRepo.Avails[delegatorID] = &domain.Availability{UserID: delegatorID, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateID: &delegateID}
+
+	payload, _ := json.Marshal(map[string]string{"delegator_id": delegatorID.String()})
+	eventID := uuid.New().String()
+	env := events.Envelope[json.RawMessage]{ID: eventID, Type: "DelegationEnded", TenantID: tenantID.String(), Payload: payload}
+
+	require.Error(t, c.Handle(context.Background(), env))
+	assert.False(t, ledger.isProcessed(eventID))
+}
+
+// A DelegationEnded for an older delegation (delegate_id B) arriving after a
+// newer delegation set delegate C must leave C in place.
+func TestDelegationEventConsumer_StaleDelegationEnded_KeepsNewerDelegate(t *testing.T) {
+	c, availRepo, userRepo, _ := setupConsumerTest()
+	tenantID, delegatorID, oldDelegate, newDelegate := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	userRepo.users[delegatorID] = newUser(tenantID, delegatorID)
+	availRepo.Avails[delegatorID] = &domain.Availability{UserID: delegatorID, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateID: &newDelegate}
+
+	payload, _ := json.Marshal(map[string]string{"delegator_id": delegatorID.String(), "delegate_id": oldDelegate.String()})
+	env := events.Envelope[json.RawMessage]{ID: uuid.New().String(), Type: "DelegationEnded", TenantID: tenantID.String(), Payload: payload}
+
+	require.NoError(t, c.Handle(context.Background(), env))
+	require.NotNil(t, availRepo.Avails[delegatorID].DelegateID)
+	assert.Equal(t, newDelegate, *availRepo.Avails[delegatorID].DelegateID)
 }

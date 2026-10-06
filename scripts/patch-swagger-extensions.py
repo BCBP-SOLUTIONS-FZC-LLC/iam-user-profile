@@ -101,6 +101,22 @@ X_EVENTS = {
             ],
         },
         {
+            "type": "UserStatusChanged",
+            "trigger": (
+                "PATCH /internal/users/{id} with a status change (active <-> disabled; alongside UserUpdated) "
+                "or DELETE /internal/users/{id} (-> deleted; alongside UserDeleted, also per user of a TenantOffboarded scrub)"
+            ),
+            "payload": {
+                "user_id": "uuid",
+                "previous_status": "active | disabled | deleted",
+                "new_status": "active | disabled | deleted",
+            },
+            "consumers": [
+                {"queue": "user-audit-q", "dlq": "user-audit-q-dlq", "service": "Audit Log Service", "filter": "all event types"},
+                {"queue": "delegation-cascade-q", "dlq": "delegation-cascade-q-dlq", "service": "Delegation Service", "filter": "event_type IN [UserStatusChanged] — acts on new_status=disabled"},
+            ],
+        },
+        {
             "type": "UserAvailabilityChanged",
             "trigger": "PUT /users/{id}/availability — availability status or OOO window changed",
             "payload": {

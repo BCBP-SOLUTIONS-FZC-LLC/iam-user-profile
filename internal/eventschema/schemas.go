@@ -8,6 +8,9 @@ var UserProvisioned []byte
 //go:embed user_updated.json
 var UserUpdated []byte
 
+//go:embed user_status_changed.json
+var UserStatusChanged []byte
+
 //go:embed user_deleted.json
 var UserDeleted []byte
 
@@ -20,6 +23,7 @@ var UserAvailabilityChanged []byte
 var ByEventType = map[string][]byte{
 	"UserProvisioned":         UserProvisioned,
 	"UserUpdated":             UserUpdated,
+	"UserStatusChanged":       UserStatusChanged,
 	"UserDeleted":             UserDeleted,
 	"UserAvailabilityChanged": UserAvailabilityChanged,
 }

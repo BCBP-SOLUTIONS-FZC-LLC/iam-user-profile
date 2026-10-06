@@ -770,7 +770,7 @@ func TestAsyncAPIHandler_NoENVSet_UsesDevBadge(t *testing.T) {
 }
 
 func TestAsyncAPIHandler_ProdENV_UsesProdLabel(t *testing.T) {
-	t.Setenv("ENV", "prod")
+	t.Setenv("APP_ENV", "prod")
 
 	r := gin.New()
 	r.GET("/asyncapi", inboundhttp.AsyncAPIHandler)
@@ -784,7 +784,7 @@ func TestAsyncAPIHandler_ProdENV_UsesProdLabel(t *testing.T) {
 }
 
 func TestAsyncAPIHandler_StagingENV_UsesStagingLabel(t *testing.T) {
-	t.Setenv("ENV", "staging")
+	t.Setenv("APP_ENV", "staging")
 
 	r := gin.New()
 	r.GET("/asyncapi", inboundhttp.AsyncAPIHandler)

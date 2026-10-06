@@ -3,6 +3,7 @@ package port
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -19,6 +20,8 @@ var ErrReplicaBucket = errors.New("replica bucket erasure failed")
 type PresignResult struct {
 	URL       string
 	ObjectKey string
+	// ExpiresIn is how long URL stays valid (the store's configured expiry).
+	ExpiresIn time.Duration
 }
 
 type SignatureConfirm struct {
@@ -39,7 +42,6 @@ type ObjectStore interface {
 	// event, from silently changing what a previously-issued reference
 	// resolves to. Pass "" for the pre-GAP-01, unpinned behavior.
 	PresignGet(ctx context.Context, objectKey, versionID string) (string, error)
-	Delete(ctx context.Context, objectKey string) error
 	// DeleteAllVersions removes every version and delete marker for the object
 	// key. Used by the signature-erasure reconciler (LLD §8.7 K2) to satisfy
 	// GDPR Art. 17 on a versioned bucket. Returns nil if the object never

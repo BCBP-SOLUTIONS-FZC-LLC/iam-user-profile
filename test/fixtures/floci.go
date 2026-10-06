@@ -25,6 +25,7 @@ const GlueRegistryName = "iam-events"
 var GlueEventSchemas = []string{
 	"UserProvisioned",
 	"UserUpdated",
+	"UserStatusChanged",
 	"UserAvailabilityChanged",
 	"UserDeleted",
 }
@@ -38,7 +39,7 @@ type FlociGlue struct {
 }
 
 // NewFlociGlue starts a floci container with the Glue service,
-// creates the iam-events registry, and registers all four domain event schemas.
+// creates the iam-events registry, and registers all five domain event schemas.
 // The container is terminated automatically when t.Cleanup runs.
 // Glue is included in floci's free tier — no Pro licence needed.
 func NewFlociGlue(ctx context.Context, t *testing.T) *FlociGlue {

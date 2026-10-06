@@ -6,6 +6,7 @@ services:
       - "9090:9090"
     environment:
       APP_ENV: dev
+      OBSERVABILITY_DOMAIN: iam
       APP_PORT: "8080"
       METRICS_PORT: "9090"
       APP_NAME: iam-user-profile
@@ -18,23 +19,38 @@ services:
       PG_MAX_CONNS: "10"
       PG_MIN_CONNS: "0"
       PG_BOUNCER_MODE: "true"
-      MIGRATION_DATABASE_URL: postgres://user_profile_app:devpassword@postgres:5432/user_profile?sslmode=disable
+      # Migrations run as the schema-owning migrator role, direct to Postgres
+      # (the app role has no DDL rights).
+      MIGRATION_DATABASE_URL: postgres://user_profile_migrator:devpassword@postgres:5432/user_profile?sslmode=disable
+      # BYPASSRLS system pool (scripts/init-db.sql's migrator role), direct to
+      # Postgres — the OOO sweep, delegate sweeps and compliance gauges are
+      # cross-tenant and see zero rows through the RLS-scoped app role.
+      SYSTEM_DATABASE_URL: postgres://user_profile_migrator:devpassword@postgres:5432/user_profile?sslmode=disable
+      PG_STATEMENT_TIMEOUT: 5s
+      PG_LOCK_TIMEOUT: 2s
       VALKEY_URL: redis:6379
       SNS_TOPIC_ARN: arn:aws:sns:ap-south-1:000000000000:iam-user-events
       # tenant-lifecycle-user-profile-q, created by init-floci.sh —
       # carries TenantOffboarded (GAP-02) -> ProvisioningService.ScrubTenant.
       SQS_QUEUE_URL: http://floci:4566/000000000000/tenant-lifecycle-user-profile-q
+      # delegation-ended-user-profile-q — DelegationEnded -> ClearDelegatePointer.
+      DELEGATION_EVENTS_QUEUE_URL: http://floci:4566/000000000000/delegation-ended-user-profile-q
+      # Forward to the DLQ on the 4th failed delivery (queues' RedrivePolicy: 5).
+      SQS_MAX_RECEIVE_COUNT: "4"
+      # Retry backoff (platform-events v2.1): base·2^(n-1), capped. Helm: 60s/15m.
+      SQS_RETRY_BACKOFF: 5s
+      SQS_MAX_RETRY_BACKOFF: 1m
+      SQS_DRAIN_TIMEOUT: 10s
       AWS_REGION: ap-south-1
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
       AWS_ENDPOINT_URL: http://floci:4566
       # Glue Schema Registry (LLD §7.3.1) — floci provisions the iam-events
-      # registry + all 4 schemas on start via scripts/init-floci.sh, so the
+      # registry + all 5 schemas on start via scripts/init-floci.sh, so the
       # real GlueCodec wire format runs locally instead of falling back to
       # NoopCodec (floci includes Glue Schema Registry in its free tier,
       # unlike LocalStack Community which gated it behind Pro).
       GLUE_REGISTRY_NAME: iam-events
-      GLUE_REGISTRY_ARN: arn:aws:glue:ap-south-1:000000000000:registry/iam-events
       S3_BUCKET: user-profile-signatures
       S3_PRESIGN_EXPIRY_SECONDS: "300"
       OUTBOX_POLL_INTERVAL: 500ms
@@ -45,6 +61,15 @@ services:
       OUTBOX_PUBLISH_TIMEOUT: 10s
       OUTBOX_STARTUP_JITTER: 2s
       OOO_SWEEP_INTERVAL_SECONDS: "60"
+      # platform-gincommon tracing/logging. No OTel collector runs in this
+      # compose stack, so export is off ("none"); trace/request IDs still work.
+      OTEL_EXPORTER_OTLP_ENDPOINT: none
+      OTEL_EXPORTER_OTLP_INSECURE: "true"
+      OTEL_TRACES_SAMPLER_RATIO: "1.0"
+      OTEL_PROPAGATOR_BAGGAGE: "false"
+      OTEL_TRACES_IGNORE_REMOTE_PARENT_SAMPLED: "false"
+      LOG_LEVEL: debug
+      LOG_SAMPLING: "false"
     depends_on:
       pgbouncer:
         condition: service_healthy
@@ -62,7 +87,11 @@ services:
   postgres:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER: user_profile_app
+      # Bootstrap superuser — used only by scripts/init-db.sql to create the
+      # migrator and app roles. The service never connects as it: the app
+      # role must not be a superuser, or row-level security is bypassed
+      # (superusers ignore RLS even with FORCE ROW LEVEL SECURITY).
+      POSTGRES_USER: postgres
       POSTGRES_PASSWORD: devpassword
       POSTGRES_DB: user_profile
     ports:
@@ -71,7 +100,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U user_profile_app -d user_profile"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d user_profile"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -118,8 +147,8 @@ services:
     # tier, so this single service covers S3 + SNS + SQS + Glue with no Pro
     # tier / auth token needed — scripts/init-floci.sh provisions the
     # user-profile-signatures S3 bucket, the iam-user-events SNS topic, the
-    # inbound tenant-lifecycle-user-profile-q, the three fan-out queues, and
-    # the iam-events Glue registry + all 4 schemas.
+    # two inbound queues, the four fan-out queues, and
+    # the iam-events Glue registry + all 5 schemas.
     image: floci/floci:2.1.0-compat
     ports:
       # Host 4566 — this repo's traditional emulator port; sibling IAM
@@ -137,6 +166,12 @@ services:
       # every per-queue attribute (message counts included) silently comes
       # back empty.
       FLOCI_HOSTNAME: floci
+      # init-floci.sh runs as a floci ready hook, and floci shuts itself down
+      # when a hook outlives floci.init-hooks.timeout-seconds (default 30 s).
+      # The script makes ~40 sequential AWS CLI calls (6 queues + DLQs,
+      # subscriptions, 5 Glue schemas) at roughly 1 s each, so 30 s killed
+      # it half-way through the fan-out queues.
+      FLOCI_INIT_HOOKS_TIMEOUT_SECONDS: "180"
     volumes:
       - floci_data:/app/data
       - ./scripts/init-floci.sh:/etc/floci/init/ready.d/init-floci.sh
@@ -155,7 +190,8 @@ services:
              "--schema-id", "RegistryName=iam-events,SchemaName=UserDeleted"]
       interval: 5s
       timeout: 5s
-      retries: 20
+      # Covers the 180 s init-hook budget above.
+      retries: 40
       start_period: 5s
 
   floci-ui:

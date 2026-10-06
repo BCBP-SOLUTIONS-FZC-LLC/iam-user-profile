@@ -95,17 +95,17 @@ func TestCheckPresignRateLimit_BlocksOnExceedance(t *testing.T) {
 	assert.Equal(t, "0", w.Header().Get("X-RateLimit-Remaining"))
 }
 
-// TestCheckPresignRateLimit_FailsOpenOnCacheError verifies a Valkey outage does not block uploads.
-func TestCheckPresignRateLimit_FailsOpenOnCacheError(t *testing.T) {
+// TestCheckPresignRateLimit_CacheErrorDoesNotBlockFirstRequest verifies a Valkey outage does not block uploads.
+func TestCheckPresignRateLimit_CacheErrorDoesNotBlockFirstRequest(t *testing.T) {
 	cache := &errRateLimitCache{
 		MockCache: fixtures.NewMockCache(),
 		rlErr:     errors.New("connection refused"),
 	}
 	c, w := newGinCtx()
 
-	ok := checkPresignRateLimit(c, cache, "rl-key", 10, time.Minute, noopLog{}, "blocked")
+	ok := checkPresignRateLimit(c, cache, "rl-key-"+uuid.NewString(), 10, time.Minute, noopLog{}, "blocked")
 
-	assert.True(t, ok, "cache error must not block the request (fail-open)")
+	assert.True(t, ok, "cache error must not block the request")
 	assert.NotEqual(t, http.StatusTooManyRequests, w.Code)
 	// Limit header is still advertised even on cache error so clients see the configured value.
 	assert.Equal(t, "10", w.Header().Get("X-RateLimit-Limit"))
@@ -434,4 +434,78 @@ func TestRegisterValidators_NonValidatorEngine_ReturnsEarly(t *testing.T) {
 	// Must not panic — the !ok branch returns immediately.
 	assert.NotPanics(t, func() { RegisterValidators() },
 		"RegisterValidators must return early when engine is not *validator.Validate")
+}
+
+// During a Valkey outage the limit still holds, per replica: it used to fail
+// open, so an outage removed presign rate limiting entirely.
+func TestCheckPresignRateLimit_CacheError_FallsBackToLocalLimit(t *testing.T) {
+	cache := &errRateLimitCache{MockCache: fixtures.NewMockCache(), rlErr: errors.New("connection refused")}
+	key := "rl-key-" + uuid.NewString()
+	for i := range 3 {
+		c, _ := newGinCtx()
+		require.True(t, checkPresignRateLimit(c, cache, key, 3, time.Minute, noopLog{}, "blocked"), "request %d", i+1)
+	}
+	c, w := newGinCtx()
+	assert.False(t, checkPresignRateLimit(c, cache, key, 3, time.Minute, noopLog{}, "blocked"))
+	assert.Equal(t, http.StatusTooManyRequests, w.Code)
+}
+
+func TestLocalWindowCounter_ResetsAfterWindow(t *testing.T) {
+	l := &localWindowCounter{windows: make(map[string]localWindow)}
+	now := time.Now()
+	n, _ := l.incr("k", time.Minute, now)
+	assert.EqualValues(t, 1, n)
+	n, _ = l.incr("k", time.Minute, now.Add(30*time.Second))
+	assert.EqualValues(t, 2, n)
+	n, _ = l.incr("k", time.Minute, now.Add(61*time.Second))
+	assert.EqualValues(t, 1, n, "a new window starts after the old one expires")
+}
+
+// Internal (iam-system) callers all carry uuid.Nil; they must not share one
+// batch-limiter bucket.
+func TestBatchLimiterKey_SystemCallersKeyedByClient(t *testing.T) {
+	user := uuid.New()
+	assert.Equal(t, user, batchLimiterKey(&requestctx.RequestContext{UserID: user, ClientIP: "10.0.0.1"}))
+	a := batchLimiterKey(&requestctx.RequestContext{UserID: uuid.Nil, ClientIP: "10.0.0.1"})
+	b := batchLimiterKey(&requestctx.RequestContext{UserID: uuid.Nil, ClientIP: "10.0.0.2"})
+	assert.NotEqual(t, a, b)
+	assert.NotEqual(t, uuid.Nil, a)
+}
+
+func TestPresignExpiresInSeconds(t *testing.T) {
+	assert.Equal(t, 300, presignExpiresInSeconds(0), "a store reporting no lifetime gets the default")
+	assert.Equal(t, 600, presignExpiresInSeconds(10*time.Minute))
+}
+
+// Past localWindowCounterMax keys, expired windows are swept before a new key
+// is added, so a long Valkey outage cannot grow the fallback map unbounded.
+func TestLocalWindowCounter_SweepsExpiredAtCap(t *testing.T) {
+	l := &localWindowCounter{windows: make(map[string]localWindow)}
+	now := time.Now()
+	for i := range localWindowCounterMax {
+		l.incr(strconv.Itoa(i), time.Second, now)
+	}
+	require.Len(t, l.windows, localWindowCounterMax)
+	l.incr("new", time.Second, now.Add(2*time.Second)) // every old window has expired
+	assert.Len(t, l.windows, 1)
+}
+
+// errGetCache fails Get, as an unreachable Valkey does.
+type errGetCache struct{ *fixtures.MockCache }
+
+func (errGetCache) Get(context.Context, string) ([]byte, error) {
+	return nil, errors.New("valkey down")
+}
+
+// A fingerprint that cannot be read does not block a replay: the replay
+// cache is best-effort, not an authorization check.
+func TestSameIdempotentBody_UnreadableFingerprint_Accepted(t *testing.T) {
+	h := &InternalHandler{cache: errGetCache{fixtures.NewMockCache()}}
+	assert.True(t, h.sameIdempotentBody(context.Background(), "fp", []byte("abc")))
+
+	cache := fixtures.NewMockCache()
+	require.NoError(t, cache.Set(context.Background(), "fp", []byte("abc"), time.Minute))
+	h = &InternalHandler{cache: cache}
+	assert.True(t, h.sameIdempotentBody(context.Background(), "fp", []byte("abc")))
+	assert.False(t, h.sameIdempotentBody(context.Background(), "fp", []byte("xyz")))
 }

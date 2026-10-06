@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -132,33 +133,89 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
+		pub, hasPub := port.EventPublisherFromContext(txCtx)
+		if existing == nil {
+			// Insert, not upsert: of two concurrent creates (a replayed
+			// webhook without an Idempotency-Key, or a first-login stub) only
+			// the inserter seeds defaults and announces UserProvisioned.
+			inserted, err := s.users.Insert(txCtx, user)
+			if err != nil {
+				return err
+			}
+			if inserted {
+				if err := s.users.UpsertPrimaryEmail(txCtx, input.TenantID, input.UserID, input.Email); err != nil {
+					return err
+				}
+				if err := s.avail.Upsert(txCtx, &domain.Availability{
+					UserID:    input.UserID,
+					TenantID:  input.TenantID,
+					Status:    domain.AvailabilityAvailable,
+					UpdatedAt: now,
+				}, nil); err != nil {
+					return err
+				}
+				if err := s.prefs.UpsertLLMPrefs(txCtx, &domain.LLMPreferences{
+					UserID:    input.UserID,
+					TenantID:  input.TenantID,
+					UpdatedAt: now,
+				}, nil); err != nil {
+					return err
+				}
+				// Seed the recency guard in the same tx, so it cannot be left
+				// unset by a failure after the commit (an out-of-order webhook
+				// would then win).
+				if input.EventTime != nil {
+					if err := s.users.TouchLastIdpSync(txCtx, input.TenantID, input.UserID, *input.EventTime); err != nil {
+						return err
+					}
+				}
+				if hasPub {
+					return pub.Enqueue(txCtx, buildUserProvisionedEvent(txCtx, user))
+				}
+				return nil
+			}
+			// Lost the insert race: the row now exists — enrich it below.
+		}
+
+		// Enriching an existing row (normally the lazy self-provision stub).
+		// Lock it and re-read inside the tx: a soft-delete that committed
+		// since the snapshot must stop us (otherwise UpsertPrimaryEmail's
+		// trigger would write the real email back into the scrubbed row), and
+		// the diff and the event must describe the row as it is now.
+		if _, err := s.users.LockLive(txCtx, input.TenantID, input.UserID, true); err != nil {
+			return err
+		}
+		current, err := s.users.FindByID(txCtx, input.TenantID, input.UserID)
+		if err != nil {
+			return err
+		}
+		if !current.Provisional {
+			// A concurrent full provision already won: idempotent replay.
+			return nil
+		}
+		// Enrichment carries identity, never status (the repository's
+		// conflict branch does not write it either): a stub disabled by an
+		// IdP PATCH that overtook its create webhook must stay disabled.
+		user.Status = current.Status
 		if err := s.users.Upsert(txCtx, user); err != nil {
 			return err
 		}
 		if err := s.users.UpsertPrimaryEmail(txCtx, input.TenantID, input.UserID, input.Email); err != nil {
 			return err
 		}
-		avail := &domain.Availability{
-			UserID:    input.UserID,
-			TenantID:  input.TenantID,
-			Status:    domain.AvailabilityAvailable,
-			UpdatedAt: now,
+		if input.EventTime != nil {
+			if err := s.users.TouchLastIdpSync(txCtx, input.TenantID, input.UserID, *input.EventTime); err != nil {
+				return err
+			}
 		}
-		if err := s.avail.Upsert(txCtx, avail, nil); err != nil {
-			return err
-		}
-		prefs := &domain.LLMPreferences{
-			UserID:    input.UserID,
-			TenantID:  input.TenantID,
-			UpdatedAt: now,
-		}
-		if err := s.prefs.UpsertLLMPrefs(txCtx, prefs, nil); err != nil {
-			return err
-		}
-		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.Enqueue(txCtx, buildUserProvisionedEvent(txCtx, user))
+		// The stub already announced UserProvisioned (with a placeholder
+		// email); a second one would read as "new user" downstream. The real
+		// identity arriving is an update of that user. Availability and LLM
+		// preferences are not reseeded — the user may have set them since
+		// the stub was created.
+		if changed := provisionEnrichedFields(current, user); hasPub && len(changed) > 0 {
+			return pub.Enqueue(txCtx, buildUserUpdatedEvent(txCtx, user, changed))
 		}
 		return nil
 	})
@@ -166,21 +223,32 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 		return nil, err
 	}
 
-	// Seed last_idp_sync_at when the caller supplies event_time (EC-4 fix).
-	// Non-fatal: the provision row is already committed; a TouchLastIdpSync failure
-	// just leaves last_idp_sync_at NULL, degrading to first-write-wins on out-of-order
-	// webhooks rather than hard-failing the provision.
-	if input.EventTime != nil {
-		if err := s.users.TouchLastIdpSync(ctx, input.TenantID, input.UserID, *input.EventTime); err != nil {
-			logCtx(ctx, s.log).Warn("TouchLastIdpSync failed at provision — recency guard unseeded",
-				"user_id", input.UserID, "error", err.Error())
-		}
-	}
-
-	if err := s.cache.Delete(ctx, s.cache.UserKey(input.TenantID, input.UserID)); err != nil {
+	if err := s.cache.Invalidate(ctx, s.cache.UserKey(input.TenantID, input.UserID)); err != nil {
 		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "provision", "error", err.Error())
 	}
 	return s.users.FindByID(ctx, input.TenantID, input.UserID)
+}
+
+// provisionEnrichedFields lists the identity fields a provision changed on a
+// provisional stub (UserUpdated changed_fields vocabulary).
+func provisionEnrichedFields(stub, enriched *domain.User) []string {
+	var changed []string
+	if stub.Email == nil || enriched.Email == nil || *stub.Email != *enriched.Email {
+		changed = append(changed, domain.FieldEmail)
+	}
+	if stub.Username != enriched.Username {
+		changed = append(changed, domain.FieldUsername)
+	}
+	if stub.DisplayName != enriched.DisplayName {
+		changed = append(changed, domain.FieldDisplayName)
+	}
+	if stub.JobTitle != enriched.JobTitle {
+		changed = append(changed, domain.FieldJobTitle)
+	}
+	if !maps.Equal(stub.Credentials, enriched.Credentials) {
+		changed = append(changed, domain.FieldCredentials)
+	}
+	return changed
 }
 
 // PatchIdentityResult reports the outcome of PatchIdentity so the handler can
@@ -192,6 +260,16 @@ type PatchIdentityResult struct {
 }
 
 func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIdentityInput) (*PatchIdentityResult, error) {
+	// Each attempt re-reads the row, so on a lost race the recency guard and
+	// the field diff are re-evaluated against the newer commit: of two
+	// concurrent webhooks the older one is skipped instead of committing last
+	// over the newer one.
+	return retryOnVersionConflict(nil, func() (*PatchIdentityResult, error) {
+		return s.patchIdentityOnce(ctx, input)
+	})
+}
+
+func (s *ProvisioningService) patchIdentityOnce(ctx context.Context, input PatchIdentityInput) (*PatchIdentityResult, error) {
 	user, err := s.users.FindByID(ctx, input.TenantID, input.UserID)
 	if err != nil {
 		return nil, err
@@ -326,6 +404,11 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 			if err := pub.Enqueue(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields)); err != nil {
 				return err
 			}
+			if user.Status != prevStatus {
+				if err := pub.Enqueue(txCtx, buildUserStatusChangedEvent(txCtx, user, prevStatus)); err != nil {
+					return err
+				}
+			}
 		}
 		if sweepDelegates {
 			delegators, err := s.sweepInboundDelegatesTx(txCtx, input.TenantID, input.UserID, "patch_identity_disabled")
@@ -349,7 +432,7 @@ func (s *ProvisioningService) PatchIdentity(ctx context.Context, input PatchIden
 	// disabled user's internal signature-URL reads (Approver service) fetch
 	// fresh state — otherwise the cached ref could serve up to the ~300s
 	// (CacheBaseTTL, jittered) TTL after the user is no longer usable.
-	if err := s.cache.Delete(ctx,
+	if err := s.cache.Invalidate(ctx,
 		s.cache.UserKey(input.TenantID, input.UserID),
 		s.cache.LLMContextKey(input.TenantID, input.UserID),
 		s.cache.SignatureKey(input.TenantID, input.UserID),
@@ -423,7 +506,7 @@ func (s *ProvisioningService) invalidateDelegatorCaches(ctx context.Context, ten
 	for _, uid := range affected {
 		keys = append(keys, s.cache.UserKey(tenantID, uid), s.cache.LLMContextKey(tenantID, uid))
 	}
-	if err := s.cache.Delete(ctx, keys...); err != nil {
+	if err := s.cache.Invalidate(ctx, keys...); err != nil {
 		logCtx(ctx, s.log).Warn("inbound delegate sweep: cache invalidation failed", "op", op, "error", err.Error())
 	}
 }
@@ -451,11 +534,26 @@ func (s *ProvisioningService) SoftDelete(ctx context.Context, tenantID, userID u
 	// dashboards would then display "delegating to Deleted user".
 	var affectedDelegators []uuid.UUID
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
+		// Lock and read the status the delete replaces: the snapshot above
+		// predates the tx, and a disable committing in between would
+		// otherwise yield active→deleted after an active→disabled event.
+		prevStatus, err := s.users.LockLive(txCtx, tenantID, userID, true)
+		if err != nil {
+			return err
+		}
 		if err := s.users.SoftDelete(txCtx, tenantID, userID); err != nil {
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
 			if err := pub.Enqueue(txCtx, buildUserDeletedEvent(txCtx, tenantID, userID)); err != nil {
+				return err
+			}
+			// Every status transition emits UserStatusChanged, deletion
+			// included (consumers filtering on it, e.g. iam-delegation's
+			// delegation-cascade-q, ack new_status=deleted as a no-op).
+			deleted := *user
+			deleted.Status = domain.UserStatusDeleted
+			if err := pub.Enqueue(txCtx, buildUserStatusChangedEvent(txCtx, &deleted, prevStatus)); err != nil {
 				return err
 			}
 		}
@@ -466,6 +564,13 @@ func (s *ProvisioningService) SoftDelete(ctx context.Context, tenantID, userID u
 		affectedDelegators = delegators
 		return nil
 	})
+	if errors.Is(err, domain.ErrUserNotFound) {
+		// A concurrent delete (HTTP DELETE racing a TenantOffboarded scrub, or
+		// a redelivered scrub) committed first: the repository's
+		// deleted_at IS NULL guard matched no row, the tx rolled back, and no
+		// second UserDeleted was enqueued. Idempotent success.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -491,7 +596,7 @@ func (s *ProvisioningService) SoftDelete(ctx context.Context, tenantID, userID u
 		s.cache.SignatureKey(tenantID, userID),
 		s.cache.NotifPrefsKey(tenantID, userID),
 	}
-	if err := s.cache.Delete(ctx, keys...); err != nil {
+	if err := s.cache.Invalidate(ctx, keys...); err != nil {
 		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "soft_delete", "error", err.Error())
 	}
 	return nil

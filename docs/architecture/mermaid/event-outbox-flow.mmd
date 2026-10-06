@@ -9,6 +9,9 @@ sequenceDiagram
     participant SNS as AWS SNS  iam-user-events
     participant SQS as AWS SQS (subscriber)
     participant Consumer as Downstream Consumer
+    participant InQ as SQS inbound queue (tenant-lifecycle / delegation-ended)
+    participant Own as this service's consumer (inbox.Handler)
+    participant DLQ as inbound queue DLQ
 
     Note over SVC,OB: Phase 1 — Atomic write + event enqueue (same transaction)
 
@@ -25,7 +28,7 @@ sequenceDiagram
         TX ->> DB: ROLLBACK (business row change discarded too)
     else validation passes
         Validator -->> SVC: nil
-        SVC ->>+ OB: INSERT outbox_events(<br/>  id           UUID v7,<br/>  event_type   VARCHAR,<br/>  payload      JSONB  — plain JSON envelope + metadata,<br/>  tenant_id    UUID,<br/>  trace_id     TEXT,<br/>  created_at   TIMESTAMPTZ  NOW(),<br/>  scheduled_at TIMESTAMPTZ  NOW()<br/>)
+        SVC ->>+ OB: outbox.EnqueueOrdered(key user/{tenant}/{user}) — INSERT outbox_events(<br/>  id           UUID v7,<br/>  event_type   VARCHAR,<br/>  payload      JSONB  — plain JSON envelope + metadata,<br/>  tenant_id    UUID,<br/>  trace_id     TEXT,<br/>  created_at   TIMESTAMPTZ  NOW(),<br/>  scheduled_at TIMESTAMPTZ  NOW()<br/>)
         OB -->>- SVC: inserted
 
         TX ->>+ DB: COMMIT
@@ -45,7 +48,7 @@ sequenceDiagram
 
             loop for each event
                 Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher, via events.WithCodec
-                Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID resolved ONCE at startup by definition<br/>(glue:GetSchemaByDefinition with the embedded schema — never "latest",<br/>no refresher, no per-event Glue call).<br/>Schema names are PascalCase (UserProvisioned, UserUpdated,<br/>UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
+                Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID resolved ONCE at startup by definition<br/>(glue:GetSchemaByDefinition with the embedded schema — never "latest",<br/>no refresher, no per-event Glue call).<br/>Schema names are PascalCase (UserProvisioned, UserUpdated,<br/>UserStatusChanged, UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
                 Codec -->> Runner: (encoded bytes, schemaID)
                 Runner ->>+ SNS: Publish(<br/>  TopicArn: iam-user-events,<br/>  Message: JSON envelope,<br/>  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}<br/>)
                 SNS -->>- Runner: MessageID
@@ -55,13 +58,13 @@ sequenceDiagram
 
                 alt publish fails (network / SNS unavailable)
                     Runner ->> OB: increment attempts<br/>retry up to OUTBOX_MAX_ATTEMPTS (5)
-                    Note over Runner: exponential backoff with jitter<br/>after max attempts → dead-letter alert
+                    Note over Runner: exponential backoff with jitter<br/>after max attempts → outbox_dead_letters,<br/>platform_dlq_messages_total{operation="outbox_publish"} → IAMUserProfileOutboxStuck
                 end
             end
         end
     end
 
-    SNS ->>+ SQS: fan-out to three queues (filtered by EventType MessageAttribute)<br/>user-audit-q: all events<br/>user-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted<br/>user-wf-q: UserAvailabilityChanged · UserDeleted
+    SNS ->>+ SQS: fan-out to four queues (filtered by EventType MessageAttribute)<br/>user-audit-q: all events<br/>user-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted<br/>user-wf-q: UserAvailabilityChanged · UserDeleted<br/>delegation-cascade-q: UserUpdated · UserStatusChanged<br/>(both during the iam-delegation cutover — narrow to UserStatusChanged after it)
     SQS -->>- Consumer: SQS message
 
     Consumer ->>+ DB: INSERT processed_events(id, consumer, processed_at)<br/>ON CONFLICT DO NOTHING
@@ -70,3 +73,25 @@ sequenceDiagram
 
     Consumer ->>+ SQS: DeleteMessage (ACK)
     SQS -->>- Consumer: deleted
+
+    Note over InQ,DLQ: Phase 3 — this service's own inbound consumers (platform-events)
+
+    InQ ->>+ Own: ReceiveMessage → events.GlueDecodeCodec strips a producer's Glue header
+    alt malformed envelope / Glue decode error
+        Own ->> DLQ: forwarded at once (events.WithDLQForwarding)
+    else envelope id not a UUID
+        Own -->> InQ: error — cannot dedup → retried, then forwarded to the DLQ
+    else already in processed_events (inbox.Store.IsProcessed)
+        Own -->> InQ: ack — duplicate (platform_duplicate_messages_total + iam_user_profile_processed_events_duplicates_total)
+    else new event
+        Own ->> Own: handler — TenantOffboarded → ScrubTenant · DelegationEnded → ClearDelegatePointer(delegate_id) · other types → ackUnknown
+        alt never-succeeding message (bad tenant_id, invalid payload, payload tenant ≠ envelope tenant)
+            Own ->> DLQ: rejectPermanent → SendToDLQ (DLQReason invalid_tenant_id / consumed_schema_violation / tenant_id_mismatch) — not recorded, redrive replays it
+        else handler succeeds
+            Own ->> Own: inbox.Store.MarkProcessed(id) — recorded only after success
+            Own -->> InQ: DeleteMessage (ACK)
+        else handler fails
+            Own -->> InQ: error — redelivered, at SQS_MAX_RECEIVE_COUNT (4) forwarded to the DLQ
+        end
+    end
+    deactivate Own

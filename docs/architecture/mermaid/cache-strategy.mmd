@@ -4,29 +4,29 @@ flowchart TD
         k2["up:llmctx:{tenant}:{user}\n→ LLM context projection\nTTL: 300s ± 30s jitter"]
         k3["up:llmprefs:{tenant}:{user}\n→ LLMPreferences JSON\nTTL: 300s ± 30s jitter"]
         k4["up:notif:{tenant}:{user}\n→ NotificationPreference array\nTTL: 300s ± 30s jitter"]
-        k5["up:sig:{tenant}:{user}\n→ invalidation-only (no read/set path)\nSignature data served via k1 user profile\nDEL called on signature write to pre-evict if ever cached"]
+        k5["up:sig:{tenant}:{user}\n→ SignatureRef (key, hash, version_id)\nread-through for GET /internal/users/:id/signature\nonly populated refs cached · tombstoned on signature write / delete"]
     end
 
     subgraph read["Read Path"]
         R1([GET /users/:id or batch]) --> R2{Cache hit?}
         R2 -- yes --> R3[Decode JSON → domain entity\nReturn immediately]
         R2 -- no  --> R4[SELECT FROM users JOIN availability\nRLS enforces tenant isolation]
-        R4           --> R5[Back-fill cache with jitter\nTTL varies ±30s to prevent stampede]
+        R4           --> R5["Back-fill with jitter — Fill = SET NX\nskipped if a tombstone or newer entry exists\nGetUser / GetAvailability use Refresh instead:\nreplace unless tombstoned — upgrades the batch\npath's availability-less entry\nTTL varies ±30s to prevent stampede"]
         R5           --> R6[Return entity]
     end
 
     subgraph batch["Batch Read  — POST /users:batch  (LLD §5.4(2) Google colon-verb path)\n(rate-limited 20 req/s · burst 5 per caller · response preserves request order)"]
-        B1([MGET all N cache keys\nsingle round-trip]) --> B2{Any misses?}
+        B1([MGET all N cache keys\nsingle round-trip\ntombstones read as misses\nMGET error → every key a miss → all from DB]) --> B2{Any misses?}
         B2 -- no misses --> B3[Return all from cache]
         B2 -- has misses --> B4[SELECT WHERE id = ANY misses\nsingle query, RLS scoped]
-        B4 --> B5[Back-fill misses individually\nReturn hits + DB rows in request order]
+        B4 --> B5["Back-fill misses individually — Fill (SET NX)\nReturn hits + DB rows in request order"]
     end
 
     subgraph write["Write / Invalidation Path"]
         W1([PATCH/PUT mutation]) --> W2[RunInTx\nUPDATE business row\nINSERT outbox_events]
         W2 --> W3{Committed?}
         W3 -- no → rollback --> W4[No cache operation\ntransaction error returned]
-        W3 -- yes --> W5["DEL affected cache keys\n(best-effort — failure logged, not fatal)"]
+        W3 -- yes --> W5["Invalidate — SET a tombstone on each affected key, 60s TTL\nblocks an in-flight read's stale back-fill\n(best-effort — failure logged, not fatal)"]
         W5 --> W6[Return updated entity\nNext read re-populates cache]
     end
 
@@ -34,11 +34,11 @@ flowchart TD
         D1([target user becomes inactive]) --> D2["RunInTx starts:<br/>UPDATE users SET status=deleted/disabled<br/>sweepInboundDelegatesTx →<br/>UPDATE user_availability SET delegate_id=NULL<br/>WHERE tenant_id=X AND delegate_id=target<br/>RETURNING user_id → affected[]"]
         D2 --> D3["emit UserAvailabilityChanged per uid in affected[]<br/>via tx-bound publisher (port.EventPublisherFromContext(txCtx))"]
         D3 --> D3a["TX COMMITS — all writes + events atomic"]
-        D3a --> D4["POST-COMMIT ONLY:<br/>DEL up:user:{tenant}:{delegator}, up:llmctx:{tenant}:{delegator}<br/>per affected delegator<br/>(pre-commit DEL would race with concurrent reads<br/>and re-populate stale data)"]
+        D3a --> D4["POST-COMMIT ONLY:<br/>tombstone up:user:{tenant}:{delegator}, up:llmctx:{tenant}:{delegator}<br/>per affected delegator<br/>(pre-commit DEL would race with concurrent reads<br/>and re-populate stale data)"]
     end
 
     subgraph ttl["TTL Self-Healing"]
-        T1[Cache unavailable or DEL fails] --> T2[Stale entry expires\nat TTL boundary]
+        T1[Cache unavailable or tombstone write fails] --> T2[Stale entry expires\nat TTL boundary]
         T2 --> T3[Next read fetches from DB\nand re-populates cache]
     end
 

@@ -11,6 +11,7 @@ package postgres
 
 import (
 	"context"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
@@ -99,7 +100,7 @@ func scanClearedDelegateRows(tenantID uuid.UUID) func(scanRows) ([]*domain.Avail
 	}
 }
 
-// scanViolationCountRows drains RLSViolationCounts's GROUP BY result.
+// scanViolationCountRows drains ClaimRLSViolations's GROUP BY result.
 func scanViolationCountRows(rows scanRows) (map[string]int64, error) {
 	defer rows.Close()
 	out := make(map[string]int64)
@@ -214,9 +215,16 @@ func scanCandidatePairs(rows scanRows) ([]candidatePair, error) {
 // status here varies per row — either 'ooo' (activated) or the row's prior
 // status (a missed window was cleared instead) — so it must be scanned back
 // from the UPDATE ... RETURNING rather than assumed by the caller.
+//
+// The OOO window, delegate and note are scanned too: an activation is the
+// moment work starts routing to the delegate, so the UserAvailabilityChanged
+// it emits must carry them (consumers route on delegate_user_id).
 type activationPayload struct {
-	UserID, TenantID uuid.UUID
-	Status           domain.AvailabilityStatus
+	UserID, TenantID  uuid.UUID
+	Status            domain.AvailabilityStatus
+	OOOFrom, OOOUntil *time.Time
+	DelegateID        *uuid.UUID
+	Note              string
 }
 
 // activateOnTxFn matches the caller-provided enqueue callback shape used
@@ -243,7 +251,7 @@ func activateOnePendingRow(
 	err := runInTx(ctx, func(ctx context.Context, tx resetOneRowTx) error {
 		a := &activationPayload{}
 		if err := tx.QueryRow(ctx, updateSQL, cand.UserID, cand.TenantID).
-			Scan(&a.UserID, &a.TenantID, &a.Status); err != nil {
+			Scan(&a.UserID, &a.TenantID, &a.Status, &a.OOOFrom, &a.OOOUntil, &a.DelegateID, &a.Note); err != nil {
 			if isNoRows(err) {
 				// Row no longer matches (concurrent update); nothing to do —
 				// commit the (empty) transaction rather than error.

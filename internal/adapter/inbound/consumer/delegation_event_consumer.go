@@ -10,9 +10,9 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/glueformat"
-	eventcfg "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/config"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
+	eventcfg "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/config"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/inbox"
 )
 
 const delegationEndedEventType = "DelegationEnded"
@@ -22,6 +22,10 @@ const delegationEndedEventType = "DelegationEnded"
 // Other fields are silently ignored — the decoder uses lenient (non-strict) mode.
 type delegationEndedPayload struct {
 	DelegatorID string `json:"delegator_id"`
+	// DelegateID is the delegate of the delegation that ended: the pointer is
+	// cleared only while it still points there, so a late DelegationEnded
+	// for an old delegation cannot wipe a newer delegate.
+	DelegateID string `json:"delegate_id"`
 }
 
 // DelegationEventConsumer handles inbound events from iam.delegation.events.
@@ -35,87 +39,62 @@ type delegationEndedPayload struct {
 // fixes it. This consumer is the self-healing path — it clears the pointer via
 // the event bus, which is durable and retried automatically.
 type DelegationEventConsumer struct {
-	avail *service.AvailabilityService
-	dedup port.ProcessedEventsStore
-	tx    port.TxRunner
-	log   port.Logger
+	avail  *service.AvailabilityService
+	dlq    events.DLQPublisher
+	log    port.Logger
+	handle events.Handler
 }
 
-// NewDelegationEventConsumer constructs the inbound handler.
-func NewDelegationEventConsumer(avail *service.AvailabilityService, dedup port.ProcessedEventsStore, tx port.TxRunner, log port.Logger) *DelegationEventConsumer {
-	return &DelegationEventConsumer{avail: avail, dedup: dedup, tx: tx, log: log}
+// NewDelegationEventConsumer constructs the inbound handler over ledger (an
+// inbox.Store recording under domain.ConsumerDelegationEvents in production).
+// dlq (nil in tests/dev) receives permanently invalid messages (rejectPermanent).
+func NewDelegationEventConsumer(avail *service.AvailabilityService, ledger inbox.Ledger, dlq events.DLQPublisher, log port.Logger) *DelegationEventConsumer {
+	c := &DelegationEventConsumer{avail: avail, dlq: dlq, log: log}
+	c.handle = withDedup(ledger, c.dispatch)
+	return c
 }
 
 // Handle implements events.Handler.
 func (c *DelegationEventConsumer) Handle(ctx context.Context, env events.Envelope[json.RawMessage]) error {
-	return handleWithMetrics(domain.ConsumerDelegationEvents, env.Type, func() error {
-		if env.ID == "" {
-			c.log.Error("delegation event envelope has missing id — acknowledging to prevent redelivery loop", map[string]interface{}{
-				"event_type": env.Type,
-			})
-			return nil
-		}
-		if _, err := uuid.Parse(env.ID); err != nil {
-			c.log.Error("delegation event envelope has invalid id — acknowledging to prevent redelivery loop", map[string]interface{}{
-				"event_type": env.Type,
-				"event_id":   env.ID,
-			})
-			return nil //nolint:nilerr // deliberate: malformed id can never be fixed by redelivery
-		}
+	return c.handle(ctx, env)
+}
 
-		if env.Type != delegationEndedEventType {
-			return ackUnknown(ctx, c.tx, c.dedup, c.log, domain.ConsumerDelegationEvents, env)
-		}
-
-		processed, err := skipDuplicate(ctx, c.dedup, domain.ConsumerDelegationEvents, env.Type, env.ID)
-		if err != nil {
-			return err
-		}
-		if processed {
-			c.log.Info("duplicate DelegationEnded delivery, skipping", map[string]interface{}{
-				"event_id": env.ID,
-			})
-			return nil
-		}
-
-		if err := c.handleDelegationEnded(ctx, env); err != nil {
-			return err
-		}
-		return markProcessedInTx(ctx, c.tx, c.dedup, domain.ConsumerDelegationEvents, env.ID)
-	})
+func (c *DelegationEventConsumer) dispatch(ctx context.Context, env events.Envelope[json.RawMessage]) error {
+	if env.Type != delegationEndedEventType {
+		return ackUnknown(c.log, domain.ConsumerDelegationEvents, env)
+	}
+	return c.handleDelegationEnded(ctx, env)
 }
 
 func (c *DelegationEventConsumer) handleDelegationEnded(ctx context.Context, env events.Envelope[json.RawMessage]) error {
 	tenantID, err := uuid.Parse(env.TenantID)
 	if err != nil || tenantID == uuid.Nil {
-		c.log.Error("DelegationEnded envelope has invalid or missing tenant_id — acknowledging to prevent redelivery loop", map[string]interface{}{
-			"event_id":  env.ID,
-			"tenant_id": env.TenantID,
-		})
-		return nil //nolint:nilerr // deliberate: malformed tenant_id can never be fixed by redelivery
+		return rejectPermanent(ctx, c.dlq, c.log, env, "invalid_tenant_id", "envelope tenant_id is missing or not a UUID: "+env.TenantID)
 	}
 
 	var payload delegationEndedPayload
 	if err := json.Unmarshal(env.Payload, &payload); err != nil {
-		c.log.Error("DelegationEnded payload decode failed — acknowledging to prevent redelivery loop", map[string]interface{}{
-			"event_id": env.ID,
-			"error":    err.Error(),
-		})
-		return nil //nolint:nilerr // deliberate: malformed payload can never be fixed by redelivery
+		return rejectPermanent(ctx, c.dlq, c.log, env, "consumed_schema_violation", "payload is not a DelegationEnded object: "+err.Error())
 	}
 
 	delegatorID, err := uuid.Parse(payload.DelegatorID)
 	if err != nil || delegatorID == uuid.Nil {
-		c.log.Error("DelegationEnded payload has invalid delegator_id — acknowledging", map[string]interface{}{
-			"event_id":     env.ID,
-			"delegator_id": payload.DelegatorID,
-		})
-		return nil //nolint:nilerr // deliberate
+		return rejectPermanent(ctx, c.dlq, c.log, env, "consumed_schema_violation", "delegator_id is missing or not a UUID: "+payload.DelegatorID)
+	}
+	// delegate_id is part of iam-delegation's DelegationEndedPayload; without
+	// it the clear falls back to unconditional (older producers).
+	var endedDelegate *uuid.UUID
+	if payload.DelegateID != "" {
+		d, err := uuid.Parse(payload.DelegateID)
+		if err != nil {
+			return rejectPermanent(ctx, c.dlq, c.log, env, "consumed_schema_violation", "delegate_id is not a UUID: "+payload.DelegateID)
+		}
+		endedDelegate = &d
 	}
 
 	gucCtx := withTenantGUC(ctx, tenantID)
 
-	if err := c.avail.ClearDelegatePointer(gucCtx, tenantID, delegatorID); err != nil {
+	if err := c.avail.ClearDelegatePointer(gucCtx, tenantID, delegatorID, endedDelegate); err != nil {
 		// ErrUserNotFound: delegator has no UP profile (deleted since delegation was
 		// created) — nothing to clear, safe to ack.
 		if errors.Is(err, domain.ErrUserNotFound) {
@@ -144,19 +123,8 @@ func (c *DelegationEventConsumer) handleDelegationEnded(ctx context.Context, env
 }
 
 // NewDelegationConsumer creates a platform-events–backed SQS consumer for
-// iam.delegation.events. When queueURL is empty the consumer idles until
+// iam.delegation.events. When QueueURL is empty the consumer idles until
 // ctx is cancelled (suitable for dev/test without a live queue).
-func NewDelegationConsumer(client events.SQSClientLike, sqsEnv eventcfg.SQSConfigEnv, log port.Logger, dedup port.ProcessedEventsStore, tx port.TxRunner, avail *service.AvailabilityService) (events.Consumer, error) {
-	if sqsEnv.QueueURL == "" {
-		return &idleConsumer{log: log}, nil
-	}
-
-	handler := NewDelegationEventConsumer(avail, dedup, tx, log)
-	opts := append(eventcfg.SQSConsumerOptions(sqsEnv), events.WithConsumerCodec(glueformat.DecodeCodec{}))
-	return events.NewSQSConsumerWithClient(
-		eventcfg.SQSConfigFromEnv(sqsEnv, log),
-		client,
-		handler.Handle,
-		opts...,
-	)
+func NewDelegationConsumer(client events.SQSClientLike, sqsEnv eventcfg.SQSConfigEnv, log port.Logger, dlq events.DLQPublisher, ledger inbox.Ledger, avail *service.AvailabilityService) (events.Consumer, error) {
+	return newSQSConsumer(client, sqsEnv, log, dlq, NewDelegationEventConsumer(avail, ledger, dlq, log).Handle)
 }

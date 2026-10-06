@@ -18,7 +18,6 @@ import (
 	"github.com/google/uuid"
 
 	inboundhttp "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/http"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
@@ -41,13 +40,9 @@ func init() {
 // It also initialises Prometheus metrics so that handler branches guarded by
 // "if metrics.X != nil { X.Inc() }" are reachable without nil-pointer panics.
 func TestMain(m *testing.M) {
-	// Initialise metrics so the metrics.X != nil guards in handlers are covered.
-	// Wrap in recover() because MustRegister panics on duplicate registration when
-	// the test binary is rebuilt and the default registry already holds these counters.
-	func() {
-		defer func() { recover() }() //nolint:errcheck
-		metrics.Register()
-	}()
+	// Initialise metrics so the metrics.X != nil guards in handlers are covered,
+	// with the one gincommon identity this test binary uses.
+	fixtures.InitMetrics()
 
 	repoRoot := findRepoRoot()
 	if repoRoot != "" {
@@ -175,7 +170,7 @@ func (r *fakeUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ tim
 func (r *fakeUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *fakeUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *fakeUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *fakeUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -226,7 +221,7 @@ func (r *alwaysErrUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, 
 func (r *alwaysErrUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *alwaysErrUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *alwaysErrUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *alwaysErrUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -280,7 +275,7 @@ func (r *oneErrUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ t
 func (r *oneErrUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *oneErrUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *oneErrUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *oneErrUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -315,7 +310,7 @@ func (r *alwaysErrProvRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, 
 func (r *alwaysErrProvRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *alwaysErrProvRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *alwaysErrProvRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *alwaysErrProvRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -354,7 +349,7 @@ func (r *upsertConflictRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID,
 func (r *upsertConflictRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *upsertConflictRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *upsertConflictRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *upsertConflictRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -399,7 +394,7 @@ func (r *spyUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ time
 func (r *spyUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *spyUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *spyUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *spyUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -427,7 +422,8 @@ func (r *duplicateEmailRepo) Update(ctx context.Context, u *domain.User, v *int6
 	return r.base.Update(ctx, u, v)
 }
 func (r *duplicateEmailRepo) UpsertPrimaryEmail(_ context.Context, _, _ uuid.UUID, _ string) error {
-	return domain.NewError(domain.ErrVersionConflict, "duplicate email in same tenant")
+	// What UserRepository.UpsertPrimaryEmail returns on a unique violation.
+	return domain.NewError(domain.ErrUserAlreadyExists, "duplicate email in same tenant")
 }
 func (r *duplicateEmailRepo) SoftDelete(ctx context.Context, t, u uuid.UUID) error {
 	return r.base.SoftDelete(ctx, t, u)
@@ -438,7 +434,7 @@ func (r *duplicateEmailRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID,
 func (r *duplicateEmailRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *duplicateEmailRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *duplicateEmailRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *duplicateEmailRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -483,7 +479,7 @@ func (r *piiCheckRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ tim
 func (r *piiCheckRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *piiCheckRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *piiCheckRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *piiCheckRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -650,7 +646,7 @@ func (r *oneErrSignatureRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID
 func (r *oneErrSignatureRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *oneErrSignatureRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *oneErrSignatureRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *oneErrSignatureRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -1144,3 +1140,110 @@ func jsonDecoderStrict(c *gin.Context) *json.Decoder {
 
 // ── compile-time guard: ensure time import is used ────────────────────────────
 var _ = time.Second
+
+func (r *fakeUserRepo) Insert(_ context.Context, u *domain.User) (bool, error) {
+	if _, ok := r.users[u.ID]; ok {
+		return false, nil
+	}
+	r.users[u.ID] = u
+	return true, nil
+}
+
+func (r *fakeUserRepo) LockLive(_ context.Context, _, userID uuid.UUID, _ bool) (domain.UserStatus, error) {
+	u, ok := r.users[userID]
+	if !ok || u.Status == domain.UserStatusDeleted {
+		return "", domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
+	return u.Status, nil
+}
+
+func (r *alwaysErrUserRepo) Insert(_ context.Context, u *domain.User) (bool, error) {
+	if r.upsert != nil {
+		return false, r.upsert
+	}
+	if _, ok := r.users[u.ID]; ok {
+		return false, nil
+	}
+	r.users[u.ID] = u
+	return true, nil
+}
+
+func (r *alwaysErrUserRepo) LockLive(_ context.Context, _, userID uuid.UUID, _ bool) (domain.UserStatus, error) {
+	u, ok := r.users[userID]
+	if !ok || u.Status == domain.UserStatusDeleted {
+		return "", domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
+	return u.Status, nil
+}
+
+func (r *oneErrUserRepo) Insert(_ context.Context, u *domain.User) (bool, error) {
+	if _, ok := r.users[u.ID]; ok {
+		return false, nil
+	}
+	r.users[u.ID] = u
+	return true, nil
+}
+
+func (r *oneErrUserRepo) LockLive(_ context.Context, _, userID uuid.UUID, _ bool) (domain.UserStatus, error) {
+	u, ok := r.users[userID]
+	if !ok || u.Status == domain.UserStatusDeleted {
+		return "", domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
+	return u.Status, nil
+}
+
+func (r *alwaysErrProvRepo) Insert(_ context.Context, _ *domain.User) (bool, error) {
+	return false, r.err
+}
+
+func (r *alwaysErrProvRepo) LockLive(_ context.Context, _, _ uuid.UUID, _ bool) (domain.UserStatus, error) {
+	return domain.UserStatusActive, nil
+}
+
+func (r *upsertConflictRepo) Insert(_ context.Context, _ *domain.User) (bool, error) {
+	return false, domain.NewError(domain.ErrVersionConflict, "concurrent write")
+}
+
+func (r *upsertConflictRepo) LockLive(ctx context.Context, t, u uuid.UUID, forUpdate bool) (domain.UserStatus, error) {
+	return r.base.LockLive(ctx, t, u, forUpdate)
+}
+
+func (r *spyUserRepo) Insert(ctx context.Context, u *domain.User) (bool, error) {
+	return r.base.Insert(ctx, u)
+}
+
+func (r *spyUserRepo) LockLive(ctx context.Context, t, u uuid.UUID, forUpdate bool) (domain.UserStatus, error) {
+	return r.base.LockLive(ctx, t, u, forUpdate)
+}
+
+func (r *duplicateEmailRepo) Insert(ctx context.Context, u *domain.User) (bool, error) {
+	return r.base.Insert(ctx, u)
+}
+
+func (r *duplicateEmailRepo) LockLive(ctx context.Context, t, u uuid.UUID, forUpdate bool) (domain.UserStatus, error) {
+	return r.base.LockLive(ctx, t, u, forUpdate)
+}
+
+func (r *piiCheckRepo) Insert(ctx context.Context, u *domain.User) (bool, error) {
+	return r.base.Insert(ctx, u)
+}
+
+func (r *piiCheckRepo) LockLive(ctx context.Context, t, u uuid.UUID, forUpdate bool) (domain.UserStatus, error) {
+	return r.base.LockLive(ctx, t, u, forUpdate)
+}
+
+func (r *oneErrSignatureRepo) Insert(_ context.Context, u *domain.User) (bool, error) {
+	if _, ok := r.users[u.ID]; ok {
+		return false, nil
+	}
+	r.users[u.ID] = u
+	return true, nil
+}
+
+func (r *oneErrSignatureRepo) LockLive(_ context.Context, _, userID uuid.UUID, _ bool) (domain.UserStatus, error) {
+	u, ok := r.users[userID]
+	if !ok || u.Status == domain.UserStatusDeleted {
+		return "", domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
+	return u.Status, nil
+}

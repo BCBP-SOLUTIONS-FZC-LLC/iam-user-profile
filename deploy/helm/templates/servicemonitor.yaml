@@ -17,6 +17,7 @@ spec:
     # from the "http" API port — scraping never touches the API surface.
     - port: metrics
       path: /metrics
+      honorLabels: {{ .Values.serviceMonitor.honorLabels }}
       interval: {{ .Values.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
       {{- with .Values.serviceMonitor.relabelings }}

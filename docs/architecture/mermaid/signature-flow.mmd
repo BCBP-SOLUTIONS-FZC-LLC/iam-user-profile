@@ -12,17 +12,17 @@ sequenceDiagram
 
     Note over Client,S3: Phase 1 — Request presigned upload URL
 
-    Client ->>+ Presign: POST /api/v1/users/:id/signature<br/>{content_type: "image/png"}
-    Note over Presign: rate limit: 10 req / 60 s per user<br/>(Valkey fixed-window counter — RateLimitIncr, key up:rl:sig:{tenant}:{user})<br/>fails open on cache error<br/>authZ: self or admin
+    Client ->>+ Presign: POST /api/v1/users/:id/signature<br/>{content_type: "image/png", byte_size}
+    Note over Presign: authZ: owner only (403 otherwise)<br/>rate limit: 10 req / 60 s per caller<br/>(Valkey fixed-window counter — RateLimitIncr, key up:rl:sig:{tenant}:{user})<br/>Valkey down → per-replica in-process counter (limit still holds, per replica)<br/>CheckSignatureWritable — 409 signature_erasure_pending while the previous signature awaits erasure
 
-    Presign ->>+ S3Store: PresignPut(ctx, tenantID, userID, contentType)
-    Note over S3Store: key = {tenantID}/{userID}/sig-{uuid}.png<br/>TTL = 300s
+    Presign ->>+ S3Store: PresignPut(ctx, tenantID, userID, contentType, byteSize)
+    Note over S3Store: key = domain.SignatureObjectKey = {tenantID}/{userID}/signature<br/>Content-Type + ContentLength signed in · SSE-KMS<br/>expiry = S3_PRESIGN_EXPIRY_SECONDS (30–900, default 300, out of range → startup panic)
 
     S3Store ->>+ S3: CreatePresignedPutObjectRequest
     S3 -->>- S3Store: presigned URL
 
-    S3Store -->>- Presign: {URL, ObjectKey, ExpiresIn:300}
-    Presign -->>- Client: 200 {upload_url, object_key, expires_in_seconds}
+    S3Store -->>- Presign: {URL, ObjectKey, ExpiresIn}
+    Presign -->>- Client: 200 {upload_url, object_key, expires_in} — the URL's real lifetime in seconds
 
     Note over Client,S3: Phase 2 — Client uploads directly to S3 (no proxy)
     Client ->>+ S3: HTTP PUT {upload_url}<br/>Content-Type: image/png<br/>body: image bytes
@@ -30,15 +30,15 @@ sequenceDiagram
 
     Note over Client,DB: Phase 3 — Confirm upload and store key
 
-    Note over Client,Confirm: Request field name is `sha256` (LLD §5.4 #11 rename);<br/>DB column + response field stay as `signature_image_hash`.
+    Note over Client,Confirm: Request field name is `sha256` (LLD §5.4 #11 rename),<br/>DB column + response field stay as `signature_image_hash`.
     Client ->>+ Confirm: PUT /api/v1/users/:id/signature<br/>{object_key, sha256, expected_version?}
 
     Confirm ->>+ VAL: ValidateSignatureHash("sha256", hash)
     Note over VAL: must be 64 lowercase hex chars (SHA-256)
     VAL -->>- Confirm: nil or []FieldError
 
-    Confirm ->>+ VAL: ValidateSignatureKey("object_key", key, tenantID)
-    Note over VAL: must start with "{tenantID}/" prefix
+    Confirm ->>+ VAL: ValidateSignatureKey("object_key", key, tenantID, userID)
+    Note over VAL: must equal "{tenantID}/{userID}/signature" (the presign-issued key)
     VAL -->>- Confirm: nil or []FieldError
 
     alt validation fails
@@ -46,45 +46,46 @@ sequenceDiagram
     else validation passes
 
         Confirm ->>+ S3Store: ComputeHash(ctx, object_key)
-        Note over S3Store: fetches object from S3, streams SHA-256
+        Note over S3Store: fetches object from S3, streams SHA-256 (1 MB cap → 413)<br/>also returns the S3 versionId the upload created
         S3Store ->>+ S3: GetObject(object_key)
-        S3 -->>- S3Store: object bytes
-        S3Store -->>- Confirm: serverHash
+        S3 -->>- S3Store: object bytes + versionId
+        S3Store -->>- Confirm: serverHash, versionID
 
         alt serverHash != client hash
             Confirm -->> Client: 422 hash_mismatch<br/>"SHA-256 hash does not match uploaded object"
         else hashes match
 
-            Confirm ->>+ SVC: GetUserForSignatureUpdate(ctx, tenantID, userID, objectKey, hash)
-            SVC ->>+ DB: UPDATE users SET signature_key=?, signature_image_hash=?
+            Confirm ->>+ SVC: GetUserForSignatureUpdate(ctx, tenantID, userID, objectKey, hash, versionID)
+            Note over SVC: 409 signature_erasure_pending while the previous signature awaits erasure<br/>(presign checks the same) · CAS on record_version, re-read + retry on conflict
+            SVC ->>+ DB: UPDATE users SET signature_key=?, signature_image_hash=?, signature_version_id=? WHERE record_version=?
             DB -->>- SVC: updated
-            SVC ->>+ Cache: DEL up:user:{tenant}:{user}, up:sig:{tenant}:{user}
+            SVC ->>+ Cache: Invalidate(up:user:{tenant}:{user}, up:sig:{tenant}:{user}) — 60 s tombstones
             Cache -->>- SVC: ok
             SVC -->>- Confirm: *domain.User
 
-            Confirm -->>- Client: 200 {user_id, signature_key, signature_image_hash}
+            Confirm -->>- Client: 201 (first signature) / 200 (replaced) {user_id, signature_key, signature_image_hash, updated_at}
         end
     end
 
     Note over Approver,S3: Phase 4 — Approver service retrieves signature
     Approver ->>+ S3Store: GET /internal/users/:id/signature
-    Note over S3Store: 404 if user has no signature
-    S3Store ->>+ S3: CreatePresignedGetObjectRequest(objectKey, TTL=300s)
+    Note over S3Store: GetSignatureRef — up:sig:{tenant}:{user} read-through (Fill = SET NX on miss)<br/>key masked while signature_erasure_pending · 404 signature_not_found if none
+    S3Store ->>+ S3: PresignGet(objectKey, versionID) — pinned to the confirmed version, S3_PRESIGN_EXPIRY_SECONDS
     S3 -->>- S3Store: presigned GET URL
-    S3Store -->>- Approver: 200 {url, signature_image_hash, expires_in_seconds:300}
+    S3Store -->>- Approver: 200 {user_id, signature_url, signature_image_hash, updated_at}
 
     Note over Approver: verify hash client-side if tamper detection required<br/>fetch fresh URL per render — do not cache presigned URL
 
     Note over Client,S3: Phase 5 — GDPR erasure (two-stage, reconciler-driven)
 
     Client ->>+ SVC: DELETE /internal/users/:id  (or SoftDelete via provisioning)
-    SVC ->>+ DB: RunInTx{ UPDATE users SET status='deleted', signature_erasure_pending=(signature_key IS NOT NULL) · INSERT outbox_events(UserDeleted) · sweepInboundDelegatesTx }
-    Note over DB: Stage 1 — synchronous soft-delete only flips the pending flag.<br/>No best-effort S3 delete inline (eliminates the previous race).<br/>Returns 200 OK per LLD §8.8.17 (was 204).
+    SVC ->>+ DB: RunInTx{ LockLive · UPDATE users SET status='deleted', signature_erasure_pending=(signature_key IS NOT NULL) · INSERT outbox_events(UserDeleted, UserStatusChanged) · sweepInboundDelegatesTx }
+    Note over DB: Stage 1 — synchronous soft-delete only flips the pending flag.<br/>BEFORE UPDATE trigger track_signature_erasure stamps signature_erasure_requested_at<br/>(cleared with the flag). No best-effort S3 delete inline (eliminates the previous race).<br/>Returns 200 OK per LLD §8.8.17 (was 204).
     DB -->>- SVC: committed
     SVC -->>- Client: 200 OK
 
-    Note over S3Store,S3: Stage 2 — asynchronous reconciler (cmd/reconciler/ CronJob, every 5 min).<br/>Uses sysPool (BYPASSRLS from SYSTEM_DATABASE_URL) for cross-tenant enumeration.
-    S3Store ->>+ DB: sysPool: SELECT id, signature_key FROM users WHERE signature_erasure_pending = true
+    Note over S3Store,S3: Stage 2 — asynchronous reconciler (cmd/reconciler/ CronJob, every 5 min).<br/>Uses sysPool (SYSTEM_DATABASE_URL — startup check: BYPASSRLS + UPDATE on users) for cross-tenant enumeration.<br/>Own ServiceAccount + IRSA role (reconciler-policy.json: S3 version list/delete only) + own NetworkPolicy (no ingress).
+    S3Store ->>+ DB: sysPool: SELECT tenant_id, id, signature_key FROM users WHERE signature_erasure_pending<br/>ORDER BY random() LIMIT batchSize — a row that keeps failing cannot starve the rest
     DB -->>- S3Store: pending rows
     loop for each pending row
         S3Store ->>+ S3: ListObjectVersions(objectKey) — paginated, PRIMARY bucket
@@ -97,14 +98,14 @@ sequenceDiagram
             S3 -->>- S3Store: versions
             S3Store ->>+ S3: DeleteObjects(batch) — REPLICA
             S3 -->>- S3Store: deleted
-            Note over S3Store: replica failure wrapped with "replica bucket %q:" prefix →<br/>error_reason=delete_replica label on iam_signature_erasure_failed_total
+            Note over S3Store: replica failure wrapped with "replica bucket %q:" prefix →<br/>error_reason=delete_replica label on iam_user_profile_signature_erasure_failed_total
         end
 
         alt all versions removed (both buckets)
-            S3Store ->>+ DB: sysPool: UPDATE users SET signature_erasure_pending=false WHERE id=?
+            S3Store ->>+ DB: sysPool: UPDATE users SET signature_erasure_pending=false<br/>WHERE id=? AND signature_erasure_pending AND signature_key = erased key
             DB -->>- S3Store: cleared
         else S3 or DB failure
-            Note over S3Store: leave flag set for retry · iam_signature_erasure_failed_total{error_reason=list_error|delete_primary|delete_replica|clear_flag}++
+            Note over S3Store: leave flag set for retry · iam_user_profile_signature_erasure_failed_total{error_reason=list_error|delete_primary|delete_replica|clear_flag}++
         end
     end
-    Note over S3Store: iam_signature_erasure_pending gauge tracks backlog depth<br/>iam_signature_erasure_pending_stale fires when flag > 15 min old (stuck reconciler)<br/>Both gauges populated by runSignatureErasurePendingExporter in the long-running server (5-min tick)
+    Note over S3Store: iam_user_profile_signature_erasure_pending gauge tracks backlog depth<br/>iam_user_profile_signature_erasure_pending_stale counts rows whose signature_erasure_requested_at is > 15 min old (stuck reconciler)<br/>Both gauges populated by runSignatureErasurePendingExporter in the long-running server (5-min tick)<br/>The CronJob is never scraped: at the end of each run it pushes its metrics<br/>(incl. the failure counter) to PROMETHEUS_PUSHGATEWAY_URL (cronjob=signature-erasure)

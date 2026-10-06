@@ -36,6 +36,7 @@ name_for() {
     delegation_ended|tenant_offboarded) echo CONSUMED ;;
     user_provisioned)                   echo UserProvisioned ;;
     user_updated)                       echo UserUpdated ;;
+    user_status_changed)                echo UserStatusChanged ;;
     user_availability_changed)          echo UserAvailabilityChanged ;;
     user_deleted)                       echo UserDeleted ;;
     *)                                  echo "" ;;

@@ -5,6 +5,8 @@ sequenceDiagram
     participant Pool as pgx Pool (platform-pgcommon)
     participant DB as PostgreSQL (RLS)
 
+    Note over Pool,DB: At startup (cmd/server checkPoolRoles · cmd/reconciler, via PoolRolePosture):<br/>app pool role must be NOSUPERUSER NOBYPASSRLS (locally user_profile_app) — otherwise panic,<br/>sysPool role must bypass RLS AND hold UPDATE on users + rls_violation_log (locally user_profile_migrator,<br/>the read-only admin_readonly role is rejected) — panic outside dev, warning in dev with SYSTEM_DATABASE_URL unset
+
     Note over MW,GUC: On every protected request — runs after ContextMiddleware
 
     MW ->>+ RC: requestctx.FromContext(ctx)
@@ -19,18 +21,21 @@ sequenceDiagram
     MW ->> GUC: pgcommon.WithGUCSet(ctx, g)
     Note over MW: GUCSet stored in context — available to all downstream calls
 
-    Note over Pool,DB: On every SQL query — injected by platform-pgcommon pool hooks
+    Note over Pool,DB: On every transaction — injected by platform-pgcommon<br/>(PG_BOUNCER_MODE=true: transaction-local set_config(..., true) at the start of each RunInTx/WithConn,<br/>so values clear at COMMIT and never leak across PgBouncer-pooled backends)
 
-    Pool ->>+ DB: SET LOCAL app.user_id   = '{userID}'
-    Pool ->>+ DB: SET LOCAL app.tenant_id = '{tenantID}'
-    Pool ->>+ DB: SET LOCAL app.roles     = '{role1,role2}'
+    Pool ->>+ DB: set_config('app.user_id', '{userID}', true)
+    Pool ->>+ DB: set_config('app.tenant_id', '{tenantID}', true)
+    Pool ->>+ DB: set_config('app.tenant_roles', '{role1,role2}', true)
+    Pool ->>+ DB: SET LOCAL statement_timeout = PG_STATEMENT_TIMEOUT (5s) · lock_timeout = PG_LOCK_TIMEOUT (2s)
     Note over DB: GUC values available to RLS policies<br/>for the duration of the current transaction
 
     Pool ->>+ DB: SELECT / UPDATE / INSERT (your query)
-    Note over DB: RLS POLICY USING (tenant_id = current_setting('app.tenant_id')::uuid)<br/>enforces tenant isolation at the DB layer<br/>fails closed: missing GUC → empty result set, not error
+    Note over DB: RLS POLICY USING (rls_check_tenant(tenant_id, table)) — ENABLE + FORCE on users,<br/>user_availability, user_llm_preferences, user_notification_preferences, user_emails<br/>fails closed: missing GUC → empty result set, not error
 
     DB -->>- Pool: rows (tenant-scoped)
 
     Note over DB: No cross-tenant data leakage is possible<br/>even if application code omits a WHERE tenant_id = ? clause
 
-    Note over DB: Migration 000024 — rls_check_tenant() is STRICT with pinned search_path.<br/>On violation, insert into rls_violation_log with violation_type ∈ {missing_guc, tenant_mismatch}<br/>plus user_id, session_role, client_addr, application_name, query_text.<br/>runRLSViolationExporter (every 5m) increments iam_rls_violations_total{violation_type}.
+    Note over DB: Migration 000001 — rls_check_tenant() is STABLE STRICT SECURITY DEFINER with pinned search_path.<br/>On violation it writes rls_violation_log with violation_type ∈ {missing_or_invalid_guc, cross_tenant_access}<br/>(a trigger also logs missing_primary_email) plus user_id, session_role, query_text.<br/>runRLSViolationExporter (every 1m, sysPool) claims unexported rows exactly once across replicas<br/>(UPDATE … SET exported_at, FOR UPDATE SKIP LOCKED) → metrics.AddRLSViolations → iam_rls_violations_total{violation_type}.
+
+    Note over Pool,DB: sysPool (SYSTEM_DATABASE_URL, BYPASSRLS role with UPDATE, pool="system") has no GUC provider —<br/>OOO sweeps, compliance exporters / RLS claim and the signature-erasure CronJob only

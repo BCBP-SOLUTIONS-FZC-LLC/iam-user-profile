@@ -160,8 +160,9 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 		return
 	}
 
-	// Lazy self-provision: only for self
-	if userID == rc.UserID {
+	// Lazy self-provision: only for self. iam-system callers carry the nil
+	// UUID as their user ID; it is never a real user to create.
+	if userID == rc.UserID && rc.UserID != uuid.Nil {
 		user, err := h.svc.EnsureSelfProvisioned(ctx, rc)
 		if err != nil {
 			handleError(c, err, h.log)
@@ -219,7 +220,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 		return
 	}
 
-	if !checkRateLimit(c, h.batchLimiter.get(rc.UserID), batchRateBurst, "too many batch requests") {
+	if !checkRateLimit(c, h.batchLimiter.get(batchLimiterKey(rc)), batchRateBurst, "too many batch requests") {
 		return
 	}
 
@@ -268,7 +269,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 // PatchUser partially updates a user profile.
 //
 // @Summary      Update user profile
-// @Description  Applies partial updates to a user profile. Users may only update their own profile unless they hold the admin role. Supports optimistic locking via expected_version. Validation: display_name (1-255 chars, no control chars), phone (E.164 or empty), timezone (IANA), locale (BCP-47), credentials values (alphanumeric + - / . ( ) space).
+// @Description  Applies partial updates to a user profile. Users may only update their own profile unless they hold the admin role. Supports optimistic locking via expected_version. Validation: display_name (1-200 chars, no control chars), phone (E.164 or empty), timezone (IANA), locale (BCP-47), credentials values (alphanumeric + - / . ( ) space).
 // @Tags         Users
 // @Accept       json
 // @Produce      json
@@ -386,4 +387,15 @@ func (h *UserHandler) getAvailability(c *gin.Context, tenantID, userID uuid.UUID
 		return nil, false, err
 	}
 	return avail, true, nil
+}
+
+// batchLimiterKey is the caller's user ID, except for iam-system callers,
+// whose user ID is always uuid.Nil: keyed by that, every internal service
+// shared one 20 rps bucket per replica and throttled the others. They are
+// told apart by client address instead.
+func batchLimiterKey(rc *requestctx.RequestContext) uuid.UUID {
+	if rc.UserID != uuid.Nil {
+		return rc.UserID
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("iam-system:"+rc.ClientIP))
 }

@@ -44,6 +44,8 @@ func NewSignatureHandler(users *service.UserService, store port.ObjectStore, cac
 // @Header       200      {integer} X-RateLimit-Reset     "Unix timestamp when the limit fully resets"
 // @Failure      400      {object}  ErrorResponse
 // @Failure      403      {object}  ErrorResponse
+// @Failure      404      {object}  ErrorResponse  "user not found"
+// @Failure      409      {object}  ErrorResponse  "signature_erasure_pending — the previous signature is still being erased"
 // @Failure      422      {object}  ErrorResponse
 // @Failure      429      {object}  ErrorResponse
 // @Header       429      {integer} X-RateLimit-Limit     "Maximum requests per burst window"
@@ -88,6 +90,14 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 		return
 	}
 
+	// Refuse a new upload while the previous signature is still being erased
+	// (409 signature_erasure_pending): the key is per user, so the reconciler
+	// would erase the new object with the old one. Confirm re-checks.
+	if err := h.users.CheckSignatureWritable(ctx, rc.TenantID, userID); err != nil {
+		handleError(c, err, h.log)
+		return
+	}
+
 	result, err := h.store.PresignPut(ctx, rc.TenantID, userID, string(req.ContentType), req.ByteSize)
 	if err != nil {
 		handleError(c, err, h.log)
@@ -97,7 +107,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 	c.JSON(http.StatusOK, PresignResponse{
 		UploadURL: result.URL,
 		ObjectKey: result.ObjectKey,
-		ExpiresIn: 300,
+		ExpiresIn: presignExpiresInSeconds(result.ExpiresIn),
 	})
 }
 
@@ -114,8 +124,10 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 // @Success      200      {object}  SignatureConfirmResponse  "signature replaced"
 // @Failure      400      {object}  ErrorResponse
 // @Failure      403      {object}  ErrorResponse
+// @Failure      404      {object}  ErrorResponse  "user not found"
+// @Failure      409      {object}  ErrorResponse  "version_conflict, or signature_erasure_pending — the previous signature is still being erased"
 // @Failure      413      {object}  ErrorResponse  "uploaded object exceeds 1 MB limit"
-// @Failure      422      {object}  ErrorResponse  "input validation failed (hash format or key prefix)"
+// @Failure      422      {object}  ErrorResponse  "input validation failed (hash format, or object_key is not the key issued by presign for this user)"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID
@@ -146,7 +158,7 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 
 	var errs []service.FieldError
 	errs = append(errs, service.ValidateSignatureHash("sha256", req.SHA256)...)
-	errs = append(errs, service.ValidateSignatureKey("object_key", req.ObjectKey, rc.TenantID)...)
+	errs = append(errs, service.ValidateSignatureKey("object_key", req.ObjectKey, rc.TenantID, userID)...)
 	if respondValidationErrors(c, h.log, errs, rc) {
 		return
 	}
@@ -303,4 +315,14 @@ func (h *SignatureHandler) GetSignatureURL(c *gin.Context) {
 		SignatureImageHash: ref.Hash,
 		UpdatedAt:          ref.UpdatedAt,
 	})
+}
+
+// presignExpiresInSeconds reports the URL's real lifetime; it used to be a
+// hard-coded 300 whatever S3_PRESIGN_EXPIRY_SECONDS was. A store that does not
+// report one (test doubles) gets the 5-minute default.
+func presignExpiresInSeconds(d time.Duration) int {
+	if d <= 0 {
+		return 300
+	}
+	return int(d / time.Second)
 }

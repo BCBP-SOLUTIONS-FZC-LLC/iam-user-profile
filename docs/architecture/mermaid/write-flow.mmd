@@ -17,11 +17,11 @@ sequenceDiagram
     TX ->>+ DB: BEGIN
     DB -->> TX: tx started
 
-    TX ->>+ DB: UPDATE users SET ... WHERE id=$1 AND record_version=$2
+    TX ->>+ DB: UPDATE users SET ... WHERE id=$1 AND deleted_at IS NULL<br/>AND record_version=$2 (expected_version, else the snapshot's version)
     alt record_version mismatch (0 rows affected)
         DB -->> TX: 0 rows
-        TX -->> SVC: ErrVersionConflict
-        SVC -->> H: 409 version_conflict
+        TX -->> SVC: ErrVersionConflict (re-checked in the same tx: missing / soft-deleted → 404 user_not_found)
+        SVC -->> H: pinned expected_version → 409 version_conflict<br/>unpinned → retryOnVersionConflict re-reads + re-applies (3 attempts)
     else update succeeds
         DB -->>- TX: 1 row updated
 
@@ -29,7 +29,7 @@ sequenceDiagram
         Note over Validator: validates payload against registered JSON Schema (fail-closed).<br/>On invalid/unknown type → error → whole TX rolls back.<br/>No wire-format encoding here — Glue encoding (if GLUE_REGISTRY_NAME set)<br/>happens later, at SNS-publish time, via events.WithCodec.
         Validator -->>- TX: nil
 
-        TX ->>+ OB: INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)
+        TX ->>+ OB: outbox.EnqueueOrdered(key user/{tenant}/{user}) — INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)
         Note over OB: envelope written as json.RawMessage (PgBouncer-safe JSONB — see publisher.go)
         OB -->>- TX: inserted
 
@@ -39,8 +39,8 @@ sequenceDiagram
 
     TX -->>- SVC: nil (success)
 
-    SVC ->>+ Cache: DEL up:user:{tenant}:{user}
-    Note over Cache: best-effort — short TTL self-heals on cache miss
+    SVC ->>+ Cache: Invalidate(up:user:{tenant}:{user}) — SET 60 s tombstone
+    Note over Cache: best-effort — blocks an in-flight read's stale back-fill (Fill = SET NX),<br/>on failure the short TTL self-heals
     Cache -->>- SVC: ok
 
     SVC -->>- H: updated entity

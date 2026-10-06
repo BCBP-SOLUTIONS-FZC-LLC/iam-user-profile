@@ -86,7 +86,7 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 	}
 
 	if raw, err := json.Marshal(lc); err == nil {
-		if err := s.cache.Set(ctx, cacheKey, raw, cacheTTL(CacheBaseTTL)); err != nil {
+		if err := s.cache.Fill(ctx, cacheKey, raw, cacheTTL(CacheBaseTTL)); err != nil {
 			logCtx(ctx, s.log).Warn("cache set failed", "op", "get_llm_context", "error", err.Error())
 		}
 	}

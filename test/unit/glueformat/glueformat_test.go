@@ -2,7 +2,6 @@ package glueformat_test
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	"github.com/google/uuid"
@@ -10,46 +9,35 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/glueformat"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
 )
 
-// buildGlueHeader constructs a valid [0x03][0x00][16-byte UUID] header
-// followed by the given JSON payload, mirroring the wire format
-// glueformat.PrependHeader produces.
-func buildGlueHeader(payload []byte) []byte {
-	id := uuid.New()
-	out := make([]byte, 0, 18+len(payload))
-	out = append(out, 0x03, 0x00)
-	out = append(out, id[:]...)
-	out = append(out, payload...)
-	return out
-}
-
-func TestDecodeCodec_Decode_StripsHeader(t *testing.T) {
+// TestPrependHeader_DecodesWithPlatformGlueDecodeCodec pins wire
+// compatibility between this service's publish-side header and
+// platform-events' decode-only GlueDecodeCodec, which the inbound SQS
+// consumers use (and every other platform consumer of iam-user-events).
+func TestPrependHeader_DecodesWithPlatformGlueDecodeCodec(t *testing.T) {
 	payload := []byte(`{"tenant_id":"abc"}`)
-	encoded := buildGlueHeader(payload)
+	encoded, err := glueformat.PrependHeader(uuid.New().String(), payload)
+	require.NoError(t, err)
 
-	decoded, err := (glueformat.DecodeCodec{}).Decode(context.Background(), "any-schema-id", encoded)
+	decoded, err := (events.GlueDecodeCodec{}).Decode(context.Background(), "any-schema-id", encoded)
 	require.NoError(t, err)
 	assert.Equal(t, payload, []byte(decoded))
 }
 
-func TestDecodeCodec_Decode_TooShort_ReturnsError(t *testing.T) {
-	_, err := (glueformat.DecodeCodec{}).Decode(context.Background(), "any-schema-id", []byte{0x03, 0x00, 0x01})
+func TestStripHeader_TooShort_ReturnsError(t *testing.T) {
+	_, err := glueformat.StripHeader([]byte{0x03, 0x00, 0x01})
 	require.Error(t, err)
 }
 
-func TestDecodeCodec_Decode_WrongVersionByte_ReturnsError(t *testing.T) {
-	encoded := buildGlueHeader([]byte(`{}`))
+func TestStripHeader_WrongVersionByte_ReturnsError(t *testing.T) {
+	encoded, err := glueformat.PrependHeader(uuid.New().String(), []byte(`{}`))
+	require.NoError(t, err)
 	encoded[0] = 0x99 // wrong version byte
 
-	_, err := (glueformat.DecodeCodec{}).Decode(context.Background(), "any-schema-id", encoded)
+	_, err = glueformat.StripHeader(encoded)
 	require.Error(t, err)
-}
-
-func TestDecodeCodec_Encode_NotSupported_ReturnsError(t *testing.T) {
-	_, _, err := (glueformat.DecodeCodec{}).Encode(context.Background(), "TenantOffboarded", json.RawMessage(`{}`))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "TenantOffboarded")
 }
 
 func TestPrependHeader_InvalidUUID_ReturnsError(t *testing.T) {

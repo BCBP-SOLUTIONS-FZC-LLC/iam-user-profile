@@ -24,7 +24,8 @@ CREATE TYPE public.notification_channel        AS ENUM ('email', 'sms', 'in_app'
 -- path), fail-closed (returns NULL on any error so RLS blocks rather than
 -- silently opens).
 CREATE OR REPLACE FUNCTION public.app_tenant_id() RETURNS uuid
-    LANGUAGE plpgsql STABLE SECURITY DEFINER AS $$
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path = pg_catalog AS $$
 DECLARE v text;
 BEGIN
     v := current_setting('app.tenant_id', true);
@@ -61,6 +62,10 @@ CREATE TABLE public.users (
     source                    public.user_source NOT NULL DEFAULT 'local',
     provisional               boolean NOT NULL DEFAULT false,
     signature_erasure_pending boolean NOT NULL DEFAULT false,
+    -- When signature_erasure_pending last flipped true (users_track_signature_erasure
+    -- trigger, below); the stale-erasure gauge measures from it. updated_at is
+    -- reset by any later profile write, which hid stuck erasures.
+    signature_erasure_requested_at timestamp with time zone,
     last_idp_sync_at          timestamp with time zone,
     record_version            bigint NOT NULL DEFAULT 1,
     created_at                timestamp with time zone NOT NULL DEFAULT now(),
@@ -160,8 +165,11 @@ CREATE TABLE public.user_emails (
 );
 
 -- ── processed_events (SQS consumer idempotency) ───────────────────────────
+-- platform-events' inbox ledger (inbox.Store, one per consumer name). Same
+-- shape as the inbox package's own 001_create_processed_events migration:
+-- every envelope ID is a UUID, and inbox.Handler rejects anything else.
 CREATE TABLE public.processed_events (
-    event_id     text NOT NULL,
+    event_id     uuid NOT NULL,
     consumer     text NOT NULL,
     processed_at timestamp with time zone NOT NULL DEFAULT now(),
     CONSTRAINT processed_events_pkey PRIMARY KEY (event_id, consumer)
@@ -182,7 +190,12 @@ CREATE TABLE public.rls_violation_log (
     client_addr       inet DEFAULT inet_client_addr(),
     application_name  text DEFAULT current_setting('application_name', true),
     query_text        text,
-    occurred_at       timestamp with time zone NOT NULL DEFAULT now()
+    occurred_at       timestamp with time zone NOT NULL DEFAULT now(),
+    -- Set when runRLSViolationExporter claims the row (MaintenanceSweeper.
+    -- ClaimRLSViolations, FOR UPDATE SKIP LOCKED): each violation is counted
+    -- into iam_rls_violations_total by exactly one replica. NULL = not yet
+    -- counted.
+    exported_at       timestamp with time zone
 );
 
 -- ── Indexes ───────────────────────────────────────────────────────────────
@@ -222,6 +235,11 @@ CREATE INDEX idx_user_avail_delegate    ON public.user_availability (tenant_id, 
     WHERE delegate_id IS NOT NULL;
 CREATE INDEX user_availability_ooo_sweep_idx ON public.user_availability (ooo_until)
     WHERE status = 'ooo' AND ooo_until IS NOT NULL;
+-- Forward half of LLD §8.6a's OOO window management: the candidate rows for
+-- AvailabilityRepository.ActivatePendingOOOAtomic (ooo_from reached, status
+-- not yet 'ooo') — the activation-direction counterpart of the index above.
+CREATE INDEX user_availability_ooo_activation_idx ON public.user_availability (ooo_from)
+    WHERE status <> 'ooo' AND ooo_from IS NOT NULL;
 
 -- user_llm_preferences
 CREATE INDEX idx_user_llm_prefs_tenant  ON public.user_llm_preferences (tenant_id);
@@ -245,9 +263,12 @@ CREATE UNIQUE INDEX user_emails_primary_idx  ON public.user_emails (user_id, ten
 CREATE INDEX processed_events_processed_at_idx ON public.processed_events (processed_at);
 
 -- rls_violation_log
--- Supports the maintenance sweeper's `DELETE ... WHERE occurred_at < $1` and
--- the RLSViolationCounts window query (see postgres/maintenance.go).
+-- Supports the maintenance sweeper's `DELETE ... WHERE occurred_at < $1`
+-- (see postgres/maintenance.go).
 CREATE INDEX rls_violation_log_occurred_at_idx ON public.rls_violation_log (occurred_at);
+-- The exporter's claim scan over not-yet-counted rows.
+CREATE INDEX rls_violation_log_unexported_idx ON public.rls_violation_log (id)
+    WHERE exported_at IS NULL;
 -- Partial dedup index (LLD §4.3) — bucket forensic reads by (user, tenant, type)
 -- so an attacker who trips the same violation N times per minute alerts once.
 CREATE INDEX idx_rls_violation_log_dedup ON public.rls_violation_log
@@ -355,6 +376,26 @@ CREATE TRIGGER users_touch_row
     FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*)
     EXECUTE FUNCTION public.touch_row();
 
+-- track_signature_erasure: stamps signature_erasure_requested_at when the
+-- pending flag flips true — on every path that sets it (SoftDelete, signature
+-- removal through Update) — and clears it with the flag. A BEFORE trigger on
+-- the same UPDATE, so it adds no row version of its own.
+CREATE OR REPLACE FUNCTION public.track_signature_erasure() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.signature_erasure_pending AND NOT OLD.signature_erasure_pending THEN
+        NEW.signature_erasure_requested_at = now();
+    ELSIF NOT NEW.signature_erasure_pending THEN
+        NEW.signature_erasure_requested_at = NULL;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER users_track_signature_erasure
+    BEFORE UPDATE OF signature_erasure_pending ON public.users
+    FOR EACH ROW EXECUTE FUNCTION public.track_signature_erasure();
+
 CREATE TRIGGER user_availability_touch_row
     BEFORE UPDATE ON public.user_availability
     FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*)
@@ -415,13 +456,20 @@ CREATE OR REPLACE FUNCTION public.log_rls_violation(
     p_violation_type text
 ) RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path = public AS $$
+    -- pg_temp last: otherwise it is searched first for relations, and a
+    -- session could shadow rls_violation_log with a temp table.
+    SET search_path = public, pg_temp AS $$
 BEGIN
     IF random() > 0.01 THEN RETURN; END IF;
     INSERT INTO rls_violation_log (
         table_name, row_tenant_id, app_tenant_id, violation_type, query_text
     ) VALUES (
-        p_table_name, p_row_tenant_id, app_tenant_id(), p_violation_type, current_query()
+        -- Quoted literals redacted: under PgBouncer's simple protocol the
+        -- statement text carries interpolated parameter values (emails,
+        -- names, phone numbers), and this table is cross-tenant with RLS
+        -- disabled. The statement shape is what the forensics need.
+        p_table_name, p_row_tenant_id, app_tenant_id(), p_violation_type,
+        left(regexp_replace(current_query(), '''(?:[^'']|'''')*''', '''?''', 'g'), 1000)
     );
 EXCEPTION WHEN OTHERS THEN
     NULL; -- logging failure must never abort the caller's transaction
@@ -434,7 +482,7 @@ CREATE OR REPLACE FUNCTION public.rls_check_tenant(
     p_table_name text
 ) RETURNS boolean
     LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER
-    SET search_path = public AS $$
+    SET search_path = public, pg_temp AS $$
 DECLARE
     v_app UUID;
 BEGIN
@@ -450,6 +498,20 @@ BEGIN
     RETURN true;
 END;
 $$;
+
+-- log_rls_violation is only called by rls_check_tenant, which runs as the
+-- function owner (SECURITY DEFINER), so no other role needs EXECUTE; without
+-- this the application role could write forged audit rows directly.
+-- rls_check_tenant stays executable — the policies call it as the querying
+-- role. (Revoked explicitly from user_profile_app too: scripts/init-db.sql's
+-- default privileges grant it EXECUTE on every function the migrator creates.)
+REVOKE EXECUTE ON FUNCTION public.log_rls_violation(text, uuid, text) FROM PUBLIC;
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'user_profile_app') THEN
+        REVOKE EXECUTE ON FUNCTION public.log_rls_violation(text, uuid, text) FROM user_profile_app;
+    END IF;
+END $$;
 
 -- ENABLE + FORCE RLS on tenant-scoped tables
 ALTER TABLE public.users                         ENABLE ROW LEVEL SECURITY;

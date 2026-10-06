@@ -31,15 +31,18 @@ spec:
       template:
         metadata:
           labels:
-            {{- include "iam-user-profile.selectorLabels" . | nindent 12 }}
-            app.kubernetes.io/component: signature-erasure-reconciler
+            # Not the Deployment's selector labels — see
+            # iam-user-profile.reconcilerSelectorLabels in _helpers.tpl.
+            {{- include "iam-user-profile.reconcilerSelectorLabels" . | nindent 12 }}
         spec:
           restartPolicy: Never
           {{- with .Values.imagePullSecrets }}
           imagePullSecrets:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          serviceAccountName: {{ if .Values.serviceAccount.create }}{{ include "iam-user-profile.fullname" . }}{{ else }}default{{ end }}
+          # Its own ServiceAccount / IRSA role (reconciler-policy.json), not
+          # the server's.
+          serviceAccountName: {{ include "iam-user-profile.reconcilerServiceAccountName" . }}
           securityContext:
             {{- toYaml .Values.podSecurityContext | nindent 12 }}
           containers:

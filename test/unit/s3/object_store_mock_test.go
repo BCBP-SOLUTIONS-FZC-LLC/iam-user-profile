@@ -135,35 +135,6 @@ func TestPresignGet_WithVersionID_PinsURLToVersion(t *testing.T) {
 
 // ── Delete: makes HTTP DELETE call ────────────────────────────────────────────
 
-func TestDelete_Success_Returns204(t *testing.T) {
-	transport := &s3MockTransport{statusCode: http.StatusNoContent}
-	store := newMockS3Store(transport, "test-bucket")
-
-	err := store.Delete(context.Background(), "tenant/user/signature")
-	assert.NoError(t, err)
-}
-
-func TestDelete_S3ServerError_ReturnsDependencyUnavailable(t *testing.T) {
-	transport := &s3MockTransport{statusCode: http.StatusInternalServerError, body: `<Error><Code>InternalError</Code></Error>`}
-	store := newMockS3Store(transport, "test-bucket")
-
-	err := store.Delete(context.Background(), "tenant/user/signature")
-	require.Error(t, err)
-	// 5xx from S3 maps to dependency_unavailable
-	assert.Contains(t, err.Error(), "unavailable")
-}
-
-func TestDelete_S3NotFoundError_Returns4xx(t *testing.T) {
-	transport := &s3MockTransport{statusCode: http.StatusNotFound, body: `<Error><Code>NoSuchKey</Code></Error>`}
-	store := newMockS3Store(transport, "test-bucket")
-
-	err := store.Delete(context.Background(), "nonexistent/key")
-	// 4xx errors are passed through (not wrapped as dependency_unavailable)
-	// The S3 SDK may or may not return an error for delete-nonexistent.
-	// The key point is no panic occurs.
-	_ = err
-}
-
 // ── ComputeHash: makes HTTP GET call ─────────────────────────────────────────
 
 func TestComputeHash_SmallObject_ReturnsHex(t *testing.T) {
@@ -260,27 +231,11 @@ func (t *errorTransport) RoundTrip(_ *http.Request) (*http.Response, error) {
 	return nil, t.err
 }
 
-func TestDelete_NetworkError_ReturnsError(t *testing.T) {
-	// errorTransport always fails → AWS SDK wraps the error.
-	// This tests that the adapter handles connection errors without panicking.
-	cfg, _ := awsconfig.LoadDefaultConfig(context.Background(),
-		awsconfig.WithRegion("us-east-1"),
-		awsconfig.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider("test", "test", ""),
-		),
-		awsconfig.WithHTTPClient(&http.Client{Transport: &errorTransport{err: fmt.Errorf("connection refused")}}),
-	)
-	client := awss3.NewFromConfig(cfg, func(o *awss3.Options) {
-		o.BaseEndpoint = aws.String("http://localhost:9999")
-		o.UsePathStyle = true
-		// Disable retries to make the test fast
-		o.RetryMaxAttempts = 1
-	})
-	store := s3adapter.New(client, "test-bucket", 15*time.Minute)
-
-	err := store.Delete(context.Background(), "tenant/user/sig")
-	// Any error is acceptable — just verify it doesn't panic
-	require.Error(t, err)
+func TestComputeHash_NetworkError_ReturnsError(t *testing.T) {
+	t.Parallel()
+	store := newAdapterWithTransport(&errorTransport{err: errors.New("dial tcp: connection refused")}, "test-bucket")
+	_, _, err := store.ComputeHash(context.Background(), "tenant/user/signature")
+	require.Error(t, err, "a transport failure must surface as an error")
 }
 
 func TestPresignGet_ErrorPath_ReturnsDependencyUnavailable(t *testing.T) {
@@ -342,7 +297,7 @@ func TestWrapS3Err_ContextCanceled_PassedThrough(t *testing.T) {
 	store := newMockS3Store(transport, "test-bucket")
 
 	// With a cancelled context, the operation should fail with context error.
-	err := store.Delete(ctx, "tenant/user/sig")
+	_, _, err := store.ComputeHash(ctx, "tenant/user/sig")
 	// Could be context.Canceled or a wrapped version; just verify it's an error.
 	require.Error(t, err)
 }

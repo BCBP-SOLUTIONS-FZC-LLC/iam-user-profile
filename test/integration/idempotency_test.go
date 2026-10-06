@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -28,7 +29,9 @@ func TestProcessedEvents_Idempotency_E2E12(t *testing.T) {
 	pool := rawPool
 	defer cleanup()
 
-	eventID := "test-event-" + t.Name()
+	// Envelope IDs are UUIDs (platform-events producers emit UUID v7), and
+	// processed_events.event_id is a uuid column, matching the inbox schema.
+	eventID := uuid.New()
 	consumer := "user-audit-q"
 	now := time.Now().UTC()
 
@@ -79,17 +82,18 @@ func TestProcessedEvents_Idempotency_DifferentEvents(t *testing.T) {
 	consumer := "user-audit-q"
 	now := time.Now().UTC()
 
-	for i, eventID := range []string{"event-alpha", "event-beta", "event-gamma"} {
+	ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+	for i, eventID := range ids {
 		_, err := pool.Exec(ctx,
 			`INSERT INTO processed_events (event_id, consumer, processed_at) VALUES ($1, $2, $3)`,
-			eventID+t.Name(), consumer, now.Add(time.Duration(i)*time.Millisecond),
+			eventID, consumer, now.Add(time.Duration(i)*time.Millisecond),
 		)
 		require.NoError(t, err, "E2E-12: distinct event IDs must each insert independently")
 	}
 
 	var count int
 	require.NoError(t, pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM processed_events WHERE event_id LIKE $1`, "%"+t.Name(),
+		`SELECT COUNT(*) FROM processed_events WHERE event_id = ANY($1)`, ids,
 	).Scan(&count))
 	assert.Equal(t, 3, count, "E2E-12: 3 distinct events must produce 3 rows")
 }

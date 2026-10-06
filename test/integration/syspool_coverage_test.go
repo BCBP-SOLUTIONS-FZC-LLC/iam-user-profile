@@ -16,7 +16,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
@@ -101,8 +101,10 @@ func TestUserRepository_CountSignatureErasurePendingStale_WithSysPool(t *testing
 		require.NoError(t, err)
 	}
 
+	// Triggers are off in backdate (session_replication_role = replica), so
+	// set the pending-since stamp (users_track_signature_erasure) explicitly.
 	backdate(`UPDATE users SET signature_erasure_pending = true,
-	                          updated_at = now() - interval '30 minutes'
+	                          signature_erasure_requested_at = now() - interval '30 minutes'
 	          WHERE id = $1`, userID)
 
 	repo := pgadapter.NewUserRepository(pool).WithSysPool(sysPoolFrom(t, ctx, rawPool))
@@ -110,8 +112,8 @@ func TestUserRepository_CountSignatureErasurePendingStale_WithSysPool(t *testing
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, n, "sysPool must count stale-pending across tenants")
 
-	// Fresh flag (not stale) should not count.
-	backdate(`UPDATE users SET updated_at = now() WHERE id = $1`, userID)
+	// Fresh request (not stale) should not count.
+	backdate(`UPDATE users SET signature_erasure_requested_at = now() WHERE id = $1`, userID)
 	n, err = repo.CountSignatureErasurePendingStale(ctx, 15*time.Minute)
 	require.NoError(t, err)
 	assert.EqualValues(t, 0, n)
@@ -144,7 +146,7 @@ func TestUserRepository_ClearSignatureErasurePending_WithSysPool(t *testing.T) {
 	require.NoError(t, err)
 
 	repo := pgadapter.NewUserRepository(pool).WithSysPool(sysPoolFrom(t, ctx, rawPool))
-	require.NoError(t, repo.ClearSignatureErasurePending(ctx, tenantID, userID))
+	require.NoError(t, repo.ClearSignatureErasurePending(ctx, tenantID, userID, ""))
 
 	var pending bool
 	err = rawPool.QueryRow(ctx,

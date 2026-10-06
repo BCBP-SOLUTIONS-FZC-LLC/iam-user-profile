@@ -1,0 +1,58 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SignatureVersionList",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucketVersions",
+        "s3:ListBucket"
+      ],
+      "Resource": "arn:aws:s3:::${signatures_bucket}"
+    },
+    {
+      "Sid": "SignatureVersionDelete",
+      "Effect": "Allow",
+      "Action": [
+        "s3:DeleteObjectVersion"
+      ],
+      "Resource": "arn:aws:s3:::${signatures_bucket}/*"
+    },
+    {
+      "Sid": "SignatureReplicaVersionList",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucketVersions",
+        "s3:ListBucket"
+      ],
+      "Resource": "arn:aws:s3:::${signatures_replica_bucket}",
+      "Condition": {
+        "StringLike": {
+          "aws:ResourceTag/GDPRErasureReplica": "true"
+        }
+      }
+    },
+    {
+      "Sid": "SignatureReplicaVersionDelete",
+      "Effect": "Allow",
+      "Action": [
+        "s3:DeleteObjectVersion"
+      ],
+      "Resource": "arn:aws:s3:::${signatures_replica_bucket}/*",
+      "Condition": {
+        "StringLike": {
+          "aws:ResourceTag/GDPRErasureReplica": "true"
+        }
+      }
+    },
+    {
+      "Sid": "CloudWatchLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:${aws_region}:${aws_account_id}:log-group:/aws/eks/*:*"
+    }
+  ]
+}

@@ -757,6 +757,9 @@ func TestDomainErrorStatus_AllCases(t *testing.T) {
 		{"invalid_content_type", http.StatusUnprocessableEntity},
 		{"hash_mismatch", http.StatusUnprocessableEntity},
 		{"invalid_ooo_window", http.StatusUnprocessableEntity},
+		{"idempotency_key_reuse", http.StatusUnprocessableEntity},
+		{"ooo_window_conflict", http.StatusConflict},
+		{"tenant_mismatch", http.StatusBadRequest},
 		{"totally_unknown_code", http.StatusInternalServerError},
 	}
 	for _, tc := range cases {

@@ -104,7 +104,7 @@ func (r *errorOnUpdateUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UU
 func (r *errorOnUpdateUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *errorOnUpdateUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *errorOnUpdateUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *errorOnUpdateUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -149,7 +149,7 @@ func (r *errorOnSoftDeleteRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UU
 func (r *errorOnSoftDeleteRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *errorOnSoftDeleteRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *errorOnSoftDeleteRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *errorOnSoftDeleteRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -326,7 +326,7 @@ func (r *errorOnFindByIDRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID
 func (r *errorOnFindByIDRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *errorOnFindByIDRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *errorOnFindByIDRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *errorOnFindByIDRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -372,7 +372,7 @@ func (r *errorOnUpsertPrimaryEmailRepo) TouchLastIdpSync(_ context.Context, _, _
 func (r *errorOnUpsertPrimaryEmailRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *errorOnUpsertPrimaryEmailRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *errorOnUpsertPrimaryEmailRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *errorOnUpsertPrimaryEmailRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -381,4 +381,60 @@ func (r *errorOnUpsertPrimaryEmailRepo) CountSignatureErasurePending(_ context.C
 
 func (r *errorOnUpsertPrimaryEmailRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
 	return 0, nil
+}
+
+func (r *errorOnUpdateUserRepo) Insert(_ context.Context, u *domain.User) (bool, error) {
+	if _, ok := r.users[u.ID]; ok {
+		return false, nil
+	}
+	r.users[u.ID] = u
+	return true, nil
+}
+
+func (r *errorOnUpdateUserRepo) LockLive(_ context.Context, _, userID uuid.UUID, _ bool) (domain.UserStatus, error) {
+	u, ok := r.users[userID]
+	if !ok || u.Status == domain.UserStatusDeleted {
+		return "", domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
+	return u.Status, nil
+}
+
+func (r *errorOnSoftDeleteRepo) Insert(_ context.Context, u *domain.User) (bool, error) {
+	if _, ok := r.users[u.ID]; ok {
+		return false, nil
+	}
+	r.users[u.ID] = u
+	return true, nil
+}
+
+func (r *errorOnSoftDeleteRepo) LockLive(_ context.Context, _, userID uuid.UUID, _ bool) (domain.UserStatus, error) {
+	u, ok := r.users[userID]
+	if !ok || u.Status == domain.UserStatusDeleted {
+		return "", domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
+	return u.Status, nil
+}
+
+func (r *errorOnFindByIDRepo) Insert(_ context.Context, _ *domain.User) (bool, error) {
+	return true, nil
+}
+
+func (r *errorOnFindByIDRepo) LockLive(_ context.Context, _, _ uuid.UUID, _ bool) (domain.UserStatus, error) {
+	return domain.UserStatusActive, nil
+}
+
+func (r *errorOnUpsertPrimaryEmailRepo) Insert(_ context.Context, u *domain.User) (bool, error) {
+	if _, ok := r.users[u.ID]; ok {
+		return false, nil
+	}
+	r.users[u.ID] = u
+	return true, nil
+}
+
+func (r *errorOnUpsertPrimaryEmailRepo) LockLive(_ context.Context, _, userID uuid.UUID, _ bool) (domain.UserStatus, error) {
+	u, ok := r.users[userID]
+	if !ok || u.Status == domain.UserStatusDeleted {
+		return "", domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
+	return u.Status, nil
 }

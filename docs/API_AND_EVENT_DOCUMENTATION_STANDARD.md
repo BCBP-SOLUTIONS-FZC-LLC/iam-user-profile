@@ -10,7 +10,7 @@ This document establishes the **standard documentation framework** for the `iam-
 * **The Issue:**
   When an admin disables or offboards a user, that user may currently be acting as an active delegate by approving tasks or tenders for someone else. Without this queue, the Delegation service would not know that the user was disabled, so the disabled user could remain an active delegate indefinitely.
 * **Producer:** `iam-user-profile` (UP)  
-  Publishes a `UserUpdated` event when a user's status changes to `disabled`.
+  Publishes a `UserStatusChanged` event on every status transition (the queue subscribes to that event type only); `iam-delegation` acts when `new_status` is `disabled`.
 * **Consumer:** `iam-delegation` (DEL)  
   Reads from this queue.
 * **Why this SQS exists:**
