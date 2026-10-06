@@ -327,6 +327,7 @@ func TestDocsConfig_Active_Production_EnabledTrue_ServesSwagger(t *testing.T) {
 		Docs: inboundhttp.DocsConfig{
 			Environment: "prod",
 			Enabled:     true,
+			AuthToken:   "docs-token",
 		},
 		Postgres: &stubPinger{},
 		Cache:    &stubPinger{},
@@ -342,8 +343,9 @@ func TestDocsConfig_Active_Production_EnabledTrue_ServesSwagger(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/asyncapi", nil)
+	req.Header.Set("Authorization", "Bearer docs-token")
 	h.ServeHTTP(w, req)
-	// When enabled in production (no auth token), asyncapi is served
+	// Enabled in production with the bearer token, asyncapi is served
 	assert.NotEqual(t, http.StatusNotFound, w.Code)
 }
 
@@ -587,8 +589,8 @@ func withMinimalHandlers(cfg inboundhttp.RouterConfig) inboundhttp.RouterConfig 
 	// gincommon.ObservabilityMiddlewares — we supply a minimal no-op logger.
 	cfg.GinConfig = gincommon.Config{
 		Domain: "iam", Environment: "test",
-		ServiceName:  "test",
-		BuildVersion: "0.0.1-test",
+		ServiceName:  "iam-user-profile",
+		BuildVersion: "0.0.1",
 		Logger:       nil, // gincommon accepts nil; individual middleware guards are nil-safe
 	}
 	return cfg

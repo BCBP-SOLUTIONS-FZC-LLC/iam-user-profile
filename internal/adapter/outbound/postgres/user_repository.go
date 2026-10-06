@@ -147,8 +147,11 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 				source                 = CASE
 				                              WHEN users.source = 'local' AND EXCLUDED.source = 'federated' THEN 'federated'
 				                              ELSE users.source
-				                         END,
-				status                 = EXCLUDED.status
+				                         END
+				-- status is deliberately not updated: enrichment carries
+				-- identity, and a status change here would bypass
+				-- UserStatusChanged (and undo a disable that committed after
+				-- the caller's read).
 			-- LLD-mandated idempotency guard (§4.3, provisioning path):
 			--   • deleted_at IS NULL — do not resurrect soft-deleted users.
 			--   • Provisional row OR any incoming field differs — otherwise the
@@ -167,7 +170,6 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 			   OR users.timezone                                                         IS DISTINCT FROM EXCLUDED.timezone
 			   OR users.locale                                                           IS DISTINCT FROM EXCLUDED.locale
 			   OR users.credentials                                                      IS DISTINCT FROM EXCLUDED.credentials
-			   OR users.status                                                           IS DISTINCT FROM EXCLUDED.status
 			   OR (users.source = 'local' AND EXCLUDED.source = 'federated')
 			)`,
 			user.ID, user.TenantID, user.Email, user.Username,
@@ -183,13 +185,74 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 			// so handleError returns 409 instead of leaking a raw DB message as 500.
 			// pgcommon.IsUniqueViolation + pgcommon.ConstraintName replace the direct
 			// *pgconn.PgError inspection so this package never imports pgconn directly.
-			if pgcommon.IsUniqueViolation(err) && strings.Contains(pgcommon.ConstraintName(err), "email") {
-				return domain.NewError(domain.ErrUserAlreadyExists, "a user with this email already exists in this tenant")
+			if pgcommon.IsUniqueViolation(err) {
+				if strings.Contains(pgcommon.ConstraintName(err), "email") {
+					return domain.NewError(domain.ErrUserAlreadyExists, "a user with this email already exists in this tenant")
+				}
+				if strings.Contains(pgcommon.ConstraintName(err), "username") {
+					return domain.NewError(domain.ErrUserAlreadyExists, "a user with this username already exists in this tenant")
+				}
 			}
 			return err
 		}
 		return nil
 	})
+}
+
+func (r *UserRepository) Insert(ctx context.Context, user *domain.User) (bool, error) {
+	if user.Credentials == nil {
+		user.Credentials = map[string]string{}
+	}
+	if user.Source == "" {
+		user.Source = domain.UserSourceLocal
+	}
+	credRaw, _ := json.Marshal(user.Credentials)
+	var inserted bool
+	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO users (
+				id, tenant_id, email, username, display_name, display_name_overridden,
+				job_title, job_title_overridden, timezone, locale, phone,
+				signature_key, signature_image_hash, status, source, provisional, credentials,
+				created_at, updated_at
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19)
+			ON CONFLICT (id, tenant_id) DO NOTHING`,
+			user.ID, user.TenantID, user.Email, user.Username,
+			user.DisplayName, user.DisplayNameOverridden,
+			user.JobTitle, user.JobTitleOverridden,
+			user.Timezone, user.Locale, user.Phone,
+			user.SignatureKey, user.SignatureImageHash,
+			user.Status, user.Source, user.Provisional, string(credRaw),
+			user.CreatedAt, user.UpdatedAt,
+		)
+		if err != nil {
+			if pgcommon.IsUniqueViolation(err) {
+				return domain.NewError(domain.ErrUserAlreadyExists, "a user with this email or username already exists in this tenant")
+			}
+			return err
+		}
+		inserted = tag.RowsAffected() == 1
+		return nil
+	})
+	return inserted, err
+}
+
+func (r *UserRepository) LockLive(ctx context.Context, tenantID, userID uuid.UUID, forUpdate bool) (domain.UserStatus, error) {
+	q := `SELECT status FROM users WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL FOR SHARE`
+	if forUpdate {
+		q = `SELECT status FROM users WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE`
+	}
+	var status domain.UserStatus
+	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, q, userID, tenantID).Scan(&status)
+	})
+	if err != nil {
+		if isNoRows(err) {
+			return "", domain.NewError(domain.ErrUserNotFound, fmt.Sprintf("user %s not found", userID))
+		}
+		return "", err
+	}
+	return status, nil
 }
 
 func (r *UserRepository) Update(ctx context.Context, user *domain.User, expectedVersion *int64) error {
@@ -256,22 +319,55 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 		// defense-in-depth against any other/future caller that skips that
 		// check, and against the FindByID-then-Update TOCTOU window where a
 		// concurrent SoftDelete lands in between.
-		var q string
-		if expectedVersion != nil {
-			q = baseSQL + ` WHERE id = $17 AND tenant_id = $18 AND deleted_at IS NULL AND record_version = $19`
-			args = append(args, user.ID, user.TenantID, *expectedVersion)
-		} else {
-			q = baseSQL + ` WHERE id = $17 AND tenant_id = $18 AND deleted_at IS NULL`
-			args = append(args, user.ID, user.TenantID)
+		//
+		// Compare-and-swap, always: this statement writes EVERY column from a
+		// snapshot the caller read before its transaction, so an unconditional
+		// write would silently revert any change committed in between (a
+		// concurrent IdP disable flipped back to active, a signature-erasure
+		// request undone). The guard is the caller's expectedVersion when it
+		// pinned one (client If-Match semantics → 409), else the version of
+		// the snapshot itself (user.RecordVersion) — the service layer
+		// re-reads and re-applies on that conflict (retryOnVersionConflict).
+		// A zero RecordVersion means the struct was not read from the
+		// database (record_version starts at 1), so there is nothing to
+		// compare against.
+		q := baseSQL + ` WHERE id = $17 AND tenant_id = $18 AND deleted_at IS NULL`
+		args = append(args, user.ID, user.TenantID)
+		guard := expectedVersion
+		if guard == nil && user.RecordVersion > 0 {
+			v := user.RecordVersion
+			guard = &v
+		}
+		if guard != nil {
+			q += ` AND record_version = $19`
+			args = append(args, *guard)
 		}
 
 		result, err := tx.Exec(ctx, q, args...)
 		if err != nil {
+			// Email or username taken by another active user in the tenant:
+			// a client-correctable conflict (409), not a 500 the IdP event
+			// consumer would retry forever.
+			if pgcommon.IsUniqueViolation(err) {
+				return domain.NewError(domain.ErrUserAlreadyExists, "email or username already used by another user in this tenant")
+			}
 			return err
 		}
 		if result.RowsAffected() == 0 {
-			if expectedVersion != nil {
-				return domain.NewError(domain.ErrVersionConflict, "record_version mismatch")
+			if guard != nil {
+				// Either the version moved on (a concurrent commit → 409, or a
+				// re-read-and-retry in the service) or the row is gone /
+				// soft-deleted (→ 404). Tell them apart in the same tx.
+				var live bool
+				if err := tx.QueryRow(ctx,
+					`SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL)`,
+					user.ID, user.TenantID).Scan(&live); err != nil {
+					return err
+				}
+				if live {
+					return domain.NewError(domain.ErrVersionConflict, "record_version mismatch")
+				}
+				return domain.NewError(domain.ErrUserNotFound, "user not found or already deleted")
 			}
 			// Row disappeared between FindByID and Update (concurrent soft-delete).
 			return domain.NewError(domain.ErrUserNotFound, "user not found or already deleted")
@@ -300,6 +396,9 @@ func (r *UserRepository) UpsertPrimaryEmail(ctx context.Context, tenantID, userI
 			VALUES ($1, $2, $3, true, now())`,
 			userID, tenantID, email,
 		)
+		if pgcommon.IsUniqueViolation(err) {
+			return domain.NewError(domain.ErrUserAlreadyExists, "a user with this email already exists in this tenant")
+		}
 		return err
 	})
 }
@@ -314,7 +413,7 @@ func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.U
 		// signature_erasure_pending: set true iff the row currently has a
 		// signature_key. The reconciler CronJob (§8.7 K2) is responsible for
 		// version-aware deletion in primary + CRR replica, then clears the flag.
-		_, err := tx.Exec(ctx, `
+		tag, err := tx.Exec(ctx, `
 			UPDATE users SET
 				status                    = 'deleted',
 				deleted_at                = $1,
@@ -336,11 +435,18 @@ func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.U
 				-- both fields on confirmed erasure.
 				signature_erasure_pending = signature_key IS NOT NULL,
 				phone                     = NULL
-			WHERE id = $2 AND tenant_id = $3`,
+			WHERE id = $2 AND tenant_id = $3 AND deleted_at IS NULL`,
 			now, userID, tenantID,
 		)
 		if err != nil {
 			return err
+		}
+		// deleted_at IS NULL makes the scrub idempotent at the SQL level: a
+		// concurrent delete (HTTP DELETE racing a TenantOffboarded scrub, or
+		// a redelivered scrub on another replica) finds no row, so it must
+		// not emit a second UserDeleted or overwrite deleted_at.
+		if tag.RowsAffected() == 0 {
+			return domain.NewError(domain.ErrUserNotFound, "user not found or already deleted")
 		}
 		// tenant_id is required: user_id is no longer globally unique after
 		// migration 008 (composite PK). Scoping deletes to (user_id, tenant_id)
@@ -366,8 +472,8 @@ func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.U
 func (r *UserRepository) TouchLastIdpSync(ctx context.Context, tenantID, userID uuid.UUID, at time.Time) error {
 	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
-			UPDATE users SET last_idp_sync_at = $1
-			WHERE id = $2 AND tenant_id = $3`,
+			UPDATE users SET last_idp_sync_at = GREATEST(COALESCE(last_idp_sync_at, $1), $1)
+			WHERE id = $2 AND tenant_id = $3 AND deleted_at IS NULL`,
 			at, userID, tenantID,
 		)
 		return err
@@ -398,7 +504,9 @@ func (r *UserRepository) ListActiveUserIDs(ctx context.Context, tenantID uuid.UU
 }
 
 // ListSignatureErasurePending returns rows waiting for S3 version-aware
-// deletion. Called by the erasure reconciler CronJob; runs on sysPool
+// deletion, in random order: rows whose erasure keeps failing stay pending,
+// and with a deterministic order 100 of them would fill every batch and
+// starve the rest. Called by the erasure reconciler CronJob; runs on sysPool
 // (BYPASSRLS) so cross-tenant enumeration succeeds. When sysPool is unset the
 // call falls back to the app pool — RLS will then filter out every row and
 // this function returns an empty slice; the reconciler treats that as
@@ -417,6 +525,7 @@ func (r *UserRepository) ListSignatureErasurePending(ctx context.Context, limit 
 						SELECT tenant_id, id, COALESCE(signature_key, '')
 						FROM users
 						WHERE signature_erasure_pending = true
+						ORDER BY random()
 						LIMIT $1`, limit)
 				},
 				scanPendingErasureRows,
@@ -434,6 +543,7 @@ func (r *UserRepository) ListSignatureErasurePending(ctx context.Context, limit 
 					SELECT tenant_id, id, COALESCE(signature_key, '')
 					FROM users
 					WHERE signature_erasure_pending = true
+					ORDER BY random()
 					LIMIT $1`, limit)
 			},
 			scanPendingErasureRows,
@@ -443,48 +553,45 @@ func (r *UserRepository) ListSignatureErasurePending(ctx context.Context, limit 
 	return out, err
 }
 
-func (r *UserRepository) ClearSignatureErasurePending(ctx context.Context, tenantID, userID uuid.UUID) error {
+func (r *UserRepository) ClearSignatureErasurePending(ctx context.Context, tenantID, userID uuid.UUID, erasedKey string) error {
 	// LLD §8.7 K2: on confirmed S3 erasure, clear signature_key +
 	// signature_image_hash + signature_version_id AND the pending flag
 	// together. ClearSignature and SoftDelete deliberately leave these
 	// populated so the reconciler knows which object (and version) to
 	// version-erase — this call closes the loop.
 	//
+	// Conditional on what was actually erased: still pending, and still the
+	// key the reconciler listed. A row that changed after the list (pending
+	// cleared, or a different key) is left alone instead of having a live
+	// signature reference nulled.
+	//
 	// The reconciler runs cross-tenant; the app-pool UPDATE would be filtered
 	// out by RLS (no tenant GUC set). Prefer sysPool when available.
+	pool := r.pool
 	if r.sysPool != nil {
-		return withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, `
-				UPDATE users SET
-					signature_erasure_pending = false,
-					signature_key             = NULL,
-					signature_image_hash      = NULL,
-					signature_version_id      = NULL
-				WHERE id = $1 AND tenant_id = $2`,
-				userID, tenantID,
-			)
-			return err
-		})
+		pool = r.sysPool
 	}
-	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	return withPool(ctx, pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
 			UPDATE users SET
 				signature_erasure_pending = false,
 				signature_key             = NULL,
 				signature_image_hash      = NULL,
 				signature_version_id      = NULL
-			WHERE id = $1 AND tenant_id = $2`,
-			userID, tenantID,
+			WHERE id = $1 AND tenant_id = $2
+			  AND signature_erasure_pending
+			  AND signature_key IS NOT DISTINCT FROM NULLIF($3, '')`,
+			userID, tenantID, erasedKey,
 		)
 		return err
 	})
 }
 
 // CountSignatureErasurePendingStale returns users whose erasure has been
-// pending longer than olderThan. Uses updated_at as the pending-since proxy
-// because SoftDelete sets it via touch_row when it flips
-// signature_erasure_pending → true; the value is not re-touched until the
-// reconciler clears the flag.
+// pending longer than olderThan, measured from signature_erasure_requested_at
+// (stamped by the users_track_signature_erasure trigger when the flag flips
+// true, migration 000001). updated_at was used before; any later profile
+// write bumped it and hid a stuck erasure from the stale alert.
 func (r *UserRepository) CountSignatureErasurePendingStale(ctx context.Context, olderThan time.Duration) (int64, error) {
 	cutoff := time.Now().UTC().Add(-olderThan)
 	if r.sysPool != nil {
@@ -493,7 +600,7 @@ func (r *UserRepository) CountSignatureErasurePendingStale(ctx context.Context, 
 			return tx.QueryRow(ctx, `
 				SELECT COUNT(*)::bigint
 				FROM users
-				WHERE signature_erasure_pending = true AND updated_at < $1`,
+				WHERE signature_erasure_pending = true AND signature_erasure_requested_at < $1`,
 				cutoff,
 			).Scan(&n)
 		})
@@ -504,7 +611,7 @@ func (r *UserRepository) CountSignatureErasurePendingStale(ctx context.Context, 
 		return tx.QueryRow(ctx, `
 			SELECT COUNT(*)::bigint
 			FROM users
-			WHERE signature_erasure_pending = true AND updated_at < $1`,
+			WHERE signature_erasure_pending = true AND signature_erasure_requested_at < $1`,
 			cutoff,
 		).Scan(&n)
 	})

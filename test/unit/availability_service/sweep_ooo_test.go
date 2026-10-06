@@ -73,7 +73,7 @@ func (r *sweepUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ ti
 func (r *sweepUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *sweepUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *sweepUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *sweepUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -268,4 +268,10 @@ func TestSweepExpiredOOO_CacheDeleteError_LoggedNotReturned(t *testing.T) {
 	count, err := svc.SweepExpiredOOO(context.Background())
 	assert.Equal(t, int64(1), count)
 	assert.NoError(t, err, "cache delete errors must be logged, not returned")
+}
+
+func (r *sweepUserRepo) Insert(_ context.Context, _ *domain.User) (bool, error) { return true, nil }
+
+func (r *sweepUserRepo) LockLive(_ context.Context, _, _ uuid.UUID, _ bool) (domain.UserStatus, error) {
+	return domain.UserStatusActive, nil
 }

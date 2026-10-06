@@ -2,60 +2,14 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "SignatureObjectReadWrite",
+      "Sid": "SignatureUploadAndRead",
       "Effect": "Allow",
       "Action": [
         "s3:PutObject",
         "s3:GetObject",
-        "s3:DeleteObject"
-      ],
-      "Resource": "arn:aws:s3:::${signatures_bucket}/*"
-    },
-    {
-      "Sid": "SignatureVersionedListRequiredByReconciler",
-      "Effect": "Allow",
-      "Action": [
-        "s3:ListBucketVersions",
-        "s3:ListBucket"
-      ],
-      "Resource": "arn:aws:s3:::${signatures_bucket}"
-    },
-    {
-      "Sid": "SignatureVersionedDeleteForGDPRErasure",
-      "Effect": "Allow",
-      "Action": [
-        "s3:DeleteObjectVersion",
         "s3:GetObjectVersion"
       ],
       "Resource": "arn:aws:s3:::${signatures_bucket}/*"
-    },
-    {
-      "Sid": "SignatureReplicaListForGDPRErasure",
-      "Effect": "Allow",
-      "Action": [
-        "s3:ListBucketVersions",
-        "s3:ListBucket"
-      ],
-      "Resource": "arn:aws:s3:::${signatures_replica_bucket}",
-      "Condition": {
-        "StringLike": {
-          "aws:ResourceTag/GDPRErasureReplica": "true"
-        }
-      }
-    },
-    {
-      "Sid": "SignatureReplicaDeleteForGDPRErasure",
-      "Effect": "Allow",
-      "Action": [
-        "s3:DeleteObjectVersion",
-        "s3:GetObjectVersion"
-      ],
-      "Resource": "arn:aws:s3:::${signatures_replica_bucket}/*",
-      "Condition": {
-        "StringLike": {
-          "aws:ResourceTag/GDPRErasureReplica": "true"
-        }
-      }
     },
     {
       "Sid": "KMSForSignatureBucketSSE",
@@ -82,15 +36,32 @@
       "Resource": "${user_events_topic_arn}"
     },
     {
-      "Sid": "ConsumeUserEvents",
+      "Sid": "ConsumeInboundQueues",
       "Effect": "Allow",
       "Action": [
         "sqs:ReceiveMessage",
         "sqs:DeleteMessage",
+        "sqs:ChangeMessageVisibility",
         "sqs:GetQueueAttributes",
-        "sqs:ChangeMessageVisibility"
+        "sqs:GetQueueUrl"
       ],
-      "Resource": "${user_profile_queue_arn}"
+      "Resource": [
+        "${user_profile_queue_arn}",
+        "${delegation_ended_queue_arn}"
+      ]
+    },
+    {
+      "Sid": "ForwardToDLQ",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:SendMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:GetQueueUrl"
+      ],
+      "Resource": [
+        "${user_profile_queue_dlq_arn}",
+        "${delegation_ended_queue_dlq_arn}"
+      ]
     },
     {
       "Sid": "GlueSchemaRegistryReadOnly",

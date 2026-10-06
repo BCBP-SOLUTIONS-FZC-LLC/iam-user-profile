@@ -267,7 +267,10 @@ func TestProvisionUser_I06_RetryAfterCacheExpiry_Returns201_IdempotentReplay(t *
 }
 
 // A-06: Body tenant_id ≠ header X-Tenant-ID → 201 (header wins).
-func TestProvisionUser_A06_BodyTenantDiffersFromHeader_UsesHeaderTenant_201(t *testing.T) {
+// A-06: a body tenant_id that differs from the verified header is rejected —
+// it used to be silently overridden, creating the user in a tenant the caller
+// did not name.
+func TestProvisionUser_A06_BodyTenantDiffersFromHeader_Rejected400(t *testing.T) {
 	t.Parallel()
 	h, _, _ := buildProvisionHandler(t)
 	headerTenantID := uuid.New()
@@ -281,15 +284,12 @@ func TestProvisionUser_A06_BodyTenantDiffersFromHeader_UsesHeaderTenant_201(t *t
 	})
 
 	w := fireProvision(t, h, uuid.New(), headerTenantID, body, "", "")
-	assert.Equal(t, http.StatusOK, w.Code)
-
-	var resp map[string]any
-	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.NotNil(t, resp["id"])
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "tenant_mismatch")
 }
 
-// A-07: Cross-tenant header injection → 201 (header wins).
-func TestProvisionUser_A07_CrossTenantInjection_HeaderWins_201(t *testing.T) {
+// A-07: a body naming another tenant → 400 tenant_mismatch (nothing written).
+func TestProvisionUser_A07_CrossTenantInjection_Rejected400(t *testing.T) {
 	t.Parallel()
 	h, _, _ := buildProvisionHandler(t)
 	legitimateTenantID := uuid.New()
@@ -303,11 +303,8 @@ func TestProvisionUser_A07_CrossTenantInjection_HeaderWins_201(t *testing.T) {
 	})
 
 	w := fireProvision(t, h, uuid.New(), legitimateTenantID, body, "", "")
-	assert.Equal(t, http.StatusOK, w.Code)
-
-	var resp map[string]any
-	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.NotNil(t, resp["id"])
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "tenant_mismatch")
 }
 
 // V-D-04: Display name exactly 200 chars → 201 (boundary).
@@ -469,8 +466,8 @@ func TestProvisionUser_RT04_SamePerson_TwoCompanies_DifferentUUIDs_BothReturn201
 	assert.Equal(t, http.StatusOK, wB.Code)
 }
 
-// RT-05: Body tenant differs from header → 201.
-func TestProvisionUser_RT05_BodyTenantMismatch_HeaderWins_Returns201(t *testing.T) {
+// RT-05: Body tenant differs from header → 400 tenant_mismatch.
+func TestProvisionUser_RT05_BodyTenantMismatch_Returns400(t *testing.T) {
 	t.Parallel()
 	h, _, _ := buildProvisionHandler(t)
 	correctTenantID := uuid.New()
@@ -485,11 +482,8 @@ func TestProvisionUser_RT05_BodyTenantMismatch_HeaderWins_Returns201(t *testing.
 	})
 
 	w := fireProvision(t, h, uuid.New(), correctTenantID, body, "", "")
-	assert.Equal(t, http.StatusOK, w.Code)
-
-	var resp map[string]any
-	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.NotNil(t, resp["id"])
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "tenant_mismatch")
 }
 
 // GAP-3 / GAP-8: saml_attributes accepted and silently ignored → 201.
@@ -834,7 +828,7 @@ func TestProvisionUser_IdempotencyLock_RacePathReturnsConflict(t *testing.T) {
 	r.Use(withRC(uuid.Nil, tenantID, "iam-system"))
 	r.POST("/internal/users", h.ProvisionUser)
 
-	lockKey := "provision:lock:race-key"
+	lockKey := "provision:idemlock:" + tenantID.String() + ":race-key"
 	require.NoError(t, cache.Set(context.Background(), lockKey, []byte("1"), 24*time.Hour))
 
 	userID := uuid.New()
@@ -1903,4 +1897,29 @@ func TestDeleteUser_SoftDeleteError_Returns503(t *testing.T) {
 
 	w := serveWith(r, http.MethodDelete, "/internal/users/"+targetID.String())
 	_ = w.Code
+}
+
+// A replayed Idempotency-Key must carry the body it was first used with. It
+// used to return the first request's cached record for any body — a caller
+// reusing a key for a different user got someone else's profile back, and
+// that user was never provisioned.
+func TestProvisionUser_IdempotencyKeyReusedWithDifferentBody_Returns422(t *testing.T) {
+	t.Parallel()
+	h, _, repo := buildProvisionHandler(t)
+	tenantID := uuid.New()
+	first, second := uuid.New(), uuid.New()
+
+	w := fireProvision(t, h, uuid.New(), tenantID, minimalProvisionBody(t, first, tenantID, "first@example.com"), "shared-key", "")
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// Same key, same body: replayed from the cache.
+	w = fireProvision(t, h, uuid.New(), tenantID, minimalProvisionBody(t, first, tenantID, "first@example.com"), "shared-key", "")
+	assert.Equal(t, http.StatusOK, w.Code)
+
+	// Same key, different body: rejected, and nothing is written.
+	w = fireProvision(t, h, uuid.New(), tenantID, minimalProvisionBody(t, second, tenantID, "second@example.com"), "shared-key", "")
+	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
+	assert.Contains(t, w.Body.String(), "idempotency_key_reuse")
+	_, provisioned := repo.users[second]
+	assert.False(t, provisioned)
 }

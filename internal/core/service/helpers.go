@@ -107,6 +107,25 @@ func buildUserUpdatedEvent(ctx context.Context, u *domain.User, changedFields []
 	}
 }
 
+func buildUserStatusChangedEvent(ctx context.Context, u *domain.User, previousStatus domain.UserStatus) *domain.DomainEvent {
+	return &domain.DomainEvent{
+		ID:         uuid.New().String(),
+		Type:       domain.EventUserStatusChanged,
+		Subject:    u.ID.String(),
+		Actor:      actorFromContext(ctx),
+		TenantID:   u.TenantID,
+		UserID:     u.ID,
+		OccurredAt: time.Now().UTC(),
+		Data: domain.UserStatusChangedPayload{
+			UserID:         u.ID,
+			PreviousStatus: previousStatus,
+			NewStatus:      u.Status,
+		},
+		IPAddress: ipAddressFromContext(ctx),
+		UserAgent: userAgentFromContext(ctx),
+	}
+}
+
 func buildUserProvisionedEvent(ctx context.Context, u *domain.User) *domain.DomainEvent {
 	return &domain.DomainEvent{
 		ID:         uuid.New().String(),
@@ -219,4 +238,24 @@ func validateLocale(locale string) error {
 		}
 	}
 	return nil
+}
+
+// maxVersionConflictAttempts bounds retryOnVersionConflict.
+const maxVersionConflictAttempts = 3
+
+// retryOnVersionConflict runs a read-modify-write (fn re-reads the row, applies
+// its change and writes with UserRepository.Update, which compare-and-swaps on
+// the snapshot's record_version) and, when the write lost a race with a
+// concurrent commit, runs it again on a fresh snapshot — so the change is
+// re-applied on top of the newer row instead of silently overwriting it.
+//
+// pinned is the caller's own expected_version: when set, a conflict is the
+// caller's If-Match failing and is returned as-is (409), never retried.
+func retryOnVersionConflict[T any](pinned *int64, fn func() (T, error)) (T, error) {
+	for attempt := 1; ; attempt++ {
+		v, err := fn()
+		if err == nil || pinned != nil || attempt >= maxVersionConflictAttempts || !errors.Is(err, domain.ErrVersionConflict) {
+			return v, err
+		}
+	}
 }

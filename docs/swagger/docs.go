@@ -94,6 +94,29 @@ const docTemplate = `{
                     ]
                 },
                 {
+                    "type": "UserStatusChanged",
+                    "trigger": "PATCH /internal/users/{id} with a status change (active <-> disabled; alongside UserUpdated) or DELETE /internal/users/{id} (-> deleted; alongside UserDeleted, also per user of a TenantOffboarded scrub)",
+                    "payload": {
+                        "user_id": "uuid",
+                        "previous_status": "active | disabled | deleted",
+                        "new_status": "active | disabled | deleted"
+                    },
+                    "consumers": [
+                        {
+                            "queue": "user-audit-q",
+                            "dlq": "user-audit-q-dlq",
+                            "service": "Audit Log Service",
+                            "filter": "all event types"
+                        },
+                        {
+                            "queue": "delegation-cascade-q",
+                            "dlq": "delegation-cascade-q-dlq",
+                            "service": "Delegation Service",
+                            "filter": "event_type IN [UserStatusChanged] — acts on new_status=disabled"
+                        }
+                    ]
+                },
+                {
                     "type": "UserAvailabilityChanged",
                     "trigger": "PUT /users/{id}/availability — availability status or OOO window changed",
                     "payload": {
@@ -171,7 +194,7 @@ const docTemplate = `{
     "paths": {
         "/internal/users": {
             "post": {
-                "description": "Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 200 response is cached for 24h and returned verbatim on subsequent calls with the same key. Response status is 200 OK (LLD §8.8.15 sequence).",
+                "description": "Creates a user profile from a Keycloak user-created event, or enriches the provisional stub left by a first login. Idempotent: a user that is already fully provisioned is returned unchanged (200, no event). 409 user_already_exists when the email/username belongs to another user in the tenant; 409 duplicate_request while another request with the same Idempotency-Key is in flight. tenant_id must equal the x-tenant-id header (400 tenant_mismatch). email must be a valid lowercase RFC 5322 address. display_name must be 1-200 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 200 response is cached for 24h and returned verbatim on subsequent calls with the same key and body (a different body is 422 idempotency_key_reuse). Response status is 200 OK (LLD §8.8.15 sequence).",
                 "consumes": [
                     "application/json"
                 ],
@@ -226,7 +249,7 @@ const docTemplate = `{
                         }
                     },
                     "422": {
-                        "description": "input validation failed (email format or display_name)",
+                        "description": "input validation failed (email format or display_name), or idempotency_key_reuse",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -307,7 +330,7 @@ const docTemplate = `{
                 ]
             },
             "patch": {
-                "description": "Updates identity fields (email, username, display name, job title, attributes) derived from a Keycloak user-updated event. If provided, email must be a valid lowercase RFC 5322 address and display_name must be 1-255 chars with no control characters. ` + "`" + `event_time` + "`" + ` is intended for the Event Consumer only — it is the Keycloak webhook envelope timestamp used by the recency guard (LLD §8.8.16); direct callers should omit it. When ` + "`" + `event_time` + "`" + ` is supplied but is \u003c= ` + "`" + `users.last_idp_sync_at` + "`" + `, the patch is silently accepted as a no-op (HTTP 200 with the unchanged record) and the response carries ` + "`" + `X-IdP-Sync-Skipped: true` + "`" + `.",
+                "description": "Updates identity fields (email, username, display name, job title, attributes) derived from a Keycloak user-updated event. If provided, email must be a valid lowercase RFC 5322 address and display_name must be 1-200 chars with no control characters. ` + "`" + `event_time` + "`" + ` is intended for the Event Consumer only — it is the Keycloak webhook envelope timestamp used by the recency guard (LLD §8.8.16); direct callers should omit it. When ` + "`" + `event_time` + "`" + ` is supplied but is \u003c= ` + "`" + `users.last_idp_sync_at` + "`" + `, the patch is silently accepted as a no-op (HTTP 200 with the unchanged record) and the response carries ` + "`" + `X-IdP-Sync-Skipped: true` + "`" + `.",
                 "consumes": [
                     "application/json"
                 ],
@@ -486,6 +509,13 @@ const docTemplate = `{
                         "name": "id",
                         "in": "path",
                         "required": true
+                    },
+                    {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "Clear only if the pointer still names this delegate (the ended delegation's); omit to clear unconditionally",
+                        "name": "delegate_id",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -713,7 +743,7 @@ const docTemplate = `{
                 ]
             },
             "patch": {
-                "description": "Applies partial updates to a user profile. Users may only update their own profile unless they hold the admin role. Supports optimistic locking via expected_version. Validation: display_name (1-255 chars, no control chars), phone (E.164 or empty), timezone (IANA), locale (BCP-47), credentials values (alphanumeric + - / . ( ) space).",
+                "description": "Applies partial updates to a user profile. Users may only update their own profile unless they hold the admin role. Supports optimistic locking via expected_version. Validation: display_name (1-200 chars, no control chars), phone (E.164 or empty), timezone (IANA), locale (BCP-47), credentials values (alphanumeric + - / . ( ) space).",
                 "consumes": [
                     "application/json"
                 ],
@@ -1256,6 +1286,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "404": {
+                        "description": "user not found",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "version_conflict, or signature_erasure_pending — the previous signature is still being erased",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "413": {
                         "description": "uploaded object exceeds 1 MB limit",
                         "schema": {
@@ -1263,7 +1305,7 @@ const docTemplate = `{
                         }
                     },
                     "422": {
-                        "description": "input validation failed (hash format or key prefix)",
+                        "description": "input validation failed (hash format, or object_key is not the key issued by presign for this user)",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -1344,6 +1386,18 @@ const docTemplate = `{
                     },
                     "403": {
                         "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "user not found",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "signature_erasure_pending — the previous signature is still being erased",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }

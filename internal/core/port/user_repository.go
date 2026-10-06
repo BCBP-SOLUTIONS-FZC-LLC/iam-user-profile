@@ -19,7 +19,23 @@ type PendingErasure struct {
 type UserRepository interface {
 	FindByID(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, error)
 	FindManyByIDs(ctx context.Context, tenantID uuid.UUID, ids []uuid.UUID) ([]*domain.User, error)
+	// Upsert creates the user or, on conflict, enriches the identity fields of
+	// a live row. It never changes status — status moves only through Update
+	// and SoftDelete, which emit UserStatusChanged.
 	Upsert(ctx context.Context, user *domain.User) error
+	// Insert creates the user only if no row exists for (id, tenant_id) —
+	// live or soft-deleted — and reports whether it did. Used where a
+	// concurrent create must win instead of being overwritten (the lazy
+	// self-provision stub, a brand-new Provision).
+	Insert(ctx context.Context, user *domain.User) (bool, error)
+	// LockLive locks the user's row for the rest of the caller's transaction
+	// and returns its current status; ErrUserNotFound when the row is missing
+	// or soft-deleted. forUpdate=true takes FOR NO KEY UPDATE, serialising
+	// every write to one user (read-modify-write of child rows, per-user
+	// event order, writes racing a soft-delete); false takes FOR SHARE, enough
+	// to keep a referenced user (a delegate) from being disabled or deleted
+	// until the caller commits. Must run inside TxRunner.RunInTx.
+	LockLive(ctx context.Context, tenantID, userID uuid.UUID, forUpdate bool) (domain.UserStatus, error)
 	Update(ctx context.Context, user *domain.User, expectedVersion *int64) error
 	UpsertPrimaryEmail(ctx context.Context, tenantID, userID uuid.UUID, email string) error
 	SoftDelete(ctx context.Context, tenantID, userID uuid.UUID) error
@@ -32,7 +48,9 @@ type UserRepository interface {
 	ListSignatureErasurePending(ctx context.Context, limit int) ([]PendingErasure, error)
 	// ClearSignatureErasurePending resets the marker after successful S3
 	// version deletion in both primary and CRR replica.
-	ClearSignatureErasurePending(ctx context.Context, tenantID, userID uuid.UUID) error
+	// erasedKey is the signature_key the reconciler listed and erased; the
+	// clear only applies while the row is still pending on that same key.
+	ClearSignatureErasurePending(ctx context.Context, tenantID, userID uuid.UUID, erasedKey string) error
 	// CountSignatureErasurePending is emitted as an observability gauge.
 	CountSignatureErasurePending(ctx context.Context) (int64, error)
 	// CountSignatureErasurePendingStale counts users whose erasure has been

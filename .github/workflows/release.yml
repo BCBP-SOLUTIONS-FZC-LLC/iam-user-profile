@@ -257,13 +257,36 @@ jobs:
 
       # Deploy the just-published image via Helm so the gate is never a no-op,
       # regardless of whether a GitOps controller is configured.
+      # Environment configuration comes from repository/environment variables:
+      #   HELM_EXISTING_SECRET — name of the Kubernetes Secret holding the
+      #     envFromSecret keys (External Secrets / Sealed Secrets). Required:
+      #     the step fails without it (CI has no secretValues to render a
+      #     chart-managed Secret from).
+      #   HELM_VALUES_FILE — optional path (in this repo) of the environment's
+      #     values file (APP_ENV, GLUE_REGISTRY_NAME, RAG_SERVICE_URL, queue
+      #     URLs, ...). The chart fails the render when prod/staging values
+      #     that cmd/server requires are missing, instead of deploying a pod
+      #     that crash-loops.
       - name: Deploy with Helm
+        env:
+          HELM_EXISTING_SECRET: ${{ vars.HELM_EXISTING_SECRET }}
+          HELM_VALUES_FILE: ${{ vars.HELM_VALUES_FILE }}
         run: |
+          if [ -z "$HELM_EXISTING_SECRET" ]; then
+            echo "::error::Set the HELM_EXISTING_SECRET repository/environment variable to the name of the Kubernetes Secret holding the chart's envFromSecret keys."
+            exit 1
+          fi
+          values_args=()
+          if [ -n "$HELM_VALUES_FILE" ]; then
+            values_args=(--values "$HELM_VALUES_FILE")
+          fi
           helm upgrade iam-user-profile ./deploy/helm \
             --install \
             --wait \
             --timeout=5m \
             --namespace="${{ vars.K8S_NAMESPACE || 'default' }}" \
+            "${values_args[@]}" \
+            --set existingSecret="$HELM_EXISTING_SECRET" \
             --set image.tag="${{ needs.docker.outputs.version }}" \
             --atomic
 

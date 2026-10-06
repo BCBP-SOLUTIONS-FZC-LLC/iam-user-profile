@@ -27,10 +27,12 @@ spec:
           averageUtilization: {{ .Values.autoscaling.targetMemoryUtilizationPercentage }}
     {{- if .Values.autoscaling.targetRPSPerReplica }}
     # RPS-based scaling: more accurate than CPU for this I/O-bound service.
-    # PREREQUISITE: the prometheus-adapter must be installed and configured with
-    # the rule at deploy/monitoring/prometheus-adapter-rule.yaml. Without it this
-    # metric is silently absent from the custom metrics API and HPA falls back to
-    # CPU/memory only. See deploy/monitoring/README.md for setup instructions.
+    # Opt-in (autoscaling.targetRPSPerReplica > 0). PREREQUISITE: prometheus-
+    # adapter installed with deploy/monitoring/prometheus-adapter-rule.yaml.
+    # Without it the HPA does NOT fall back to CPU/memory: when any metric
+    # cannot be fetched it still scales up on the others but refuses to scale
+    # down, so the Deployment stays at its peak replica count indefinitely.
+    # Setup and verification: deploy/monitoring/README.md.
     # platform_http_requests_total is registry status "proposed"
     # (metric_status: proposed).
     - type: Pods

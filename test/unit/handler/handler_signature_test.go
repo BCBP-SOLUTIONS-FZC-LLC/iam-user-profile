@@ -451,7 +451,7 @@ func TestConfirmSignature_Success_200(t *testing.T) {
 	store.computeHash = testSHA256
 
 	body, _ := json.Marshal(map[string]any{
-		"object_key": tenantID.String() + "/signatures/sig.png",
+		"object_key": domain.SignatureObjectKey(tenantID, userID),
 		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
@@ -478,7 +478,7 @@ func TestConfirmSignature_PersistsS3VersionID(t *testing.T) {
 	store.computeVersion = "s3-version-42"
 
 	body, _ := json.Marshal(map[string]any{
-		"object_key": tenantID.String() + "/signatures/sig.png",
+		"object_key": domain.SignatureObjectKey(tenantID, userID),
 		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
@@ -521,7 +521,7 @@ func TestConfirmSignature_HashMismatch_422(t *testing.T) {
 	store.computeHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 	body, _ := json.Marshal(map[string]any{
-		"object_key": tenantID.String() + "/signatures/sig.png",
+		"object_key": domain.SignatureObjectKey(tenantID, userID),
 		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
@@ -550,7 +550,7 @@ func TestConfirmSignature_SIG08_WithExpectedVersion_Returns200(t *testing.T) {
 
 	ev := int64(3)
 	body, _ := json.Marshal(map[string]any{
-		"object_key":       tenantID.String() + "/signatures/sig.png",
+		"object_key":       domain.SignatureObjectKey(tenantID, userID),
 		"sha256":           testSHA256,
 		"expected_version": ev,
 	})
@@ -599,7 +599,7 @@ func TestConfirmSignature_SIG23_AdminConfirmsForOther_Returns403(t *testing.T) {
 
 	adminID := uuid.New()
 	body, _ := json.Marshal(map[string]any{
-		"object_key": tenantID.String() + "/signatures/sig.png",
+		"object_key": domain.SignatureObjectKey(tenantID, userID),
 		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
@@ -622,7 +622,7 @@ func TestConfirmSignature_SIG25_UserNotFound_Returns404(t *testing.T) {
 
 	nonExistentID := uuid.New()
 	body, _ := json.Marshal(map[string]any{
-		"object_key": tenantID.String() + "/signatures/sig.png",
+		"object_key": domain.SignatureObjectKey(tenantID, nonExistentID),
 		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
@@ -1602,7 +1602,7 @@ func TestConfirmSignature_SIG12_OversizeFile_Returns413(t *testing.T) {
 		fmt.Sprintf("signature image exceeds the %d byte limit", maxSigBytes))
 
 	body, _ := json.Marshal(map[string]any{
-		"object_key": tenantID.String() + "/signatures/sig.jpeg",
+		"object_key": domain.SignatureObjectKey(tenantID, userID),
 		"sha256":     testSHA256,
 	})
 	w := serveHTTP(
@@ -1638,7 +1638,7 @@ func TestConfirmSignature_SIG12_SmallFile_Passes200(t *testing.T) {
 	store.computeHash = testSHA256
 
 	body, _ := json.Marshal(map[string]any{
-		"object_key": tenantID.String() + "/signatures/sig.jpeg",
+		"object_key": domain.SignatureObjectKey(tenantID, userID),
 		"sha256":     testSHA256,
 	})
 	w := serveHTTP(

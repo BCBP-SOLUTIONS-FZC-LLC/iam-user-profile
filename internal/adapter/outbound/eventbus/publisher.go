@@ -80,7 +80,20 @@ func (p *Publisher) Enqueue(ctx context.Context, event *domain.DomainEvent) erro
 	if !ok {
 		return errors.New("event enqueue requires an open RunInTx transaction")
 	}
-	if err := outbox.Enqueue(ctx, tx, env); err != nil {
+	// Per-user ordering: every event is about one user (Subject), and
+	// consumers (AuthZ Enrichment, Workflow, Delegation) apply them
+	// last-write-wins — published concurrently (OUTBOX_PUBLISH_CONCURRENCY),
+	// an ooo → available pair could arrive reversed and leave them on the
+	// stale state. EnqueueOrdered publishes one key's records one at a time,
+	// in enqueue order. The callers enqueue after their business write to
+	// that user's row inside the same tx, which holds the row lock the
+	// ordering contract requires.
+	if key := orderingKey(event.TenantID.String(), event.Subject); key != "" {
+		err = outbox.EnqueueOrdered(ctx, tx, env, key)
+	} else {
+		err = outbox.Enqueue(ctx, tx, env)
+	}
+	if err != nil {
 		if p.log != nil {
 			p.log.Error("outbox.Enqueue failed", map[string]interface{}{
 				"type": event.Type, "error": err.Error(),
@@ -115,4 +128,13 @@ func traceEnvelopeOpts(ctx context.Context) []events.EnvelopeOpt {
 		events.WithTraceID(spanCtx.TraceID().String()),
 		events.WithCorrelationID(spanCtx.SpanID().String()),
 	}
+}
+
+// orderingKey is the outbox ordering key of an event about subject in tenant
+// ("" — unordered — when there is no subject).
+func orderingKey(tenantID, subject string) string {
+	if subject == "" {
+		return ""
+	}
+	return "user/" + tenantID + "/" + subject
 }

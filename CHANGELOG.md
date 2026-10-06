@@ -8,10 +8,639 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — tests for previously untested paths (coverage 95.4% → 98.0%)
+
+- **Migrations:** `RunMigrations` rollback tolerance against real Postgres.
+  Re-running is a no-op, a recorded version newer than the image is
+  tolerated with a warning, and a dirty schema still stops startup.
+- **Valkey adapter (real container):**
+  - `Set`, `Get` misses, and `MGet` ordering around tombstones;
+  - multi-key `Delete`;
+  - the tenant-scoped key layout;
+  - the presign rate-limit Lua script (counting, window anchoring, reset);
+  - `Health`, and errors from an unreachable client.
+- **Repository and startup checks:**
+  - duplicate email/username on `Insert`/`Upsert` maps to 409
+    `user_already_exists`;
+  - `PoolRolePosture` flags a BYPASSRLS but read-only system role (the
+    `admin_readonly` mistake).
+- **Consumers:**
+  - both constructors, with and without a queue URL, including the idle
+    consumer's start/stop;
+  - `rejectPermanent` with no source message and with a failing DLQ send;
+  - malformed TenantOffboarded payloads;
+  - `Handle` → scrub → inbox record;
+  - DelegationEnded rejects and the transient-failure retry.
+- **Services:**
+  - stub enrichment seeds `last_idp_sync_at` and emits `UserUpdated`;
+  - a stub deleted mid-enrichment stays deleted;
+  - an enrichment write failure emits nothing;
+  - a delegate-pointer clear racing a delete is a no-op;
+  - a shorter overlapping OOO window keeps the current end;
+  - delegate checks (disabled, missing, database error).
+- **Handlers:**
+  - conditional `?delegate_id=` clear;
+  - `expires_in` from the store;
+  - presign refused while erasure is pending or the user is deleted;
+  - the default presign lifetime;
+  - the local rate-limit map sweep;
+  - an unreadable idempotency fingerprint.
+
+### Changed — platform-events/v2 v2.1.0, with consumer retry backoff
+
+- `platform-events/v2` is upgraded from v2.0.0 to v2.1.0.
+- New `SQS_RETRY_BACKOFF` / `SQS_MAX_RETRY_BACKOFF` (v2.1
+  `events.WithRetryBackoff`) are wired through the existing
+  `config.SQSConsumerOptions`, so no code changed. When a message fails, it is
+  hidden for base·2^(n-1) after its n-th delivery, up to the cap, with up to
+  10% jitter.
+- Before, a failing message reappeared after the fixed 30s visibility
+  timeout. It was dead-lettered on its 4th delivery about 2 minutes later,
+  even when it would have succeeded once a Postgres or downstream outage
+  ended. That covered TenantOffboarded scrubs and DelegationEnded clears.
+- Settings:
+  - Helm: `60s` / `15m`, so retries at about 1m, 2m and 4m before the
+    DLQ forward.
+  - Local dev (`.env-example`, docker-compose): `5s` / `1m`.
+- The backoff uses `sqs:ChangeMessageVisibility`, which IAM policy v1.4
+  already grants on the source queues.
+
+### Changed — one database migration
+
+- The service has never been deployed, so `000002_ooo_activation_sweep_index`,
+  `000003_rls_violation_export_claim` and
+  `000004_erasure_requested_at_and_definer_hardening` are folded into
+  `000001_schema.up.sql` / `.down.sql` and deleted. `000001_schema` is the
+  whole schema again. Up → down → up was verified on Postgres 17.
+- A local database that already applied any of the deleted files needs
+  `make docker-reset`; the migration runner sees a recorded version newer
+  than the embedded one and skips, leaving those changes missing.
+
+### Fixed — data integrity and security (second review)
+
+- **First login:** the lazy self-provision stub no longer overwrites a user
+  provisioned concurrently by the Keycloak webhook. It now uses
+  `UserRepository.Insert` (ON CONFLICT DO NOTHING).
+- **Provisioning:**
+  - The upsert never writes status, so a late webhook can no longer re-enable
+    a disabled user.
+  - Enrichment locks and re-reads the row in its transaction, so a concurrent
+    soft-delete is not undone (and the real email is not written back).
+  - Only the request that actually inserts emits `UserProvisioned`.
+- **Status events:** soft-delete takes `previous_status` from the locked row,
+  not from a pre-transaction snapshot.
+- **New `UserRepository.LockLive`** (`FOR NO KEY UPDATE` / `FOR SHARE`)
+  serialises per-user writes in availability, delegate-pointer clears, LLM
+  preferences and notification preferences. This fixes:
+  - lost updates between concurrent LLM-preference PATCHes;
+  - child rows re-created after a GDPR delete;
+  - a delegate who was disabled concurrently being set anyway;
+  - per-user event order across tables.
+- **Availability:**
+  - A future window kept with a non-OOO status must be complete.
+  - The activation sweep now clears a half window instead of violating
+    `chk_ooo_window`, which used to stall the sweep for every tenant.
+  - Scheduling while already out of office: an overlapping window extends the
+    absence, and a later separate window returns 409 `ooo_window_conflict`.
+- **Cache:**
+  - A batch `MGet` error now reads every user from the database instead of
+    reporting them all as missing.
+  - New `Cache.Refresh` (replace unless tombstoned, a Lua script) lets
+    GetUser and GetAvailability upgrade the batch path's entry, which has no
+    availability.
+  - The tombstone TTL is now 60s.
+- **Schema (in `000001_schema`):**
+  - adds `users.signature_erasure_requested_at`, stamped by a trigger, which
+    the stale-erasure gauge now uses instead of `updated_at`;
+  - lists `pg_temp` last in the SECURITY DEFINER functions' `search_path`;
+  - revokes `EXECUTE` on `log_rls_violation` from the app role.
+- **Erasure reconciler:** it lists pending erasures in random order, so rows
+  that keep failing no longer starve the rest.
+- **RLS prune:** rows not yet exported get a 7-day grace period.
+- **Startup checks:**
+  - Production and staging require TLS (`sslmode`) on every Postgres DSN, plus
+    `SQS_QUEUE_URL` and `DELEGATION_EVENTS_QUEUE_URL`.
+  - The system pool's role must be able to write, which rules out
+    `admin_readonly` (the docs had recommended it).
+  - The reconciler requires `PROMETHEUS_PUSHGATEWAY_URL`.
+  - `S3_PRESIGN_EXPIRY_SECONDS` must be 30–900, and the presign response
+    reports the real expiry.
+- **Internal API:**
+  - A body `tenant_id` that differs from the header returns 400
+    `tenant_mismatch`.
+  - Reusing an Idempotency-Key with a different body returns 422
+    `idempotency_key_reuse`.
+  - `DELETE …/availability/delegate` accepts an optional `?delegate_id=` to
+    make the clear conditional.
+- **Rate limits:**
+  - During a Valkey outage the presign limit falls back to a per-replica
+    counter instead of failing open.
+  - The batch limiter keys iam-system callers by client address, so they no
+    longer share one bucket.
+- **Metrics:** the `UnknownEventAcknowledged` event_type label is bounded to
+  20 values plus "other".
+- **delegation-cascade-q:** the filter is `[UserUpdated, UserStatusChanged]`
+  during the cutover.
+- **CI:** `make test-unit` / `test-ci` now run all `./internal/...` and
+  `./cmd/...` tests. The consumer, metrics and cmd tests never ran in CI
+  before.
+
+### Fixed — deployment and operations (second review)
+
+- **NetworkPolicy: only known callers may bypass the gateway.**
+  - The rule `from: podSelector: {}` admitted every pod in the namespace to the API port. Those pods skip the Envoy Gateway — the only thing that strips and sets `x-user-id` / `x-tenant-id` / `x-tenant-roles` — so any of them could claim `iam-system` for any tenant.
+  - It is replaced by `networkPolicy.internalCallers`, a list of NetworkPolicy peers. The default is the three direct callers: `iam-event-consumer`, `iam-delegation` and `iam-org-membership`, matched by `app.kubernetes.io/name`. `[]` admits none.
+- **Reconciler pods are kept away from the Deployment.**
+  - Its pods carried the Deployment's selector labels. That made them count toward its PodDisruptionBudget (letting two server pods be evicted at once) and its HPA averages, and put them in its topology-spread skew.
+  - They now use `iam-user-profile.reconcilerSelectorLabels` (`app.kubernetes.io/name: <name>-reconciler`).
+  - A new `<fullname>-reconciler` NetworkPolicy gives them the same egress as the server (now one shared `iam-user-profile.networkPolicyEgress` template) and no ingress.
+- **IAM policy v1.4:** `sqs:SendMessage` is granted only on the two DLQs (statement `ForwardToDLQ`), no longer on the source queues (statement `ConsumeInboundQueues`).
+  - Credentials able to send to the source queue could have forged a `TenantOffboarded` that scrubs a whole tenant.
+  - platform-events only ever sends to the DLQ resolved from the RedrivePolicy.
+  - `deploy/iam/README.md` documents the rollout and recommends restricting each queue's policy to its producer SNS topic (`aws:SourceArn`). `policy.tf.example` shows how.
+- **The HPA's RPS metric is now opt-in.** `autoscaling.targetRPSPerReplica` now defaults to `0` (off).
+  - Without prometheus-adapter the metric is unavailable. The HPA does not fall back to CPU and memory: it refuses to scale down, so the Deployment stayed at its peak replica count.
+  - The new `deploy/monitoring/README.md` covers adapter setup and verification. The hpa.yaml comment was wrong and is fixed.
+- **Production render guard:** production and staging now also require these values, because an empty one starts fine but silently skips its work:
+  - `SQS_QUEUE_URL` (TenantOffboarded GDPR scrubs)
+  - `DELEGATION_EVENTS_QUEUE_URL` (DelegationEnded clears)
+  - `PROMETHEUS_PUSHGATEWAY_URL`, when the erasure CronJob is enabled (its failure metrics)
+- **Alerts:**
+  - `IAMUserProfileSignatureErasureFailing` is now `max_over_time(iam_user_profile_signature_erasure_failed_total[15m]) > 0`. The CronJob pushes a per-run count, so `increase()` only saw the first 0→N step and resolved 30 minutes later while the same user kept failing.
+  - The runbook's triage query is corrected to match.
+  - `IAMUserProfileProvisioningSpike` is now summed across pods. Per pod, about 90 users/s at 10 replicas went unnoticed.
+  - The Helm PrometheusRule's annotation texts now match `deploy/monitoring/app-alerts.yml`; 6 had drifted.
+- **Dockerfile:**
+  - The distroless base is re-pinned to the current `nonroot` digest (`sha256:afa5c872…`). A rebase in 96d366b had silently reverted it to an older digest, and `.docker-digests` had drifted further, to an even older one.
+  - CI's "Dockerfile base image digest check" now fails when the Dockerfile and `.docker-digests` disagree.
+  - The no-op `-X main.buildVersion` linker flags are dropped; the version comes from the `BUILD_VERSION` env.
+- **Stale comments fixed:**
+  - `values.yaml`: production docs without `DOCS_AUTH_TOKEN` are refused (fail closed), not served; the grace period is 85s, not 75s.
+  - `ci.yml`: no job publishes multi-arch images.
+
+### Fixed — local floci shut down before provisioning finished
+
+- `scripts/init-floci.sh` runs as a floci ready hook, and floci exits when a
+  hook takes longer than `floci.init-hooks.timeout-seconds` (default 30 s).
+  The script makes about 40 sequential AWS CLI calls, so `make docker-up`
+  failed half-way through the fan-out queues.
+- docker-compose now sets `FLOCI_INIT_HOOKS_TIMEOUT_SECONDS: "180"`, and the
+  floci healthcheck gets 40 retries to cover it.
+
+### Added — `UserStatusChanged` event; `delegation-cascade-q` subscribes to it instead of `UserUpdated`
+
+- New published event `UserStatusChanged {user_id, previous_status,
+  new_status}`, emitted in the same transaction as every status change:
+  - `PatchIdentity`, active ↔ disabled, alongside `UserUpdated`;
+  - soft-delete, → deleted, alongside `UserDeleted`, including each user of
+    a `TenantOffboarded` scrub.
+  It shares the per-user outbox ordering key, so it publishes in enqueue
+  order with its companion event.
+- `delegation-cascade-q`'s SNS filter moves from `UserUpdated` to
+  `UserStatusChanged` (`scripts/init-floci.sh`, the e2e fixture, AsyncAPI).
+  Profile edits no longer reach iam-delegation. It acts on
+  `new_status=disabled` and acks the other transitions as no-ops.
+- AsyncAPI: the message, `UserStatusChangedEnvelope`/`UserStatusChangedPayload`
+  schemas, the `iamUserEvents`/`auditLogQueue` channels and operations.
+  `internal/eventschema/user_status_changed.json` is extracted from it and is
+  byte-identical to iam-delegation's consumed copy. The swagger `x-events`
+  catalogue lists it, and the schema staging script maps it.
+- `.trivyignore` with the DLA-4792-1 tzdata advisory (not a CVE; distroless
+  base), wired into the CI Trivy scan.
+- Ported from `feat/user-status-changed-event`, fixing what that branch left
+  out or broke:
+  - it emitted the event only from `PatchIdentity`, not on soft-delete;
+  - its AsyncAPI referenced a `UserStatusChangedEnvelope` that was never
+    defined;
+  - the test Glue fixture did not register the new schema;
+  - its Makefile change truncated the schema-governance help text (not
+    ported).
+
+### Fixed — a late provisioning webhook re-enabled a disabled user
+
+- Enriching a provisional stub upserted `status = active` over it. A Keycloak
+  disable that arrived before the create webhook was therefore silently
+  undone, with no event. `Provision` now keeps the stub's status, so
+  provisioning never changes status.
+
+### Deploy order (UserStatusChanged)
+
+1. Register the `UserStatusChanged` schema in Glue (`schema-registry.yml`).
+   Pods refuse to start while any embedded schema is unregistered.
+2. Deploy iam-delegation's `UserStatusChanged` consumer
+   (`feat/user-status-changed-cascade`).
+3. Switch the `delegation-cascade-q` subscription filter to
+   `{"EventType":["UserStatusChanged"]}`. Before step 2, the disabled-delegate
+   cascade would receive nothing.
+
+### Fixed — `iam_rls_violations_total` was multiplied by the replica count
+
+- Every replica ran the RLS violation exporter. Each one counted
+  `rls_violation_log` rows with `occurred_at` in the last 5 minutes, so every
+  pod reported the same rows and `sum()` over pods was the true count ×
+  replicas. Ticker drift could also skip or repeat rows at the window edges.
+- `rls_violation_log` gains `exported_at` and a partial index over
+  unexported rows (in `000001_schema`).
+- `MaintenanceSweeper.ClaimRLSViolations` replaces `RLSViolationCounts`. It
+  stamps unexported rows `exported_at` with `FOR UPDATE SKIP LOCKED`, in
+  batches of 5000, so each row is counted by exactly one replica. It prefers
+  the sysPool; the app-pool fallback needs `UPDATE` on the table.
+- The exporter now runs every minute instead of every 5 minutes, so the
+  `[5m]` alert windows see violations promptly.
+- Delivery is at-most-once: a pod that dies between the claim and the counter
+  update drops that batch from the metric. The rows themselves remain in the
+  table.
+- Tests: `TestMaintenanceSweeper_ClaimRLSViolations*` cover exactly-once
+  claiming, batch draining, and 4 concurrent replicas over 400 rows.
+
+### Fixed — `GET /users/:id` could serve a deleted user's profile from cache
+
+- Invalidation was a post-commit `DEL`. A read that loaded a row before a
+  write committed could back-fill its pre-write snapshot after that `DEL`, and
+  the stale entry was served for a full TTL (~5 min). After a GDPR soft-delete
+  this returned the erased PII. The same race affected every cached projection
+  (`up:user`, `up:llmctx`, `up:llmprefs`, `up:notif`).
+- `port.Cache` gains `Invalidate` and `Fill`. `Invalidate` overwrites each key
+  with a 15 s tombstone, which `Get`/`MGet` treat as a miss. `Fill` is
+  `SET NX`, so a back-fill cannot overwrite a tombstone or a newer value.
+  Every read-through back-fill now uses `Fill` and every post-commit
+  invalidation uses `Invalidate`. `Delete` remains only for corrupt-entry
+  eviction and lock release.
+- Trade-off: a key that was just written is served from Postgres for up to
+  15 s.
+- Tests: `TestGetUser_FillAfterConcurrentDelete_DoesNotCacheStaleUser`
+  (service-level race), plus new real-Valkey integration tests in
+  `test/integration/valkey_cache_test.go`.
+
+### Changed — Separate least-privilege IAM role for the signature-erasure reconciler (IAM policy v1.3)
+
+- The CronJob shared the API server's ServiceAccount and IRSA role. As a
+  result the serving pods could delete and list S3 object versions on both
+  buckets, and the reconciler held SNS/SQS/Glue/KMS permissions it never uses.
+  Each binary now has its own role, granting only what it calls:
+  - **Reconciler** (`iam-user-profile-reconciler`, new
+    `deploy/iam/reconciler-policy.json`): `s3:ListBucketVersions`/`ListBucket`
+    and `s3:DeleteObjectVersion` on the signatures bucket and, conditioned on
+    the `GDPRErasureReplica` tag, on the CRR replica. Plus logs; nothing else.
+  - **API server** (`deploy/iam/policy.json`): `s3:PutObject`, `GetObject`
+    and `GetObjectVersion` on the signatures bucket. `GetObjectVersion` is new
+    and is needed by the version-pinned presigned GET. `s3:DeleteObject` (no
+    code path uses it), version list/delete and every replica statement are
+    removed.
+- **Helm.** New `signatureErasure.serviceAccount` (`create`, `name`,
+  `annotations`; default name `<fullname>-reconciler`), and the CronJob uses
+  it. The chart refuses to render the CronJob without its own ServiceAccount.
+  New `serviceAccount.name`. The Deployment no longer gets `S3_REPLICA_*`.
+- `cmd/server` no longer wires the replica bucket: it never erases.
+- `deploy/iam/policy.tf.example` creates both roles. `deploy/iam/README.md`
+  documents the grants and the rollout order: the reconciler role first, then
+  the reduced server policy.
+
+### Fixed — Row-level security was not exercised locally
+
+- docker-compose made the application role (`user_profile_app`) the Postgres
+  superuser (`POSTGRES_USER`). Superusers ignore RLS even with `FORCE ROW
+  LEVEL SECURITY`, so local runs never enforced tenant isolation, and local
+  migrations only worked because the app role could run DDL.
+- Now `POSTGRES_USER` is a separate bootstrap superuser (`postgres`), used
+  only by `scripts/init-db.sql`. That script creates:
+  - `user_profile_migrator`: runs migrations, owns the schema, and is the
+    BYPASSRLS system pool;
+  - `user_profile_app`: `NOSUPERUSER NOBYPASSRLS`.
+- The app role gets DML, sequence and function-EXECUTE rights on everything
+  the migrator creates (`ALTER DEFAULT PRIVILEGES FOR ROLE
+  user_profile_migrator`). Local `MIGRATION_DATABASE_URL` connects as the
+  migrator.
+- **Startup guard.** `cmd/server` refuses to start if its app pool's role is a
+  superuser or BYPASSRLS, in every environment. Outside dev it also refuses a
+  system pool that cannot bypass RLS. The reconciler checks its system pool.
+- **New targets.**
+  - `make rls-check` proves enforcement on the local stack: the app role is
+    not privileged; without a tenant GUC it sees nothing; tenant A cannot
+    read, update or insert tenant B's rows.
+  - `make docker-reset` drops the local volumes, so an existing volume can be
+    re-initialised.
+- Upgrading an existing local stack: a volume created before this change still
+  has the superuser app role, and the service will refuse to start against it.
+  Run `make docker-reset` once (local data is lost), then `make docker-up`.
+
+### Documentation — Gateway identity-header control is an accepted infrastructure dependency
+
+- The shared Envoy Gateway removes client-supplied `x-user-id`,
+  `x-tenant-id` and `x-tenant-roles` headers and sets them from validated JWT
+  claims before forwarding. It is enforced in the gateway configuration, not
+  in this repository; the service keeps trusting the headers and keeps its
+  defence in depth for internal routes (no HTTPRoute backend for
+  `/api/v1/internal`, `iam-system` role check on every internal route).
+  Recorded in LLD §10.2 (rev 0.60), README (*Infrastructure dependencies*,
+  trust boundary), ARCHITECTURE (threat model), `.claude/operations.md` and
+  the Helm values. No code change.
+- ARCHITECTURE's threat model claimed this service extracts identity from
+  validated JWT claims; corrected — it trusts gateway-set headers.
+
+### Fixed — Production-readiness review (data integrity, GDPR, security, operations)
+
+- **Lost updates on the user row.** `UserRepository.Update` writes every
+  column from a snapshot read outside the transaction; it now always
+  compare-and-swaps on that snapshot's `record_version` (or the caller's
+  `expected_version`). The services (`UpdateUser`, `PatchIdentity`, signature
+  confirm and delete) re-read and re-apply on a conflict when the caller
+  pinned no version (`retryOnVersionConflict`), and return 409 when it did. A
+  profile PATCH can no longer re-enable a user the IdP just disabled or undo
+  a signature-erasure request, and of two concurrent IdP webhooks the older
+  one is now skipped instead of committing last. A stale `expected_version`
+  fails even when the PATCH changes nothing. A write that matches no row is
+  told apart in the same transaction: a live row with a newer version is
+  `version_conflict`, a missing or soft-deleted row `user_not_found`.
+- **Signatures.**
+  - Confirm accepts only the key presign issued for that user
+    (`domain.SignatureObjectKey`); a tenant-prefix check let user A bind
+    user B's object, and A's later DELETE erased B's signature.
+  - Presign and confirm return **409 `signature_erasure_pending`** while the
+    previous signature is still being erased; an upload in that window was
+    erased by the reconciler with the old one.
+  - `ClearSignatureErasurePending` clears only a row still pending on the key
+    the reconciler erased.
+  - S3 `DeleteObjects` per-version errors now fail the erasure, so the flag
+    stays set and the CronJob retries; a partial erasure was counted as done.
+- **Delegation and availability.**
+  - `DelegationEnded` decodes `delegate_id` and clears the pointer only while
+    it still points at that delegate; a late event for an old delegation no
+    longer wipes a newer delegate. No write or event when the pointer is
+    already empty or the user is deleted. The clear is compare-and-swap.
+  - `PUT availability` with a non-`ooo` status drops an already-started OOO
+    window; it was kept, and the activation sweep flipped the user straight
+    back to `ooo`. A future (scheduled) window is kept.
+  - The OOO activation event now carries `ooo_from`, `ooo_until`,
+    `delegate_user_id` and `note`.
+  - A delegate lookup that fails on the database returns 503, not 422
+    `invalid_delegate`.
+- **Soft-deleted users.** Availability, preference and profile writes return
+  404 instead of re-creating GDPR-erased rows or failing with 500 — including
+  when the deleted user is served from the cache. `SoftDelete` is guarded by
+  `deleted_at IS NULL`, so a concurrent second delete emits no second
+  `UserDeleted`.
+- **Events.**
+  - Published per user in order (`outbox.EnqueueOrdered`, key
+    `user/<tenant>/<user>`); concurrent publishing could reverse two
+    availability changes for consumers applying last-write-wins.
+  - `TenantOffboarded` is validated before the tenant-wide soft-delete:
+    required fields present and payload `tenant_id` equal to the envelope's.
+  - Messages that can never succeed (bad tenant id, invalid payload) are
+    forwarded to the DLQ (reasons `invalid_tenant_id`,
+    `consumed_schema_violation`, `tenant_id_mismatch`) instead of being acked
+    and lost.
+  - Enriching a lazily created user emits `UserUpdated`, not a second
+    `UserProvisioned`, and no longer resets the user's availability and LLM
+    preferences. The IdP recency guard is seeded in the same transaction, and
+    `last_idp_sync_at` never moves backwards.
+- **API.**
+  - An empty `PUT /llm-preferences` is a no-op 200; it failed with 500
+    (`changed_fields` minItems 1).
+  - Email/username collisions on update return 409, not 500.
+  - `POST /users:batch` is registered as a literal path (`/users\:batch`); it
+    also matched `POST /usersXYZ`.
+  - The nil-UUID `iam-system` caller no longer self-provisions a user.
+  - Provision `Idempotency-Key`s are tenant-scoped, use their own lock
+    namespace, and the lock is released on every early return (a 400/422 left
+    it for 24 h).
+  - Production docs without `DOCS_AUTH_TOKEN` are not served (they were
+    served unauthenticated); the token is compared in constant time.
+- **Operations.**
+  - `/readyz` no longer fails on Valkey or the system pool (reported as
+    `degraded`); a cache blip took every replica out of rotation.
+  - Outbox pruning loops until caught up and runs shortly after start
+    (jittered); it deleted at most 1000 rows per replica per day.
+  - The two SQS consumers stop in parallel; the shutdown fits the grace
+    period.
+  - A rollback to an image with fewer migrations continues on the newer
+    schema (logged) instead of crash-looping; migrations must stay
+    expand/contract. A foreign or dirty version still fails startup.
+  - The startup Glue schema lookup has a 20 s deadline.
+- **Helm.**
+  - preStop sleep (`preStopSleepSeconds: 5`); `terminationGracePeriodSeconds`
+    85.
+  - Topology spread replaces hard anti-affinity (the HPA could not scale past
+    the node count); rollouts surge (`maxSurge: 1`, `maxUnavailable: 0`).
+  - `/api/v1/internal` is matched without a backend in the HTTPRoute
+    (`ingress.blockedPathPrefixes`).
+  - Identity headers removed from the CORS allow-list.
+  - The gateway rate limit moved to a `BackendTrafficPolicy` (Envoy Gateway
+    has no `rateLimit` on SecurityPolicy).
+  - NetworkPolicy egress allows OTLP/HTTP and plain-HTTP in-cluster
+    dependencies (RAG, Pushgateway: `networkPolicy.httpEgressPorts`).
+  - The chart fails to render in prod/staging without `GLUE_REGISTRY_NAME` or
+    `RAG_SERVICE_URL` (the pod would crash-loop).
+- **Release.** The Helm deploy step takes `HELM_EXISTING_SECRET` (required)
+  and an optional `HELM_VALUES_FILE` repository variable; it could not render
+  the chart.
+- **Database (base migration 000001, never deployed).** `app_tenant_id()`
+  pins `search_path`; the RLS violation log redacts quoted literals from the
+  stored statement (PgBouncer's simple protocol interpolates parameters, so
+  it held PII).
+
+### Fixed — Graceful shutdown did not wait for in-flight database work
+
+- `cmd/server` drained both pools (`DrainAndClose`) with the HTTP step's 30 s
+  `shutdownCtx`, which has normally expired by then (the outbox and SQS drains
+  run in between), so the pools force-closed without waiting. They now get
+  their own 5 s deadline — the remaining `terminationGracePeriodSeconds`
+  budget (75 = 30 HTTP + 30 outbox + 10 SQS + 5).
+
+### Changed — Local OpenTelemetry/logging settings (`.env-example`, docker-compose)
+
+- The full platform-gincommon block, as in iam-org-membership:
+  `OTEL_EXPORTER_OTLP_ENDPOINT=none` (no collector runs locally; trace and
+  request IDs keep working, nothing is exported, no failed-export log on every
+  flush), `OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_TRACES_SAMPLER_RATIO=1.0`,
+  `OTEL_PROPAGATOR_BAGGAGE`, `OTEL_TRACES_IGNORE_REMOTE_PARENT_SAMPLED`,
+  `LOG_LEVEL=debug`, `LOG_SAMPLING`. docker-compose's `app` service had none
+  of them.
+
+### Fixed — Environment passed to the shared libraries; unused variables removed (aligned with iam-org-membership)
+
+- **`SYSTEM_DATABASE_URL` was never passed by Helm.** Deployed pods silently
+  fell back to the RLS-scoped app DSN, so the OOO expiry sweep, delegate
+  sweeps, compliance gauges and the signature-erasure CronJob saw zero rows.
+  It is now in `envFromSecret`/`secretValues`, required outside dev by
+  `validateRequiredEnv`, and the reconciler exits without it outside dev
+  (both as in iam-org-membership). `.env-example` and docker-compose point it
+  at the local BYPASSRLS `user_profile_migrator` role.
+- **Statement/lock timeouts through platform-pgcommon.** The local
+  `ApplyStatementTimeout` (a DSN `options=-c statement_timeout` startup
+  parameter, which PgBouncer transaction pooling does not honour) is removed.
+  `PG_STATEMENT_TIMEOUT` (5s) and the new `PG_LOCK_TIMEOUT` (2s) are read by
+  `pgcommon.ConfigFromEnv` and applied per transaction with `SET LOCAL`;
+  migrations get no timeout (`pgcommon.MigrationDSNFromEnv`). An expired lock
+  wait (SQLSTATE 55P03) maps to 503 `dependency_unavailable`.
+- **System pool metrics:** `SystemPoolConfig` sets `PoolName="system"`, so its
+  `platform_db_*` series no longer collide with the app pool's, and drops the
+  direct-mode `MinConns` default of 2 when PgBouncer mode is forced (unless
+  `PG_MIN_CONNS` is set).
+- **`MIGRATION_DATABASE_URL`** is required whenever `PG_BOUNCER_MODE=true`,
+  even with `DATABASE_URL` set (that DSN points at PgBouncer too).
+- **Helm `env` additions (iam-org-membership's values):** `LOG_LEVEL`,
+  `LOG_SAMPLING`, `OTEL_TRACES_SAMPLER_RATIO`, `OTEL_PROPAGATOR_BAGGAGE`,
+  `OTEL_TRACES_IGNORE_REMOTE_PARENT_SAMPLED`, `PG_LOCK_TIMEOUT`,
+  `DOCS_ENABLED`, and `SQS_DRAIN_TIMEOUT=10s` — the library default (30s)
+  pushed the sequential shutdown (HTTP 30s + outbox 30s + SQS) past
+  `terminationGracePeriodSeconds: 75`. `SQS_HANDLER_TIMEOUT` stays unset on
+  purpose (a large tenant scrub must not be cut off).
+- **Removed (read by nothing):** `GLUE_REGISTRY_ARN` (was required in prod by
+  `validateRequiredEnv` and a Helm secret; it is only the IAM policy's
+  `glue_registry_arn` template input), `OTEL_SERVICE_NAME` (only read by
+  `InitTracingFromEnv`, no longer called — `service.name` is `APP_NAME`), and
+  Helm's static `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` secrets (deployed
+  pods use IRSA; they forced dummy secret values to render the chart).
+- The AsyncAPI page's environment label now reads `APP_ENV` (was a
+  non-standard `ENV`).
+
+### Added — `docs/observability/` and the observability-standard CI checks (mirrors iam-org-membership)
+
+- **`docs/observability/`**: `README.md` (platform libraries, identity, tiers,
+  who counts what, adding a metric, CI enforcement, items awaiting
+  ratification, SLOs, HPA), `metric-registry.md` (generated inventory of every
+  metric by tier), `migration.md` (renamed and removed metric names, three
+  steps), `runbooks.md` (one entry per alert).
+- **CI / `make metrics-lint`** (also in `make ci`, and a step in
+  `Validate / Quality`): `check-metric-naming.sh` (collectors only from
+  gincommon constructors, tier prefixes and suffixes),
+  `metrics-registry-lint.sh` (no Proposed Tier 1 candidate queried by a live
+  alert while its Tier 3 predecessor exists), `metricslint.sh`
+  (platform-gincommon's `metricslint check` on a real scrape, `metricslint refs`
+  on `deploy/` and `docs/`, inventory drift). `make metrics-inventory`
+  regenerates the inventory (`metrics-inventory.py`).
+- **`internal/adapter/outbound/metrics/standard_test.go`**:
+  `TestStandard_LibrariesShareRegistryCollectors` moved here (white-box) and
+  records one sample on every collector; with `METRICS_SCRAPE_OUT` it writes
+  the production `/metrics` scrape the lint and inventory use.
+- **Alerts**: every rule carries a `runbook` annotation; the RLS alerts carry
+  `metric_status: proposed` (`iam_rls_violations_total` awaits ratification);
+  new `IAMUserProfileInboundDeadLettered` on
+  `platform_dlq_messages_total{operation="consume"}`; the flat
+  `deploy/monitoring/app-alerts.yml` now contains the compliance group it was
+  missing, so it and the Helm PrometheusRule hold the same 18 rules
+  (`promtool check rules` passes both).
+
+### Fixed — Signature-erasure CronJob metrics never reached Prometheus
+
+- A CronJob pod is never scraped, so
+  `iam_user_profile_signature_erasure_failed_total` was never exported and
+  `IAMUserProfileSignatureErasureFailing` could not fire. `cmd/reconciler`
+  now pushes its metrics to `PROMETHEUS_PUSHGATEWAY_URL` at the end of each
+  run (job `iam-user-profile-reconciler`, grouping `cronjob="signature-erasure"`,
+  replacing the previous run's group); unset skips the push. Helm `values.yaml`
+  and `.env-example` gain the variable.
+
+### Changed — Shared libraries at latest and incorporated through their own APIs (aligned with iam-org-membership)
+
+- **Dependencies.** `platform-gincommon` v1.4.0 → **v1.6.0** (latest).
+  `platform-events/v2` v2.0.0 and `platform-pgcommon/v2` v2.0.0 were already
+  the latest releases.
+- **Metrics through the Platform Observability Registry.** `business.go` now
+  builds Tier 1/2 collectors with `gincommon.NewSharedCounterVec`
+  (`platform_duplicate_messages_total`, `iam_rls_violations_total` — name,
+  help and labels are the registry's) and Tier 3 with `gincommon.NewCounterVec`
+  / `NewGauge` (enforces the `iam_user_profile_` prefix, suffixes and
+  prohibited labels). `Register()` is a no-op until gincommon's identity is set
+  (mutex + done flag instead of `sync.Once`).
+- **Removed the shadow consumer-lifecycle metrics.** The hand-built
+  `platform_messages_{received,processed,failed}_total` collectors
+  (`MessagesReceived`/`MessagesProcessed`/`MessagesFailed`) and
+  `handleWithMetrics`/`consumerRegistry`/`queueLabel`/`eventTypeLabel` are
+  gone: registered first, they made `events.InitMetrics` return four
+  `RegistrationWarning`s and disable platform-events' own copies. The library's
+  SQS consumer now records them per message. **Label change:** `queue` is the
+  SQS queue name (e.g. `tenant-lifecycle-user-profile-q`), no longer
+  `tenant_lifecycle`/`delegation_events`; `platform_messages_failed_total`'s
+  `reason` is now `handler_error|handler_panic|malformed|decode_error|dead_letter_error`.
+  The alert expressions are label-agnostic and unchanged.
+- **`iam_rls_violations_total`** is recorded through the new
+  `metrics.AddRLSViolations`, which maps any `violation_type` outside the
+  registry set (`cross_tenant_access`, `missing_or_invalid_guc`,
+  `missing_primary_email`, `other`) to `other`; all four are pre-warmed.
+  `iam_user_profile_processed_events_duplicates_total{consumer}` stays as the
+  authoritative duplicate signal until the Proposed Tier 1 name is ratified (no
+  longer described as deprecated).
+- **Consumer dedup is platform-events' `inbox`.** `port.ProcessedEventsStore`
+  and `postgres.ProcessedEventsRepository` are deleted. Each consumer wraps its
+  handler in `inbox.Handler` over an `inbox.Store` per consumer name
+  (`user_event_consumer`, `delegation_events_consumer`); `consumer/dedup.go`'s
+  `countingLedger` also bumps the Tier 3 duplicate counter. Semantics are
+  unchanged (check → handle → record after success). `consumer.New` /
+  `NewDelegationConsumer` take an `inbox.Ledger` and no longer a `TxRunner`.
+  **Behaviour change:** a malformed or missing envelope ID is now returned as an
+  error (retried, then dead-lettered by the queue's RedrivePolicy) instead of
+  being acked and dropped.
+- **`processed_events.event_id` is `uuid`** (was `text`) in migration
+  `000001`, matching the inbox package's own schema (service undeployed, so the
+  base migration was edited in place). Pruning moved from `MaintenanceSweeper`
+  to `inbox.Store.Prune` per consumer in `runMaintenanceSweep`;
+  `MaintenanceSweeper.CleanOldRows(ctx, rlsLogTTL)` now prunes only
+  `rls_violation_log`.
+- **Delegation consumer SQS settings.** It now inherits `eventcfg.LoadSQS()`
+  (concurrency, visibility timeout, batch size, wait) with only `QueueURL`
+  overridden — previously it set only `QueueURL` and `Region`.
+- **Glue decode.** `glueformat.DecodeCodec` is removed; consumers use
+  platform-events' `events.GlueDecodeCodec`. `internal/glueformat` keeps
+  `PrependHeader`/`StripHeader` for the publish-side `eventbus.GlueCodec`, and
+  `adapters_inbound` no longer depends on it (`.go-arch-lint.yml`). A unit test
+  pins the round trip `PrependHeader` → `events.GlueDecodeCodec`.
+- **DB error classification.** `wrapConnErr` uses
+  `pgcommon.IsOperatorIntervention` / `IsQueryCanceled` / `IsSystemError` /
+  `IsPoolClosed` (new `isDBUnavailable` helper) instead of string-matching
+  `SQLSTATE 57/58` and checking `puddle.ErrClosedPool` directly. The mapping is
+  the same (57014 still maps to 503).
+- **Tracing.** `cmd/server` and `cmd/reconciler` use
+  `gincommon.InitTracingWithConfig` with the full identity (service, version,
+  domain, environment); `OTEL_EXPORTER_OTLP_ENDPOINT=none` disables export
+  (gincommon v1.6.0). The local `postgres/otel_tracer.go` (`NewOTelTracer`) is
+  deleted. `pgCfg.Tracer` is `gincommon.NewSpanTracer`, and the reconciler's
+  job span comes from `gincommon.NewTracer`.
+- **`/metrics`** is served by `gincommon.MetricsHandler()` (`ContinueOnError`,
+  rate-limited error log) instead of `promhttp.HandlerFor`.
+- **Reconciler identity.** The `APP_NAME` default changes from
+  `iam-user-profile-reconciler` to `iam-user-profile`. gincommon accepts Tier 3
+  names only under the service's own `iam_user_profile_` prefix, so the old
+  name would have panicked at `Register`. The job is now told apart by its span
+  name (`reconciler.signature-erasure`).
+- **Tests.** `fixtures.InitMetrics()` / `TestObservabilityConfig()` give each
+  test binary its single gincommon identity (`iam-user-profile`, `test`,
+  `0.0.1`). The new `TestStandard_LibrariesShareRegistryCollectors` asserts
+  that `events.InitMetrics` and `pgmetrics.InitWithIdentity` return zero
+  warnings and that the scrape passes `obsregistry.Validate`.
+  `test/postgres/inbox_test.go` runs `inbox.Store`/`inbox.Handler` against the
+  migrated schema and replaces `processed_events_repository_test.go`.
+- **DLQ forwarding through platform-events.** Both consumers are built with
+  `events.WithDLQForwarding` over `events.NewSQSDLQPublisherWithClient`: a
+  malformed message, or one still failing at `SQS_MAX_RECEIVE_COUNT` (set to
+  `4` in Helm and `.env-example`, below the queues' RedrivePolicy
+  `maxReceiveCount` of 5), is forwarded to the DLQ resolved from the queue's
+  own RedrivePolicy. New `consumer.RequireDLQ` startup preflight: a configured
+  queue with no usable RedrivePolicy aborts startup. `SQS_QUEUE_DEPTH_INTERVAL`
+  (`60s`) enables `platform_queue_depth`/`platform_dlq_depth` sampling.
+- **IAM policy (v1.2):** the SQS statement now covers both inbound queues and
+  their DLQs and adds `sqs:GetQueueUrl`/`sqs:SendMessage`. The
+  `delegation-ended-user-profile-q` queue was missing entirely, so the
+  DelegationEnded consumer had no receive permission. `policy.tf.example`
+  passes every placeholder `policy.json` uses (`signatures_replica_bucket` and
+  the queue/DLQ ARNs were missing, which Terraform's `templatefile` rejects).
+- **Helm:** `DELEGATION_EVENTS_QUEUE_URL` added to `values.yaml` (it was absent,
+  so the DelegationEnded consumer could not be enabled in a deployed
+  environment); `APP_NAME: iam-user-profile` set explicitly;
+  `serviceMonitor.honorLabels: true` so prometheus-operator's `service` target
+  label no longer overwrites the app's `service` identity label (renaming it
+  `exported_service`); PrometheusRule `service=` selectors use the new
+  `iam-user-profile.metricsService` helper (= `APP_NAME`) instead of the
+  release fullname, which diverges under `nameOverride`/`fullnameOverride`.
+- `inbox.Store.Process` exactly-once is not used: `ScrubTenant` and
+  `ClearDelegatePointer` run their own transactions and S3 calls, so there is
+  no single projection to make atomic with the claim.
+
 ### Changed — BREAKING (ops): migrated to the platform libraries' `platform_*` metrics contract
 
 The platform libraries (platform-gincommon, platform-events, platform-pgcommon;
-versions not chosen yet) removed every pre-standard metric name with no
+pinned in the entry above) removed every pre-standard metric name with no
 compatibility period, since none had been deployed.
 
 - **Observability identity.** `cmd/server` and `cmd/reconciler` set
@@ -29,9 +658,8 @@ compatibility period, since none had been deployed.
 - **Business metrics** (`internal/adapter/outbound/metrics/business.go`) use
   gincommon's `{domain, service, environment}` const labels for every tier.
   `platform_messages_received_total` drops its `event_type` label (the
-  registry approves only `queue`). platform-events now also registers the four
-  consumer counters; this service registers them first, so platform-events
-  logs four `RegistrationWarning`s and disables its copies (no double count).
+  registry approves only `queue`). *(Superseded above: this service no longer
+  registers the consumer-lifecycle counters; platform-events records them.)*
 - **Monitoring.** Alerts (`deploy/monitoring/app-alerts.yml`, Helm
   `prometheusrule.yaml`), the prometheus-adapter rule and HPA
   (`platform_http_requests_per_second`), and the release health gate query the
@@ -403,8 +1031,8 @@ compatibility period, since none had been deployed.
   `port.OOOActivator` capability interface (not a new required method on
   `AvailabilityRepository`, to avoid touching every hand-rolled test fake
   that implements it) — `AvailabilityService.ActivatePendingOOO` type-
-  asserts for it and no-ops if the repository doesn't implement it. New
-  migration `000002_ooo_activation_sweep_index` adds a partial index on
+  asserts for it and no-ops if the repository doesn't implement it. A
+  partial index (`user_availability_ooo_activation_idx`, in `000001_schema`) on
   `(ooo_from) WHERE status <> 'ooo' AND ooo_from IS NOT NULL`. This service
   now defers the status flip regardless of what any caller requests — see
   `iam-delegation`'s `CHANGELOG.md`/`ARCHITECTURE.md` (DLG-D25) for the

@@ -93,8 +93,8 @@ func setupTestDB(t *testing.T) (*pgcommon.Pool, *dbseed.Pool) {
 	// Allow app role to call security-definer functions referenced by RLS policies.
 	_, err = rawPool.Exec(ctx, `GRANT EXECUTE ON FUNCTION app_tenant_id() TO user_profile_app`)
 	require.NoError(t, err)
-	_, err = rawPool.Exec(ctx, `GRANT EXECUTE ON FUNCTION log_rls_violation(TEXT, UUID, TEXT) TO user_profile_app`)
-	require.NoError(t, err)
+	// No EXECUTE on log_rls_violation: the schema migration revokes it — only
+	// rls_check_tenant (SECURITY DEFINER, runs as owner) calls it.
 	_, err = rawPool.Exec(ctx, `GRANT EXECUTE ON FUNCTION rls_check_tenant(UUID, TEXT) TO user_profile_app`)
 	require.NoError(t, err)
 
@@ -365,7 +365,12 @@ func (noopCache) Set(_ context.Context, _ string, _ []byte, _ time.Duration) err
 func (noopCache) SetNX(_ context.Context, _ string, _ []byte, _ time.Duration) (bool, error) {
 	return false, nil
 }
-func (noopCache) Delete(_ context.Context, _ ...string) error { return nil }
+func (noopCache) Fill(_ context.Context, _ string, _ []byte, _ time.Duration) error { return nil }
+func (noopCache) Refresh(_ context.Context, _ string, _ []byte, _ time.Duration) error {
+	return nil
+}
+func (noopCache) Invalidate(_ context.Context, _ ...string) error { return nil }
+func (noopCache) Delete(_ context.Context, _ ...string) error     { return nil }
 func (noopCache) RateLimitIncr(_ context.Context, _ string, _ time.Duration) (int64, time.Time, error) {
 	return 0, time.Time{}, nil
 }

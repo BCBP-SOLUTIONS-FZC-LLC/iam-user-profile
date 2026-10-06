@@ -1,5 +1,5 @@
 graph LR
-    subgraph request["Per-request (every HTTP call)"]
+    subgraph request["Per-request (gincommon ObservabilityMiddlewares + GUC bridge)"]
         panic["PanicRecovery\n· defer recover()\n· log panic + stack\n· record OTel error on span\n· emit platform_http_panics_total\n· return 500 JSON"]
         reqid["RequestID\n· read x-request-id or generate UUID\n· store in Gin context\n· echo X-Request-ID header"]
         trace["Tracing (OTel)\n· extract W3C traceparent\n· start HTTP server span\n· set attributes: method, route, status\n· echo X-Trace-ID header"]
@@ -8,58 +8,67 @@ graph LR
         guc["GUCBridgeMiddleware\n· set pgcommon.GUCSet{UserID,TenantID,Roles}\n· pgx injects GUC on every transaction\n· enables PostgreSQL RLS enforcement"]
     end
 
-    subgraph prom["Prometheus metrics  →  /metrics"]
-        p1["platform_http_requests_total\n{method, route, status_class, error_class}"]
-        p2["platform_http_request_duration_seconds\n{method, route, status_class, error_class}"]
-        p3["platform_http_request/response_size_bytes\n{method, route}"]
-        p4["platform_http_active_requests\n{route}"]
-        p5["platform_http_panics_total\n{method, route}"]
-        p6["platform_build_info{version} = 1"]
-        p7["iam_stale_idp_sync_skipped_total\nPATCH /internal/users no-ops where\nevent_time <= last_idp_sync_at"]
-        p8["iam_provisional_users_stale\ngauge — provisional=true rows\nolder than freshness threshold"]
-        p9["iam_signature_erasure_pending\ngauge — signature_erasure_pending=true"]
-        p9a["iam_signature_erasure_pending_stale\ngauge — flag has been true > 15 min\n(stuck-reconciler signal, LLD §11.2 K2)"]
-        p10["iam_signature_erasure_failed_total\n{version, error_reason}\nreasons: list_error, delete_primary,\ndelete_replica, clear_flag"]
-        p11["iam_rls_violations_total{violation_type}\nscraped from rls_violation_log.occurred_at by\nrunRLSViolationExporter (every 5m)\nviolation_type: missing_or_invalid_guc | cross_tenant_access"]
+    subgraph prom["Prometheus metrics  →  gincommon.MetricsHandler() on METRICS_PORT 9090\nevery series: {domain=iam, service=iam-user-profile, environment}"]
+        p1["platform-gincommon\nplatform_http_requests_total · platform_http_request_duration_seconds\n{method, route, status_class, error_class}\nplatform_http_active_requests · platform_http_panics_total\nplatform_build_info{version} · platform_library_info"]
+        pe["platform-events\nplatform_messages_received/processed/failed_total{queue,…}\nplatform_dlq_messages_total{operation,event_type,reason}\nplatform_duplicate_messages_total (inbox) · platform_outbox_*\nplatform_dependency_request_seconds (sns · sqs · codec)\nplatform_queue_depth · platform_dlq_depth"]
+        pg["platform-pgcommon\nplatform_db_* {pool=default | system}\nslow queries · pool acquire · connections"]
+        p11["Tier 2 · iam_rls_violations_total{violation_type}\nclaimed from rls_violation_log (exported_at, once per row\nacross replicas) by runRLSViolationExporter (every 1m) via AddRLSViolations\ncross_tenant_access · missing_or_invalid_guc\nmissing_primary_email · other"]
+        p7["Tier 3 · iam_user_profile_stale_idp_sync_skipped_total\nPATCH /internal/users no-ops where\nevent_time <= last_idp_sync_at"]
+        p8["Tier 3 · iam_user_profile_provisional_users_stale\ngauge — provisional=true rows\nolder than freshness threshold"]
+        p9["Tier 3 · iam_user_profile_signature_erasure_pending\ngauge — signature_erasure_pending=true"]
+        p9a["Tier 3 · iam_user_profile_signature_erasure_pending_stale\ngauge — signature_erasure_requested_at > 15 min ago\n(trigger-stamped when the flag flips; stuck-reconciler signal, LLD §11.2 K2)"]
+        p10["Tier 3 · iam_user_profile_signature_erasure_failed_total\n{error_reason}: list_error, delete_primary,\ndelete_replica, clear_flag"]
+        pdup["Tier 3 · iam_user_profile_processed_events_duplicates_total{consumer}\n(authoritative until platform_duplicate_messages_total is ratified)\n· unknown_event_acknowledged_total{consumer,event_type}\n· users_provisioned/deleted · availability_changes · signatures_*"]
     end
 
-    subgraph otel["OpenTelemetry Traces"]
-        ot1["OTel HTTP span\n· scope = iam-user-profile\n· attributes: http.method, http.route,\n  http.status_code, user_id, tenant_id\n· span error recorded on panic"]
-        ot2["OTLP/gRPC export\n→ OTel Collector\n→ Tempo"]
+    subgraph scrape["Collection"]
+        sm["ServiceMonitor (honorLabels: true)\nscrapes the server pods —\nthe app's service label wins over the operator's"]
+        pgw["Prometheus Pushgateway\nPROMETHEUS_PUSHGATEWAY_URL\njob=iam-user-profile-reconciler · cronjob=signature-erasure"]
+        alerts["PrometheusRule / app-alerts.yml\n18 rules, each with a runbook annotation\n→ docs/observability/runbooks.md\nSignatureErasureFailing: max_over_time(failed_total[15m]) > 0\n(per-run pushed counts, not a growing total)"]
     end
 
-    subgraph logs["Structured Logs  (Zap → Loki)"]
+    subgraph otel["OpenTelemetry Traces (gincommon.InitTracingWithConfig)"]
+        ot1["OTel HTTP span\n· service.name = APP_NAME (iam-user-profile)\n· attributes: http.method, http.route,\n  http.status_code, user_id, tenant_id\n· span error recorded on panic"]
+        otdb["db.query spans\ngincommon.NewSpanTracer on both pools"]
+        ot2["OTLP/gRPC export\n→ OTel Collector → Tempo\n(OTEL_EXPORTER_OTLP_ENDPOINT=none: export off,\ntrace IDs kept — local default)"]
+    end
+
+    subgraph logs["Structured Logs  (gincommon Zap → Loki)"]
         l1["http_request log\n· level: Info (2xx) / Warn (4xx,429) / Error (5xx)\n· fields: method, route, status, duration_ms,\n  request_id, trace_id, user_id, tenant_id"]
         l2["input_validation_failed log\n· level: Warn\n· fields: field, code, user_id, tenant_id, trace_id\n· NO PII values logged"]
         l3["panic recovered log\n· level: Error\n· fields: error, stack, route, trace_id, duration_ms"]
-        l4["outbox log\n· published / failed events\n· attempts count"]
-    end
-
-    subgraph db_obs["Database observability  (platform-pgcommon)"]
-        db1["slow query log\n> PG_SLOW_QUERY_THRESHOLD (200ms default)\nfields: query, duration_ms, tenant_id"]
-        db2["pgx pool metrics\n· acquire_count · acquire_duration\n· acquired_conns · idle_conns\n· max_conns · total_conns"]
+        l4["outbox / consumer logs\n· published / failed events · DLQ forwards\n· slow queries > PG_SLOW_QUERY_THRESHOLD (200ms)"]
     end
 
     metrics --> p1
-    metrics --> p2
-    metrics --> p3
-    metrics --> p4
-    panic   --> p5
+    panic   --> p1
 
     subgraph bg["Background goroutines (cmd/server/main.go)"]
-        rlsx["runRLSViolationExporter\n· sysPool query on rls_violation_log.occurred_at every 5m\n· labels: missing_or_invalid_guc | cross_tenant_access"]
-        provx["runProvisionalStaleExporter\n· sysPool COUNT users WHERE provisional AND created_at < now()-15min\n· sets iam_provisional_users_stale gauge every 5m"]
-        sigx["runSignatureErasurePendingExporter\n· sysPool COUNT on signature_erasure_pending\n· sets iam_signature_erasure_pending gauge every 5m\n· sysPool COUNT WHERE updated_at < now()-15min sets pending_stale gauge"]
-        reconciler["cmd/reconciler/ (CronJob, every 5m)\n· sysPool ListSignatureErasurePending\n· DeleteAllVersions on PRIMARY + REPLICA buckets\n· ClearSignatureErasurePending on both-buckets success\n· classifies failures via error_reason label"]
+        rlsx["runRLSViolationExporter\n· sysPool claim of unexported rls_violation_log rows every 1m\n(UPDATE … exported_at, SKIP LOCKED — exactly once across replicas)"]
+        provx["runProvisionalStaleExporter\n· sysPool COUNT users WHERE provisional AND created_at < now()-15min\n· every 5m"]
+        sigx["runSignatureErasurePendingExporter\n· sysPool COUNT on signature_erasure_pending\n(+ signature_erasure_requested_at > 15 min → stale)\n· every 5m"]
+        consumers["SQS consumers (platform-events)\n· inbox.Handler dedup · WithDLQForwarding"]
     end
+
+    subgraph cron["cmd/reconciler (CronJob, every 5m — never scraped)"]
+        reconciler["· startup check: sysPool role BYPASSRLS + UPDATE\n· sysPool ListSignatureErasurePending (ORDER BY random())\n· DeleteAllVersions on PRIMARY + REPLICA buckets\n· ClearSignatureErasurePending on both-buckets success\n· classifies failures via error_reason label\n· pushMetrics at the end of the run"]
+    end
+
     rlsx --> p11
     provx --> p8
     sigx --> p9
     sigx --> p9a
+    consumers --> pe
+    consumers --> pdup
     reconciler --> p10
+    reconciler --> pgw
+    prom --> sm
+    sm --> alerts
+    pgw --> alerts
     trace   --> ot1
     panic   --> ot1
     ot1     --> ot2
+    otdb    --> ot2
     logging --> l1
     logging --> l2
     panic   --> l3

@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"testing"
+	"time"
 
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/stretchr/testify/assert"
@@ -70,11 +71,12 @@ func TestMigrationDSNFromEnv_ExplicitURL(t *testing.T) {
 	assert.Equal(t, "postgres://migrator:pass@dbhost:5432/mydb?sslmode=disable", dsn)
 }
 
-func TestMigrationDSNFromEnv_AppliesStatementTimeout(t *testing.T) {
+// Migrations get no statement timeout: long DDL and the advisory-lock wait
+// must not be cut short.
+func TestMigrationDSNFromEnv_NoStatementTimeout(t *testing.T) {
 	t.Setenv("MIGRATION_DATABASE_URL", "postgres://migrator:pass@dbhost:5432/mydb?sslmode=disable")
 	t.Setenv("PG_STATEMENT_TIMEOUT", "5s")
-	dsn := pgadapter.MigrationDSNFromEnv()
-	assert.Contains(t, dsn, "statement_timeout%3D5000")
+	assert.Equal(t, "postgres://migrator:pass@dbhost:5432/mydb?sslmode=disable", pgadapter.MigrationDSNFromEnv())
 }
 
 func TestMigrationDSNFromEnv_FallsBackToDSNFromEnv(t *testing.T) {
@@ -99,14 +101,24 @@ func TestSystemPoolConfig_ForcesPGBouncerMode(t *testing.T) {
 	assert.Equal(t, int32(20), cfg.MaxConns, "sysPool inherits pool sizing from ConfigFromEnv")
 }
 
-func TestSystemPoolConfig_AppliesStatementTimeout(t *testing.T) {
+func TestSystemPoolConfig_InheritsTimeoutsAndOwnPoolName(t *testing.T) {
 	t.Setenv("PG_STATEMENT_TIMEOUT", "5s")
+	t.Setenv("PG_LOCK_TIMEOUT", "2s")
 	cfg := pgadapter.SystemPoolConfig("postgres://sys@host/db?sslmode=disable", nil)
-	assert.Contains(t, cfg.DSN, "statement_timeout%3D5000")
+	assert.Equal(t, "postgres://sys@host/db?sslmode=disable", cfg.DSN, "the DSN is used verbatim")
+	assert.Equal(t, 5*time.Second, cfg.StatementTimeout)
+	assert.Equal(t, 2*time.Second, cfg.LockTimeout)
+	assert.Equal(t, pgadapter.SystemPoolName, cfg.PoolName, "platform_db_* series of the two pools must not collide")
 }
 
-func TestApplyStatementTimeout_Idempotent(t *testing.T) {
-	t.Setenv("PG_STATEMENT_TIMEOUT", "5s")
-	once := pgadapter.ApplyStatementTimeout("postgres://u@h/db?sslmode=disable")
-	assert.Equal(t, once, pgadapter.ApplyStatementTimeout(once))
+// PgBouncer mode is forced on after ConfigFromEnv picked its direct-mode
+// MinConns default (2); unless PG_MIN_CONNS is set it must drop back to 0.
+func TestSystemPoolConfig_MinConnsZeroUnlessSet(t *testing.T) {
+	t.Setenv("PG_BOUNCER_MODE", "false")
+	cfg := pgadapter.SystemPoolConfig("postgres://sys@host/db", nil)
+	assert.Equal(t, int32(0), cfg.MinConns)
+
+	t.Setenv("PG_MIN_CONNS", "3")
+	cfg = pgadapter.SystemPoolConfig("postgres://sys@host/db", nil)
+	assert.Equal(t, int32(3), cfg.MinConns)
 }

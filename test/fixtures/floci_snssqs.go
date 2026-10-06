@@ -26,7 +26,7 @@ const (
 	AuthZDLQName           = "user-authz-q-dlq"
 	WorkflowQueueName      = "user-wf-q"
 	WorkflowDLQName        = "user-wf-q-dlq"
-	DelegationCascadeQueue = "delegation-cascade-q" // GAP-DEL-3: UserUpdated{status:disabled} → DLG-D26
+	DelegationCascadeQueue = "delegation-cascade-q" // GAP-DEL-3: UserStatusChanged{new_status:disabled} → DLG-D26
 	DelegationCascadeDLQ   = "delegation-cascade-q-dlq"
 )
 
@@ -37,7 +37,7 @@ const (
 //	user-audit-q        — all event types (no filter)
 //	user-authz-q        — UserUpdated, UserAvailabilityChanged, UserDeleted
 //	user-wf-q           — UserAvailabilityChanged, UserDeleted
-//	delegation-cascade-q — UserUpdated (GAP-DEL-3 / DLG-D26)
+//	delegation-cascade-q — UserStatusChanged (GAP-DEL-3 / DLG-D26)
 //
 // Use NewFlociSNSSQS to construct; the container is terminated on t.Cleanup.
 type FlociSNSSQS struct {
@@ -54,7 +54,7 @@ type FlociSNSSQS struct {
 	AuthZQueueURL string
 	// WorkflowQueueURL is the URL of user-wf-q (UserAvailabilityChanged, UserDeleted).
 	WorkflowQueueURL string
-	// DelegationCascadeQueueURL is the URL of delegation-cascade-q (UserUpdated only).
+	// DelegationCascadeQueueURL is the URL of delegation-cascade-q (UserStatusChanged only).
 	// Used by iam-delegation's cascade consumer (DLG-D26) to end active delegations
 	// when a delegate's account is disabled.
 	DelegationCascadeQueueURL string
@@ -142,9 +142,11 @@ func NewFlociSNSSQS(ctx context.Context, t *testing.T) *FlociSNSSQS {
 		{AuditQueueName, AuditDLQName, nil, &ls.AuditQueueURL},
 		{AuthZQueueName, AuthZDLQName, []string{"UserUpdated", "UserAvailabilityChanged", "UserDeleted"}, &ls.AuthZQueueURL},
 		{WorkflowQueueName, WorkflowDLQName, []string{"UserAvailabilityChanged", "UserDeleted"}, &ls.WorkflowQueueURL},
-		// GAP-DEL-3: delegation-cascade-q receives UserUpdated so the delegation
-		// service can end active delegations when a delegate is disabled (DLG-D26).
-		{DelegationCascadeQueue, DelegationCascadeDLQ, []string{"UserUpdated"}, &ls.DelegationCascadeQueueURL},
+		// GAP-DEL-3: delegation-cascade-q receives the status transitions so
+		// the delegation service can end active delegations when a delegate
+		// is disabled (DLG-D26). Both types during the UserStatusChanged
+		// cutover — mirrors scripts/init-floci.sh.
+		{DelegationCascadeQueue, DelegationCascadeDLQ, []string{"UserUpdated", "UserStatusChanged"}, &ls.DelegationCascadeQueueURL},
 	}
 	for _, spec := range specs {
 		*spec.dest = createQueueWithDLQAndSubscribe(ctx, t, snsClient, sqsClient, topicARN, spec.name, spec.dlqName, spec.filterTypes)

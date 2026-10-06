@@ -1,12 +1,9 @@
 {{- $httpRouteEnabled := and .Values.ingress.enabled (eq (.Values.ingress.type | default "Ingress") "HTTPRoute") }}
-{{- $anyPolicyEnabled := or .Values.ingress.securityPolicy.cors.enabled .Values.ingress.securityPolicy.rateLimit.enabled }}
-{{- if and $httpRouteEnabled .Values.ingress.securityPolicy.enabled $anyPolicyEnabled }}
-# Envoy Gateway SecurityPolicy — attaches CORS and/or rate limiting to the
-# HTTPRoute at the gateway layer. Requires Envoy Gateway v0.6+ (gateway.envoyproxy.io/v1alpha1 CRD).
-#
-# NOTE: The in-process token-bucket rate limiter (20 req/s sustained per user
-# per replica) remains active regardless. The gateway-level limit here is a
-# coarser burst shield applied before requests reach the service.
+{{- if and $httpRouteEnabled .Values.ingress.securityPolicy.enabled .Values.ingress.securityPolicy.cors.enabled }}
+# Envoy Gateway SecurityPolicy — attaches CORS to the HTTPRoute at the
+# gateway layer. Rate limiting is a BackendTrafficPolicy
+# (backendtrafficpolicy.yaml): SecurityPolicy has no rateLimit field, so a
+# limit configured here was silently dropped.
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: SecurityPolicy
 metadata:
@@ -30,14 +27,5 @@ spec:
     allowHeaders:
       {{- toYaml .Values.ingress.securityPolicy.cors.allowHeaders | nindent 6 }}
     maxAge: {{ .Values.ingress.securityPolicy.cors.maxAge | quote }}
-  {{- end }}
-  {{- if .Values.ingress.securityPolicy.rateLimit.enabled }}
-  rateLimit:
-    type: Global
-    global:
-      rules:
-        - limit:
-            requests: {{ .Values.ingress.securityPolicy.rateLimit.requestsPerUnit }}
-            unit: {{ .Values.ingress.securityPolicy.rateLimit.unit }}
   {{- end }}
 {{- end }}

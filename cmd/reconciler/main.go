@@ -18,11 +18,12 @@ import (
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"go.opentelemetry.io/otel"
+	"github.com/prometheus/client_golang/prometheus/push"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
@@ -38,25 +39,38 @@ func main() {
 	if err != nil {
 		die("failed to init logger: %v", err)
 	}
-	// Same TracerProvider as cmd/server so spans from this job export through
-	// gincommon's OTLP pipeline when the collector is set.
-	shutdownTracing := gincommon.InitTracingFromEnv()
+	serviceName := envOr("APP_NAME", "iam-user-profile")
+	buildVersion := envOr("BUILD_VERSION", "dev")
+	appEnv := envOr("APP_ENV", "dev")
+	// Same TracerProvider and identity as cmd/server so spans from this job
+	// export through gincommon's OTLP pipeline when the collector is set.
+	shutdownTracing, err := gincommon.InitTracingWithConfig(gincommon.TracingConfig{
+		ServiceName:  serviceName,
+		BuildVersion: buildVersion,
+		Domain:       metrics.ObservabilityDomain,
+		Environment:  appEnv,
+		Logger:       log,
+	})
+	if err != nil {
+		die("init tracing: %v", err)
+	}
 	defer shutdownTracing()
 	defer func() { _ = gincommon.Shutdown(log) }()
 
-	serviceName := envOr("APP_NAME", "iam-user-profile-reconciler")
-	buildVersion := envOr("BUILD_VERSION", "dev")
 	// Prime gincommon's metrics-init API so Register() picks up the
 	// {domain, service, environment} const labels, matching cmd/server and
-	// iam-org-membership's reconciler. There is no /metrics listener
-	// on this CronJob; the collectors still have to exist because the
-	// job increments them.
+	// iam-org-membership's reconciler. The service identity is the same as
+	// cmd/server's ("iam-user-profile"): gincommon only accepts Tier 3 names
+	// under the service's own iam_user_profile_ prefix, and the job is told
+	// apart by its span name, not by a second service label. There is no
+	// /metrics listener on this CronJob; the collectors still have to exist
+	// because the job increments them.
 	_ = gincommon.ObservabilityMiddlewares(gincommon.Config{
 		Logger:       log,
 		ServiceName:  serviceName,
 		BuildVersion: buildVersion,
 		Domain:       metrics.ObservabilityDomain,
-		Environment:  envOr("APP_ENV", "dev"),
+		Environment:  appEnv,
 	})
 	metrics.Register()
 	// pgcommon pool/query metrics share gincommon's registerer and identity
@@ -71,9 +85,23 @@ func main() {
 		log.Warn("platform-pgcommon metric not registered", map[string]interface{}{"metric": w.Metric, "error": w.Error()})
 	}
 
+	// SYSTEM_DATABASE_URL unset means the sysPool silently reuses the
+	// RLS-scoped app DSN, so ListSignatureErasurePending RLS-filters to zero
+	// rows and pending GDPR erasures are never processed — with no error and
+	// no alert. Fail fast outside dev; mirrors cmd/server's
+	// validateRequiredEnv entry (and iam-org-membership's reconciler).
+	if os.Getenv("SYSTEM_DATABASE_URL") == "" && !isDevLikeEnv(appEnv) {
+		die("SYSTEM_DATABASE_URL is required outside dev (APP_ENV=%s) — must be the BYPASSRLS role, or the signature-erasure sweep silently RLS-filters to zero rows", appEnv)
+	}
+	// A CronJob is never scraped: without the Pushgateway its failure counter
+	// goes nowhere and the erasure-failing alert can never fire.
+	if os.Getenv("PROMETHEUS_PUSHGATEWAY_URL") == "" && !isDevLikeEnv(appEnv) {
+		die("PROMETHEUS_PUSHGATEWAY_URL is required outside dev (APP_ENV=%s) — the reconciler's metrics are pushed, never scraped", appEnv)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	ctx, jobSpan := otel.Tracer(serviceName).Start(ctx, "reconciler.signature-erasure")
+	ctx, jobSpan := gincommon.NewTracer(serviceName).Start(ctx, "reconciler.signature-erasure")
 	defer jobSpan.End()
 
 	batchSize, _ := strconv.Atoi(envOr("SIGNATURE_ERASURE_RECONCILE_BATCH", "100"))
@@ -89,16 +117,15 @@ func main() {
 	for _, w := range pgWarnings {
 		log.Warn("postgres config warning", map[string]interface{}{"key": w.Key, "reason": w.Reason})
 	}
-	// DSNFromEnv (not a bare ApplyStatementTimeout(pgCfg.DSN)) so the
-	// DATABASE_URL bypass applies here too: PG_STATEMENT_TIMEOUT must be
-	// ignored when DATABASE_URL is set verbatim, per ApplyStatementTimeout's
-	// own contract.
+	// PG_STATEMENT_TIMEOUT / PG_LOCK_TIMEOUT are already on pgCfg
+	// (StatementTimeout / LockTimeout): pgcommon applies them per transaction
+	// with SET LOCAL, so they also hold behind PgBouncer.
 	pgCfg.DSN = pgadapter.DSNFromEnv()
 	pgCfg.GUCProvider = pgcommon.GUCSetFromContext
 	pgCfg.Logger = pgadapter.NewLoggerAdapter(log)
 	// Same TracerProvider as cmd/server so db.query spans from this job
 	// export through gincommon's OTLP pipeline when the collector is set.
-	queryTracer := pgadapter.NewOTelTracer(serviceName)
+	queryTracer := gincommon.NewSpanTracer(serviceName)
 	pgCfg.Tracer = queryTracer
 	pool, err := pgcommon.NewPool(ctx, pgCfg)
 	if err != nil {
@@ -130,8 +157,8 @@ func main() {
 
 	// LLD §4.4: reconciler enumerates users across every tenant, which
 	// requires BYPASSRLS. SYSTEM_DATABASE_URL must point to that privileged
-	// role in production. Falls back to DSNFromEnv() in dev; the list query
-	// will then be RLS-filtered and return 0 rows (safe no-op).
+	// role (checked above outside dev). Falls back to DSNFromEnv() in dev;
+	// the list query is then RLS-filtered and returns 0 rows.
 	//
 	// *pgcommon.Pool via SystemPoolConfig — same helper as cmd/server
 	// (no GUCProvider, PGBouncerMode forced true, ConfigFromEnv pool
@@ -143,6 +170,18 @@ func main() {
 	if err != nil {
 		drainPools()
 		die("connect sysPool: %v", err)
+	}
+	// The erasure list is cross-tenant: without BYPASSRLS it RLS-filters to
+	// zero rows and pending GDPR erasures are never processed, silently.
+	if posture, err := pgadapter.PoolRolePosture(ctx, sysPool); err != nil {
+		drainPools()
+		die("read system pool role attributes: %v", err)
+	} else if !posture.BypassesRLS() && !isDevLikeEnv(appEnv) {
+		drainPools()
+		die("system database role %q cannot bypass row-level security — point SYSTEM_DATABASE_URL at the BYPASSRLS role", posture.Role)
+	} else if !posture.CanWrite && !isDevLikeEnv(appEnv) {
+		drainPools()
+		die("system database role %q lacks UPDATE on users — erasures would never clear their pending flag; use a BYPASSRLS role that can write (not the read-only admin_readonly)", posture.Role)
 	}
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(envOr("AWS_REGION", "ap-south-1")))
@@ -179,10 +218,11 @@ func main() {
 	svc := service.NewSignatureErasureService(users, store).WithLogger(log)
 	res, err := svc.Reconcile(ctx, batchSize)
 
-	// Emit metrics so the CronJob's success shows up on the dashboard even
-	// when Prometheus scrapes only the long-running server pods (Push Gateway
-	// is out of scope here — operators track via kube state + counters
-	// published on the next server-side gauge refresh).
+	// Record this run's outcome. A CronJob pod is never scraped, so the
+	// collectors are pushed to the Pushgateway below (pushMetrics); without
+	// PROMETHEUS_PUSHGATEWAY_URL only the server pods' own
+	// iam_user_profile_signature_erasure_pending{,_stale} gauges reach
+	// Prometheus.
 	if metrics.SignatureErasurePending != nil {
 		if remaining, cErr := users.CountSignatureErasurePending(ctx); cErr == nil {
 			metrics.SignatureErasurePending.Set(float64(remaining))
@@ -203,7 +243,36 @@ func main() {
 		// Non-fatal: individual row failures do not fail the CronJob.
 		log.Warn("signature erasure reconcile encountered errors", map[string]interface{}{"error": err.Error()})
 	}
+	pushMetrics(log)
 	drainPools()
+}
+
+// pushGroupingJob is the cronjob grouping label of this job's Pushgateway
+// group (the service label stays "iam-user-profile", from gincommon).
+const pushGroupingJob = "signature-erasure"
+
+// pushMetrics pushes this run's metrics to the Prometheus Pushgateway at
+// PROMETHEUS_PUSHGATEWAY_URL, grouped by cronjob, replacing the previous
+// run's group — the only way a CronJob's counters (e.g.
+// iam_user_profile_signature_erasure_failed_total, which
+// IAMUserProfileSignatureErasureFailing alerts on) reach Prometheus. An unset
+// URL skips the push (local runs). A failed push is logged and never fails
+// the job. Its own timeout is independent of the run's context, so a run
+// that used up its budget still reports.
+func pushMetrics(log port.Logger) {
+	url := os.Getenv("PROMETHEUS_PUSHGATEWAY_URL")
+	if url == "" {
+		return
+	}
+	pushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := push.New(url, "iam-user-profile-reconciler").
+		Grouping("cronjob", pushGroupingJob).
+		Gatherer(gincommon.MetricsGatherer()).
+		PushContext(pushCtx)
+	if err != nil {
+		log.Warn("pushgateway push failed — this run's metrics are lost", map[string]interface{}{"error": err.Error()})
+	}
 }
 
 func envOr(key, def string) string {
@@ -216,4 +285,14 @@ func envOr(key, def string) string {
 func die(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, format+"\n", a...)
 	os.Exit(1)
+}
+
+// isDevLikeEnv reports whether appEnv is a developer environment (local,
+// dev, test), where a single-role Postgres without BYPASSRLS is normal.
+func isDevLikeEnv(appEnv string) bool {
+	switch appEnv {
+	case "local", "dev", "test":
+		return true
+	}
+	return false
 }

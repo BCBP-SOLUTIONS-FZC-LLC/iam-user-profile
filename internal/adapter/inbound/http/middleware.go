@@ -250,7 +250,8 @@ func domainErrorStatus(code string) int {
 	switch code {
 	case "user_not_found", "signature_not_found":
 		return http.StatusNotFound
-	case "user_already_exists", "version_conflict", "duplicate_request":
+	case "user_already_exists", "version_conflict", "duplicate_request", "signature_erasure_pending",
+		"ooo_window_conflict":
 		return http.StatusConflict
 	case "insufficient_permissions":
 		return http.StatusForbidden
@@ -265,11 +266,11 @@ func domainErrorStatus(code string) int {
 	case "invalid_version", "invalid_delegate", "invalid_timezone", "invalid_locale",
 		"unknown_model", "invalid_channel", "invalid_urgency_threshold",
 		"invalid_content_type", "hash_mismatch", "invalid_ooo_window",
-		"validation_failed":
+		"validation_failed", "idempotency_key_reuse":
 		return http.StatusUnprocessableEntity
 	case "invalid_request", "invalid_id", "empty_patch", "empty_batch",
 		"too_many_ids", "bad_request", "invalid_idempotency_key",
-		"duplicate_event_type":
+		"duplicate_event_type", "tenant_mismatch":
 		return http.StatusBadRequest
 	case "unsupported_media_type":
 		return http.StatusUnsupportedMediaType

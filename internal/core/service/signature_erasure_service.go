@@ -103,7 +103,7 @@ func (s *SignatureErasureService) eraseOne(ctx context.Context, p port.PendingEr
 			return "delete_primary", err
 		}
 	}
-	if err := s.users.ClearSignatureErasurePending(ctx, p.TenantID, p.UserID); err != nil {
+	if err := s.users.ClearSignatureErasurePending(ctx, p.TenantID, p.UserID, p.SignatureKey); err != nil {
 		return "clear_flag", err
 	}
 	return "", nil

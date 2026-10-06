@@ -68,7 +68,7 @@ func (r *fakeUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ tim
 func (r *fakeUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *fakeUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *fakeUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *fakeUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -509,9 +509,10 @@ func TestSoftDelete_PublishesEvent(t *testing.T) {
 	require.NoError(t, err)
 
 	events := pub.Events()
-	require.Len(t, events, 1)
+	require.Len(t, events, 2, "UserDeleted + UserStatusChanged")
 	assert.Equal(t, domain.EventUserDeleted, events[0].Type)
 	assert.Equal(t, userID, events[0].UserID)
+	assert.Equal(t, domain.EventUserStatusChanged, events[1].Type)
 }
 
 // ── Provision: atomically seeds availability, llm_prefs, and primary email (TC-NEW-03) ──
@@ -782,4 +783,23 @@ func TestSoftDelete_EvictsAllUserScopedCacheKeys(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, got, "expected key %q to be evicted after SoftDelete", k)
 	}
+}
+
+func (r *fakeUserRepo) Insert(_ context.Context, u *domain.User) (bool, error) {
+	if r.upsertErr != nil {
+		return false, r.upsertErr
+	}
+	if _, ok := r.users[u.ID]; ok {
+		return false, nil
+	}
+	r.users[u.ID] = u
+	return true, nil
+}
+
+func (r *fakeUserRepo) LockLive(_ context.Context, _, userID uuid.UUID, _ bool) (domain.UserStatus, error) {
+	u, ok := r.users[userID]
+	if !ok || u.Status == domain.UserStatusDeleted {
+		return "", domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
+	return u.Status, nil
 }

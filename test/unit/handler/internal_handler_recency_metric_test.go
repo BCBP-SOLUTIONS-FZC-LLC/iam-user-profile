@@ -46,10 +46,7 @@ func TestInternalPatchIdentity_StaleEventTime_IncrementsMetric(t *testing.T) {
 	)
 
 	// Ensure metric registered
-	func() {
-		defer func() { recover() }() //nolint:errcheck
-		metrics.Register()
-	}()
+	fixtures.InitMetrics()
 	require.NotNil(t, metrics.StaleIdpSyncSkipped)
 	before := getCounterValue(t, "test-metric")
 

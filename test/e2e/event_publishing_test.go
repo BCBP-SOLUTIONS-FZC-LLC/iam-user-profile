@@ -475,7 +475,7 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 	userID := uuid.New()
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 
-	// Trigger all four event types in lifecycle order.
+	// Trigger all five event types in lifecycle order.
 	_, err := provSvc.Provision(appCtx, service.ProvisionInput{
 		UserID: userID, TenantID: tenantID,
 		Email: "filter-test@example.com", DisplayName: "Filter User",
@@ -492,6 +492,14 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// Keycloak disable → UserUpdated + UserStatusChanged{active→disabled}.
+	disabled := domain.UserStatusDisabled
+	_, err = provSvc.PatchIdentity(appCtx, service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, Status: &disabled,
+	})
+	require.NoError(t, err)
+
+	// GDPR delete → UserDeleted + UserStatusChanged{disabled→deleted}.
 	err = provSvc.SoftDelete(appCtx, tenantID, userID)
 	require.NoError(t, err)
 
@@ -537,19 +545,22 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 		t.Fatal("outbox runner did not become ready within 30s")
 	}
 
-	// ── user-audit-q: must receive all four event types (no filter). ──────────
-	auditBodies := ls.PollQueue(ctx, t, ls.AuditQueueURL, 4, 15*time.Second)
-	require.GreaterOrEqual(t, len(auditBodies), 4, "user-audit-q must receive all 4 events")
+	// ── user-audit-q: must receive all five event types (no filter). ──────────
+	// Provisioned, Updated ×2, AvailabilityChanged, StatusChanged ×2, Deleted.
+	auditBodies := ls.PollQueue(ctx, t, ls.AuditQueueURL, 7, 15*time.Second)
+	require.GreaterOrEqual(t, len(auditBodies), 7, "user-audit-q must receive all 7 events")
 	auditTypes := extractEventTypes(t, auditBodies)
+	assert.True(t, auditTypes[domain.EventUserStatusChanged], "audit queue: UserStatusChanged expected")
 	assert.True(t, auditTypes[domain.EventUserProvisioned], "audit queue: UserProvisioned expected")
 	assert.True(t, auditTypes[domain.EventUserUpdated], "audit queue: UserUpdated expected")
 	assert.True(t, auditTypes[domain.EventUserAvailabilityChanged], "audit queue: UserAvailabilityChanged expected")
 	assert.True(t, auditTypes[domain.EventUserDeleted], "audit queue: UserDeleted expected")
 
 	// ── user-authz-q: UserUpdated + UserAvailabilityChanged + UserDeleted only. ─
-	authzBodies := ls.PollQueue(ctx, t, ls.AuthZQueueURL, 3, 10*time.Second)
-	require.GreaterOrEqual(t, len(authzBodies), 3, "user-authz-q must receive 3 events")
+	authzBodies := ls.PollQueue(ctx, t, ls.AuthZQueueURL, 4, 10*time.Second)
+	require.GreaterOrEqual(t, len(authzBodies), 4, "user-authz-q must receive 4 events")
 	authzTypes := extractEventTypes(t, authzBodies)
+	assert.False(t, authzTypes[domain.EventUserStatusChanged], "authz queue: UserStatusChanged must be filtered out")
 	assert.True(t, authzTypes[domain.EventUserUpdated], "authz queue: UserUpdated expected")
 	assert.True(t, authzTypes[domain.EventUserAvailabilityChanged], "authz queue: UserAvailabilityChanged expected")
 	assert.True(t, authzTypes[domain.EventUserDeleted], "authz queue: UserDeleted expected")
@@ -563,6 +574,36 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 	assert.True(t, wfTypes[domain.EventUserDeleted], "workflow queue: UserDeleted expected")
 	assert.False(t, wfTypes[domain.EventUserProvisioned], "workflow queue: UserProvisioned must be filtered out")
 	assert.False(t, wfTypes[domain.EventUserUpdated], "workflow queue: UserUpdated must be filtered out")
+	assert.False(t, wfTypes[domain.EventUserStatusChanged], "workflow queue: UserStatusChanged must be filtered out")
+
+	// ── delegation-cascade-q (cutover filter: UserUpdated + UserStatusChanged):
+	// both UserUpdated (display_name edit, disable) and exactly the two
+	// status transitions; never UserAvailabilityChanged / UserDeleted.
+	cascadeBodies := ls.PollQueue(ctx, t, ls.DelegationCascadeQueueURL, 4, 10*time.Second)
+	// The audit queue already holds all 7 events, so SNS has fanned out
+	// everything; anything else bound for this queue would have arrived.
+	cascadeBodies = append(cascadeBodies, ls.DrainQueue(ctx, t, ls.DelegationCascadeQueueURL)...)
+	require.Len(t, cascadeBodies, 4, "delegation-cascade-q: 2 UserUpdated + 2 UserStatusChanged")
+	var transitions []string
+	updated := 0
+	for _, b := range cascadeBodies {
+		var env events.Envelope[json.RawMessage]
+		require.NoError(t, json.Unmarshal([]byte(b), &env))
+		assert.Equal(t, tenantID.String(), env.TenantID)
+		switch env.Type {
+		case domain.EventUserUpdated:
+			updated++
+		case domain.EventUserStatusChanged:
+			var p domain.UserStatusChangedPayload
+			require.NoError(t, json.Unmarshal(env.Payload, &p))
+			assert.Equal(t, userID, p.UserID)
+			transitions = append(transitions, string(p.PreviousStatus)+"->"+string(p.NewStatus))
+		default:
+			t.Errorf("delegation-cascade-q received %s, which its filter excludes", env.Type)
+		}
+	}
+	assert.Equal(t, 2, updated)
+	assert.ElementsMatch(t, []string{"active->disabled", "disabled->deleted"}, transitions)
 }
 
 // decodeEnvelope decodes an outbox_events.payload JSONB value into a generic

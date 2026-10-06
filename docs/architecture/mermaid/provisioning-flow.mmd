@@ -9,9 +9,9 @@ sequenceDiagram
     participant Cache as Valkey
 
     KC ->>+ EC: Keycloak user.created webhook (HMAC signed)
-    Note over EC: verify HMAC signature<br/>dedup: check processed_events(id, consumer)<br/>extract: user_id, tenant_id, email, username, attributes
+    Note over EC: verify HMAC signature<br/>dedup: check the Event Consumer's own processed_events(id, consumer)<br/>extract: user_id, tenant_id, email, username, attributes
 
-    EC ->>+ API: POST /api/v1/internal/users<br/>{user_id, tenant_id, email, username, display_name, ...}
+    EC ->>+ API: POST /api/v1/internal/users<br/>{user_id, tenant_id, email, username, display_name, event_time?, ...}<br/>optional Idempotency-Key (cached response replayed)
     Note over API: x-tenant-roles: iam-system<br/>GUCBridgeMiddleware sets RLS GUC
 
     API ->>+ VAL: ValidateEmail, ValidateDisplayName, ValidateUsername
@@ -25,30 +25,38 @@ sequenceDiagram
         VAL -->>- API: nil
 
         API ->>+ PROV: Provision(ctx, input)
+        Note over PROV: snapshot FindByID — soft-deleted → 404 (never resurrected)<br/>live, non-provisional row → idempotent replay, no write, no event
 
-        PROV ->>+ DB: INSERT users (...) ON CONFLICT (id) DO UPDATE SET ...<br/>  WHERE provisional = true OR keycloak fields differ
-        Note over DB: idempotent — safe to replay<br/>clears provisional=true flag<br/>respects display_name_overridden / job_title_overridden flags
-        DB -->>- PROV: upserted row
+        PROV ->>+ DB: RunInTx{ … }
+        alt no row in the snapshot
+            PROV ->> DB: UserRepository.Insert — INSERT … ON CONFLICT DO NOTHING
+            alt inserted (this writer won)
+                PROV ->> DB: UpsertPrimaryEmail · seed user_availability (available) · seed user_llm_preferences<br/>TouchLastIdpSync(event_time) when supplied
+                PROV ->> OB: INSERT outbox_events(UserProvisioned) — ONLY the inserter announces the user
+            else lost the insert race (a concurrent create or lazy stub committed)
+                Note over PROV: fall through to enrichment below
+            end
+        end
+        opt row exists (normally the lazy self-provision stub)
+            PROV ->> DB: LockLive(user, FOR NO KEY UPDATE) — 404 if soft-deleted meanwhile
+            PROV ->> DB: re-read the row inside the tx — already non-provisional → idempotent no-op
+            PROV ->> DB: UserRepository.Upsert — enriches identity, clears provisional<br/>never writes status (a stub disabled by an earlier IdP PATCH stays disabled)<br/>respects display_name_overridden / job_title_overridden
+            PROV ->> DB: UpsertPrimaryEmail · TouchLastIdpSync(event_time) — defaults NOT reseeded
+            PROV ->> OB: INSERT outbox_events(UserUpdated{changed_fields}) — only if identity changed
+        end
+        DB -->>- PROV: committed atomically
 
-        PROV ->>+ DB: INSERT user_llm_preferences (defaults) ON CONFLICT DO NOTHING
-        PROV ->>+ DB: INSERT user_availability (available) ON CONFLICT DO NOTHING
-        DB -->>- PROV: seeded
+        PROV ->>+ Cache: Invalidate(up:user:{tenant}:{user}) — 60 s tombstone
+        Cache -->>- PROV: ok (best-effort)
 
-        PROV ->>+ OB: INSERT outbox_events(UserProvisioned payload)
-        Note over OB: same transaction as user INSERT — atomic
-        OB -->>- PROV: inserted
-
-        PROV -->>- API: *domain.User
-
-        API ->>+ Cache: DEL up:user:{tenant}:{user}
-        Cache -->>- API: ok
+        PROV -->>- API: *domain.User (re-read)
 
         API -->>- EC: 200 UserResponse{provisional: false} (LLD §8.8.15)
 
-        EC ->>+ DB: INSERT processed_events(id, consumer, processed_at)
+        EC ->>+ DB: INSERT processed_events(id, consumer, processed_at) — the Event Consumer's own ledger, not this service's
         DB -->>- EC: idempotency record stored
 
         EC -->>- KC: ACK
     end
 
-    Note over EC,API: Subsequent Keycloak update events<br/>call PATCH /internal/users/:id instead<br/>— refreshes SAML attributes, email, username<br/><br/>IdP recency guard: if event_time <= users.last_idp_sync_at<br/>the patch is a no-op (no columns change, NO UserUpdated event emitted,<br/>iam_stale_idp_sync_skipped_total is incremented).<br/>On successful apply, last_idp_sync_at is bumped in the same tx.
+    Note over EC,API: Subsequent Keycloak update events<br/>call PATCH /internal/users/:id instead<br/>— refreshes SAML attributes, email, username, status<br/><br/>IdP recency guard: if event_time <= users.last_idp_sync_at<br/>the patch is a no-op (no columns change, NO event emitted,<br/>iam_user_profile_stale_idp_sync_skipped_total is incremented).<br/>On successful apply, last_idp_sync_at is bumped in the same tx,<br/>a status change also emits UserStatusChanged next to UserUpdated<br/>(and status→disabled runs the inbound-delegate sweep).

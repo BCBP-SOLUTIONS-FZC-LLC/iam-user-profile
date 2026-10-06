@@ -43,6 +43,7 @@ DROP TABLE IF EXISTS public.users                         CASCADE;
 DROP FUNCTION IF EXISTS public.rls_check_tenant(uuid, text);
 DROP FUNCTION IF EXISTS public.log_rls_violation(text, uuid, text);
 DROP FUNCTION IF EXISTS public.sync_primary_email();
+DROP FUNCTION IF EXISTS public.track_signature_erasure();
 DROP FUNCTION IF EXISTS public.touch_row();
 
 DROP FUNCTION IF EXISTS public.app_tenant_id();

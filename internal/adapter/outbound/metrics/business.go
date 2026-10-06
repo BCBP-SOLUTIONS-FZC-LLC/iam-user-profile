@@ -3,7 +3,7 @@
 //
 //   - Tier 1 (platform_*): cross-domain, identical semantics across IAM,
 //     Billing, Workflow, Tender Management, Notifications, Documents.
-//     Example: platform_messages_processed_total{domain="iam", queue="tenant_lifecycle", event_type="TenantOffboarded"}.
+//     Example: platform_messages_processed_total{domain="iam", queue="tenant-lifecycle-user-profile-q", event_type="TenantOffboarded"}.
 //
 //   - Tier 2 (iam_*): domain-shared, identical semantics across IAM services.
 //     Example: iam_rls_violations_total.
@@ -12,21 +12,25 @@
 //     Pattern: <domain>_<service>_<metric>.
 //     Example: iam_user_profile_users_provisioned_total.
 //
-// Every tier carries the standard {domain, service, environment} const labels,
-// taken centrally from gincommon.MetricsConstLabels() (the identity
-// ObservabilityMiddlewares resolved), so instrumentation code cannot omit or
-// misspell them. The per-build version is only on platform_build_info. HTTP
-// request metrics (platform_http_request_duration_seconds,
-// platform_http_requests_total) are emitted separately by platform-gincommon.
+// Every collector is built by platform-gincommon: Tiers 1 and 2 from the
+// central Platform Observability Registry (gincommon.NewShared*Vec, so name,
+// help, labels and buckets are exactly the registry's), Tier 3 through
+// gincommon.NewCounterVec / NewGauge, which enforce the iam_user_profile_
+// prefix, suffixes and prohibited labels. All carry the {domain, service,
+// environment} const labels gincommon resolved, so instrumentation code
+// cannot omit or misspell them. HTTP request metrics are emitted by
+// platform-gincommon; the SQS consumer-lifecycle metrics
+// (platform_messages_received/processed/failed_total, in-flight, processing
+// duration) by platform-events' consumer itself, and duplicates by its inbox.
 //
-// Backward compatibility: during the platform_duplicate_messages_total sunset
-// window, the legacy Tier 3 counter iam_user_profile_processed_events_duplicates_total
-// continues to be emitted in parallel (ProcessedEventsDuplicates var) so existing
-// dashboards, alerts, and recording rules keep working. Remove it once the approved
-// sunset period ends and every consumer has been migrated to the Tier 1 name.
+// iam_user_profile_processed_events_duplicates_total is the Tier 3
+// predecessor of the Proposed platform_duplicate_messages_total and remains
+// this repo's alerting source until the Tier 1 name is ratified.
 package metrics
 
 import (
+	"errors"
+	"slices"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -82,16 +86,13 @@ var (
 	// RLSViolations counts audit rows written by rls_violation_log, exported by
 	// a periodic scrape of the audit table (LLD §11.2). Labelled by
 	// violation_type so alerts can page on cross_tenant_access separately from
-	// warn-level missing_or_invalid_guc.
-	// Tier 2 metric — shared across IAM services; metric name has no service segment.
+	// warn-level missing_or_invalid_guc. Tier 2, registry-shared across IAM
+	// services; record through AddRLSViolations.
 	RLSViolations *prometheus.CounterVec
 
 	// ProcessedEventsDuplicates counts SQS redeliveries filtered by the
-	// processed_events composite PK (IDEMP-4).
-	//
-	// DEPRECATED: superseded by DuplicateMessages (platform_duplicate_messages_total).
-	// Kept during the standard's parallel-emit compatibility window; remove after
-	// dashboards, alerts, and recording rules have migrated.
+	// processed_events ledger (IDEMP-4), by consumer. Authoritative until
+	// platform_duplicate_messages_total (Proposed) is ratified.
 	ProcessedEventsDuplicates *prometheus.CounterVec
 
 	// UnknownEventAcknowledged counts inbound events with no registered
@@ -99,34 +100,10 @@ var (
 	UnknownEventAcknowledged *prometheus.CounterVec
 
 	// ── Tier 1 (platform_*) ────────────────────────────────────────────────────
-	// Cross-domain metrics with identical semantics platform-wide. Required
-	// labels: domain, service, environment (const, injected by constLabels()).
-	// Additional labels come from the approved Platform Observability Registry.
 
-	// MessagesReceived counts inbound messages pulled off any subscribed queue,
-	// before any dedup or handler dispatch. `queue` is a stable short identifier
-	// (e.g. "tenant_lifecycle"). The registry approves only `queue` for this
-	// metric (a message is counted before it is parsed), so there is no
-	// event_type label; break failures down via MessagesProcessed/MessagesFailed.
-	MessagesReceived *prometheus.CounterVec
-
-	// MessagesProcessed counts inbound messages that a handler processed to
-	// completion (including forward-compat unknown-type acks).
-	MessagesProcessed *prometheus.CounterVec
-
-	// MessagesFailed counts inbound messages whose handler returned an error
-	// (the message is left on the queue for redelivery). `reason` is always
-	// "handler_error" — the handleWithMetrics wrapper in consumer/dedup.go
-	// emits this label unconditionally for any non-nil fn() return. The label
-	// is retained for forward-compatibility with future reason differentiation
-	// (e.g. if skipDuplicate or markProcessedInTx errors are distinguished at
-	// the call site rather than absorbed into the generic handler error path).
-	MessagesFailed *prometheus.CounterVec
-
-	// DuplicateMessages counts inbound messages skipped because the envelope ID
-	// was already recorded in processed_events (IDEMP-4). Registry-proposed
-	// canonical name for the shared duplicate-message counter across platform
-	// consumers.
+	// DuplicateMessages is platform_duplicate_messages_total{queue,event_type}
+	// (registry-shared, Proposed). platform-events' inbox increments it on a
+	// duplicate delivery; this package only holds the shared collector.
 	DuplicateMessages *prometheus.CounterVec
 )
 
@@ -136,175 +113,137 @@ var (
 // sum by (domain) (rate(platform_messages_processed_total[5m])) remain valid.
 const ObservabilityDomain = "iam"
 
-// constLabels returns gincommon's {domain, service, environment} const labels,
-// the same set every gincommon, platform-events and platform-pgcommon collector
-// carries. Before ObservabilityMiddlewares has run (unit tests that skip
-// gincommon bootstrapping) it returns only the domain label, so registration
-// still succeeds.
-func constLabels() prometheus.Labels {
-	labels := gincommon.MetricsConstLabels()
-	if len(labels) == 0 {
-		return prometheus.Labels{"domain": ObservabilityDomain}
-	}
-	return labels
-}
+var (
+	registerMu   sync.Mutex
+	registerDone bool
+)
 
-var registerOnce sync.Once
-
-// Register wires business metrics onto gincommon's Prometheus registerer
-// (same registry and {domain, service, environment} const labels as HTTP metrics).
-// Call once at startup AFTER ObservabilityMiddlewares has run and BEFORE
-// the /metrics endpoint is served. Idempotent.
+// Register builds and registers every collector this service owns onto
+// gincommon's registerer (the same registry as the HTTP metrics). Call it
+// after ObservabilityMiddlewares (which fixes the {domain, service,
+// environment} identity), before events.InitMetrics (so platform-events
+// adopts the registry-shared collectors instead of registering its own) and
+// before /metrics is served.
+//
+// Every constructor is gincommon's: Tiers 1 and 2 from the Platform
+// Observability Registry (NewShared*Vec), Tier 3 through NewCounterVec /
+// NewGauge, which validate the iam_user_profile_ prefix, suffixes and
+// prohibited labels and inject the identity const labels. They need that
+// identity, so until gincommon is initialised Register is a no-op and every
+// call site's nil guard records nothing; the first call after initialisation
+// builds everything. Idempotent.
 func Register() {
-	registerOnce.Do(registerMetrics)
+	registerMu.Lock()
+	defer registerMu.Unlock()
+	if registerDone || len(gincommon.MetricsConstLabels()) == 0 {
+		return
+	}
+	registerShared()
+	registerServiceMetrics()
+	prewarm()
+	registerDone = true
 }
 
-func registerMetrics() {
-	labels := constLabels()
-	registerer := gincommon.MetricsRegisterer()
+// registerShared builds the registry-owned Tier 1 and Tier 2 collectors. A
+// collector platform-events (or an earlier registration) already holds is
+// adopted rather than duplicated, so the call is order-tolerant.
+func registerShared() {
+	// Tier 1 — written by platform-events' inbox on a duplicate delivery; this
+	// service holds the same collector so tests and prewarm can reach it.
+	DuplicateMessages = mustShared(gincommon.NewSharedCounterVec(nil, "platform_duplicate_messages_total"))
+	// Tier 2 — domain-shared (platform-gincommon v1.5.0): name, help and the
+	// fixed violation_type vocabulary come from the registry.
+	RLSViolations = mustShared(gincommon.NewSharedCounterVec(nil, "iam_rls_violations_total"))
+}
 
-	// ── Tier 3: iam_user_profile_* ──────────────────────────────────────────────
+// mustShared returns the collector gincommon built, or — when an identical
+// collector is already registered (platform-events registered it first) —
+// the existing one. Any other registration error panics, like MustRegister.
+func mustShared[C prometheus.Collector](c C, err error) C {
+	if err == nil {
+		return c
+	}
+	var are prometheus.AlreadyRegisteredError
+	if errors.As(err, &are) {
+		if existing, ok := are.ExistingCollector.(C); ok {
+			return existing
+		}
+	}
+	panic("metrics: register shared platform collector: " + err.Error())
+}
 
-	UsersProvisioned = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "iam_user_profile_users_provisioned_total",
-		Help:        "Total number of user profiles successfully provisioned.",
-		ConstLabels: labels,
-	}, []string{})
+// must panics on a Tier 3 construction error: a name, suffix or label the
+// standard rejects is a programming error caught at startup.
+func must[C any](c C, err error) C {
+	if err != nil {
+		panic("metrics: register service collector: " + err.Error())
+	}
+	return c
+}
 
-	UsersDeleted = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "iam_user_profile_users_deleted_total",
-		Help:        "Total number of user profiles soft-deleted (GDPR erasure).",
-		ConstLabels: labels,
-	}, []string{})
+// registerServiceMetrics builds the Tier 3 iam_user_profile_* collectors.
+func registerServiceMetrics() {
+	UsersProvisioned = must(gincommon.NewCounterVec(nil,
+		"iam_user_profile_users_provisioned_total",
+		"Total number of user profiles successfully provisioned."))
+	UsersDeleted = must(gincommon.NewCounterVec(nil,
+		"iam_user_profile_users_deleted_total",
+		"Total number of user profiles soft-deleted (GDPR erasure)."))
+	AvailabilityChanges = must(gincommon.NewCounterVec(nil,
+		"iam_user_profile_availability_changes_total",
+		"Total number of availability status changes, by new status.",
+		"status"))
+	SignaturesUploaded = must(gincommon.NewCounterVec(nil,
+		"iam_user_profile_signatures_uploaded_total",
+		"Total number of approver signatures successfully uploaded and confirmed."))
+	SignaturesDeleted = must(gincommon.NewCounterVec(nil,
+		"iam_user_profile_signatures_deleted_total",
+		"Total number of approver signatures deleted."))
+	StaleIdpSyncSkipped = must(gincommon.NewCounterVec(nil,
+		"iam_user_profile_stale_idp_sync_skipped_total",
+		"IdP-sourced PATCH updates skipped because event_time <= last_idp_sync_at."))
+	ProvisionalUsersStale = must(gincommon.NewGauge(nil,
+		"iam_user_profile_provisional_users_stale",
+		"Number of provisional users older than the freshness threshold."))
+	SignatureErasurePending = must(gincommon.NewGauge(nil,
+		"iam_user_profile_signature_erasure_pending",
+		"Number of users with signature_erasure_pending = true, waiting for reconciler."))
+	SignatureErasurePendingStale = must(gincommon.NewGauge(nil,
+		"iam_user_profile_signature_erasure_pending_stale",
+		"Number of users whose signature_erasure_pending has been true longer than the LLD §11.1 SLA. Non-zero indicates a stuck reconciler."))
+	SignatureErasureFailed = must(gincommon.NewCounterVec(nil,
+		"iam_user_profile_signature_erasure_failed_total",
+		"Erasure reconciler attempts that failed. error_reason: list_error, delete_primary, delete_replica, clear_flag.",
+		"error_reason"))
+	ProcessedEventsDuplicates = must(gincommon.NewCounterVec(nil,
+		"iam_user_profile_processed_events_duplicates_total",
+		"Inbound SQS messages skipped because event_id was already in processed_events. Authoritative alerting source until platform_duplicate_messages_total (Proposed) is ratified.",
+		"consumer"))
+	UnknownEventAcknowledged = must(gincommon.NewCounterVec(nil,
+		"iam_user_profile_unknown_event_acknowledged_total",
+		"Inbound events with no handler registered — acknowledged without processing.",
+		"consumer", "event_type"))
+}
 
-	AvailabilityChanges = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "iam_user_profile_availability_changes_total",
-		Help:        "Total number of availability status changes, by new status.",
-		ConstLabels: labels,
-	}, []string{"status"})
+// rlsViolationTypes is the registry's fixed violation_type set for
+// iam_rls_violations_total.
+var rlsViolationTypes = []string{"cross_tenant_access", "missing_or_invalid_guc", "missing_primary_email", "other"}
 
-	SignaturesUploaded = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "iam_user_profile_signatures_uploaded_total",
-		Help:        "Total number of approver signatures successfully uploaded and confirmed.",
-		ConstLabels: labels,
-	}, []string{})
+// AddRLSViolations adds n to iam_rls_violations_total{violation_type}. A
+// violation_type outside the registry's set is recorded as "other". Nil-safe.
+func AddRLSViolations(violationType string, n float64) {
+	if RLSViolations == nil {
+		return
+	}
+	if !slices.Contains(rlsViolationTypes, violationType) {
+		violationType = "other"
+	}
+	RLSViolations.WithLabelValues(violationType).Add(n)
+}
 
-	SignaturesDeleted = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "iam_user_profile_signatures_deleted_total",
-		Help:        "Total number of approver signatures deleted.",
-		ConstLabels: labels,
-	}, []string{})
-
-	StaleIdpSyncSkipped = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "iam_user_profile_stale_idp_sync_skipped_total",
-		Help:        "IdP-sourced PATCH updates skipped because event_time <= last_idp_sync_at.",
-		ConstLabels: labels,
-	}, []string{})
-
-	ProvisionalUsersStale = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name:        "iam_user_profile_provisional_users_stale",
-		Help:        "Number of provisional users older than the freshness threshold.",
-		ConstLabels: labels,
-	})
-
-	SignatureErasurePending = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name:        "iam_user_profile_signature_erasure_pending",
-		Help:        "Number of users with signature_erasure_pending = true, waiting for reconciler.",
-		ConstLabels: labels,
-	})
-
-	SignatureErasurePendingStale = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name:        "iam_user_profile_signature_erasure_pending_stale",
-		Help:        "Number of users whose signature_erasure_pending has been true longer than the LLD §11.1 SLA. Non-zero indicates a stuck reconciler.",
-		ConstLabels: labels,
-	})
-
-	SignatureErasureFailed = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "iam_user_profile_signature_erasure_failed_total",
-		Help:        "Erasure reconciler attempts that failed. error_reason: list_error, delete_primary, delete_replica, clear_flag.",
-		ConstLabels: labels,
-	}, []string{"error_reason"})
-
-	ProcessedEventsDuplicates = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "iam_user_profile_processed_events_duplicates_total",
-		Help:        "Inbound SQS messages skipped because event_id was already in processed_events.",
-		ConstLabels: labels,
-	}, []string{"consumer"})
-
-	UnknownEventAcknowledged = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "iam_user_profile_unknown_event_acknowledged_total",
-		Help:        "Inbound events with no handler registered — acknowledged without processing.",
-		ConstLabels: labels,
-	}, []string{"consumer", "event_type"})
-
-	// ── Tier 2: iam_* ───────────────────────────────────────────────────────────
-	// Shared across IAM services; service differentiation is via the `service`
-	// const label (from gincommon), not the metric name.
-
-	RLSViolations = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "iam_rls_violations_total",
-		Help:        "Row-level-security violations scraped from rls_violation_log, by violation_type.",
-		ConstLabels: labels,
-	}, []string{"violation_type"})
-
-	// ── Tier 1: platform_* ──────────────────────────────────────────────────────
-	// Cross-domain metrics with identical semantics platform-wide. `domain` is
-	// stamped centrally via constLabels() so aggregation across the fleet
-	// (IAM, Billing, Workflow, etc.) stays valid.
-
-	// platform-events registers the same four consumer metric names
-	// (received/processed/failed/duplicate) in events.InitMetrics. Register runs
-	// first, so this service owns them and events.InitMetrics reports those four
-	// as RegistrationWarnings (logged at startup) and disables its copies. That
-	// is deliberate: the help text differs, so the registry never hands
-	// platform-events these collectors and no message is counted twice.
-	platform := labels
-
-	MessagesReceived = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "platform_messages_received_total",
-		Help:        "Total inbound messages pulled from a queue before dedup/dispatch, by queue.",
-		ConstLabels: platform,
-	}, []string{"queue"})
-
-	MessagesProcessed = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "platform_messages_processed_total",
-		Help:        "Total inbound messages processed to completion (includes forward-compat unknown-type acks), by queue and event type.",
-		ConstLabels: platform,
-	}, []string{"queue", "event_type"})
-
-	MessagesFailed = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "platform_messages_failed_total",
-		Help:        "Total inbound messages whose handler returned an error and were left on the queue for redelivery, by queue, event type, and reason. Current reason value: handler_error (emitted by the handleWithMetrics wrapper for any fn() non-nil return).",
-		ConstLabels: platform,
-	}, []string{"queue", "event_type", "reason"})
-
-	DuplicateMessages = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name:        "platform_duplicate_messages_total",
-		Help:        "Total inbound messages skipped because the envelope id was already recorded in processed_events (IDEMP-4), by queue and event type.",
-		ConstLabels: platform,
-	}, []string{"queue", "event_type"})
-
-	registerer.MustRegister(
-		UsersProvisioned,
-		UsersDeleted,
-		AvailabilityChanges,
-		SignaturesUploaded,
-		SignaturesDeleted,
-		StaleIdpSyncSkipped,
-		ProvisionalUsersStale,
-		SignatureErasurePending,
-		SignatureErasurePendingStale,
-		SignatureErasureFailed,
-		ProcessedEventsDuplicates,
-		UnknownEventAcknowledged,
-		RLSViolations,
-		MessagesReceived,
-		MessagesProcessed,
-		MessagesFailed,
-		DuplicateMessages,
-	)
-
-	// Pre-initialise so the first scrape shows 0 rather than "no data".
+// prewarm initialises every bounded label combination so the first scrape
+// shows 0 rather than "no data".
+func prewarm() {
 	UsersProvisioned.WithLabelValues()
 	UsersDeleted.WithLabelValues()
 	SignaturesUploaded.WithLabelValues()
@@ -313,38 +252,15 @@ func registerMetrics() {
 	for _, r := range []string{"list_error", "delete_primary", "delete_replica", "clear_flag"} {
 		SignatureErasureFailed.WithLabelValues(r)
 	}
-	RLSViolations.WithLabelValues("missing_or_invalid_guc")
-	RLSViolations.WithLabelValues("cross_tenant_access")
-	// Pre-init both consumer labels so the legacy compat counter shows
-	// zero-baseline from the first scrape — including the delegation consumer,
-	// which was omitted originally. Raw strings used intentionally: observability
-	// must not import internal/core/domain (arch rule: observability anyVendorDeps only).
+	for _, v := range rlsViolationTypes {
+		RLSViolations.WithLabelValues(v)
+	}
+	// Raw strings used intentionally: observability must not import
+	// internal/core/domain (arch rule: observability anyVendorDeps only).
 	for _, c := range []string{"user_event_consumer", "delegation_events_consumer"} {
 		ProcessedEventsDuplicates.WithLabelValues(c)
 	}
 	for _, s := range []string{"available", "busy", "ooo"} {
 		AvailabilityChanges.WithLabelValues(s)
-	}
-	// Tier 1 pre-init: both subscribed queues and their bounded event_type sets.
-	// Unknown-type envelopes fold into event_type="unknown" so cardinality stays
-	// bounded regardless of what iam-realm-provisioner or iam-delegation add later.
-	queuePreinits := []struct {
-		queue   string
-		knownET string
-	}{
-		{"tenant_lifecycle", "TenantOffboarded"},
-		{"delegation_events", "DelegationEnded"},
-	}
-	for _, q := range queuePreinits {
-		MessagesReceived.WithLabelValues(q.queue)
-		for _, et := range []string{q.knownET, "unknown"} {
-			MessagesProcessed.WithLabelValues(q.queue, et)
-			DuplicateMessages.WithLabelValues(q.queue, et)
-			// "handler_error" is the only reason emitted by handleWithMetrics today.
-			// Pre-init both knownET and "unknown" event_type so the series exists
-			// at zero from the first scrape, including the path where ackUnknown's
-			// markProcessedInTx fails (which surfaces as et="unknown").
-			MessagesFailed.WithLabelValues(q.queue, et, "handler_error")
-		}
 	}
 }

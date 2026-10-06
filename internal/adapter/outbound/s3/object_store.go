@@ -68,7 +68,7 @@ func (s *ObjectStore) WithReplica(client *s3.Client, bucket string) *ObjectStore
 }
 
 func (s *ObjectStore) PresignPut(ctx context.Context, tenantID, userID uuid.UUID, contentType string, byteSize int64) (*port.PresignResult, error) {
-	key := fmt.Sprintf("%s/%s/signature", tenantID, userID)
+	key := domain.SignatureObjectKey(tenantID, userID)
 
 	putInput := &s3.PutObjectInput{
 		Bucket:               aws.String(s.bucket),
@@ -91,6 +91,7 @@ func (s *ObjectStore) PresignPut(ctx context.Context, tenantID, userID uuid.UUID
 	return &port.PresignResult{
 		URL:       req.URL,
 		ObjectKey: key,
+		ExpiresIn: s.presignExpiry,
 	}, nil
 }
 
@@ -151,12 +152,24 @@ func (s *ObjectStore) deleteAllVersionsInBucket(ctx context.Context, client *s3.
 			ids = append(ids, s3types.ObjectIdentifier{Key: d.Key, VersionId: d.VersionId})
 		}
 		if len(ids) > 0 {
-			_, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			delOut, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 				Bucket: aws.String(bucket),
 				Delete: &s3types.Delete{Objects: ids, Quiet: aws.Bool(true)},
 			})
 			if err != nil {
 				return wrapS3Err(fmt.Errorf("delete versions: %w", err))
+			}
+			// DeleteObjects succeeds as a call even when individual versions
+			// fail (AccessDenied on one version, a KMS error, ...): those come
+			// back in Errors (Quiet mode reports only failures). Treat any as
+			// a failed erasure, so the reconciler leaves
+			// signature_erasure_pending set and retries next run, instead of
+			// clearing the flag over a partially erased object (GDPR Art. 17).
+			if delOut != nil && len(delOut.Errors) > 0 {
+				first := delOut.Errors[0]
+				return fmt.Errorf("delete versions: %d of %d object versions not deleted (first: key=%s version=%s code=%s: %s)",
+					len(delOut.Errors), len(ids), aws.ToString(first.Key), aws.ToString(first.VersionId),
+					aws.ToString(first.Code), aws.ToString(first.Message))
 			}
 		}
 		if !aws.ToBool(out.IsTruncated) {
@@ -183,14 +196,6 @@ func (s *ObjectStore) PresignGet(ctx context.Context, objectKey, versionID strin
 		return "", wrapS3Err(fmt.Errorf("presign get: %w", err))
 	}
 	return req.URL, nil
-}
-
-func (s *ObjectStore) Delete(ctx context.Context, objectKey string) error {
-	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(objectKey),
-	})
-	return wrapS3Err(err)
 }
 
 // ComputeHash downloads the object (up to domain.MaxSignatureSizeBytes) and

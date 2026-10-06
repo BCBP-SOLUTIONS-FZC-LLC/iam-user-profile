@@ -1,6 +1,8 @@
 # Pin base images to SHA digests for reproducible, supply-chain-safe builds.
 # Update with: make pin-base-images  (requires docker and network access)
-# Current digests are tracked in .docker-digests; CI enforces they match this file.
+# Current digests are tracked in .docker-digests; CI (validate-quality.yml,
+# "Dockerfile base image digest check") fails when the two disagree — a bump to
+# one (e.g. a Dependabot PR) must update the other.
 FROM golang:1.26.6-alpine@sha256:3889b425f035be855a72fb4755265311293b6d414521f0a519d819df32222d83 AS builder
 
 WORKDIR /build
@@ -13,6 +15,9 @@ ENV GONOSUMDB="github.com/BCBP-SOLUTIONS-FZC-LLC/*"
 # hadolint ignore=DL3018
 RUN apk add --no-cache git
 
+# BUILD_VERSION is NOT linked into the binaries (there is no main.buildVersion
+# package variable to -X into); both binaries read it from the environment at
+# runtime — see the ENV BUILD_VERSION in the final stage below.
 ARG BUILD_VERSION=dev
 ARG SOURCE_DATE_EPOCH=0
 
@@ -30,13 +35,13 @@ COPY --link . .
 RUN CGO_ENABLED=0 GOOS=linux \
     SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     go build -trimpath \
-    -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION}" \
+    -ldflags="-s -w" \
     -o bin/iam-user-profile ./cmd/server && \
     go build -trimpath \
-    -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION}" \
+    -ldflags="-s -w" \
     -o bin/reconciler ./cmd/reconciler
 
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:aef9602f8710ec12bde19d593fed1f76c708531bb7aba205110f1029786ead7b
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
 ARG BUILD_VERSION=dev
 ENV BUILD_VERSION=${BUILD_VERSION}

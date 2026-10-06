@@ -109,7 +109,8 @@ jobs:
           file: ./Dockerfile
           # This cache job only feeds downstream trivy/smoke, which load amd64 images.
           # Keep it single-arch to avoid long QEMU emulation on push runs (main branch timeouts).
-          # Multi-arch publish still happens in the final "push" job below.
+          # The final "push" job is amd64-only too (as is release.yml) — there is
+          # no multi-arch publish anywhere.
           platforms: linux/amd64
           push: false
           load: false
@@ -174,6 +175,7 @@ jobs:
           exit-code: '1'
           severity: CRITICAL,HIGH,UNKNOWN
           ignore-unfixed: true
+          trivyignores: .trivyignore
           cache-dir: /tmp/trivy-cache
 
       # SARIF format: uploads to GitHub Security tab.

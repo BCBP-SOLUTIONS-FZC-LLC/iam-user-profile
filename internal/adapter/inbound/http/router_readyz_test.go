@@ -70,16 +70,17 @@ func TestReadyz_SysPostgresNil_OmitsCheck(t *testing.T) {
 // TestReadyz_SysPostgresDown_ReturnsNotReady covers a sysPool-specific
 // failure (e.g. BYPASSRLS credentials rotated) that the app pool's own
 // health check would never notice.
-func TestReadyz_SysPostgresDown_ReturnsNotReady(t *testing.T) {
+// The system pool serves only background sweeps: its outage is reported but
+// must not take the pod out of rotation (all replicas would fail at once).
+func TestReadyz_SysPostgresDown_StaysReadyDegraded(t *testing.T) {
 	h := newTestHealthHandlers(fakePinger{}, fakePinger{err: errors.New("down")}, fakePinger{}, fakePinger{})
 
 	status, body := doReadyz(t, h)
 
-	assert.Equal(t, 503, status)
-	assert.Equal(t, "not ready", body["status"])
+	assert.Equal(t, 200, status)
 	checks, ok := body["checks"].(map[string]any)
 	require.True(t, ok)
-	assert.Equal(t, "down", checks["sys_database"])
+	assert.Equal(t, "degraded", checks["sys_database"])
 	assert.Equal(t, "ok", checks["database"], "app pool failure must be reported independently of sysPool")
 }
 
@@ -94,15 +95,17 @@ func TestReadyz_PostgresDown_ReturnsNotReady(t *testing.T) {
 	assert.Equal(t, "down", checks["database"])
 }
 
-func TestReadyz_CacheDown_ReturnsNotReady(t *testing.T) {
+// The cache is advisory (reads fall back to Postgres): a Valkey blip is
+// reported but must not take every replica out of rotation.
+func TestReadyz_CacheDown_StaysReadyDegraded(t *testing.T) {
 	h := newTestHealthHandlers(fakePinger{}, fakePinger{}, fakePinger{err: errors.New("down")}, fakePinger{})
 
 	status, body := doReadyz(t, h)
 
-	assert.Equal(t, 503, status)
+	assert.Equal(t, 200, status)
 	checks, ok := body["checks"].(map[string]any)
 	require.True(t, ok)
-	assert.Equal(t, "down", checks["cache"])
+	assert.Equal(t, "degraded", checks["cache"])
 }
 
 func TestReadyz_OutboxInitialising_ReturnsNotReady(t *testing.T) {

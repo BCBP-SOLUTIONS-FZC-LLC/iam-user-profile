@@ -1,3 +1,56 @@
+{{/*
+Egress shared by the API server and the signature-erasure reconciler pods.
+*/}}
+{{- define "iam-user-profile.networkPolicyEgress" -}}
+# Allow DNS resolution (required for all outbound connections).
+- ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+
+# Allow HTTPS to AWS endpoints (S3, SNS, SQS, Glue, STS).
+- ports:
+    - port: 443
+      protocol: TCP
+
+# Allow PostgreSQL / PgBouncer connections.
+- ports:
+    - port: 5432
+      protocol: TCP
+    - port: 5433
+      protocol: TCP
+
+# Allow Valkey (Redis-protocol) connections.
+- ports:
+    - port: 6379
+      protocol: TCP
+
+# Allow OTel OTLP to the collector (gRPC 4317, HTTP 4318).
+- ports:
+    - port: 4317
+      protocol: TCP
+    - port: 4318
+      protocol: TCP
+
+# Plain-HTTP in-cluster dependencies: the RAG & Generation Service
+# (RAG_SERVICE_URL — model allow-list) and the Prometheus Pushgateway the
+# signature-erasure CronJob pushes to (PROMETHEUS_PUSHGATEWAY_URL,
+# 9091). Blocked, the allow-list silently stays on its fallback and the
+# CronJob's failure counter never reaches Prometheus.
+{{- with .Values.networkPolicy.httpEgressPorts }}
+- ports:
+    {{- range . }}
+    - port: {{ . }}
+      protocol: TCP
+    {{- end }}
+{{- end }}
+
+{{- with .Values.networkPolicy.additionalEgressRules }}
+{{ toYaml . }}
+{{- end }}
+{{- end }}
+
 {{- if .Values.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -31,12 +84,31 @@ spec:
         - port: {{ .Values.service.port }}
           protocol: TCP
 
-    # Allow internal service-to-service traffic within the same namespace.
+    # In-cluster callers that reach the Service directly, bypassing the
+    # gateway. This service trusts the x-user-id / x-tenant-id /
+    # x-tenant-roles headers, and only the gateway strips client copies and
+    # sets them from validated JWT claims — so any pod allowed here can claim
+    # iam-system for any tenant. Only the known internal callers are listed
+    # (networkPolicy.internalCallers); an empty list allows none. Never use
+    # `podSelector: {}` (every pod in the namespace).
+    {{- with .Values.networkPolicy.internalCallers }}
     - from:
-        - podSelector: {}
+        {{- range . }}
+        - {{- with .podSelector }}
+          podSelector:
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+          {{- end }}
+          {{- with .namespaceSelector }}
+          namespaceSelector:
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+          {{- end }}
+        {{- end }}
       ports:
-        - port: {{ .Values.service.port }}
+        - port: {{ $.Values.service.port }}
           protocol: TCP
+    {{- end }}
 
     # Allow Prometheus to scrape :9090/metrics — restricted to the
     # monitoring namespace. Metrics live on a SEPARATE port from the API,
@@ -59,36 +131,30 @@ spec:
     {{- end }}
 
   egress:
-    # Allow DNS resolution (required for all outbound connections).
-    - ports:
-        - port: 53
-          protocol: UDP
-        - port: 53
-          protocol: TCP
+    {{- include "iam-user-profile.networkPolicyEgress" . | nindent 4 }}
+{{- end }}
 
-    # Allow HTTPS to AWS endpoints (S3, SNS, SQS, Glue, STS).
-    - ports:
-        - port: 443
-          protocol: TCP
-
-    # Allow PostgreSQL / PgBouncer connections.
-    - ports:
-        - port: 5432
-          protocol: TCP
-        - port: 5433
-          protocol: TCP
-
-    # Allow Valkey (Redis-protocol) connections.
-    - ports:
-        - port: 6379
-          protocol: TCP
-
-    # Allow OTel OTLP gRPC to the collector.
-    - ports:
-        - port: 4317
-          protocol: TCP
-
-    {{- with .Values.networkPolicy.additionalEgressRules }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+{{- if and .Values.networkPolicy.enabled .Values.signatureErasure.enabled }}
+---
+# Signature-erasure reconciler pods: same egress as the server (DNS,
+# Postgres, S3/STS over 443, OTLP, Pushgateway), no ingress at all. They no
+# longer carry the Deployment's selector labels (so they stay out of its PDB,
+# HPA and topology spread), so the policy above does not select them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "iam-user-profile.fullname" . }}-reconciler
+  labels:
+    {{- include "iam-user-profile.labels" . | nindent 4 }}
+    app.kubernetes.io/component: signature-erasure-reconciler
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "iam-user-profile.reconcilerSelectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    {{- include "iam-user-profile.networkPolicyEgress" . | nindent 4 }}
 {{- end }}

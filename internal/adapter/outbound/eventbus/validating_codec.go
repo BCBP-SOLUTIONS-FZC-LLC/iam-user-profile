@@ -52,7 +52,7 @@ func NewValidatingCodec(inner events.Codec) (*ValidatingCodec, error) {
 	return c, nil
 }
 
-// NewSchemaValidator compiles the four event schemas and returns a
+// NewSchemaValidator compiles the published event schemas and returns a
 // ValidatingCodec wrapping platform-events NoopCodec — the production enqueue path.
 func NewSchemaValidator() (*ValidatingCodec, error) {
 	return NewValidatingCodec(events.NoopCodec{})

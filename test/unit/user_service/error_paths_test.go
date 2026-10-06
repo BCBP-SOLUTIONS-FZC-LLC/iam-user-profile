@@ -260,7 +260,7 @@ func (r *errorOnUpdateRepoWithUsers) TouchLastIdpSync(_ context.Context, _, _ uu
 func (r *errorOnUpdateRepoWithUsers) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *errorOnUpdateRepoWithUsers) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *errorOnUpdateRepoWithUsers) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *errorOnUpdateRepoWithUsers) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -293,7 +293,7 @@ func (r *errorOnUpsertRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, 
 func (r *errorOnUpsertRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *errorOnUpsertRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *errorOnUpsertRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *errorOnUpsertRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -492,7 +492,7 @@ func (r *firstCallNotFoundRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UU
 func (r *firstCallNotFoundRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *firstCallNotFoundRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *firstCallNotFoundRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *firstCallNotFoundRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -501,4 +501,36 @@ func (r *firstCallNotFoundRepo) CountSignatureErasurePending(_ context.Context) 
 
 func (r *firstCallNotFoundRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
 	return 0, nil
+}
+
+func (r *errorOnUpdateRepoWithUsers) Insert(_ context.Context, u *domain.User) (bool, error) {
+	if _, ok := r.users[u.ID]; ok {
+		return false, nil
+	}
+	r.users[u.ID] = u
+	return true, nil
+}
+
+func (r *errorOnUpdateRepoWithUsers) LockLive(_ context.Context, _, userID uuid.UUID, _ bool) (domain.UserStatus, error) {
+	u, ok := r.users[userID]
+	if !ok || u.Status == domain.UserStatusDeleted {
+		return "", domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
+	return u.Status, nil
+}
+
+func (r *errorOnUpsertRepo) Insert(_ context.Context, _ *domain.User) (bool, error) {
+	return false, r.err
+}
+
+func (r *errorOnUpsertRepo) LockLive(_ context.Context, _, _ uuid.UUID, _ bool) (domain.UserStatus, error) {
+	return domain.UserStatusActive, nil
+}
+
+func (r *firstCallNotFoundRepo) Insert(_ context.Context, _ *domain.User) (bool, error) {
+	return true, nil
+}
+
+func (r *firstCallNotFoundRepo) LockLive(_ context.Context, _, _ uuid.UUID, _ bool) (domain.UserStatus, error) {
+	return domain.UserStatusActive, nil
 }

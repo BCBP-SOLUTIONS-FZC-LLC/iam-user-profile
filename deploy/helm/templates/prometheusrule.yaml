@@ -20,6 +20,7 @@ spec:
             severity: critical
             team: platform
           annotations:
+            runbook: "iam-user-profile/service-down"
             summary: iam-user-profile has no healthy instances
             description: >-
               No iam-user-profile pods have been scraped as healthy for 2 minutes.
@@ -33,6 +34,7 @@ spec:
             severity: warning
             team: platform
           annotations:
+            runbook: "iam-user-profile/service-down"
             summary: iam-user-profile running below minimum replica count
             description: >-
               Fewer than 2 replicas are healthy. The PDB requires minAvailable=2;
@@ -58,6 +60,7 @@ spec:
             # platform_http_* is status "proposed" in the Platform Observability Registry.
             metric_status: proposed
           annotations:
+            runbook: "iam-user-profile/high-error-rate"
             summary: iam-user-profile 5xx error rate above 5%
             description: >-
               {{ "{{ $value | humanizePercentage }}" }} of requests are returning 5xx errors
@@ -81,6 +84,7 @@ spec:
             # platform_http_* is status "proposed" in the Platform Observability Registry.
             metric_status: proposed
           annotations:
+            runbook: "iam-user-profile/high-error-rate"
             summary: iam-user-profile 5xx error rate above 20%
             description: >-
               {{ "{{ $value | humanizePercentage }}" }} of requests are returning 5xx errors.
@@ -103,11 +107,13 @@ spec:
             # platform_http_* is status "proposed" in the Platform Observability Registry.
             metric_status: proposed
           annotations:
+            runbook: "iam-user-profile/high-latency"
             summary: iam-user-profile p99 latency above 2s
             description: >-
               The p99 request duration is {{ "{{ $value | humanizeDuration }}" }}, exceeding
-              the 2s SLO threshold. Check slow-query logs (PG_SLOW_QUERY_THRESHOLD)
-              and Valkey response times.
+              the 2s SLO threshold. The 30s application timeout will not yet be triggered,
+              but user-facing latency is degraded. Check slow-query logs
+              (PG_SLOW_QUERY_THRESHOLD) and Valkey response times.
 
         - alert: IAMUserProfileCriticalLatency
           expr: |
@@ -123,10 +129,12 @@ spec:
             # platform_http_* is status "proposed" in the Platform Observability Registry.
             metric_status: proposed
           annotations:
+            runbook: "iam-user-profile/high-latency"
             summary: iam-user-profile p99 latency above 25s — approaching timeout
             description: >-
               The p99 request duration is {{ "{{ $value | humanizeDuration }}" }}, approaching
-              the 30s application-level timeout. Immediate investigation required.
+              the 30s application-level timeout. Requests are likely timing out for
+              a significant fraction of users. Immediate investigation required.
 
     - name: iam_user_profile_outbox
       rules:
@@ -139,37 +147,42 @@ spec:
           expr: |
             sum by (domain, service, environment) (
               (
-                platform_dlq_messages_total{domain="iam", service={{ include "iam-user-profile.fullname" . | quote }}, operation="outbox_publish"}
+                platform_dlq_messages_total{domain="iam", service={{ include "iam-user-profile.metricsService" . | quote }}, operation="outbox_publish"}
                   unless
-                last_over_time(platform_dlq_messages_total{domain="iam", service={{ include "iam-user-profile.fullname" . | quote }}, operation="outbox_publish"}[1h] offset 30m)
+                last_over_time(platform_dlq_messages_total{domain="iam", service={{ include "iam-user-profile.metricsService" . | quote }}, operation="outbox_publish"}[1h] offset 30m)
               )
                 or
-              increase(platform_dlq_messages_total{domain="iam", service={{ include "iam-user-profile.fullname" . | quote }}, operation="outbox_publish"}[30m])
+              increase(platform_dlq_messages_total{domain="iam", service={{ include "iam-user-profile.metricsService" . | quote }}, operation="outbox_publish"}[30m])
             ) > 0
           for: 15m
           labels:
             severity: warning
             team: platform
           annotations:
-            summary: iam-user-profile outbox events moved to dead-letter queue
+            runbook: "iam-user-profile/outbox-dead-letter"
+            summary: iam-user-profile outbox events moved to dead-letter queue ({{ "{{ $labels.environment }}" }})
             description: >-
               One or more outbox events have been moved to the dead-letter queue
               (max retry attempts exceeded). Check the outbox runner logs for SNS
               publish errors and verify SNS_TOPIC_ARN connectivity.
 
         - alert: IAMUserProfileProvisioningSpike
+          # Summed across pods: at 10 replicas a per-pod threshold would let
+          # ~90 users/s through unnoticed.
           expr: |
-            rate(iam_user_profile_users_provisioned_total[5m]) > 10
+            sum by (domain, service, environment) (rate(iam_user_profile_users_provisioned_total[5m])) > 10
           for: 5m
           labels:
             severity: warning
             team: platform
           annotations:
+            runbook: "iam-user-profile/provisioning-spike"
             summary: iam-user-profile provisioning rate unusually high
             description: >-
               More than 10 users per second are being provisioned.
               Rate: {{ "{{ $value | humanize }}" }}/s.
               This may indicate a bulk import, a provisioning loop, or a retry storm.
+              Verify the caller (IAM gateway / Keycloak event handler).
 
     # LLD §11.2: compliance and correctness alerts.
     # These fire on the gauges/counters registered in metrics/business.go
@@ -190,6 +203,7 @@ spec:
             team: platform
             compliance: gdpr
           annotations:
+            runbook: "iam-user-profile/signature-erasure"
             summary: signature erasure backlog is not draining
             description: >-
               iam_user_profile_signature_erasure_pending has been non-zero for 15 minutes.
@@ -214,6 +228,7 @@ spec:
             team: platform
             compliance: gdpr
           annotations:
+            runbook: "iam-user-profile/signature-erasure"
             summary: signature erasure has been stuck > 15 minutes for at least one user
             description: >-
               iam_user_profile_signature_erasure_pending_stale is non-zero — one or more
@@ -226,18 +241,26 @@ spec:
               the fix.
 
         - alert: IAMUserProfileSignatureErasureFailing
+          # The CronJob pushes a fresh registry each run (Pushgateway PUT, every
+          # error_reason prewarmed to 0), so the series is a per-run count, not a
+          # growing total: increase() saw only the first 0 -> N step and resolved
+          # 30 m later while the same user kept failing every run. max_over_time
+          # fires while any run in the last 15 m (3 runs at the 5 m schedule)
+          # reported failures.
           expr: |
-            increase(iam_user_profile_signature_erasure_failed_total[30m]) > 0
+            max_over_time(iam_user_profile_signature_erasure_failed_total[15m]) > 0
           for: 5m
           labels:
             severity: critical
             team: platform
             compliance: gdpr
           annotations:
+            runbook: "iam-user-profile/signature-erasure"
             summary: signature erasure reconciler recorded failures
             description: >-
-              The reconciler failed to delete one or more S3 signature objects
-              in the last 30 minutes. GDPR Art. 17 erasure is not confirmed
+              A signature-erasure reconciler run in the last 15 minutes failed to
+              delete one or more S3 signature objects (the value is that run's
+              failure count). GDPR Art. 17 erasure is not confirmed
               until every version is removed. Check reconciler logs and split
               the counter by error_reason label ({list_error, delete_primary,
               delete_replica, clear_flag}) to route the fix: replica failures
@@ -253,6 +276,7 @@ spec:
             severity: warning
             team: platform
           annotations:
+            runbook: "iam-user-profile/stale-idp-sync"
             summary: out-of-order IdP webhooks are being skipped
             description: >-
               The recency guard has skipped {{ "{{ $value | humanize }}" }}/s IdP
@@ -267,6 +291,7 @@ spec:
             severity: warning
             team: platform
           annotations:
+            runbook: "iam-user-profile/provisional-users-stale"
             summary: provisional users are not being enriched
             description: >-
               iam_user_profile_provisional_users_stale has been non-zero for 15 minutes.
@@ -281,10 +306,13 @@ spec:
           expr: |
             increase(iam_rls_violations_total{violation_type="cross_tenant_access"}[5m]) > 0
           labels:
+            # iam_rls_violations_total is status "proposed" in the Platform Observability Registry.
+            metric_status: proposed
             severity: critical
             team: platform
             compliance: tenant-isolation
           annotations:
+            runbook: "iam-user-profile/rls-cross-tenant"
             summary: RLS blocked a cross-tenant access attempt
             description: >-
               A caller with a valid tenant GUC attempted to read/write a row
@@ -298,9 +326,12 @@ spec:
             rate(iam_rls_violations_total{violation_type="missing_or_invalid_guc"}[5m]) > 0
           for: 10m
           labels:
+            # iam_rls_violations_total is status "proposed" in the Platform Observability Registry.
+            metric_status: proposed
             severity: warning
             team: platform
           annotations:
+            runbook: "iam-user-profile/rls-missing-guc"
             summary: RLS violations from missing or invalid tenant GUC
             description: >-
               Sustained rate of missing_or_invalid_guc violations over 10m.
@@ -308,8 +339,10 @@ spec:
               Check platform-pgcommon GUC middleware wiring.
 
     # Tier 1 platform_* consumer metrics alerts.
-    # These fire on platform_messages_failed_total and
-    # platform_messages_processed_total registered in metrics/business.go.
+    # These fire on platform_messages_{received,processed,failed}_total,
+    # recorded per message by platform-events' SQS consumer (queue = the SQS
+    # queue name; failed reason = handler_error | handler_panic | malformed |
+    # decode_error | dead_letter_error).
     - name: iam_user_profile_consumer
       rules:
         - alert: IAMUserProfileConsumerHandlerFailing
@@ -317,7 +350,7 @@ spec:
             sum by (domain, service, environment, queue, event_type) (
               rate(platform_messages_failed_total{
                 domain="iam",
-                service={{ include "iam-user-profile.fullname" . | quote }}
+                service={{ include "iam-user-profile.metricsService" . | quote }}
               }[5m])
             ) > 0
           for: 5m
@@ -325,27 +358,58 @@ spec:
             severity: warning
             team: platform
           annotations:
+            runbook: "iam-user-profile/consumer-handler-failing"
             summary: iam-user-profile SQS consumer handler is failing
             description: >-
               platform_messages_failed_total for queue={{ "{{ $labels.queue }}" }},
-              event_type={{ "{{ $labels.event_type }}" }} has been non-zero for 5m.
+              event_type={{ "{{ $labels.event_type }}" }} has been non-zero for 5 minutes.
               Handler errors leave messages on the queue for SQS redelivery.
-              Sustained failures exhaust MaxReceiveCount and route messages to
-              the dead-letter queue. Check pod logs for the specific error.
+              Check pod logs for the specific error; sustained failures will
+              exhaust MaxReceiveCount and move messages to the dead-letter queue.
+
+        # ── Inbound messages dead-lettered ───────────────────────────────────────
+        # platform-events forwards a malformed message (bad envelope, non-UUID id
+        # the inbox cannot dedup, Glue decode failure) or one still failing at
+        # SQS_MAX_RECEIVE_COUNT to the queue's DLQ and counts it once here
+        # (operation="consume"). Keyed by event_type and reason, so a series is
+        # born at 1: the `unless last_over_time(...)` branch counts those.
+        - alert: IAMUserProfileInboundDeadLettered
+          expr: |
+            sum by (domain, service, environment, event_type, reason) (
+              (
+                platform_dlq_messages_total{domain="iam", service={{ include "iam-user-profile.metricsService" . | quote }}, operation="consume"}
+                  unless
+                last_over_time(platform_dlq_messages_total{domain="iam", service={{ include "iam-user-profile.metricsService" . | quote }}, operation="consume"}[1h] offset 30m)
+              )
+                or
+              increase(platform_dlq_messages_total{domain="iam", service={{ include "iam-user-profile.metricsService" . | quote }}, operation="consume"}[30m])
+            ) > 0
+          for: 5m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: iam-user-profile dead-lettered an inbound {{ "{{ $labels.event_type }}" }} message (reason {{ "{{ $labels.reason }}" }})
+            description: >-
+              An inbound SQS message was forwarded to its queue's DLQ. A TenantOffboarded
+              message left there means a tenant's users were not scrubbed (GDPR); a
+              DelegationEnded one means a stale delegate pointer was not cleared.
+              Inspect the DLQ message's DLQReason attribute, fix the cause, then redrive.
+            runbook: "iam-user-profile/inbound-dead-letter"
 
         - alert: IAMUserProfileConsumerNotProcessing
           expr: |
             sum by (domain, service, environment, queue) (
               increase(platform_messages_received_total{
                 domain="iam",
-                service={{ include "iam-user-profile.fullname" . | quote }}
+                service={{ include "iam-user-profile.metricsService" . | quote }}
               }[10m])
             ) > 0
             and
             sum by (domain, service, environment, queue) (
               increase(platform_messages_processed_total{
                 domain="iam",
-                service={{ include "iam-user-profile.fullname" . | quote }}
+                service={{ include "iam-user-profile.metricsService" . | quote }}
               }[10m])
             ) == 0
           for: 10m
@@ -353,10 +417,12 @@ spec:
             severity: critical
             team: platform
           annotations:
+            runbook: "iam-user-profile/consumer-not-processing"
             summary: iam-user-profile SQS consumer receiving but not processing messages
             description: >-
-              Messages are being received on queue={{ "{{ $labels.queue }}" }} but
-              none are reaching the processed state. The handler may be panicking,
-              the DB may be unreachable, or the visibility timeout too short.
+              Messages are being received on queue={{ "{{ $labels.queue }}" }} but none are
+              reaching the processed state over the last 10 minutes. The consumer
+              handler may be panicking, the database may be unreachable, or the
+              SQS visibility timeout may be too short for the workload.
               Check pod logs and database connectivity.
 {{- end }}
