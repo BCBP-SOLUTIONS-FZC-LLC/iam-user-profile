@@ -2,7 +2,7 @@
 
 ## The contract
 
-The service resolves its four event schemas' version IDs from AWS Glue once
+The service resolves its five event schemas' version IDs from AWS Glue once
 at startup **by definition** (`eventbus.NewGlueCodec` →
 `glue:GetSchemaByDefinition` with each embedded `internal/eventschema/*.json`
 file, sent in the exact compact form `schema-gov register` uploads). Each
@@ -57,7 +57,7 @@ environment. Runs the exact lookup the pod runs at startup —
 a schema registered from a *different* commit. Needs `aws` and `python3`.
 
 ```bash
-export GLUE_REGISTRY_NAME=iam-user-events   # or the env-specific name
+export GLUE_REGISTRY_NAME=iam-events   # or the env-specific name
 export AWS_REGION=ap-south-1
 make schema-verify
 ```
@@ -65,12 +65,12 @@ make schema-verify
 Expected output:
 
 ```
-OK: all 4 iam-user-profile schema definitions registered and AVAILABLE in 'iam-user-events'
+OK: all 5 iam-user-profile schema definitions registered and AVAILABLE in 'iam-events'
 ```
 
 Failure modes and fixes:
 
-- `... not registered+AVAILABLE in 'iam-user-events': UserProvisioned(not-registered) ...`
+- `... not registered+AVAILABLE in 'iam-events': UserProvisioned(not-registered) ...`
   No version has this checkout's definition (schema missing, or registered
   from a different commit). Register them:
 
@@ -92,7 +92,7 @@ Failure modes and fixes:
 `NewGlueCodec` returns an error of the form:
 
 ```
-resolve glue schema "UserProvisioned" in registry "iam-user-events" by
+resolve glue schema "UserProvisioned" in registry "iam-events" by
 definition: <underlying AWS error> — this binary's schema version isn't
 registered yet: wait for schema-registry.yml to register it, or run
 `make schema-verify`
@@ -141,9 +141,10 @@ run without the wire-format encoding.
 
 ## IAM policy — required SIDs
 
-The pod's IAM role must include the following SIDs (see
-`deploy/iam/policy.json`). Missing any of these produces `AccessDenied` at
-startup or on the first reconciler tick.
+Two IRSA roles, one per binary (policy v1.3). Missing any of these produces
+`AccessDenied` at startup (server) or on the first reconciler tick.
+
+**API server role** (`deploy/iam/policy.json`):
 
 **Glue Schema Registry (read):**
 - `GlueSchemaRegistryReadOnly` — `glue:GetRegistry`, `glue:GetSchema`,
@@ -151,24 +152,24 @@ startup or on the first reconciler tick.
   `glue:QuerySchemaVersionMetadata` on `${glue_registry_arn}` +
   `${glue_registry_arn}/*`.
 
-**Signature bucket (GDPR erasure — LLD §8.7 K2):**
-- `SignatureObjectReadWrite` — `s3:PutObject`, `s3:GetObject`,
-  `s3:DeleteObject`.
-- `SignatureVersionedListRequiredByReconciler` — `s3:ListBucketVersions`,
-  `s3:ListBucket` on `${signatures_bucket}`.
-- `SignatureVersionedDeleteForGDPRErasure` — `s3:DeleteObjectVersion`,
-  `s3:GetObjectVersion` on `${signatures_bucket}/*`.
-
-**Cross-region replica (only when `S3_REPLICA_BUCKET` is set):**
-- `SignatureReplicaListForGDPRErasure` — `s3:ListBucketVersions`,
-  `s3:ListBucket` on `${signatures_replica_bucket}` with `Condition:
-  StringLike { aws:ResourceTag/GDPRErasureReplica: "true" }`.
-- `SignatureReplicaDeleteForGDPRErasure` — `s3:DeleteObjectVersion`,
-  `s3:GetObjectVersion` on `${signatures_replica_bucket}/*` with the same
-  tag condition.
+**Signature bucket (upload / read only):**
+- `SignatureUploadAndRead` — `s3:PutObject`, `s3:GetObject`,
+  `s3:GetObjectVersion` on `${signatures_bucket}/*`. No delete, no version
+  listing, no replica access.
 
 **KMS + SNS + SQS:** `KMSForSignatureBucketSSE`, `PublishUserEvents`,
-`ConsumeUserEvents` — see `policy.json` for the exact action lists.
+`ConsumeInboundQueuesAndForwardToDLQ` — see `policy.json` for the exact action lists.
+
+**Signature-erasure reconciler role** (`deploy/iam/reconciler-policy.json`,
+the CronJob's own ServiceAccount — LLD §8.7 K2):
+- `SignatureVersionList` — `s3:ListBucketVersions`, `s3:ListBucket` on
+  `${signatures_bucket}`.
+- `SignatureVersionDelete` — `s3:DeleteObjectVersion` on
+  `${signatures_bucket}/*`.
+- Only when `S3_REPLICA_BUCKET` is set: `SignatureReplicaVersionList` /
+  `SignatureReplicaVersionDelete` — the same on `${signatures_replica_bucket}`
+  with `Condition: StringLike { aws:ResourceTag/GDPRErasureReplica: "true" }`.
+- `CloudWatchLogs`. Nothing else: no KMS, SNS, SQS or Glue.
 
 ## Required env vars
 
@@ -177,10 +178,9 @@ Set in `deploy/helm/values.yaml` (per environment) or `.env-example` (dev):
 | Variable | Purpose | Notes |
 |---|---|---|
 | `DATABASE_URL` | App pool DSN, RLS-enforced | Points at PgBouncer (port 5433 in dev) |
-| `SYSTEM_DATABASE_URL` | **BYPASSRLS** pool DSN | Used by the erasure reconciler, OOO sweep, and compliance-metric exporters. Must target a role with `BYPASSRLS` (`user_profile_migrator` or `admin_readonly`). Falls back to `DATABASE_URL` in dev with a startup warning |
+| `SYSTEM_DATABASE_URL` | **BYPASSRLS** pool DSN | Used by the erasure reconciler, OOO sweep, and compliance-metric exporters. Must target a role with `BYPASSRLS` (`user_profile_migrator` or `admin_readonly`). Required outside dev (both binaries refuse to start without it); falls back to `DATABASE_URL` in dev with a startup warning |
 | `MIGRATION_DATABASE_URL` | Direct-Postgres DSN | Migrations require `pg_advisory_lock` (session-scoped) so must bypass PgBouncer |
 | `GLUE_REGISTRY_NAME` | Glue registry name | Set to `iam-events` in production. Leave empty in dev (NoopCodec). Safe to combine with `PG_BOUNCER_MODE=true` — Glue encoding happens at SNS-publish time, not in the JSONB outbox |
-| `GLUE_REGISTRY_ARN` | Full registry ARN | For IAM policy scoping; used by `schema-gov register` |
 | `S3_BUCKET` | Signature bucket name | Required for signature endpoints |
 | `S3_REPLICA_BUCKET` | CRR replica bucket name | LLD §8.7 K2 — required only if primary has CRR enabled; leave empty otherwise |
 | `S3_REPLICA_REGION` | Replica region | Only if different from the primary region |

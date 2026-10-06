@@ -19,10 +19,10 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/outbox"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,7 +37,7 @@ type mockObjectStore struct{}
 func (m mockObjectStore) PresignPut(ctx context.Context, tenantID, userID uuid.UUID, contentType string, byteSize int64) (*port.PresignResult, error) {
 	return &port.PresignResult{
 		URL:       "http://localhost:4566/user-profile-signatures/test.png?presigned=true",
-		ObjectKey: fmt.Sprintf("%s/signatures/%s.png", tenantID, userID),
+		ObjectKey: domain.SignatureObjectKey(tenantID, userID),
 	}, nil
 }
 
@@ -130,6 +130,7 @@ func TestE2E_All18APIs_1By1_WithSQSVerification(t *testing.T) {
 	pinger := mockPinger{}
 	router := httpadapter.NewRouter(httpadapter.RouterConfig{
 		GinConfig: gincommon.Config{
+			Domain: "iam", Environment: "test",
 			ServiceName: "iam-user-profile",
 		},
 		UserHandler:         userH,
@@ -397,7 +398,8 @@ waitReady:
 			endpointTemplate: "/api/v1/users/%s/signature",
 			description:      "Confirm Signature Upload",
 			reqBody: func(tid, uid uuid.UUID) string {
-				return fmt.Sprintf(`{"object_key":"%s/signatures/%s.png","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}`, tid, uid)
+				// The key presign issued for this user (domain.SignatureObjectKey).
+				return fmt.Sprintf(`{"object_key":"%s/%s/signature","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}`, tid, uid)
 			},
 			expectedStatus: 201,
 			expectedEvent:  domain.EventUserUpdated,

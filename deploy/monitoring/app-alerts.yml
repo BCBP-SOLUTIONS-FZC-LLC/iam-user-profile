@@ -1,15 +1,28 @@
 # Prometheus alerting rules for the iam-user-profile application.
 #
-# HTTP request metrics (http_request_duration_seconds, http_requests_total) are
-# emitted by platform-gincommon. Business event counters (iam_*_total) are
-# registered in internal/adapter/outbound/metrics/business.go.
+# HTTP request metrics (platform_http_request_duration_seconds,
+# platform_http_requests_total) are emitted by platform-gincommon. Outbox
+# metrics (platform_dlq_messages_total, platform_outbox_*) are emitted by
+# platform-events, as are the Tier 1 SQS consumer counters
+# (platform_messages_received/processed/failed_total, recorded per message by
+# its consumer; queue = the SQS queue name, e.g.
+# tenant-lifecycle-user-profile-q) and platform_duplicate_messages_total (its
+# inbox). Business counters (iam_*) are registered in
+# internal/adapter/outbound/metrics/business.go.
 #
 # Deploy via PrometheusRule CRD (kube-prometheus-stack) or include in a
 # Prometheus --rule-files directory.
 #
-# Labels on all HTTP metrics (from platform-gincommon v1.3.0+):
+# Identity labels on every metric (Enterprise Platform Observability Standard):
+#   domain       — "iam"
 #   service      — "iam-user-profile"
-#   method       — HTTP method
+#   environment  — APP_ENV: local | dev | test | staging | prod
+# Aggregations keep {domain, service, environment} so the alerts stay
+# per-environment when one Prometheus scrapes several environments. There is
+# no `version` label (only on platform_build_info).
+#
+# Additional labels on the HTTP metrics:
+#   method       — HTTP method (non-standard methods are "OTHER")
 #   route        — route pattern (e.g. /api/v1/users/:id)
 #   status_class — aggregated HTTP status class: "2xx", "4xx", "5xx"
 #   error_class  — error class string (empty for 2xx)
@@ -30,6 +43,7 @@ groups:
           severity: critical
           team: platform
         annotations:
+          runbook: "iam-user-profile/service-down"
           summary: iam-user-profile has no healthy instances
           description: >-
             No iam-user-profile pods have been scraped as healthy for 2 minutes.
@@ -44,6 +58,7 @@ groups:
           severity: warning
           team: platform
         annotations:
+          runbook: "iam-user-profile/service-down"
           summary: iam-user-profile running below minimum replica count
           description: >-
             Fewer than 2 replicas are healthy. The PDB requires minAvailable=2;
@@ -56,15 +71,22 @@ groups:
       # ── HTTP 5xx error rate ───────────────────────────────────────────────────
       - alert: IAMUserProfileHighErrorRate
         expr: |
-          sum(rate(http_requests_total{job="iam-user-profile", status_class="5xx"}[5m]))
+          sum by (domain, service, environment) (
+            rate(platform_http_requests_total{job="iam-user-profile", domain="iam", status_class="5xx"}[5m])
+          )
             /
-          sum(rate(http_requests_total{job="iam-user-profile"}[5m]))
+          sum by (domain, service, environment) (
+            rate(platform_http_requests_total{job="iam-user-profile", domain="iam"}[5m])
+          )
           > 0.05
         for: 5m
         labels:
           severity: warning
           team: platform
+          # platform_http_* is status "proposed" in the Platform Observability Registry.
+          metric_status: proposed
         annotations:
+          runbook: "iam-user-profile/high-error-rate"
           summary: iam-user-profile 5xx error rate above 5%
           description: >-
             {{ $value | humanizePercentage }} of requests are returning 5xx errors
@@ -74,15 +96,22 @@ groups:
       # ── HTTP 5xx error rate — critical ────────────────────────────────────────
       - alert: IAMUserProfileCriticalErrorRate
         expr: |
-          sum(rate(http_requests_total{job="iam-user-profile", status_class="5xx"}[5m]))
+          sum by (domain, service, environment) (
+            rate(platform_http_requests_total{job="iam-user-profile", domain="iam", status_class="5xx"}[5m])
+          )
             /
-          sum(rate(http_requests_total{job="iam-user-profile"}[5m]))
+          sum by (domain, service, environment) (
+            rate(platform_http_requests_total{job="iam-user-profile", domain="iam"}[5m])
+          )
           > 0.20
         for: 2m
         labels:
           severity: critical
           team: platform
+          # platform_http_* is status "proposed" in the Platform Observability Registry.
+          metric_status: proposed
         annotations:
+          runbook: "iam-user-profile/high-error-rate"
           summary: iam-user-profile 5xx error rate above 20%
           description: >-
             {{ $value | humanizePercentage }} of requests are returning 5xx errors.
@@ -96,15 +125,18 @@ groups:
       - alert: IAMUserProfileHighLatency
         expr: |
           histogram_quantile(0.99,
-            sum by (le) (
-              rate(http_request_duration_seconds_bucket{job="iam-user-profile"}[5m])
+            sum by (domain, service, environment, le) (
+              rate(platform_http_request_duration_seconds_bucket{job="iam-user-profile", domain="iam"}[5m])
             )
           ) > 2.0
         for: 10m
         labels:
           severity: warning
           team: platform
+          # platform_http_* is status "proposed" in the Platform Observability Registry.
+          metric_status: proposed
         annotations:
+          runbook: "iam-user-profile/high-latency"
           summary: iam-user-profile p99 latency above 2s
           description: >-
             The p99 request duration is {{ $value | humanizeDuration }}, exceeding
@@ -116,15 +148,18 @@ groups:
       - alert: IAMUserProfileCriticalLatency
         expr: |
           histogram_quantile(0.99,
-            sum by (le) (
-              rate(http_request_duration_seconds_bucket{job="iam-user-profile"}[5m])
+            sum by (domain, service, environment, le) (
+              rate(platform_http_request_duration_seconds_bucket{job="iam-user-profile", domain="iam"}[5m])
             )
           ) > 25.0
         for: 5m
         labels:
           severity: critical
           team: platform
+          # platform_http_* is status "proposed" in the Platform Observability Registry.
+          metric_status: proposed
         annotations:
+          runbook: "iam-user-profile/high-latency"
           summary: iam-user-profile p99 latency above 25s — approaching timeout
           description: >-
             The p99 request duration is {{ $value | humanizeDuration }}, approaching
@@ -135,18 +170,33 @@ groups:
     rules:
 
       # ── Outbox events stuck ───────────────────────────────────────────────────
-      # Outbox events that have exceeded max attempts remain in the table indefinitely
-      # (dead-letter pattern). A growing count means SNS is unreachable or the
+      # Outbox events that have exceeded max attempts are moved to
+      # outbox_dead_letters (dead-letter pattern) and counted by platform-events
+      # as platform_dlq_messages_total{operation="outbox_publish",
+      # reason="max_attempts"}. A growing count means SNS is unreachable or the
       # outbox runner is not draining.
+      # The counter is keyed by event_type, so it cannot be pre-created at 0:
+      # the first dead-letter of an event_type since pod start is born at 1 and
+      # increase() alone reports 0 for it. The `unless last_over_time(...)`
+      # branch counts such newly-born series (platform-events' own pattern).
       - alert: IAMUserProfileOutboxStuck
         expr: |
-          increase(outbox_dead_letters_total[30m]) > 0
+          sum by (domain, service, environment) (
+            (
+              platform_dlq_messages_total{domain="iam", service="iam-user-profile", operation="outbox_publish"}
+                unless
+              last_over_time(platform_dlq_messages_total{domain="iam", service="iam-user-profile", operation="outbox_publish"}[1h] offset 30m)
+            )
+              or
+            increase(platform_dlq_messages_total{domain="iam", service="iam-user-profile", operation="outbox_publish"}[30m])
+          ) > 0
         for: 15m
         labels:
           severity: warning
           team: platform
         annotations:
-          summary: iam-user-profile outbox events moved to dead-letter queue
+          runbook: "iam-user-profile/outbox-dead-letter"
+          summary: iam-user-profile outbox events moved to dead-letter queue ({{ $labels.environment }})
           description: >-
             One or more outbox events have been moved to the dead-letter queue
             (max retry attempts exceeded). Check the outbox runner logs for SNS
@@ -154,19 +204,179 @@ groups:
 
       # ── Sustained provisioning spike ─────────────────────────────────────────
       - alert: IAMUserProfileProvisioningSpike
+        # Summed across pods: at 10 replicas a per-pod threshold would let
+        # ~90 users/s through unnoticed.
         expr: |
-          rate(iam_user_profile_users_provisioned_total[5m]) > 10
+          sum by (domain, service, environment) (rate(iam_user_profile_users_provisioned_total[5m])) > 10
         for: 5m
         labels:
           severity: warning
           team: platform
         annotations:
+          runbook: "iam-user-profile/provisioning-spike"
           summary: iam-user-profile provisioning rate unusually high
           description: >-
             More than 10 users per second are being provisioned.
             Rate: {{ $value | humanize }}/s.
             This may indicate a bulk import, a provisioning loop, or a retry storm.
             Verify the caller (IAM gateway / Keycloak event handler).
+
+  # LLD §11.2 compliance and correctness alerts — kept identical to the Helm
+  # PrometheusRule's iam_user_profile_compliance group.
+  - name: iam_user_profile_compliance
+    rules:
+      - alert: IAMUserProfileSignatureErasurePending
+        # GDPR erasure SLA (LLD §11.1): pending must clear within minutes.
+        # The reconciler CronJob runs every 5m; if this gauge stays >0 for
+        # 15 minutes, the reconciler is failing.
+        expr: |
+          max(iam_user_profile_signature_erasure_pending) > 0
+        for: 15m
+        labels:
+          severity: critical
+          team: platform
+          compliance: gdpr
+        annotations:
+          runbook: "iam-user-profile/signature-erasure"
+          summary: signature erasure backlog is not draining
+          description: >-
+            iam_user_profile_signature_erasure_pending has been non-zero for 15 minutes.
+            Current backlog: {{ $value | humanize }}.
+            Check the signature-erasure CronJob status:
+            kubectl get cronjob iam-user-profile-signature-erasure
+            kubectl logs -l app.kubernetes.io/component=signature-erasure-reconciler
+
+      - alert: IAMUserProfileSignatureErasurePendingStale
+        # LLD §11.2 K2 stuck-reconciler signal — populated by
+        # runSignatureErasurePendingExporter (5-min tick, 15-min staleness
+        # threshold). Distinct from IAMUserProfileSignatureErasurePending
+        # because a stuck row that has been pending > 15 min indicates the
+        # reconciler cannot make progress on that specific row — a hard
+        # signal that a specific S3 object or IAM permission is broken,
+        # not just that the queue is momentarily deep.
+        expr: |
+          max(iam_user_profile_signature_erasure_pending_stale) > 0
+        for: 10m
+        labels:
+          severity: critical
+          team: platform
+          compliance: gdpr
+        annotations:
+          runbook: "iam-user-profile/signature-erasure"
+          summary: signature erasure has been stuck > 15 minutes for at least one user
+          description: >-
+            iam_user_profile_signature_erasure_pending_stale is non-zero — one or more
+            users have signature_erasure_pending set for longer than the
+            15-minute SLA. Rows that persist this long usually indicate a
+            deterministic failure (missing IAM permission on the primary
+            or replica bucket, KMS access issue, or a specific S3 object
+            stuck in an inconsistent state). Split
+            iam_user_profile_signature_erasure_failed_total by error_reason to route
+            the fix.
+
+      - alert: IAMUserProfileSignatureErasureFailing
+        # The CronJob pushes a fresh registry each run (Pushgateway PUT, every
+        # error_reason prewarmed to 0), so the series is a per-run count, not a
+        # growing total: increase() saw only the first 0 -> N step and resolved
+        # 30 m later while the same user kept failing every run. max_over_time
+        # fires while any run in the last 15 m (3 runs at the 5 m schedule)
+        # reported failures.
+        expr: |
+          max_over_time(iam_user_profile_signature_erasure_failed_total[15m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+          compliance: gdpr
+        annotations:
+          runbook: "iam-user-profile/signature-erasure"
+          summary: signature erasure reconciler recorded failures
+          description: >-
+            A signature-erasure reconciler run in the last 15 minutes failed to
+            delete one or more S3 signature objects (the value is that run's
+            failure count). GDPR Art. 17 erasure is not confirmed
+            until every version is removed. Check reconciler logs and split
+            the counter by error_reason label ({list_error, delete_primary,
+            delete_replica, clear_flag}) to route the fix: replica failures
+            → IAM/CRR config; primary → bucket/KMS; clear_flag → DB reach.
+
+      - alert: IAMUserProfileStaleIdpSyncSpike
+        # Non-zero rate of skipped webhooks indicates upstream reordering or
+        # clock skew — usually recoverable, but warn so ops can investigate.
+        expr: |
+          rate(iam_user_profile_stale_idp_sync_skipped_total[10m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          runbook: "iam-user-profile/stale-idp-sync"
+          summary: out-of-order IdP webhooks are being skipped
+          description: >-
+            The recency guard has skipped {{ $value | humanize }}/s IdP
+            PATCH events over the last 10m. Check Keycloak event delivery
+            order, SQS visibility timeout, and pod clock skew.
+
+      - alert: IAMUserProfileProvisionalUsersStale
+        expr: |
+          max(iam_user_profile_provisional_users_stale) > 0
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          runbook: "iam-user-profile/provisional-users-stale"
+          summary: provisional users are not being enriched
+          description: >-
+            iam_user_profile_provisional_users_stale has been non-zero for 15 minutes.
+            The Event Consumer that enriches lazy-provisioned rows is
+            either paused, misconfigured, or failing. Users experience
+            missing display data on subsequent logins.
+
+      - alert: IAMUserProfileRLSCrossTenantAccess
+        # cross_tenant_access means a valid GUC pointed at a different
+        # tenant than the target row — this is either a real attack or a
+        # serious application bug. Page immediately.
+        expr: |
+          increase(iam_rls_violations_total{violation_type="cross_tenant_access"}[5m]) > 0
+        labels:
+          # iam_rls_violations_total is status "proposed" in the Platform Observability Registry.
+          metric_status: proposed
+          severity: critical
+          team: platform
+          compliance: tenant-isolation
+        annotations:
+          runbook: "iam-user-profile/rls-cross-tenant"
+          summary: RLS blocked a cross-tenant access attempt
+          description: >-
+            A caller with a valid tenant GUC attempted to read/write a row
+            belonging to a different tenant. Investigate the last 5 minutes
+            of rls_violation_log for user_id, session_role, client_addr,
+            and query_text. This alert has no `for` clause — one occurrence
+            is enough to page.
+
+      - alert: IAMUserProfileRLSMissingGUC
+        expr: |
+          rate(iam_rls_violations_total{violation_type="missing_or_invalid_guc"}[5m]) > 0
+        for: 10m
+        labels:
+          # iam_rls_violations_total is status "proposed" in the Platform Observability Registry.
+          metric_status: proposed
+          severity: warning
+          team: platform
+        annotations:
+          runbook: "iam-user-profile/rls-missing-guc"
+          summary: RLS violations from missing or invalid tenant GUC
+          description: >-
+            Sustained rate of missing_or_invalid_guc violations over 10m.
+            A caller service is not setting app.tenant_id correctly.
+            Check platform-pgcommon GUC middleware wiring.
+
+  # Tier 1 platform_* consumer metrics alerts.
+  # These fire on platform_messages_{received,processed,failed}_total,
+  # recorded per message by platform-events' SQS consumer (queue = the SQS
+  # queue name; failed reason = handler_error | handler_panic | malformed |
+  # decode_error | dead_letter_error).
 
   - name: iam_user_profile_consumer
     rules:
@@ -179,7 +389,7 @@ groups:
       # Labels: domain="iam", service="iam-user-profile", environment, queue, event_type.
       - alert: IAMUserProfileConsumerHandlerFailing
         expr: |
-          sum by (queue, event_type) (
+          sum by (domain, service, environment, queue, event_type) (
             rate(platform_messages_failed_total{
               domain="iam",
               service="iam-user-profile"
@@ -190,6 +400,7 @@ groups:
           severity: warning
           team: platform
         annotations:
+          runbook: "iam-user-profile/consumer-handler-failing"
           summary: iam-user-profile SQS consumer handler is failing
           description: >-
             platform_messages_failed_total for queue={{ $labels.queue }},
@@ -198,19 +409,49 @@ groups:
             Check pod logs for the specific error; sustained failures will
             exhaust MaxReceiveCount and move messages to the dead-letter queue.
 
+      # ── Inbound messages dead-lettered ───────────────────────────────────────
+      # platform-events forwards a malformed message (bad envelope, non-UUID id
+      # the inbox cannot dedup, Glue decode failure) or one still failing at
+      # SQS_MAX_RECEIVE_COUNT to the queue's DLQ and counts it once here
+      # (operation="consume"). Keyed by event_type and reason, so a series is
+      # born at 1: the `unless last_over_time(...)` branch counts those.
+      - alert: IAMUserProfileInboundDeadLettered
+        expr: |
+          sum by (domain, service, environment, event_type, reason) (
+            (
+              platform_dlq_messages_total{domain="iam", service="iam-user-profile", operation="consume"}
+                unless
+              last_over_time(platform_dlq_messages_total{domain="iam", service="iam-user-profile", operation="consume"}[1h] offset 30m)
+            )
+              or
+            increase(platform_dlq_messages_total{domain="iam", service="iam-user-profile", operation="consume"}[30m])
+          ) > 0
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: iam-user-profile dead-lettered an inbound {{ $labels.event_type }} message (reason {{ $labels.reason }})
+          description: >-
+            An inbound SQS message was forwarded to its queue's DLQ. A TenantOffboarded
+            message left there means a tenant's users were not scrubbed (GDPR); a
+            DelegationEnded one means a stale delegate pointer was not cleared.
+            Inspect the DLQ message's DLQReason attribute, fix the cause, then redrive.
+          runbook: "iam-user-profile/inbound-dead-letter"
+
       # ── SQS consumer not processing messages ─────────────────────────────────
       # If messages are received but none are processed, the consumer is stuck.
       # Compares received vs processed over a 10-minute window.
       - alert: IAMUserProfileConsumerNotProcessing
         expr: |
-          sum by (queue) (
+          sum by (domain, service, environment, queue) (
             increase(platform_messages_received_total{
               domain="iam",
               service="iam-user-profile"
             }[10m])
           ) > 0
           and
-          sum by (queue) (
+          sum by (domain, service, environment, queue) (
             increase(platform_messages_processed_total{
               domain="iam",
               service="iam-user-profile"
@@ -221,6 +462,7 @@ groups:
           severity: critical
           team: platform
         annotations:
+          runbook: "iam-user-profile/consumer-not-processing"
           summary: iam-user-profile SQS consumer receiving but not processing messages
           description: >-
             Messages are being received on queue={{ $labels.queue }} but none are

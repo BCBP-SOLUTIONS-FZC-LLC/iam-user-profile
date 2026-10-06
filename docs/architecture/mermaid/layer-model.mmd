@@ -1,31 +1,33 @@
 graph TD
     subgraph cmd["Composition Roots  —  cmd/"]
-        main["server/main.go + server/wiring.go\nwire all dependencies (wiring.go: buildGlueCodec · buildSNSPublisher)\napp pool + sysPool (BYPASSRLS from SYSTEM_DATABASE_URL)\nrouter registration + RequireJSONContentType middleware\nbackground workers: runOOOSweep · runMaintenanceSweep\nrunRLSViolationExporter · runProvisionalStaleExporter\nrunSignatureErasurePendingExporter\ngraceful shutdown order: HTTP → outbox.Stop → cancelBg → SQS → cache"]
+        main["server/main.go + server/wiring.go\nwire all dependencies (wiring.go: buildGlueCodec · buildSNSPublisher)\napp pool + sysPool (BYPASSRLS from SYSTEM_DATABASE_URL)\nrouter registration + RequireJSONContentType middleware\ninbox.Store per consumer · DLQ publisher + RequireDLQ preflight\nbackground workers: runOOOSweep · runMaintenanceSweep (rls_violation_log,\noutbox PrunePublished, inbox Store.Prune) · runRLSViolationExporter\nrunProvisionalStaleExporter · runSignatureErasurePendingExporter\ncheckPoolRoles — app role NOSUPERUSER NOBYPASSRLS · sysPool BYPASSRLS + UPDATE\nS3_PRESIGN_EXPIRY_SECONDS 30–900 (default 300)\ngraceful shutdown order: HTTP → outbox.Stop → cancelBg → SQS → cache → pools"]
         swagger_info["server/swagger_info.go\nSwaggo API metadata annotations"]
-        reconciler["reconciler/main.go\nsignature-erasure reconciler binary\n(CronJob every 5 min — sibling of cmd/server/)\nsysPool + optional S3 replica client\nwalks users where signature_erasure_pending = true,\ncalls DeleteAllVersions on PRIMARY + REPLICA, clears the flag\nclassifies failures by error_reason label"]
+        reconciler["reconciler/main.go\nsignature-erasure reconciler binary\n(CronJob every 5 min — sibling of cmd/server/)\nown ServiceAccount / IRSA role / NetworkPolicy\nsysPool (startup check: BYPASSRLS + UPDATE) + optional S3 replica client\nwalks users where signature_erasure_pending = true (random order),\ncalls DeleteAllVersions on PRIMARY + REPLICA, clears the flag\nclassifies failures by error_reason label\nservice identity iam-user-profile; exits without SYSTEM_DATABASE_URL outside dev\npushMetrics → PROMETHEUS_PUSHGATEWAY_URL (cronjob=signature-erasure)"]
     end
 
     subgraph adapters_in["Inbound Adapters  —  internal/adapter/inbound/"]
         http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — respondValidationErrors · checkRateLimit · checkPresignRateLimit\nerrors.go — mustRC · unwrapDomainError\ndto.go — ErrorResponse · ValidationError · request/response DTOs"]
-        consumer["consumer/\nUserEventConsumer{Handle}\n(TenantOffboarded -> ScrubTenant)\ndedup.go — skipDuplicate · ackUnknown · markProcessedInTx"]
+        consumer["consumer/\nUserEventConsumer{Handle} (TenantOffboarded -> ScrubTenant)\nDelegationEventConsumer{Handle} (DelegationEnded -> ClearDelegatePointer)\ndedup.go — withDedup (platform-events inbox.Handler + countingLedger) · ackUnknown\nnewSQSConsumer (events.GlueDecodeCodec · events.WithDLQForwarding)\nRequireDLQ — startup DLQ preflight per configured queue"]
     end
 
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
-        postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository · OutboxPublisher (legacy)\nTxRunner · MaintenanceSweeper\nWithSysPool() on each cross-tenant repo\nSystemDSNFromEnv() (LLD §4.4)\nmigrations/ 000001-000031 (golang-migrate SQL)"]
-        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only) · RateLimitIncr"]
-        eventbus["eventbus/\nPublisher (port.EventPublisher, takes events.Codec) · ValidatingCodec (aka SchemaValidator)\nGlueCodec · NoopCodec (events.Codec, wired via events.WithCodec\nat SNS-publish time — the real Glue pair, distinct from Publisher's enqueue-time codec)"]
+        postgres["postgres/\nUserRepository (Insert · LockLive · Upsert · CAS Update)\nAvailabilityRepository · PreferencesRepository\nOutboxPublisher (legacy, not wired in production)\nTxRunner · MaintenanceSweeper (rls_violation_log prune · ClaimRLSViolations\n· CountProvisionalStale) · PoolRolePosture\nWithSysPool() on each cross-tenant repo\nDSNFromEnv / MigrationDSNFromEnv / SystemDSNFromEnv over pgcommon\nSystemPoolConfig (PoolName=system, PgBouncer mode) — LLD §4.4\nwrapConnErr (pgcommon Is* classifiers → ErrDependencyUnavailable)\nmigrations/ 000001_schema (single, consolidated)"]
+        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs · Sig keys\nFill (SET NX) · Refresh (replace unless tombstoned)\nInvalidate (60 s tombstone) · MGet · RateLimitIncr"]
+        eventbus["eventbus/\nPublisher (port.EventPublisher, takes events.Codec) · ValidatingCodec (aka SchemaValidator)\nGlueCodec (events.Codec, wired via events.WithCodec at SNS-publish\ntime — the real Glue pair, distinct from Publisher's enqueue-time codec).\nNo-op case uses platform-events' own events.NoopCodec directly (no local duplicate)"]
         s3["s3/\nObjectStore — PresignPut · PresignGet · ComputeHash · Delete\nDeleteAllVersions (paginated, primary + replica)\nWithReplica(client, bucket) — LLD §8.7 K2 CRR erasure"]
-        metrics["metrics/\nbusiness.go — 11 series:\niam_users_provisioned_total · iam_users_deleted_total\niam_availability_changes_total\niam_signatures_uploaded_total · iam_signatures_deleted_total\niam_stale_idp_sync_skipped_total\niam_provisional_users_stale (gauge)\niam_signature_erasure_pending (gauge)\niam_signature_erasure_pending_stale (gauge)\niam_signature_erasure_failed_total{error_reason}\niam_rls_violations_total{violation_type}"]
+        metrics["metrics/  (go-arch-lint component: observability)\nbusiness.go — Enterprise Platform Observability Standard (3 tiers):\nTier 1/2 from the registry (gincommon.NewSharedCounterVec):\nplatform_duplicate_messages_total · iam_rls_violations_total{violation_type} (AddRLSViolations)\n(platform_messages_received/processed/failed_total are recorded by platform-events)\nTier 3 iam_user_profile_* (gincommon.NewCounterVec / NewGauge):\nusers_provisioned · users_deleted · availability_changes\nsignatures_uploaded · signatures_deleted · stale_idp_sync_skipped\nprovisional_users_stale (gauge) · signature_erasure_pending (gauge)\nsignature_erasure_pending_stale (gauge) · signature_erasure_failed{error_reason}\nprocessed_events_duplicates{consumer} · unknown_event_acknowledged{consumer,event_type}\nAll carry {domain=iam,service,environment}\nstandard_test.go — registration order · obsregistry.Validate · metricslint scrape"]
     end
 
-    subgraph eventschema_grp["Generated Schemas  —  internal/eventschema/"]
-        eventschema["eventschema/\nJSON Schemas derived from api/asyncapi.yaml\n(make extract-schemas)"]
+    subgraph eventschema_grp["Leaf packages  —  internal/ · api/"]
+        eventschema["eventschema/\nJSON Schemas derived from api/asyncapi.yaml\n(make extract-schemas) — 5 published embedded\n+ tenant_offboarded.json (governance only)"]
+        api_spec["api/  (go-arch-lint component: api_spec)\nembed.go — AsyncAPISpec []byte (go:embed asyncapi.yaml)\nserved by GET /asyncapi · /asyncapi.yaml"]
+        glueformat["glueformat/\nGlue wire-format header PrependHeader · StripHeader\n(publish side; consumers use events.GlueDecodeCodec)"]
     end
 
     subgraph core["Core  —  internal/core/"]
         service["service/\nUserService · AvailabilityService\nPreferencesService · LLMContextService\nProvisioningService\nvalidator.go — ValidateDisplayName · ValidatePhone\nValidateTimezone · ValidateLocale · ValidateCredentials\nValidateOOOWindow · ValidateLLMTone\nValidateContextDocuments · ValidateTemplates\n(+ ~10 more — see validator.go)"]
-        port["port/\nUserRepository · AvailabilityRepository\nPreferencesRepository · Cache\nObjectStore · EventPublisher\nProcessedEventsStore{IsProcessed,MarkProcessed} · TxRunner"]
-        domain["domain/\nUser · Availability · LLMPreferences\nNotificationPreference · LLMContext\nDomainEvent · DomainError\nUserStatus · AvailabilityStatus\nUserProvisioned · UserUpdated\nUserAvailabilityChanged · UserDeleted"]
+        port["port/\nUserRepository · AvailabilityRepository\nPreferencesRepository · Cache\nObjectStore · EventPublisher · TxRunner\n(consumer dedup: platform-events inbox.Ledger — no local port)"]
+        domain["domain/\nUser · Availability · LLMPreferences\nNotificationPreference · LLMContext\nDomainEvent · DomainError\nUserStatus · AvailabilityStatus\nUserProvisioned · UserUpdated · UserStatusChanged\nUserAvailabilityChanged · UserDeleted"]
     end
 
     subgraph pkg["Shared Packages  —  pkg/"]
@@ -36,7 +38,7 @@ graph TD
         unit["unit/\nvalidator · user_service\navailability_service · preferences_service\nprovisioning_service · llm_context_service\ndomain · port · helpers · requestctx"]
         postgres_t["postgres/\nRLS policy enforcement (testcontainers)"]
         integration["integration/\ncross-layer tests"]
-        fixtures["fixtures/\nFakeAvailabilityRepo · MockCache · FailingMockCache\nFakeTxRunner · MockContextEventPublisher\nNewUser · NewRequestContext"]
+        fixtures["fixtures/\nFakeAvailabilityRepo · MockCache · FailingMockCache\nFakeTxRunner · MockContextEventPublisher\nNewUser · NewRequestContext\nInitMetrics · TestObservabilityConfig (one gincommon identity)"]
     end
 
     main        --> http_h
@@ -49,11 +51,15 @@ graph TD
     reconciler  --> postgres
     reconciler  --> s3
     reconciler  --> metrics
+    reconciler  --> service
     http_h      --> service
     http_h      --> port
     http_h      --> requestctx
     http_h      --> metrics
+    http_h      --> api_spec
     consumer    --> service
+    consumer    --> metrics
+    consumer    --> port
     service     --> port
     service     --> domain
     service     --> requestctx
@@ -62,7 +68,10 @@ graph TD
     valkey      --> port
     eventbus    --> port
     eventbus    --> eventschema
+    eventbus    --> glueformat
+    eventbus    --> domain
     s3          --> port
+    s3          --> domain
     port        --> domain
     unit        -.->|"imports"| service
     unit        -.->|"imports"| domain

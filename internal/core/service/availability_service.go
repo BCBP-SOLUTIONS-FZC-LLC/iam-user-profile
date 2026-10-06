@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -61,8 +62,8 @@ func (s *AvailabilityService) GetAvailability(ctx context.Context, tenantID, use
 			if a != nil {
 				return a, nil
 			}
-			// Entry cached without availability (BatchGetUsers path) — fall through
-			// so the DB read below can back-fill on the next up:user write.
+			// Entry cached without availability (BatchGetUsers path) — fall
+			// through; the DB read below upgrades it with Refresh.
 		} else {
 			logCtx(ctx, s.log).Warn("cache decode failed, evicting key", "op", "get_availability", "key", userKey)
 			_ = s.cache.Delete(ctx, userKey)
@@ -85,10 +86,13 @@ func (s *AvailabilityService) GetAvailability(ctx context.Context, tenantID, use
 	}
 
 	// Back-fill up:user with the full projection so subsequent GetUser/
-	// GetAvailability calls both benefit. Failures are best-effort — the DB
-	// read already succeeded.
+	// GetAvailability calls both benefit. Refresh, not Fill: the key may
+	// already hold BatchGetUsers's availability-less entry, which Fill would
+	// never replace — every GetAvailability would then miss for a full TTL.
+	// Refresh still yields to an Invalidate tombstone. Failures are
+	// best-effort — the DB read already succeeded.
 	if data, encErr := encodeCachedUserProfile(user, avail); encErr == nil {
-		if setErr := s.cache.Set(ctx, userKey, data, cacheUserTTL()); setErr != nil {
+		if setErr := s.cache.Refresh(ctx, userKey, data, cacheUserTTL()); setErr != nil {
 			logCtx(ctx, s.log).Warn("cache set failed", "op", "get_availability", "error", setErr.Error())
 		}
 	}
@@ -99,51 +103,82 @@ func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, use
 	// Guard: ensure the target user exists before upserting. Without this, an
 	// internal caller setting availability for a provisioning-gap user surfaces
 	// a raw pgx FK violation error instead of a typed ErrUserNotFound / 404.
-	if _, err := s.users.FindByID(ctx, tenantID, userID); err != nil {
+	target, err := s.users.FindByID(ctx, tenantID, userID)
+	if err != nil {
 		return nil, err
 	}
-	effectiveStatus := input.Status
+	// FindByID returns soft-deleted rows; SoftDelete hard-deleted this user's
+	// availability row (GDPR), so writing one back would re-create erased data.
+	if target.Status == domain.UserStatusDeleted {
+		return nil, domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
+	now := time.Now().UTC()
+	oooFrom, oooUntil := input.OOOFrom, input.OOOUntil
+	// A non-ooo status with a window that has already started ends that
+	// window: keeping it would let the activation sweep (status <> 'ooo' AND
+	// ooo_from <= now()) flip the user straight back to ooo and re-route
+	// their work — e.g. a client that GETs availability, sets "available" to
+	// come back early and PUTs the rest unchanged. A window that starts in
+	// the future is a scheduled absence and is kept — but only a complete
+	// one: the activation sweep sets status=ooo, which chk_ooo_window rejects
+	// without ooo_until, so a half window failed on every sweep tick and
+	// backed the whole OOO sweep off for every tenant.
+	if input.Status != domain.AvailabilityOOO && oooFrom != nil {
+		if !oooFrom.After(now) {
+			oooFrom, oooUntil = nil, nil
+		} else if err := s.validateOOOWindow(oooFrom, oooUntil); err != nil {
+			return nil, err
+		}
+	}
+	futureOOO := input.Status == domain.AvailabilityOOO && input.OOOFrom != nil && input.OOOFrom.After(now)
 	if input.Status == domain.AvailabilityOOO {
 		if err := s.validateOOOWindow(input.OOOFrom, input.OOOUntil); err != nil {
 			return nil, err
 		}
-		// Future-dated OOO must not activate immediately (cross-service bug
-		// fix, LLD §8.6a): a delegation created ahead of its starts_at would
-		// otherwise show the user as OOO — and route work to their delegate
-		// — before the actual leave begins. Persist the window and defer
-		// activation to the forward sweep (ActivatePendingOOO), which flips
-		// status to ooo once ooo_from is reached. Enforced here regardless
-		// of what the caller (e.g. the Delegation Service) requests as
-		// status, so a caller need not itself wait for starts_at before
-		// calling this endpoint.
-		if input.OOOFrom.After(time.Now().UTC()) {
-			current, err := s.avail.FindByUserID(ctx, tenantID, userID)
-			if err != nil {
-				return nil, err
-			}
-			effectiveStatus = current.Status
-		}
 	}
-	if input.DelegateID != nil {
-		if *input.DelegateID == userID {
-			return nil, domain.NewError(domain.ErrInvalidDelegate, "delegate must not be the same user")
-		}
-		if err := s.validateDelegate(ctx, tenantID, *input.DelegateID); err != nil {
-			return nil, err
-		}
+	if input.DelegateID != nil && *input.DelegateID == userID {
+		return nil, domain.NewError(domain.ErrInvalidDelegate, "delegate must not be the same user")
 	}
 
 	avail := &domain.Availability{
 		UserID:     userID,
 		TenantID:   tenantID,
-		Status:     effectiveStatus,
-		OOOFrom:    input.OOOFrom,
-		OOOUntil:   input.OOOUntil,
+		Status:     input.Status,
+		OOOFrom:    oooFrom,
+		OOOUntil:   oooUntil,
 		DelegateID: input.DelegateID,
 		Note:       input.Note,
 	}
 
-	err := s.db.RunInTx(ctx, func(txCtx context.Context) error {
+	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
+		// Serialise with every other write to this user — a GDPR soft-delete
+		// committing after the existence check above would otherwise see this
+		// upsert re-create the availability row it just erased.
+		if _, err := s.users.LockLive(txCtx, tenantID, userID, true); err != nil {
+			return err
+		}
+		if input.DelegateID != nil {
+			// FOR SHARE on the delegate holds off a concurrent disable/delete
+			// until this commits; that write's inbound-delegate sweep then
+			// sees (and clears) the pointer set here.
+			if err := s.lockActiveDelegate(txCtx, tenantID, *input.DelegateID); err != nil {
+				return err
+			}
+		}
+		if futureOOO {
+			// Future-dated OOO must not activate immediately (cross-service
+			// bug fix, LLD §8.6a): a delegation created ahead of its starts_at
+			// would otherwise show the user as OOO — and route work to their
+			// delegate — before the leave begins. Persist the window and
+			// defer activation to the forward sweep (ActivatePendingOOO).
+			current, err := s.avail.FindByUserID(txCtx, tenantID, userID)
+			if err != nil {
+				return err
+			}
+			if err := scheduleFutureOOO(avail, current, now); err != nil {
+				return err
+			}
+		}
 		if err := s.avail.Upsert(txCtx, avail, input.ExpectedVersion); err != nil {
 			return err
 		}
@@ -158,7 +193,7 @@ func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, use
 
 	// Delete both keys: LLMContext includes AvailabilityStatus and must not serve stale
 	// 'available' to the RAG service after a user sets 'ooo'.
-	if err := s.cache.Delete(ctx,
+	if err := s.cache.Invalidate(ctx,
 		s.cache.UserKey(tenantID, userID),
 		s.cache.LLMContextKey(tenantID, userID),
 	); err != nil {
@@ -184,7 +219,7 @@ func (s *AvailabilityService) SweepExpiredOOO(ctx context.Context) (int64, error
 			return 0, err
 		}
 		for _, a := range expired {
-			_ = s.cache.Delete(ctx, s.cache.UserKey(a.TenantID, a.UserID), s.cache.LLMContextKey(a.TenantID, a.UserID))
+			_ = s.cache.Invalidate(ctx, s.cache.UserKey(a.TenantID, a.UserID), s.cache.LLMContextKey(a.TenantID, a.UserID))
 		}
 		logCtx(ctx, s.log).Warn("OOO sweep ran without event publisher — events not emitted", "reset_count", len(expired))
 		return int64(len(expired)), nil
@@ -205,7 +240,7 @@ func (s *AvailabilityService) SweepExpiredOOO(ctx context.Context) (int64, error
 	// Best-effort cache invalidation for successfully reset users. cache.Delete
 	// failures do not roll back the sweep — the short TTL will self-heal.
 	for _, a := range reset {
-		if delErr := s.cache.Delete(ctx,
+		if delErr := s.cache.Invalidate(ctx,
 			s.cache.UserKey(a.TenantID, a.UserID),
 			s.cache.LLMContextKey(a.TenantID, a.UserID),
 		); delErr != nil {
@@ -252,7 +287,7 @@ func (s *AvailabilityService) ActivatePendingOOO(ctx context.Context) (int64, er
 	// Best-effort cache invalidation for successfully updated users. cache.Delete
 	// failures do not roll back the sweep — the short TTL will self-heal.
 	for _, a := range activated {
-		if delErr := s.cache.Delete(ctx,
+		if delErr := s.cache.Invalidate(ctx,
 			s.cache.UserKey(a.TenantID, a.UserID),
 			s.cache.LLMContextKey(a.TenantID, a.UserID),
 		); delErr != nil {
@@ -268,13 +303,49 @@ func (s *AvailabilityService) ActivatePendingOOO(ctx context.Context) (int64, er
 // Called by the Delegation Service when a delegation ends — this preserves
 // whatever status the delegator had pre-delegation instead of forcing them
 // back to "available" (Gap 3 Option B fix).
-func (s *AvailabilityService) ClearDelegatePointer(ctx context.Context, tenantID, userID uuid.UUID) error {
-	if _, err := s.users.FindByID(ctx, tenantID, userID); err != nil {
+//
+// endedDelegate, when non-nil, is the delegate of the delegation that ended
+// (DelegationEnded.delegate_id): the pointer is cleared only while it still
+// points at that delegate. A DelegationEnded for an old delegation that
+// arrives after a newer one was set up (outbox/SNS latency, retry, DLQ
+// redrive) must not wipe the newer delegate. nil clears whatever is set
+// (the synchronous DEL-6 call). A pointer that is already empty, or a
+// soft-deleted user, is a no-op — no write, no event.
+func (s *AvailabilityService) ClearDelegatePointer(ctx context.Context, tenantID, userID uuid.UUID, endedDelegate *uuid.UUID) error {
+	cleared, err := retryOnVersionConflict(nil, func() (bool, error) {
+		return s.clearDelegatePointerOnce(ctx, tenantID, userID, endedDelegate)
+	})
+	if err != nil || !cleared {
 		return err
+	}
+	if cacheErr := s.cache.Invalidate(ctx,
+		s.cache.UserKey(tenantID, userID),
+		s.cache.LLMContextKey(tenantID, userID),
+	); cacheErr != nil {
+		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "delegate_pointer_clear", "error", cacheErr.Error())
+	}
+	return nil
+}
+
+func (s *AvailabilityService) clearDelegatePointerOnce(ctx context.Context, tenantID, userID uuid.UUID, endedDelegate *uuid.UUID) (bool, error) {
+	user, err := s.users.FindByID(ctx, tenantID, userID)
+	if err != nil {
+		return false, err
+	}
+	if user.Status == domain.UserStatusDeleted {
+		return false, nil
 	}
 	current, err := s.avail.FindByUserID(ctx, tenantID, userID)
 	if err != nil {
-		return err
+		return false, err
+	}
+	if current.DelegateID == nil {
+		return false, nil
+	}
+	if endedDelegate != nil && *current.DelegateID != *endedDelegate {
+		logCtx(ctx, s.log).Warn("delegate pointer not cleared: it points at a newer delegate than the ended delegation's",
+			"user_id", userID.String(), "current_delegate", current.DelegateID.String(), "ended_delegate", endedDelegate.String())
+		return false, nil
 	}
 	avail := &domain.Availability{
 		UserID:        userID,
@@ -286,8 +357,18 @@ func (s *AvailabilityService) ClearDelegatePointer(ctx context.Context, tenantID
 		Note:          current.Note,
 		RecordVersion: current.RecordVersion,
 	}
+	// Compare-and-swap on the row just read, so a concurrent PUT availability
+	// (new window, new delegate) is not overwritten with these stale values;
+	// on conflict the caller re-reads and re-decides.
+	version := current.RecordVersion
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
-		if err := s.avail.Upsert(txCtx, avail, nil); err != nil {
+		// The version-pinned upsert still INSERTs when the row is gone, so a
+		// soft-delete committing since the reads above would get its erased
+		// availability row back. The lock makes that a not-found instead.
+		if _, err := s.users.LockLive(txCtx, tenantID, userID, true); err != nil {
+			return err
+		}
+		if err := s.avail.Upsert(txCtx, avail, &version); err != nil {
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
@@ -295,16 +376,10 @@ func (s *AvailabilityService) ClearDelegatePointer(ctx context.Context, tenantID
 		}
 		return nil
 	})
-	if err != nil {
-		return err
+	if errors.Is(err, domain.ErrUserNotFound) {
+		return false, nil // deleted meanwhile: nothing left to clear
 	}
-	if cacheErr := s.cache.Delete(ctx,
-		s.cache.UserKey(tenantID, userID),
-		s.cache.LLMContextKey(tenantID, userID),
-	); cacheErr != nil {
-		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "delegate_pointer_clear", "error", cacheErr.Error())
-	}
-	return nil
+	return err == nil, err
 }
 
 // validateOOOWindow enforces that until is after from and the window does not
@@ -323,12 +398,49 @@ func (s *AvailabilityService) validateOOOWindow(from, until *time.Time) error {
 	return nil
 }
 
-func (s *AvailabilityService) validateDelegate(ctx context.Context, tenantID, delegateID uuid.UUID) error {
-	delegate, err := s.users.FindByID(ctx, tenantID, delegateID)
-	if err != nil {
+// scheduleFutureOOO decides the stored status for a future-dated OOO window.
+// The row holds one window, so while an absence is in progress:
+//   - a new window that starts no later than the current one ends extends
+//     the absence (status stays ooo, from the current start to the later end);
+//   - a window starting after the current one ends cannot be stored without
+//     dropping the current window's end — the user would stay ooo, with work
+//     routed to the new delegate, through the gap — so it is rejected (409)
+//     until the current absence is over.
+//
+// Otherwise the current status is kept (ooo whose window already ended counts
+// as available — the expiry sweep just has not run yet).
+func scheduleFutureOOO(avail, current *domain.Availability, now time.Time) error {
+	activeOOO := current.Status == domain.AvailabilityOOO && current.OOOUntil != nil && current.OOOUntil.After(now)
+	if !activeOOO {
+		avail.Status = current.Status
+		if avail.Status == domain.AvailabilityOOO {
+			avail.Status = domain.AvailabilityAvailable
+		}
+		return nil
+	}
+	if avail.OOOFrom.After(*current.OOOUntil) {
+		return domain.NewError(domain.ErrOOOWindowConflict,
+			"user is out of office until "+current.OOOUntil.UTC().Format(time.RFC3339)+"; a later separate absence can be scheduled once it ends")
+	}
+	avail.Status = domain.AvailabilityOOO
+	avail.OOOFrom = current.OOOFrom
+	if current.OOOUntil.After(*avail.OOOUntil) {
+		avail.OOOUntil = current.OOOUntil
+	}
+	return nil
+}
+
+// lockActiveDelegate locks the delegate's row FOR SHARE and requires it to be
+// active. Must run inside the write's transaction.
+func (s *AvailabilityService) lockActiveDelegate(txCtx context.Context, tenantID, delegateID uuid.UUID) error {
+	status, err := s.users.LockLive(txCtx, tenantID, delegateID, false)
+	if errors.Is(err, domain.ErrUserNotFound) {
 		return domain.NewError(domain.ErrInvalidDelegate, "delegate not found in tenant")
 	}
-	if delegate.Status != domain.UserStatusActive {
+	if err != nil {
+		return err
+	}
+	if status != domain.UserStatusActive {
 		return domain.NewError(domain.ErrInvalidDelegate, "delegate user is not active")
 	}
 	return nil

@@ -11,6 +11,17 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// refreshScript replaces a key's value unless it holds the invalidation
+// tombstone (ARGV[1]) — SET with neither NX nor XX semantics, but atomic with
+// the tombstone check.
+var refreshScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return 0
+end
+redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+return 1
+`)
+
 // rateLimitScript atomically increments a counter and sets its expiry on first
 // write. Returns {count, remaining_pttl_ms} so callers can compute X-RateLimit-Reset
 // without a second round-trip.
@@ -62,6 +73,19 @@ func NewFromClient(client *redis.Client) *Cache {
 	return &Cache{client: client}
 }
 
+// tombstone is the value Invalidate writes in place of an entity cache entry.
+// It is never a valid JSON cache payload, so it cannot collide with one.
+const tombstone = "\x00up:invalidated"
+
+// tombstoneTTL bounds how long a just-invalidated key refuses read-through
+// fills. It must exceed the longest window between a reader's first database
+// read and its Fill: GetLLMContext issues three sequential reads, each its own
+// transaction under a 5 s statement timeout, plus pool-acquire waits that no
+// statement timeout bounds — 15 s was reachable. After it expires the next
+// reader caches the post-write row. The cost is a cache miss for this long
+// after each write to the key.
+const tombstoneTTL = 60 * time.Second
+
 func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
 	val, err := c.client.Get(ctx, key).Bytes()
 	if err != nil {
@@ -69,6 +93,9 @@ func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
 			return nil, nil
 		}
 		return nil, err
+	}
+	if string(val) == tombstone {
+		return nil, nil
 	}
 	return val, nil
 }
@@ -83,7 +110,7 @@ func (c *Cache) MGet(ctx context.Context, keys []string) ([][]byte, error) {
 		if v == nil {
 			continue
 		}
-		if s, ok := v.(string); ok {
+		if s, ok := v.(string); ok && s != tombstone {
 			out[i] = []byte(s)
 		}
 	}
@@ -96,6 +123,31 @@ func (c *Cache) Set(ctx context.Context, key string, value []byte, ttl time.Dura
 
 func (c *Cache) SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
 	return c.client.SetNX(ctx, key, value, ttl).Result()
+}
+
+// Fill implements port.Cache: SET NX, so neither a live entry nor a tombstone
+// is overwritten.
+func (c *Cache) Fill(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	return c.client.SetNX(ctx, key, value, ttl).Err()
+}
+
+// Refresh implements port.Cache: replace unless tombstoned, atomically.
+func (c *Cache) Refresh(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	return refreshScript.Run(ctx, c.client, []string{key}, tombstone, value, ttl.Milliseconds()).Err()
+}
+
+// Invalidate implements port.Cache: one pipelined SET of a tombstone per key.
+func (c *Cache) Invalidate(ctx context.Context, keys ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	_, err := c.client.Pipelined(ctx, func(p redis.Pipeliner) error {
+		for _, k := range keys {
+			p.Set(ctx, k, tombstone, tombstoneTTL)
+		}
+		return nil
+	})
+	return err
 }
 
 func (c *Cache) Delete(ctx context.Context, keys ...string) error {

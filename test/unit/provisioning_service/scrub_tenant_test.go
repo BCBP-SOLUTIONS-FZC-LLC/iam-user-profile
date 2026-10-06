@@ -166,7 +166,10 @@ func TestScrubTenant_EmitsUserDeletedPerUser(t *testing.T) {
 
 	deleted := map[string]int{}
 	for _, e := range pub.Events() {
-		require.Equal(t, domain.EventUserDeleted, e.Type, "no delegates configured — only UserDeleted expected")
+		if e.Type == domain.EventUserStatusChanged {
+			continue // one per user, alongside its UserDeleted
+		}
+		require.Equal(t, domain.EventUserDeleted, e.Type, "no delegates configured — only UserDeleted (+ UserStatusChanged) expected")
 		deleted[e.Subject]++
 	}
 	require.Len(t, deleted, len(ids))
@@ -211,7 +214,8 @@ func TestScrubTenant_J1SweepEmitsAvailabilityChangedForLiveDelegator(t *testing.
 		}
 	}
 	assert.Equal(t, 3, types[domain.EventUserDeleted])
+	assert.Equal(t, 3, types[domain.EventUserStatusChanged], "one per deleted user")
 	assert.Equal(t, 1, types[domain.EventUserAvailabilityChanged])
-	assert.Len(t, pub.Events(), 4)
+	assert.Len(t, pub.Events(), 7)
 	assert.Nil(t, availRepo.Avails[delegator].DelegateID)
 }

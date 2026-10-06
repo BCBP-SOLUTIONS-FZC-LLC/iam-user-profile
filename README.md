@@ -42,7 +42,7 @@ This service **centralises** all mutable user profile data so every platform ser
 ## API overview
 
 All endpoints require `x-user-id` and `x-tenant-id` headers injected by the API gateway.  
-Base path: `/api/v1` · Developer tools (non-production only): Swagger UI at `GET /swagger/*any` · AsyncAPI viewer at `GET /asyncapi`
+Base path: `/api/v1` · Developer tools (outside `prod`, or `DOCS_ENABLED=true` + `DOCS_AUTH_TOKEN` in `prod`): Swagger UI at `GET /swagger/*any` · AsyncAPI viewer at `GET /asyncapi` (raw spec: `GET /asyncapi.yaml`) · Probes: `GET /healthz`, `GET /readyz` · Metrics: `GET /metrics` on `METRICS_PORT`
 
 ### User profile
 
@@ -57,7 +57,7 @@ Base path: `/api/v1` · Developer tools (non-production only): Swagger UI at `GE
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/users/:id/availability` | Get current availability status |
-| `PUT` | `/users/:id/availability` | Set status (`available` / `busy` / `ooo` with window) |
+| `PUT` | `/users/:id/availability` | Set status (`available` / `busy` / `ooo` with window). A future-dated window is scheduled, not activated; a window must be complete (`ooo_from` + `ooo_until`) — half windows are rejected; while an absence is in progress a separate later window returns `409 ooo_window_conflict` |
 
 ### LLM preferences
 
@@ -77,11 +77,13 @@ Base path: `/api/v1` · Developer tools (non-production only): Swagger UI at `GE
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/users/:id/signature` | Request presigned S3 PUT URL (rate-limited 10/burst) |
+| `POST` | `/users/:id/signature` | Request presigned S3 PUT URL (rate-limited 10/min per caller); `expires_in` reports the URL's real lifetime (`S3_PRESIGN_EXPIRY_SECONDS`, 30–900) |
 | `PUT` | `/users/:id/signature` | Confirm upload (server-side SHA-256 verification) |
 | `DELETE` | `/users/:id/signature` | Soft-delete + async S3 cleanup |
 
 ### Internal (service-to-service only — requires `iam-system` role)
+
+Reachable only from the in-cluster callers admitted by the Helm `networkPolicy.internalCallers` allow-list (the gateway route blocks `/api/v1/internal`), and every route also checks the `iam-system` role.
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -91,6 +93,7 @@ Base path: `/api/v1` · Developer tools (non-production only): Swagger UI at `GE
 | `GET` | `/internal/users/:id/llm-context` | Composed LLM context snapshot (consumed by RAG service) |
 | `GET` | `/internal/users/:id/signature` | Presigned GET URL (consumed by Approver service) |
 | `PUT` | `/internal/users/:id/availability` | Admin/system availability override |
+| `DELETE` | `/internal/users/:id/availability/delegate` | Clear the delegate pointer (status/window kept); optional `?delegate_id=` clears only if the pointer still names that delegate. `204`, idempotent |
 
 ---
 
@@ -111,18 +114,18 @@ All write endpoints collect **all** field errors before responding. Validation f
 
 | Field | Rule | Error codes |
 |-------|------|-------------|
-| `display_name` | 1–255 chars, no control characters | `required` · `too_long` · `invalid_chars` |
+| `display_name` | 1–200 chars, no control characters | `required` · `too_long` · `invalid_chars` |
 | `email` | RFC 5322, lowercase only, max 254 chars, TLD ≥ 2 chars. IdP is source of truth — validated on ingest from the IdP but not user-mutable here. | `required` · `too_long` · `invalid_format` · `not_lowercase` · `invalid_tld` |
 | `phone` | E.164 format (`+` followed by 7–15 digits, no spaces/dashes) or empty | `invalid_format` |
 | `timezone` | Non-empty valid IANA timezone name (e.g. `America/New_York`) | `invalid_timezone` |
 | `locale` | BCP-47 tag (e.g. `en-US`, `zh-Hans-CN`) or empty | `invalid_locale` |
 | `username` | 3–64 chars, lowercase alphanumeric + `_` and `-` only (no spaces, no unicode). Immutable from IdP — normalised to lowercase on ingest. | `too_short` · `too_long` · `invalid_format` |
-| `credentials.*` | Comma-separated list; each item 1–100 chars, `[a-zA-Z0-9\-/(). ]` only (e.g. `AWS-SAA, GCP-Associate`) | `invalid_item` · `item_too_long` · `invalid_chars` |
-| `ooo_from` / `ooo_until` | Both required when `status=ooo`; `until` must be after `from`; window ≤ 180 days | `required` · `invalid_window` · `window_too_large` |
-| `writing_tone` | One of `formal`, `casual`, `technical`, `conversational` or empty | `invalid_tone` |
+| `credentials` | Map of ≤ 32 keys (each key ≤ 64 chars); each value a comma-separated list, each item 1–64 chars, `[a-zA-Z0-9\-/(). ]` only (e.g. `AWS-SAA, GCP-Associate`) | `too_many_keys` · `key_too_long` · `invalid_item` · `item_too_long` · `invalid_chars` |
+| `ooo_from` / `ooo_until` | Both required when `status=ooo`; `until` must be after `from`; window ≤ 180 days. With a non-`ooo` status, a window that has already started is dropped and a future one must be complete (half windows → `422 invalid_ooo_window`) | `required` · `invalid_window` · `window_too_large` |
+| `writing_tone` | One of `formal`, `technical`, `concise`, `persuasive`, `neutral` or empty | `invalid_tone` |
 | `sha256` | Exactly 64 lowercase hex characters (SHA-256); field on `ConfirmSignatureRequest` (previously `signature_image_hash`) | `invalid_hash` |
 | `byte_size` | Integer, `1..1_048_576`; required on `PresignRequest` — server rejects mismatched uploads | `required` · `out_of_range` |
-| `object_key` | Must start with `<tenant_id>/` prefix | `invalid_key` |
+| `object_key` | Must be exactly the key presign issued for this user: `<tenant_id>/<user_id>/signature` | `invalid_key` |
 | `context_documents` | ≤ 10 items; each item ≤ 1000 characters; no null entries | `too_many_items` · `item_too_long` |
 | `templates` | ≤ 20 items; each item ≤ 500 characters; no null entries | `too_many_items` · `item_too_long` |
 
@@ -136,32 +139,40 @@ Clean Architecture — dependencies point inward; outer layers never import inne
 
 ```
 iam-user-profile/
-├── cmd/server/                        # Composition root: wiring, pool setup, middleware, graceful shutdown
+├── cmd/
+│   ├── server/                        # Composition root: wiring, pool setup, middleware, DLQ preflight, graceful shutdown
+│   └── reconciler/                    # Signature-erasure CronJob (LLD §8.7 K2); pushes its metrics to the Pushgateway
 ├── internal/
 │   ├── core/
 │   │   ├── domain/                    # Entities, value objects, domain errors (no external deps)
 │   │   ├── port/                      # Interfaces: UserRepository, Cache, ObjectStore, EventPublisher, …
 │   │   └── service/                   # Use cases + pure input validators (ValidateDisplayName, ValidatePhone, …)
 │   ├── eventschema/                   # Generated JSON Schemas (`make extract-schemas`) — read by schema-gov validate
+│   ├── glueformat/                    # Glue wire-format header (prepend/strip) behind the publish-side GlueCodec
 │   └── adapter/
 │       ├── inbound/
 │       │   ├── http/                  # Gin handlers, DTOs, middleware; also serves /asyncapi and /swagger UI
-│       │   └── consumer/              # SQS consumers — TenantOffboarded → ScrubTenant; DelegationEnded → ClearDelegatePointer; handleWithMetrics wrapper emits Tier 1 platform_* metrics for all consumers
+│       │   └── consumer/              # SQS consumers — TenantOffboarded → ScrubTenant; DelegationEnded → ClearDelegatePointer; dedup via platform-events inbox.Handler, Glue decode via events.GlueDecodeCodec, DLQ via events.WithDLQForwarding (consumer metrics are recorded by platform-events)
 │       └── outbound/
-│           ├── postgres/              # Repository implementations + golang-migrate migrations + MaintenanceSweeper
+│           ├── postgres/              # Repository implementations + migrations/ (single 000001_schema) + MaintenanceSweeper (rls_violation_log); DSN/system-pool config over pgcommon.ConfigFromEnv
 │           ├── valkey/                # Cache (go-redis/v9)
 │           ├── eventbus/              # ValidatingCodec (aka SchemaValidator) → Publisher (transactional outbox, plain JSON); GlueCodec/NoopCodec used later, at SNS-publish time via events.WithCodec
 │           ├── s3/                    # Signature object store (aws-sdk-go-v2)
-│           └── metrics/               # Tier 1 platform_* + Tier 2 iam_* + Tier 3 iam_user_profile_* Prometheus counters (Enterprise Platform Observability Standard)
+│           └── metrics/               # Registry-shared Tier 1/2 + Tier 3 iam_user_profile_* collectors, all built by platform-gincommon (Enterprise Platform Observability Standard); standard_test.go pins the registration order and writes the scrape metricslint checks
 ├── pkg/requestctx/                    # Typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}
 ├── api/
-│   ├── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas, plus the one inbound TenantOffboarded subscription (tagged `published`/`consumed`)
+│   ├── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas, plus the two consumed messages, TenantOffboarded and DelegationEnded (tagged `published`/`consumed`)
 │   └── embed.go                       # `//go:embed asyncapi.yaml` → AsyncAPISpec []byte, so GET /asyncapi(.yaml) work from the compiled binary alone — the Dockerfile's distroless stage never copies the source tree in
 ├── docs/
 │   ├── swagger/                       # Auto-generated Swaggo output (checked in)
 │   ├── architecture/                  # README + mermaid/*.mmd source diagrams
+│   ├── observability/                 # Observability standard as implemented here: README, generated metric-registry.md, migration.md, runbooks.md
 │   └── lld/                           # Low-Level Design — the runtime contract in full
-├── deploy/helm/                       # Helm chart; supports classic Ingress and Envoy Gateway HTTPRoute
+├── deploy/
+│   ├── helm/                          # Helm chart: Deployment, signature-erasure CronJob, ServiceMonitor (honorLabels), PrometheusRule; classic Ingress or Envoy Gateway HTTPRoute
+│   ├── monitoring/                    # README (incl. enabling RPS autoscaling), flat copies of the alert rules (app-alerts.yml — same 18 rules as the PrometheusRule), schema-registry alerts, prometheus-adapter HPA rule
+│   └── iam/                           # Reference IRSA policies — policy.json (server) + reconciler-policy.json (CronJob), v1.4 — Terraform snippet, rollout notes
+├── .github/scripts/                   # CI scripts — incl. metricslint.sh, metrics-inventory.py, check-metric-naming.sh, metrics-registry-lint.sh (make metrics-lint)
 ├── scripts/                           # Local dev + build tooling only (governance lives in platform-schemagov)
 └── test/
     ├── unit/                          # Fast unit tests — no Docker required
@@ -180,26 +191,27 @@ Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, 
 |---------|-----------|
 | `core/domain` | Nothing outside itself |
 | `core/port` | `core/domain` only |
-| `core/service` | `core/domain` + `core/port` |
-| `adapter/*` | Implements `core/port`; nothing in `core/` imports `adapter/` |
+| `core/service` | `core/domain` + `core/port` + `pkg/requestctx` |
+| `adapter/*` | Implements `core/port`; nothing in `core/` imports `adapter/`. Inbound and outbound adapters never import each other — shared logic goes through `core/port` or a leaf package (`eventschema`, `glueformat`, the `api/` embed) |
 
 ### Storage and messaging
 
 | Concern | Technology | Notes |
 |---------|-----------|-------|
 | **Primary store** | PostgreSQL 17 | Row-Level Security on every table; GUC `app.user_id` / `app.tenant_id` set per transaction |
-| **Cache** | Valkey (Redis-compatible) | User profiles cached 5 min ± 30 s jitter; invalidated on write |
+| **Cache** | Valkey (Redis-compatible) | User profiles cached 5 min ± 30 s jitter. A write invalidates by writing a 60 s **tombstone**; read-through misses use `Fill` (SET NX) and upgrades use `Refresh` (replace unless tombstoned), so a slow reader can never re-cache data older than a committed write |
 | **Events** | AWS SNS + transactional outbox | `platform-events` — outbox runner polls every 500 ms |
-| **Signature storage** | AWS S3 | Tenant-scoped prefix `<tenant_id>/`; presigned PUT URLs expire in 300 s |
-| **Message queue** | AWS SQS | One active inbound subscription — `tenant-lifecycle-user-profile-q` (`TenantOffboarded` from the Realm Provisioner's `iam.tenant.events`), driving the tenant-wide GDPR scrub |
+| **Signature storage** | AWS S3 | One object per user, `<tenant_id>/<user_id>/signature`; presigned URLs expire after `S3_PRESIGN_EXPIRY_SECONDS` (default 300, allowed 30–900); a new upload is refused (`409 signature_erasure_pending`) while the previous one is being erased |
+| **Message queue** | AWS SQS | Two inbound subscriptions — `tenant-lifecycle-user-profile-q` (`TenantOffboarded` from the Realm Provisioner's `iam.tenant.events`, driving the tenant-wide GDPR scrub) and `delegation-ended-user-profile-q` (`DelegationEnded` from `iam.delegation.events`, clearing stale delegate pointers). Both need a RedrivePolicy DLQ: the consumers forward malformed and over-`SQS_MAX_RECEIVE_COUNT` messages there, and `cmd/server` refuses to start without one |
+| **Consumer dedup** | PostgreSQL `processed_events` | platform-events' `inbox` ledger, one `inbox.Store` per consumer; pruned by `inbox.Store.Prune` from the 24 h maintenance sweep |
 
 ### Shared library dependencies
 
 | Library | Version | Purpose |
 |---------|---------|---------|
-| `platform-gincommon` | v1.3.0 | HTTP middleware, Zap logging (`logger.NewLogger`), OTel tracing (`InitTracingFromEnv`), Prometheus registry (`MetricsRegisterer`) — all logs/metrics/traces route through this library only |
-| `platform-pgcommon` | v1.3.0 | pgx/v5 pool (`NewPool`, `ConfigFromEnv`), RLS GUC injection, migrations, error helpers (`IsUniqueViolation`, `ConstraintName`, `IsConnectionException`, etc.) — all DB connections/config/operations route through this library only |
-| `platform-events` | v1.4.0 | Transactional outbox (`outbox.Enqueue`, `outbox.Runner`), SNS publisher (`events.NewSNSPublisher`), SQS consumer (`events.NewSQSConsumerWithClient`), codec (`events.Codec`, `events.NoopCodec`) — all event/outbox operations route through this library only |
+| `platform-gincommon` | v1.6.0 | HTTP middleware, Zap logging (`logger.NewLogger`), OTel tracing (`InitTracingWithConfig`, `NewSpanTracer` for pgx query spans), metrics (`NewSharedCounterVec` for registry Tier 1/2, `NewCounterVec`/`NewGauge` for Tier 3, `MetricsHandler` for `/metrics`) — all logs/metrics/traces route through this library only |
+| `platform-pgcommon/v2` | v2.0.0 | pgx/v5 pool (`NewPool`, `ConfigFromEnv` — incl. `PG_STATEMENT_TIMEOUT`/`PG_LOCK_TIMEOUT`, applied per transaction with `SET LOCAL`), `MigrationDSNFromEnv`, RLS GUC injection, migrations, pool/query metrics (`pgmetrics.InitWithIdentity`), error helpers (`IsUniqueViolation`, `ConstraintName`, `IsConnectionException`, `IsInsufficientResources`, `IsOperatorIntervention`, `IsQueryCanceled`, `IsLockNotAvailable`, `IsSystemError`, `IsPoolClosed`) — all DB connections/config/operations route through this library only |
+| `platform-events/v2` | v2.1.0 | Transactional outbox (`outbox.Enqueue`, `outbox.Runner`), SNS publisher (`events.NewSNSPublisher`), SQS consumer (`events.NewSQSConsumerWithClient`, `events.GlueDecodeCodec`), consumer dedup (`inbox.Store`, `inbox.Handler`, `Store.Prune`), DLQ forwarding (`events.NewSQSDLQPublisherWithClient`, `events.WithDLQForwarding`, `ResolveDLQ` preflight), env config (`config.LoadSQS`/`LoadOutbox`/`LoadSNS`), metrics (`events.InitMetrics`), codec (`events.Codec`, `events.NoopCodec`) — all event/outbox/dedup operations route through this library only |
 
 ---
 
@@ -207,7 +219,7 @@ Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, 
 
 ### 1. Synchronous outbound calls (this service → other services)
 
-Read endpoints (`GET /users/:id`, `GET /users:batch`, `GET /users/:id/availability`, `GET /users/:id/llm-context`, `GET /users/:id/signature`) have **no** synchronous cross-service dependency — Postgres + Valkey only.
+Read endpoints (`GET /users/:id`, `POST /users:batch`, `GET /users/:id/availability`, `GET /internal/users/:id/llm-context`) have **no** synchronous cross-service dependency — Postgres + Valkey only; `GET /internal/users/:id/signature` additionally presigns locally with the S3 SDK (no S3 round trip).
 
 | Operation | Dependency | Adapter package | Posture | On failure |
 |---|---|---|---|---|
@@ -221,9 +233,9 @@ Read endpoints (`GET /users/:id`, `GET /users:batch`, `GET /users/:id/availabili
 |---|---|---|
 | **RAG & Generation Service** | `GET /internal/users/:id/llm-context` | Fetch personalised LLM context (model, tone, templates, context docs) for system-prompt assembly |
 | **Approver Service** | `GET /internal/users/:id/signature` | Fetch presigned S3 URL to render the user's signature in approval documents |
-| **Delegation Service** | `GET /users/:id/availability`, `PUT /internal/users/:id/availability`, `DELETE /internal/users/:id/availability/delegate` | OOO pre-flight check; set delegator to OOO with delegate pointer; clear delegate pointer on delegation end |
+| **Delegation Service** | `GET /users/:id/availability`, `PUT /internal/users/:id/availability`, `DELETE /internal/users/:id/availability/delegate?delegate_id=` | OOO pre-flight check; set delegator to OOO with delegate pointer; clear delegate pointer on delegation end (conditional on the ended delegate) |
 | **Event Consumer** (`iam-event-consumer`) | `POST /internal/users`, `PATCH /internal/users/:id`, `DELETE /internal/users/:id` | Keycloak webhook bridge — provisions, patches, and soft-deletes user rows based on Keycloak events (`REGISTER`, `USER-UPDATE`, `USER-DELETE`) |
-| **Realm Provisioner** | — (event producer only) | Publishes `TenantOffboarded` on `iam-tenant-events`; this service consumes it to run tenant-wide GDPR PII scrub (`ScrubTenant`) |
+| **Realm Provisioner** | — (event producer only) | Publishes `TenantOffboarded` on `iam.tenant.events`; this service consumes it to run tenant-wide GDPR PII scrub (`ScrubTenant`) |
 
 ### 3. Async event dependencies
 
@@ -241,18 +253,19 @@ Read endpoints (`GET /users/:id`, `GET /users:batch`, `GET /users/:id/availabili
 | **Audit Log Service** | `user-audit-q` | All 5 event types (no filter) | Immutable audit trail |
 | **AuthZ Enrichment** | `user-authz-q` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` | Cache invalidation for authorization context |
 | **Workflow Service** | `user-wf-q` | `UserAvailabilityChanged`, `UserDeleted` | Task rerouting on OOO; safety-net on user deletion |
-| **Delegation Service** | `delegation-cascade-q` | `UserStatusChanged` | Ends active delegations where the disabled user is the delegate |
+| **Delegation Service** | `delegation-cascade-q` | `UserUpdated`, `UserStatusChanged` — both during the cutover; narrows to `UserStatusChanged` once iam-delegation reacts to it (`scripts/init-floci.sh`) | Ends active delegations where the disabled user is the delegate (`new_status=disabled`) |
 
 ### 4. Infrastructure dependencies
 
 | System | Role |
 |---|---|
 | **PostgreSQL** (`iam_user_profile` DB, PgBouncer transaction pooling) | Primary store — `users`, `user_availability`, `llm_preferences`, `notification_preferences`, `outbox_events`, `processed_events`; `FORCE ROW LEVEL SECURITY` on all tenant-scoped tables |
-| **Valkey** (Redis-compatible) | Profile cache (`up:user:{tenant}:{user}`, 300 s ± jitter); LLM context cache; notification prefs cache; presign rate-limit counters |
-| **AWS SNS** | `iam-user-events` topic — 5 event types published via transactional outbox + `platform-events` v1.4.0 |
+| **Valkey** (Redis-compatible) | Profile cache (`up:user:{tenant}:{user}`, 300 s ± jitter, 60 s tombstones on invalidation); LLM context cache; notification prefs cache; presign rate-limit counters (per-replica fallback when Valkey is down); provisioning `Idempotency-Key` replay cache |
+| **AWS SNS** | `iam-user-events` topic — 5 event types published via transactional outbox + `platform-events/v2` v2.1.0 |
 | **AWS SQS** | `tenant-lifecycle-user-profile-q` + DLQ (inbound, TenantOffboarded); `delegation-ended-user-profile-q` + DLQ (inbound, DelegationEnded) |
 | **AWS S3** | Signature object store — presigned PUT/GET, versioned deletion for GDPR reconciler; optional CRR replica bucket |
 | **AWS Glue Schema Registry** | `iam-events` registry — 5 schemas (`UserProvisioned`, `UserUpdated`, `UserStatusChanged`, `UserAvailabilityChanged`, `UserDeleted`); wire-format validation at publish time |
+| **Shared Envoy Gateway** (platform) | **Required security control, configured outside this repo:** strips any client-supplied `x-user-id`, `x-tenant-id` and `x-tenant-roles` headers and sets them from validated JWT claims before forwarding. This service performs no JWT validation and trusts those headers. This is an accepted infrastructure dependency. Defence in depth here: `/api/v1/internal/*` is not routed by the chart's HTTPRoute, the chart's NetworkPolicy admits direct (non-gateway) traffic only from the `networkPolicy.internalCallers` allow-list, and every internal route also requires the `iam-system` role. |
 
 ---
 
@@ -264,9 +277,9 @@ This section is for **platform service authors** who need to read user profile d
 
 Every caller must:
 
-1. Run on the **internal service mesh** (mTLS + NetworkPolicy). Public internet cannot reach `/internal/*`.
+1. Run in-cluster **and be listed in the chart's `networkPolicy.internalCallers`** allow-list (defaults: `iam-event-consumer`, `iam-delegation`, `iam-org-membership` — add the RAG and Approver services when they call the internal routes). The public gateway never routes `/internal/*`.
 2. Forward `x-user-id`, `x-tenant-id`, and `x-tenant-roles` headers — populated by your own middleware from the incoming request context.
-3. Add `x-tenant-roles: iam-system` **only** on internal write calls (`POST /internal/users`, etc.). This role is reserved for the event consumer and the Delegation service.
+3. Add `x-tenant-roles: iam-system` **only** on `/internal/*` calls. Any pod the NetworkPolicy admits can claim it, which is why the allow-list must stay limited to the real internal callers.
 
 ### 2. HTTP client setup
 
@@ -404,17 +417,17 @@ x-tenant-roles: iam-system
 {
   "user_id":       "a1b2c3d4-...",
   "signature_url": "https://s3.amazonaws.com/...?X-Amz-Signature=...",
-  "sha256":        "e3b0c44...",
+  "signature_image_hash": "e3b0c44...",
   "updated_at":    "2026-06-19T10:30:00Z"
 }
 ```
 
 - 404 means the user has not uploaded a signature yet — render a placeholder.
-- URL expires in 300 s (fixed server-side, no longer echoed in the response). Fetch a fresh URL per document render; do not cache the presigned URL.
+- URL expires after `S3_PRESIGN_EXPIRY_SECONDS` (default 300 s; not echoed in this response). Fetch a fresh URL per document render; do not cache the presigned URL.
 - `updated_at` reflects the last confirm-upload timestamp — use it to invalidate any caller-side rendering cache.
-- Verify `sha256` client-side if tamper detection is required for the approval record.
+- Verify `signature_image_hash` (SHA-256) client-side if tamper detection is required for the approval record.
 
-**Upload path fields (public `POST /users/:id/signature`):** the presign request now requires `byte_size` (integer, `1..1_048_576`) — the server rejects uploads that do not match this declared size, so the caller must know the byte length before requesting a URL. The presign response uses `expires_in` (seconds); the previous `expires_in_seconds` and `max_file_size_bytes` fields have been removed. On the confirm call (`PUT /users/:id/signature`), the SHA-256 hash field is `sha256` (previously `signature_image_hash`).
+**Upload path fields (public `POST /users/:id/signature`):** the presign request now requires `byte_size` (integer, `1..1_048_576`) — the server rejects uploads that do not match this declared size, so the caller must know the byte length before requesting a URL. The presign response's `expires_in` (seconds) is the URL's real lifetime, `S3_PRESIGN_EXPIRY_SECONDS`; the previous `expires_in_seconds` and `max_file_size_bytes` fields have been removed. On the confirm call (`PUT /users/:id/signature`), the SHA-256 hash field is `sha256` (previously `signature_image_hash`).
 
 ### 7. Delegation service — OOO with delegation
 
@@ -444,13 +457,17 @@ Content-Type:   application/json
 
 This ordering guarantees no `DelegationStarted` event without a matching `user_availability` record.
 
+Scheduling rules: a future `ooo_from` stores the window without activating it (the OOO sweep activates it); a window that starts no later than the current absence ends extends it, while one starting after it ends returns `409 ooo_window_conflict` until the current absence is over. The write locks the user's row (`UserRepository.LockLive`, `FOR NO KEY UPDATE`) and the delegate's row `FOR SHARE`, so a concurrent disable/delete of either cannot interleave.
+
+When a delegation ends, clear the pointer with `DELETE /api/v1/internal/users/:id/availability/delegate?delegate_id=<ended delegate>` — with `delegate_id` the clear is skipped if a newer delegation has already set a different delegate.
+
 ### 8. Event Consumer (Keycloak provisioning)
 
 The IAM event consumer calls these endpoints on Keycloak webhook events:
 
 | Keycloak event | Endpoint | Notes |
 |----------------|----------|-------|
-| `user.created` | `POST /internal/users` | Idempotent — safe to replay |
+| `user.created` | `POST /internal/users` | Idempotent — safe to replay. Send `Idempotency-Key` (≤ 128 chars): the first 200 is replayed for 24 h, the same key with a different body returns `422 idempotency_key_reuse`, and a concurrent in-flight duplicate `409 duplicate_request`. Body `tenant_id` must equal `x-tenant-id` (`400 tenant_mismatch`). A brand-new user is created with `UserRepository.Insert` (insert-if-absent), so a concurrent create wins instead of being overwritten |
 | `user.updated` | `PATCH /internal/users/:id` | Only fields present in payload are updated; `_overridden` flags respected. Optional `event_time` (RFC 3339) enables a recency guard — when supplied, the PATCH is idempotent-skipped if `event_time <= users.last_idp_sync_at`, so replayed or out-of-order Keycloak webhooks cannot overwrite a newer sync. |
 | `user.deleted` | `DELETE /internal/users/:id` | GDPR PII scrub + soft-delete |
 
@@ -481,11 +498,11 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
 
 | Event type | Data fields | When to consume |
 |------------|---------------|-----------------|
-| `UserProvisioned` | `user_id`, `email`, `username` | Seed user records in other services (Audit, AuthZ cache warmup) |
+| `UserProvisioned` | `user_id`, `email`, `username?`, `source`, `created_at` | Seed user records in other services (Audit, AuthZ cache warmup) |
 | `UserUpdated` | `user_id`, `changed_fields[]`, `email?`, `status?` | Invalidate downstream caches; re-enrich AuthZ context if `email` is present in the data |
-| `UserStatusChanged` | `user_id`, `previous_status`, `new_status` | React to user status transitions — `delegation-cascade-q` subscribes to this event type only |
-| `UserAvailabilityChanged` | `user_id`, `status`, `delegate_user_id?` | Trigger workflow reassignment; update routing tables |
-| `UserDeleted` | `user_id` | Hard-delete or anonymise references in your own tables |
+| `UserStatusChanged` | `user_id`, `previous_status`, `new_status` | React to a specific status transition (e.g. end delegations on `new_status=disabled`) without inspecting `UserUpdated.changed_fields` |
+| `UserAvailabilityChanged` | `user_id`, `status`, `ooo_from?`, `ooo_until?`, `delegate_user_id?` | Trigger workflow reassignment; update routing tables |
+| `UserDeleted` | `user_id`, `deleted_at` | Hard-delete or anonymise references in your own tables |
 
 **Envelope shape (SNS → SQS):**
 
@@ -513,7 +530,7 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
 
 **Idempotency:** The `id` field is a UUID v7. Record `(id, consumer_name)` in a `processed_events` table and skip duplicates — the outbox uses at-least-once delivery.
 
-> This section covers the direction you'll integrate with most: subscribing to what this service publishes. For completeness, this service also has exactly one *inbound* subscription of its own — `TenantOffboarded` on `iam.tenant.events` (produced by the Realm Provisioner, drives the tenant-wide GDPR scrub). It isn't something other services call or publish to, so it's not covered here; see `api/asyncapi.yaml` (tagged `consumed`) or the `GET /asyncapi` viewer's "Consumed Messages" section if you need its schema.
+> This section covers the direction you'll integrate with most: subscribing to what this service publishes. For completeness, this service also has two *inbound* subscriptions of its own — `TenantOffboarded` on `iam.tenant.events` (produced by the Realm Provisioner, drives the tenant-wide GDPR scrub) and `DelegationEnded` on `iam.delegation.events` (produced by iam-delegation, clears stale delegate pointers). They aren't something other services call, so they're not covered here; see `api/asyncapi.yaml` (tagged `consumed`) or the `GET /asyncapi` viewer's "Consumed Messages" section if you need its schema.
 
 ### 10. Handling errors
 
@@ -528,7 +545,7 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
 }
 ```
 
-**All other errors (400 / 403 / 404 / 409 / 415 / 500)** — hybrid `ErrorResponse` shape carrying both the LLD §17 fields (`error`, `status`, `trace_id`, `request_id`) required by `gincommon.ErrorResponse` AND the legacy fields (`code`, `message`, `details`) for backwards compatibility. `error` and `code` carry the same value:
+**All other errors (400 / 401 / 403 / 404 / 409 / 413 / 415 / 422 / 429 / 500 / 503)** — hybrid `ErrorResponse` shape carrying both the LLD §17 fields (`error`, `status`, `trace_id`, `request_id`) required by `gincommon.ErrorResponse` AND the legacy fields (`code`, `message`, `details`) for backwards compatibility. `error` and `code` carry the same value:
 
 ```json
 {
@@ -540,6 +557,16 @@ User Profile publishes to **`iam-user-events`** via a transactional outbox. Subs
   "message":    "record was modified by another writer"
 }
 ```
+
+| Status | `error` codes |
+|--------|---------------|
+| 400 | `invalid_request`, `invalid_id`, `empty_patch`, `empty_batch`, `too_many_ids`, `invalid_idempotency_key`, `duplicate_event_type`, `tenant_mismatch` (body `tenant_id` ≠ `x-tenant-id` on provision) |
+| 401 / 403 | `missing_context`, `invalid_identity` / `insufficient_permissions` |
+| 404 | `user_not_found`, `signature_not_found` |
+| 409 | `version_conflict`, `user_already_exists`, `duplicate_request`, `signature_erasure_pending`, `ooo_window_conflict` |
+| 413 / 415 | `invalid_size` / `unsupported_media_type` |
+| 422 | the field-level `errors[]` array above, or `invalid_version`, `invalid_delegate`, `invalid_timezone`, `invalid_locale`, `unknown_model`, `invalid_channel`, `invalid_urgency_threshold`, `invalid_content_type`, `hash_mismatch`, `invalid_ooo_window`, `idempotency_key_reuse` |
+| 429 / 503 | `rate_limited` / `dependency_unavailable` (database or S3 unavailable, including statement/lock timeouts) |
 
 ```go
 // Parsing errors in a Go consumer
@@ -579,24 +606,25 @@ patch := PatchUserRequest{
 // 409 version_conflict if another writer updated between your GET and PATCH
 ```
 
-Omit `expected_version` for last-writer-wins semantics (acceptable for low-contention fields like notification preferences).
+Omit `expected_version` to apply your fields to the latest row: the server still compare-and-swaps on the version it read and, if another write committed in between, re-reads and re-applies your change — it never overwrites a concurrent commit (e.g. an IdP disable). A pinned `expected_version` that no longer matches returns `409 version_conflict`, even when the request would change nothing. A `PUT /llm-preferences` that changes nothing is a no-op `200`.
 
 ### 12. Rate limits
 
 | Endpoint | Limit | Scope |
 |----------|-------|-------|
 | `POST /users:batch` | 20 req/s sustained · burst 5 | Per caller (`x-user-id`) — in-process token bucket; `X-RateLimit-Limit` header reports **20** (sustained rate per replica); idle buckets evicted after 1 hour |
-| `POST /users/:id/signature` | 10 req/min per user | Valkey fixed-window counter, key `up:rl:sig:{tenant}:{user}`; fails open on cache error — a Valkey outage does not block signature uploads |
+| `POST /users/:id/signature` | 10 req/min per caller | Valkey fixed-window counter, key `up:rl:sig:{tenant}:{user}`, shared by all replicas; on a cache error it falls back to a per-replica in-memory counter (logged `presign_rate_limit_unavailable`) instead of failing open or closed |
 | All other endpoints | No hard limit | Subject to API gateway throttling |
 
 A `429 Too Many Requests` response includes `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers. The caller should back off until the reset timestamp.
 
 ### 13. Background reconcilers you may observe
 
-Two background workers run independently of the HTTP path and are worth knowing about when integrating:
+These run independently of the HTTP path and are worth knowing about when integrating:
 
-- **Signature-erasure reconciler (CronJob, every 5 min):** when a user is soft-deleted or has their signature scrubbed, the row is marked `signature_erasure_pending = true`. The CronJob scans up to `SIGNATURE_ERASURE_RECONCILE_BATCH` such rows per tick, deletes **all S3 versions and delete markers** for the object key (fully purging versioned history for GDPR compliance), and clears the flag on success. Failures leave the flag set so the next tick retries — the operation is idempotent.
+- **Signature-erasure reconciler (CronJob, every 5 min):** when a user is soft-deleted or has their signature scrubbed, the row is marked `signature_erasure_pending = true`. The CronJob scans up to `SIGNATURE_ERASURE_RECONCILE_BATCH` such rows per tick, deletes **all S3 versions and delete markers** for the object key (fully purging versioned history for GDPR compliance), and clears the flag on success — only if the row is still pending on the key it erased. Failures, including a single version S3 refuses to delete inside an otherwise successful `DeleteObjects`, leave the flag set so the next tick retries — the operation is idempotent. While the flag is set, the user's signature presign/confirm returns `409 signature_erasure_pending`.
 - **Inbound-delegate sweep (inline on write):** on soft-delete of a user **and** on any status transition to `disabled`, the service scans for other users whose availability record names the affected user as their delegate. For each such delegator it emits `UserAvailabilityChanged` (with `delegate_user_id` cleared) and evicts their Valkey profile and LLM-context cache entries. Downstream services that route work by delegate must react to these events — otherwise they may keep sending work to a deactivated user.
+- **OOO sweep (every `OOO_SWEEP_INTERVAL_SECONDS`, default 60 s):** activates scheduled (future-dated) OOO windows once `ooo_from` passes and expires ended ones, emitting `UserAvailabilityChanged` for each.
 
 ---
 
@@ -613,7 +641,7 @@ Two background workers run independently of the HTTP path and are worth knowing 
 ```bash
 make setup    # copies .env-example → .env and installs .githooks/pre-commit (run once before anything else)
 make tidy     # go mod tidy
-make docker-up  # start PostgreSQL + Valkey + floci via docker-compose
+make docker-up  # start PostgreSQL + PgBouncer + Valkey + floci + floci-ui via docker-compose
 ```
 
 ### Common commands
@@ -627,25 +655,30 @@ make docker-up  # start PostgreSQL + Valkey + floci via docker-compose
 | `make vet` | `go vet ./...` — default build plus every test build tag |
 | `make lint` | `golangci-lint run` — default build plus every test build tag |
 | `make arch-lint` | `go-arch-lint` against `.go-arch-lint.yml` (the same script CI runs) |
+| `make metrics-lint` | Observability standard checks CI runs: collector construction/naming (`check-metric-naming.sh`), no Proposed Tier 1 metric in a live alert (`metrics-registry-lint.sh`), platform-gincommon `metricslint` on a real scrape + inventory drift (`metricslint.sh`) — see [`docs/observability/`](docs/observability/README.md) |
+| `make metrics-inventory` | Regenerate `docs/observability/metric-registry.md` from the pinned registry and a real scrape |
 | `make mod-verify` | `go mod verify` — check module download integrity |
 | `make vuln-check` | `govulncheck ./internal/... ./pkg/...` |
-| `make build` | Compile both binaries to `bin/` (`iam-user-profile`, `iam-user-profile-reconciler`) |
+| `make build` | Compile both binaries to `bin/` (`iam-user-profile`, `iam-user-profile-reconciler` — binary names; both run with the observability identity `service="iam-user-profile"`) |
 | `make test` | All tests (unit + postgres + integration, requires Docker) |
 | `make test-ci` | Unit + postgres + integration with `-race` + coverage (CI) |
-| `make test-unit` | Unit tests only — no Docker |
+| `make test-unit` | Unit tests — `./test/unit/...` plus the white-box tests in `./internal/...` and `./cmd/...`; no Docker |
 | `make test-postgres` | PostgreSQL + RLS integration (testcontainers-go, Docker required) |
-| `make test-e2e` | End-to-end tests |
-| `make test-smoke` | Smoke tests (requires live services) |
+| `make test-e2e` | End-to-end tests (`-tags=e2e`; real HTTP server + Postgres/floci testcontainers) |
+| `make test-smoke` | Image size + startup gate checks against a locally built image (`.github/scripts/smoke-tests.sh`; needs `GO_PRIVATE_TOKEN`) |
 | `make race` | All tests with `-race` flag |
-| `make cover` | Coverage HTML report (`./internal/...`, `./pkg/...`) |
+| `make cover` | Coverage HTML report (runs `test-ci`; measures `./internal/...`, `./pkg/...`) |
 | `make cover-func` | Per-function coverage summary (terminal) |
 | `make swag` | Regenerate Swagger docs from handler annotations → `docs/swagger/` |
 | `make swag-check` | Fail if regenerating Swagger docs would change `docs/swagger/` |
 | `make install-hooks` | Install local git hooks (`.githooks/` → `.git/hooks/`); also run by `make setup` |
-| `make ci` | `tidy` + `fmt-check` + `vet` + `lint` + `arch-lint` + `test-ci` + `build` (full pipeline) |
+| `make ci` | `tidy` + `fmt-check` + `vet` + `lint` + `arch-lint` + `metrics-lint` + `test-ci` + `build` (full pipeline) |
 | `make docker-up` | Start PostgreSQL + PgBouncer + Valkey + floci + floci-ui |
 | `make docker-down` | Stop containers |
-| `make clean` | Remove `bin/` artefacts |
+| `make docker-reset` | Stop containers **and drop their volumes** — re-runs `scripts/init-db.sql` (needed once for a volume created before the role split) |
+| `make rls-check` | Prove row-level security is enforced on the local stack: the app role is not a superuser and cannot read or write across tenants |
+| `make clean` | Remove `bin/` artefacts and coverage files |
+| `make pin-base-images` | Fetch SHA digests and pin the Dockerfile base images |
 | `make extract-schemas` | Derive `internal/eventschema/*.json` from `api/asyncapi.yaml` (runs Docker) |
 | `make schema-pull` | Pull the `platform-schemagov` Docker image (`0.4`) |
 | `make schema-validate` | Validate AsyncAPI + event schemas — 8 passes, no AWS credentials needed |
@@ -653,6 +686,10 @@ make docker-up  # start PostgreSQL + Valkey + floci via docker-compose
 | `make schema-register` | Register the produced schemas (PascalCase staged copy) to Glue (requires `GLUE_REGISTRY_NAME`) |
 | `make schema-verify` | Pre-deploy check that every produced schema definition is registered and `AVAILABLE` — the same lookup the pod runs at startup |
 | `make schema-prune` | Dry-run: list orphaned Glue schemas; add `EXECUTE=true` to delete |
+
+### Database migrations
+
+There is **one** migration, `internal/adapter/outbound/postgres/migrations/000001_schema.{up,down}.sql`. The service has never been deployed, so schema changes are folded into it rather than added as `000002_*` files — after pulling a schema change, run `make docker-reset` (drops local data) so `000001` re-applies. Migrations run at server start as the migrator role (`MIGRATION_DATABASE_URL`, direct to Postgres). Once the service ships, new changes become new, expand/contract-safe migration files.
 
 ### Running a single test
 
@@ -700,14 +737,14 @@ curl -i -X POST http://localhost:8080/api/v1/internal/users \
 
 ### Developer tools
 
-Two API documentation viewers are available when `APP_ENV` is not `production`. Both use the BCBP Solutions brand theme (gradient, Poppins font, dark/light mode toggle).
+Two API documentation viewers are available when `APP_ENV` is not `prod` (in `prod` only with `DOCS_ENABLED=true`, behind `DOCS_AUTH_TOKEN`). Both use the BCBP Solutions brand theme (gradient, Poppins font, dark/light mode toggle).
 
 | Tool | URL | Description |
 |------|-----|-------------|
 | **Swagger UI** | `http://localhost:8080/swagger/index.html` | Interactive REST API explorer — try-it-out, model schemas, authentication headers |
 | **AsyncAPI viewer** | `http://localhost:8080/asyncapi` | Event contract browser — SNS message types, payload schemas, Glue wire-format docs, deep-linking to individual fields via `#schema-X.fieldName` |
 
-The AsyncAPI viewer shows an environment badge (`DEV` / `STAGING` / `PROD`) driven by the `ENV` environment variable (green / amber / red). Search, expand/collapse per schema, copy field names, and light/dark mode are all built in — no CDN dependencies, rendered server-side. Messages render in two separate sections — **Published Messages** (this service is the producer — `SEND` badge) and **Consumed Messages** (this service is the subscriber — `RECEIVE` badge) — driven by the `published`/`consumed` tags in `api/asyncapi.yaml`.
+The AsyncAPI viewer shows an environment badge (`DEV` / `STAGING` / `PROD`) driven by `APP_ENV` (green / amber / red). Search, expand/collapse per schema, copy field names, and light/dark mode are all built in — no CDN dependencies, rendered server-side. Messages render in two separate sections — **Published Messages** (this service is the producer — `SEND` badge) and **Consumed Messages** (this service is the subscriber — `RECEIVE` badge) — driven by the `published`/`consumed` tags in `api/asyncapi.yaml`.
 
 ```bash
 # Open after make run
@@ -734,7 +771,7 @@ service layer  ──(same tx)──▶  outbox_events (Postgres)
                                       ▼
                                SNS topic: iam-user-events        (floci)
                                       │
-                               SNS fan-out to: user-audit-q, user-authz-q, user-wf-q   (floci)
+                               SNS fan-out to: user-audit-q, user-authz-q, user-wf-q, delegation-cascade-q   (floci)
                                       │
                                your consumer / curl / floci-ui
 ```
@@ -755,11 +792,17 @@ make docker-up
 | `user-audit-q` | SQS queue (all events) | `http://localhost:4566/000000000000/user-audit-q` |
 | `user-authz-q` | SQS queue (UserUpdated, UserAvailabilityChanged, UserDeleted) | `http://localhost:4566/000000000000/user-authz-q` |
 | `user-wf-q` | SQS queue (UserAvailabilityChanged, UserDeleted) | `http://localhost:4566/000000000000/user-wf-q` |
+| `delegation-cascade-q` | SQS queue (`UserUpdated`, `UserStatusChanged` — both during the cutover) — iam-delegation's cascade queue | `http://localhost:4566/000000000000/delegation-cascade-q` |
 | `tenant-lifecycle-user-profile-q` | SQS queue — **inbound**, this service's own consumer (`SQS_QUEUE_URL`) | `http://localhost:4566/000000000000/tenant-lifecycle-user-profile-q` |
+| `delegation-ended-user-profile-q` | SQS queue — **inbound**, the DelegationEnded consumer (`DELEGATION_EVENTS_QUEUE_URL`) | `http://localhost:4566/000000000000/delegation-ended-user-profile-q` |
 
-The queue is subscribed to the topic with `RawMessageDelivery=true` — SQS bodies are plain JSON envelopes, not wrapped in an SNS notification object.
+Every queue gets a `<name>-dlq` with a RedrivePolicy (`maxReceiveCount` 5). The two inbound queues' DLQs are required: `cmd/server` resolves them at startup (`consumer.RequireDLQ`) and platform-events forwards malformed messages, and messages still failing at `SQS_MAX_RECEIVE_COUNT` (4), to them.
 
-`tenant-lifecycle-user-profile-q` is different from the three queues above it: it's not a fan-out subscriber to `iam-user-events` — it's the one queue *this service* consumes from (`TenantOffboarded`, produced in real environments by the Realm Provisioner on `iam.tenant.events`). There's no local SNS topic or subscription for it, since there's no local producer for `iam.tenant.events`; see Step 4a below to exercise it directly.
+Fan-out queues are subscribed to the topic with `RawMessageDelivery=true` — SQS bodies are plain JSON envelopes, not wrapped in an SNS notification object.
+
+The two inbound queues are different from the four fan-out queues: they're not subscribers to `iam-user-events` — they're the queues *this service* consumes from (`TenantOffboarded`, produced in real environments by the Realm Provisioner on `iam.tenant.events`; `DelegationEnded`, produced by iam-delegation on `iam.delegation.events`). There's no local SNS topic or subscription for them, since there's no local producer; see Step 4a below to exercise them directly.
+
+`init-floci.sh` runs as a floci ready hook. floci kills a hook that outlives `FLOCI_INIT_HOOKS_TIMEOUT_SECONDS` (default 30 s), and the script makes ~40 sequential AWS CLI calls, so `docker-compose.yml` sets it to `180`.
 
 #### Step 2 — Verify SNS/SQS exist
 
@@ -857,7 +900,7 @@ curl -s -X PUT http://localhost:8080/api/v1/users/$USER_ID/availability \
   -H "x-user-id: $USER_ID" -H "x-tenant-id: $TENANT_ID" \
   -d '{"status":"busy"}' | jq .
 
-# UserDeleted
+# UserDeleted (with UserStatusChanged, emitted in the same transaction)
 curl -s -X DELETE http://localhost:8080/api/v1/internal/users/$USER_ID \
   -H "x-user-id: $USER_ID" -H "x-tenant-id: $TENANT_ID" \
   -H "x-tenant-roles: iam-system" | jq .
@@ -865,7 +908,7 @@ curl -s -X DELETE http://localhost:8080/api/v1/internal/users/$USER_ID \
 
 #### Step 4a — Trigger the inbound path (`TenantOffboarded`)
 
-Everything above is the *outbound* direction (this service publishing). This service also **consumes** exactly one event — `TenantOffboarded` — on the `tenant-lifecycle-user-profile-q` queue created in Step 1. There's no local SNS topic for it (no local producer), so exercise the consumer by sending directly to the queue:
+Everything above is the *outbound* direction (this service publishing). This service also **consumes** two events — `TenantOffboarded` on `tenant-lifecycle-user-profile-q` and `DelegationEnded` on `delegation-ended-user-profile-q`, both created in Step 1. There's no local SNS topic for them (no local producer), so exercise a consumer by sending directly to its queue — `TenantOffboarded` shown here:
 
 ```bash
 docker compose exec floci \
@@ -878,7 +921,7 @@ The service's SQS consumer picks this up, dedups on `id` against `processed_even
 
 ```bash
 docker compose exec postgres \
-  psql -U user_profile_app -d user_profile -c \
+  psql -U user_profile_migrator -d user_profile -c \
   "SELECT id, status, display_name, email FROM users WHERE tenant_id = '$TENANT_ID';"
 ```
 
@@ -938,7 +981,7 @@ The outbox table is the ground truth for what was enqueued and whether it was de
 ```bash
 # All events — published and pending
 docker compose exec postgres \
-  psql -U user_profile_app -d user_profile -c \
+  psql -U user_profile_migrator -d user_profile -c \
   "SELECT id, event_type, attempts,
           published_at IS NOT NULL AS published,
           last_error
@@ -947,7 +990,7 @@ docker compose exec postgres \
 
 # Events that failed and were moved to the dead-letter table
 docker compose exec postgres \
-  psql -U user_profile_app -d user_profile -c \
+  psql -U user_profile_migrator -d user_profile -c \
   "SELECT id, event_type, attempts, last_error, created_at
    FROM outbox_dead_letters
    ORDER BY created_at DESC LIMIT 10;"
@@ -973,16 +1016,20 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | `outbox_events` is empty after a write | Event was published and the row was pruned, **or** the write did not go through | Re-check the HTTP response code; a `2xx` guarantees the outbox row was committed |
 | Messages keep reappearing after `receive-message` | Normal — `receive-message` only hides messages (visibility timeout). Use `delete-message` to remove them permanently |
 | `NewGlueCodec` fails at startup with `resolve glue schema ... by definition` | The Glue registry has no version matching this build's embedded schema definition (common when `GLUE_REGISTRY_NAME` is set but floci hasn't finished its ready-hook yet, a schema file changed since floci started, or a schema was renamed without updating `scripts/init-floci.sh`) — versions are resolved by definition, never "latest" | Run `scripts/init-floci.sh` (dev) or `make schema-verify` (any env) to confirm the five expected schemas exist, or leave `GLUE_REGISTRY_NAME` empty to use `NoopCodec` |
-| `floci` never reports healthy / `app`'s `depends_on` hangs | `init-floci.sh` is still provisioning (~50 sequential `aws` CLI round-trips) or failed partway | Check `docker compose logs floci`; the healthcheck polls for the last resource the script creates (the `UserDeleted` Glue schema), so a slow but successful run just needs more time before retries are exhausted |
+| `panic: DLQ preflight: queue … has no usable RedrivePolicy` at startup | A configured inbound queue (`SQS_QUEUE_URL` / `DELEGATION_EVENTS_QUEUE_URL`) has no DLQ — dead-lettered messages would be lost | Give the queue a RedrivePolicy (`scripts/init-floci.sh` does locally), or leave the URL empty for an idle consumer |
+| Inbound message lands in `<queue>-dlq` | Malformed envelope / non-UUID `id` (the inbox cannot dedup it) / Glue decode failure — forwarded at once; a message the service rejects as never-succeeding (`DLQReason` `invalid_tenant_id`, `consumed_schema_violation`, `tenant_id_mismatch` — e.g. a `TenantOffboarded` whose payload tenant differs from the envelope's); or the handler failed `SQS_MAX_RECEIVE_COUNT` times | Read its `DLQReason` attribute; fix the cause; redrive the DLQ (`docs/observability/runbooks.md#iamuserprofileinbounddeadlettered`) |
+| `floci` never reports healthy / `app`'s `depends_on` hangs | `init-floci.sh` is still provisioning (~40 sequential `aws` CLI round-trips) or failed partway — including floci killing the hook at `FLOCI_INIT_HOOKS_TIMEOUT_SECONDS` | Check `docker compose logs floci`; the healthcheck polls for the last resource the script creates (the `UserDeleted` Glue schema), so a slow but successful run just needs more time. If the hook was killed, raise `FLOCI_INIT_HOOKS_TIMEOUT_SECONDS` (compose sets `180`) and `make docker-reset` |
 
 ---
 
 ## Testing
 
-- Tests live under **`test/`** (separate package tree from `internal/`).
+- Tests live under **`test/`** (separate package tree from `internal/`), plus white-box tests next to the code in `internal/` and `cmd/` — `make test-unit` runs both.
 - Always use `-coverpkg=./internal/...,./pkg/...` when measuring coverage; `make cover` handles this correctly.
 - **Testcontainers:** PostgreSQL and Valkey integration tests spin up real containers. Docker must be running. Pass `-short` to skip integration tests without Docker.
-- **`test/fixtures/`** provides shared fakes: `FakeAvailabilityRepo`, `MockCache`, `FailingMockCache`, `FakeTxRunner`, `MockContextEventPublisher`, `NewUser`, `NewRequestContext`.
+- **`test/fixtures/`** provides shared fakes: `FakeAvailabilityRepo`, `MockCache`, `FailingMockCache`, `FakeTxRunner`, `MockContextEventPublisher`, `NewUser`, `NewRequestContext`, and `InitMetrics()` / `TestObservabilityConfig()` — the single gincommon identity (`service="iam-user-profile"`, `environment="test"`) every test binary must use (gincommon rejects a second identity and validates Tier 3 names against the `iam_user_profile_` prefix).
+- **Suites:** `make test-unit` (no Docker), `make test-postgres` (RLS + DB), `make test` (unit + postgres + integration), `make test-ci` (the same with `-race` and merged coverage — the CI gate), `make test-e2e` (separate, `-tags=e2e`).
+- **Observability standard:** `internal/adapter/outbound/metrics/standard_test.go` runs the production registration order (no library collector refused, scrape passes the registry validator); `make metrics-lint` runs platform-gincommon's `metricslint` on the scrape it writes.
 
 ### Coverage targets
 
@@ -998,43 +1045,52 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 
 | Variable | Example | Default | Purpose |
 |----------|---------|---------|---------|
-| `APP_NAME` | `iam-user-profile` | `iam-user-profile` | Prometheus label, OTel service name |
-| `APP_ENV` | `dev` / `prod` | `dev` | Zap log format; OTLP insecure default; controls whether dev tools (`/swagger`, `/asyncapi`) are served |
-| `ENV` | `dev` / `staging` / `prod` | (empty → `DEV`) | AsyncAPI viewer environment badge colour: green (`DEV`) / amber (`STAGING`) / red (`PROD`) |
+| `APP_NAME` | `iam-user-profile` | `iam-user-profile` | The observability identity: `service` label on every metric and OTel `service.name`, in **both** binaries (server and signature-erasure CronJob). Helm sets it explicitly and its alert rules filter on it (`iam-user-profile.metricsService`) — keep it `iam-user-profile` (gincommon only accepts Tier 3 metric names under this service's `iam_user_profile_` prefix) |
+| `APP_ENV` | `local` / `dev` / `test` / `staging` / `prod` | `dev` | Zap log format; OTLP insecure default; controls whether dev tools (`/swagger`, `/asyncapi`) are served and the AsyncAPI page's environment badge; relaxes the required-env checks in `local`/`dev`/`test`; the `environment` label on every metric. Any other value (e.g. `production`, `development`) aborts startup |
+| `OBSERVABILITY_DOMAIN` | `iam` | `iam` (set in code) | `domain` label on every metric (Enterprise Platform Observability Standard); the code sets `Config.Domain="iam"` explicitly |
 | `APP_PORT` | `8080` | `8080` | HTTP listen port (API) |
+| `BUILD_VERSION` | `v0.2.0` | `dev` | `version` label/identity of both binaries (set by `make run`/the image build) |
 | `METRICS_PORT` | `9090` | `9090` | `/metrics` listen port — a separate `http.Server` from `APP_PORT`, so a NetworkPolicy can grant Prometheus scrape access without also granting API access |
-| `DATABASE_URL` | `postgres://...` | — | Full DSN (overrides individual `PG_*` vars) |
+| `DATABASE_URL` | `postgres://...` | — | Full DSN (overrides individual `PG_*` vars). In `prod`/`staging` it — like `MIGRATION_DATABASE_URL` and `SYSTEM_DATABASE_URL` — must carry `sslmode=require`, `verify-ca` or `verify-full`, or startup aborts |
 | `PG_HOST` | `localhost` | — | PostgreSQL host |
 | `PG_PORT` | `5433` | `5432` | PostgreSQL port; `5433` in local dev (PgBouncer) |
 | `PG_USER` | `user_profile_app` | — | PostgreSQL user |
 | `PG_PASSWORD` | `devpassword` | — | PostgreSQL password |
 | `PG_DBNAME` | `user_profile` | — | Database name |
-| `PG_SSLMODE` | `disable` / `require` | `require` | TLS mode; set `disable` for local dev |
+| `PG_SSLMODE` | `disable` / `require` | `require` | TLS mode; set `disable` for local dev. In `prod`/`staging` a value other than `require`/`verify-ca`/`verify-full` aborts startup |
 | `PG_BOUNCER_MODE` | `true` / `false` | `false` (prod); `true` (local dev) | Enables simple-query protocol; required when pool routes through PgBouncer transaction pooling |
-| `MIGRATION_DATABASE_URL` | `postgres://...@localhost:5434/...` | — | **Required.** Direct Postgres DSN for migrations (bypasses PgBouncer — advisory locks are session-scoped). In local dev use host port `5434` (docker-compose maps `5434:5432`); in deployed environments use the in-cluster Postgres service on port `5432`. Must NOT point at PgBouncer. |
-| `SYSTEM_DATABASE_URL` | `postgres://user_profile_migrator:...@postgres:5432/user_profile?sslmode=require` | — | **LLD §4.4** BYPASSRLS pool DSN. Used by the erasure reconciler, the OOO expiry sweep, and the compliance-metric exporters (`runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`, `runRLSViolationExporter`). Must target a role with `BYPASSRLS` — either `user_profile_migrator` or the `admin_readonly` role (provisioned in `internal/adapter/outbound/postgres/migrations/000001_schema.up.sql`). Falls back to `DATABASE_URL` in dev with a startup warning; cross-tenant queries then return 0 rows under RLS. |
+| `MIGRATION_DATABASE_URL` | `postgres://...@localhost:5434/...` | — | **Required whenever `PG_BOUNCER_MODE=true`** — even with `DATABASE_URL` set, which points at PgBouncer too (`validateRequiredEnv` aborts startup otherwise); without PgBouncer it falls back to the app DSN. Direct Postgres DSN for migrations, no statement timeout applied (bypasses PgBouncer — advisory locks are session-scoped). In local dev use host port `5434` (docker-compose maps `5434:5432`); in deployed environments use the in-cluster Postgres service on port `5432`. Must NOT point at PgBouncer. |
+| `SYSTEM_DATABASE_URL` | `postgres://user_profile_migrator:...@postgres:5432/user_profile?sslmode=require` | — | **LLD §4.4** BYPASSRLS pool DSN. Used by the erasure reconciler, the OOO expiry sweep, and the compliance-metric exporters (`runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`, `runRLSViolationExporter`). Must target a role with `BYPASSRLS` that **can write** — such as `user_profile_migrator` (the reconciler, OOO sweeps and RLS export UPDATE through it). A read-only role (e.g. the SELECT-only `admin_readonly` compliance role) is rejected: both binaries refuse to start, outside dev, on a system role without `BYPASSRLS` or without UPDATE. **Required outside dev** (`APP_ENV` other than `local`/`dev`/`test`): `cmd/server` (`validateRequiredEnv`) and `cmd/reconciler` refuse to start without it. In dev it falls back to `DATABASE_URL` with a startup warning, and cross-tenant queries then return 0 rows under RLS. Helm passes it from the Secret (`envFromSecret`). |
 | `PG_MAX_CONNS` | `10` | `10` | Pool max connections |
 | `PG_MIN_CONNS` | `0` | `0` | Pool min idle connections |
 | `PG_SLOW_QUERY_THRESHOLD` | `200ms` | `200ms` | Log queries slower than this |
-| `VALKEY_URL` | `rediss://localhost:6379` | — | Valkey / Redis connection string. **Must use `rediss://` scheme in `production` and `staging`** — plaintext URL causes startup failure in those environments. |
-| `SNS_TOPIC_ARN` | `arn:aws:sns:...` | — | SNS topic for `iam-user-events` |
-| `SQS_QUEUE_URL` | `https://sqs...` | — | SQS queue URL (empty = consumer idle at MVP) |
+| `PG_STATEMENT_TIMEOUT` | `5s` | `5s` | platform-pgcommon `Config.StatementTimeout`, applied per transaction with `SET LOCAL` (holds behind PgBouncer); not applied to migrations |
+| `PG_LOCK_TIMEOUT` | `2s` | `2s` | platform-pgcommon `Config.LockTimeout` (`SET LOCAL lock_timeout`); an expired lock wait (SQLSTATE 55P03) is a 503 `dependency_unavailable` |
+| `VALKEY_URL` | `rediss://localhost:6379` | — | Valkey / Redis connection string. **Must use `rediss://` scheme in `prod` and `staging` (`APP_ENV`)** — plaintext URL causes startup failure in those environments. |
+| `SNS_TOPIC_ARN` | `arn:aws:sns:...` | — | SNS topic for `iam-user-events`. Required outside dev; empty in dev → a no-op publisher marks outbox rows published without sending them |
+| `SQS_QUEUE_URL` | `https://sqs...` | — | `TenantOffboarded` consumer queue (`tenant-lifecycle-user-profile-q`; empty = consumer idle). **Required outside dev** (`validateRequiredEnv`; dev may leave it empty), and the Helm prod render guard requires it. |
 | `SQS_CONCURRENCY` | `2` | `2` | Concurrent message handler goroutines |
 | `SQS_MAX_MESSAGES` | `10` | `10` | Messages per `ReceiveMessage` poll |
 | `SQS_WAIT_SECONDS` | `20` | `20` | Long-poll wait time |
 | `SQS_VISIBILITY_TIMEOUT` | `30s` | `30s` | Message visibility timeout while a handler runs |
+| `SQS_MAX_RECEIVE_COUNT` | `4` | `0` (no consumer-side threshold) | Deliveries after which platform-events forwards a still-failing message to the queue's DLQ (`WithDLQForwarding`); keep strictly below the queues' RedrivePolicy `maxReceiveCount` (5) |
+| `SQS_RETRY_BACKOFF` / `SQS_MAX_RETRY_BACKOFF` | `60s` / `15m` | `0` (off) / `15m` | Retry backoff for a message that is not settled (platform-events v2.1 `WithRetryBackoff`): hidden for base·2^(n-1) after its n-th delivery, capped, with jitter — ~1m, 2m, 4m before the 4th-delivery dead-letter, so a dependency outage no longer dead-letters scrubs and pointer clears that would succeed. Local: `5s` / `1m` |
+| `SQS_DRAIN_TIMEOUT` | `10s` | `30s` (library) | How long consumer `Stop()` waits for in-flight handlers; 10 s (both consumers stop in parallel) keeps the sequential shutdown (preStop 5 s + HTTP 30 s + outbox 30 s + SQS + pool 5 s) inside the 85 s grace period. `SQS_HANDLER_TIMEOUT` is deliberately unset (a large tenant scrub must not be cut off) |
+| `SQS_QUEUE_DEPTH_INTERVAL` | `60s` (Helm) | `0` (off) | `platform_queue_depth` / `platform_dlq_depth` sampling interval (Proposed metrics) |
+| `DELEGATION_EVENTS_QUEUE_URL` | `http://localhost:4566/.../delegation-ended-user-profile-q` | — | DelegationEnded consumer queue (empty = idle); shares the `SQS_*` settings above. **Required outside dev** (`validateRequiredEnv`; dev may leave it empty), and the Helm prod render guard requires it. |
 | `AWS_REGION` | `ap-south-1` | `ap-south-1` | AWS region |
-| `AWS_ACCESS_KEY_ID` | `test` | — | AWS credentials (use IRSA in production — reference IAM policy, Terraform snippet, and setup guide live under [`deploy/iam/`](deploy/iam/)) |
-| `AWS_SECRET_ACCESS_KEY` | `test` | — | AWS credentials |
+| `AWS_ACCESS_KEY_ID` | `test` | — | Local/floci only. Deployed pods use IRSA — the Helm chart passes no static AWS keys (reference IAM policy, Terraform snippet, and setup guide live under [`deploy/iam/`](deploy/iam/)) |
+| `AWS_SECRET_ACCESS_KEY` | `test` | — | Local/floci only (see `AWS_ACCESS_KEY_ID`) |
 | `AWS_ENDPOINT_URL` | `http://localhost:4566` | — | floci endpoint (leave unset in production) |
-| `GLUE_REGISTRY_NAME` | `iam-events` | `iam-events` (local dev) | AWS Glue Schema Registry name; leave blank to fall back to `NoopCodec` |
-| `GLUE_REGISTRY_ARN` | `arn:aws:glue:...` | — | Glue registry ARN for IAM policy scoping (required in production) |
-| `S3_BUCKET` | `user-profile-signatures` | — | S3 bucket for signature images |
-| `S3_PRESIGN_EXPIRY_SECONDS` | `300` | `300` | Presigned URL TTL |
-| `S3_REPLICA_BUCKET` | `user-profile-signatures-replica` | — | **LLD §8.7 K2.** Cross-region CRR replica bucket name. When set, `ObjectStore.DeleteAllVersions` sweeps BOTH primary and replica during GDPR erasure (S3 does not replicate version-specific deletes). Leave empty for single-region deployments. |
+| `GLUE_REGISTRY_NAME` | `iam-events` | `iam-events` (local dev) | AWS Glue Schema Registry name; leave blank to fall back to `NoopCodec` (allowed only in dev — required outside it). The registry **ARN** is not an env var: it is only the IAM policy's `glue_registry_arn` input ([`deploy/iam/`](deploy/iam/)) |
+| `S3_BUCKET` | `user-profile-signatures` | — | S3 bucket for signature images. Always required (Helm passes it from the Secret) |
+| `S3_PRESIGN_EXPIRY_SECONDS` | `300` | `300` | Presigned URL TTL — must be 30–900, startup fails otherwise; the presign response reports it |
+| `S3_REPLICA_BUCKET` | `user-profile-signatures-replica` | — | **LLD §8.7 K2. Signature-erasure CronJob only** (Helm `signatureErasure.replicaBucket`; the API server never erases and has no replica access). Cross-region CRR replica bucket name. When set, `ObjectStore.DeleteAllVersions` sweeps BOTH primary and replica during GDPR erasure (S3 does not replicate version-specific deletes). Leave empty for single-region deployments. |
 | `S3_REPLICA_REGION` | `eu-west-1` | — | Region of the replica bucket. If the replica is in the same region as the primary, leave empty. |
-| `OTEL_SERVICE_NAME` | `iam-user-profile` | `APP_NAME` | OTel `service.name` |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `localhost:4317` | `localhost:4317` | OTLP/gRPC collector |
+| `OTEL_TRACES_SAMPLER_RATIO` | `1.0` (dev) | `0.1` (Helm) | platform-gincommon head-sampling ratio for root spans. OTel `service.name` is `APP_NAME` — there is no `OTEL_SERVICE_NAME` (the identity is passed to `InitTracingWithConfig` explicitly) |
+| `LOG_LEVEL` / `LOG_SAMPLING` | `debug` / `false` | `info` / `false` (Helm) | platform-gincommon logger |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `none` (`.env-example`, docker-compose — no collector runs locally) | `""` → `localhost:4317` (Helm: set your collector) | OTLP/gRPC collector; `none` (or `OTEL_TRACES_EXPORTER=none`) disables trace export but keeps trace/request IDs (platform-gincommon v1.6.0) |
+| `OTEL_PROPAGATOR_BAGGAGE` / `OTEL_TRACES_IGNORE_REMOTE_PARENT_SAMPLED` | `false` / `false` | `false` / `false` (Helm) | platform-gincommon: W3C baggage propagation; whether to ignore an incoming parent's sampled flag |
 | `OTEL_EXPORTER_OTLP_INSECURE` | `true` | `true` in dev | Plaintext OTLP (set `false` in production) |
 | `OUTBOX_POLL_INTERVAL` | `500ms` | `500ms` | Transactional outbox poll frequency |
 | `OUTBOX_BATCH_SIZE` | `50` | `50` | Events per outbox batch |
@@ -1046,14 +1102,63 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | `OUTBOX_CLAIM_LEASE_DURATION` | `10m` | `10m` | How long the outbox runner leases a batch before another runner can claim it |
 | `OUTBOX_RETENTION_DAYS` | `8` | `8` | Days to retain published `outbox_events` rows before `PrunePublished` deletes them. Independent of `PROCESSED_EVENTS_TTL_DAYS` — one is the outbox's own retention, the other is the SQS consumer's dedup ledger |
 | `SIGNATURE_ERASURE_RECONCILE_BATCH` | `100` | `100` | Max user rows processed per signature-erasure reconcile tick |
-| `PROCESSED_EVENTS_TTL_DAYS` | `8` | `8` | Days to retain processed SQS event IDs in `processed_events` before pruning (PE-1: strictly > 7-day SQS lifetime) |
-| `CACHE_TTL_SECONDS` | `300` | `300` | Base TTL in seconds for Valkey cache entries (actual TTL = base ± 30 s jitter) |
-| `OOO_SWEEP_INTERVAL_SECONDS` | `60` | `60` | Interval for expiring OOO windows |
-| `RAG_SERVICE_URL` | `http://localhost:8081` | — | RAG & Generation service (LLM model allow-list) |
+| `PROMETHEUS_PUSHGATEWAY_URL` | `http://pushgateway:9091` | — (no push) | Signature-erasure CronJob only: Pushgateway its run's metrics are pushed to (job `iam-user-profile-reconciler`, grouping `cronjob="signature-erasure"`). A CronJob pod is never scraped, so without it `iam_user_profile_signature_erasure_failed_total` never reaches Prometheus. **Required outside dev** — `cmd/reconciler` exits without it; empty in dev = no push |
+| `PROCESSED_EVENTS_TTL_DAYS` | `8` | `8` | Days to retain processed SQS event IDs in `processed_events` before pruning via platform-events' `inbox.Store.Prune`, per consumer (PE-1: strictly > 7-day SQS lifetime) |
+| `CACHE_TTL_SECONDS` | `300` | `300` | Base TTL in seconds for Valkey cache entries (actual TTL = base ± 30 s jitter). Invalidation tombstones are a fixed 60 s |
+| `OOO_SWEEP_INTERVAL_SECONDS` | `60` | `60` | Interval of the OOO sweep (activates scheduled windows, then expires ended ones) |
+| `RAG_SERVICE_URL` | `http://localhost:8081` | — | RAG & Generation service (LLM model allow-list). Required outside dev |
 | `RAG_MODELS_CACHE_TTL` | `5m` | `5m` | Cache TTL for allowed model list |
 | `FALLBACK_LLM_MODELS` | `claude-sonnet-4-6,claude-haiku-4-5` | (built-in list) | Comma-separated override for the LLM model allow-list; used when RAG service is unavailable or returns no models |
-| `DOCS_AUTH_TOKEN` | `<random-secret>` | — | Bearer token required to access `/swagger` and `/asyncapi` in production (`APP_ENV=production`). If unset in production, developer tools are served unauthenticated (startup warning logged). |
-| `DOCS_ENABLED` | `true` / `false` | — | When `APP_ENV=production`, opt-in to serving `/swagger` and `/asyncapi` (requires `DOCS_AUTH_TOKEN` to be safe) |
+| `DOCS_AUTH_TOKEN` | `<random-secret>` | — | Bearer token required to access `/swagger` and `/asyncapi` when `APP_ENV=prod`. Fails closed: with `DOCS_ENABLED=true` but no token, the docs routes return 404 (startup warning logged) |
+| `DOCS_ENABLED` | `true` / `false` | — | When `APP_ENV=prod`, opt-in to serving `/swagger` and `/asyncapi` (also needs `DOCS_AUTH_TOKEN`); ignored outside `prod`, where the docs are always served |
+
+---
+
+## Deployment (Helm)
+
+`deploy/helm/` deploys the server (Deployment, HPA, PDB, Service, ServiceMonitor, PrometheusRule, Ingress or Envoy Gateway HTTPRoute + SecurityPolicy (CORS) + BackendTrafficPolicy (gateway rate limit)) and the signature-erasure CronJob from **one image**. Both get the same `env` map and Secret keys.
+
+| Piece | What to provide |
+|---|---|
+| **Secret** (`existingSecret`, recommended; or `secretValues` for dev/CI) | Exactly the `envFromSecret` keys: `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `SYSTEM_DATABASE_URL`, `VALKEY_URL`, `SNS_TOPIC_ARN`, `S3_BUCKET`. Every key must exist (`secretKeyRef` is not optional); with `secretValues` the chart refuses to render an empty one |
+| **AWS access** | IRSA, **one least-privilege role per binary** (policy v1.4). API server: `serviceAccount.annotations` → [`deploy/iam/policy.json`](deploy/iam/policy.json) (signature upload/read, SNS, both inbound queues **and their DLQs**, Glue). Signature-erasure CronJob: its own ServiceAccount (`<fullname>-reconciler`; `signatureErasure.serviceAccount.name` is required when `create: false` — it must never share the server's), `signatureErasure.serviceAccount.annotations` → [`deploy/iam/reconciler-policy.json`](deploy/iam/reconciler-policy.json) (S3 version list/delete only). The chart passes no static AWS keys; see [`deploy/iam/README.md`](deploy/iam/README.md) for the rollout order |
+| **`env` overrides** | At least `SQS_QUEUE_URL`, `DELEGATION_EVENTS_QUEUE_URL`, `GLUE_REGISTRY_NAME`, `RAG_SERVICE_URL`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `PROMETHEUS_PUSHGATEWAY_URL`; the rest have production defaults in `values.yaml` |
+| **Graceful shutdown** | `terminationGracePeriodSeconds: 85` = `preStopSleepSeconds` (5 s, lets the gateway drop the pod first) + HTTP drain (30 s) + outbox drain (`OUTBOX_DRAIN_TIMEOUT` 30 s) + SQS drain (`SQS_DRAIN_TIMEOUT` 10 s, both consumers in parallel) + pool drain (5 s) + 5 s buffer — the steps run in sequence, so raise the grace period with any of them |
+| **Scheduling / rollout** | `topologySpreadConstraints` (hostname skew ≤ 1, zone best-effort) instead of hard anti-affinity, so the HPA can scale past the node count; rollouts surge (`maxSurge: 1`, `maxUnavailable: 0`) |
+| **Gateway** | `ingress.blockedPathPrefixes` (default `/api/v1/internal`) are matched with no backend — internal routes are not reachable through the public gateway; identity headers are not in the CORS allow-list (the gateway's authentication sets them) |
+| **Network policy** | `networkPolicy.enabled` (default on): API ingress only from the gateway namespace/pods and from **`networkPolicy.internalCallers`** — an explicit allow-list of in-cluster peers (`podSelector`/`namespaceSelector` matchLabels; defaults `iam-event-consumer`, `iam-delegation`, `iam-org-membership`; `[]` admits none). Any admitted pod can claim `iam-system`, so list only real internal callers. `/metrics` only from the monitoring namespace. The reconciler pods get their own NetworkPolicy (`<fullname>-reconciler`: no ingress, same egress as the server) |
+| **Autoscaling** | HPA 3–10 replicas on CPU (70 %) and memory (75 %). The RPS metric is opt-in — `autoscaling.targetRPSPerReplica` defaults to `0` (off); enable it only after prometheus-adapter serves `platform_http_requests_per_second` ([`deploy/monitoring/README.md`](deploy/monitoring/README.md)) — an HPA with an unavailable metric never scales down |
+| **Prod guard** | In `prod`/`staging` the chart refuses to render without `env.GLUE_REGISTRY_NAME`, `env.RAG_SERVICE_URL` (the pod would crash-loop), `env.SQS_QUEUE_URL`, `env.DELEGATION_EVENTS_QUEUE_URL` (a blank one idles a consumer silently) and, when `signatureErasure.enabled`, `env.PROMETHEUS_PUSHGATEWAY_URL` |
+| **Release deploy** | `release.yml` needs the `HELM_EXISTING_SECRET` repository/environment variable (the Secret name) and takes an optional `HELM_VALUES_FILE` (the environment's values file) |
+| **Migrations / rollback** | Migrations run at pod start (today a single `000001_schema`, see *Database migrations*); once deployed, new ones must be **expand/contract**: old and new pods share the schema during a rollout, and after `helm rollback` the older image continues on the newer schema (logged as a warning) instead of crash-looping |
+
+Startup failures are deliberate for misconfiguration — the panic or log line names the variable:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `startup aborted … SYSTEM_DATABASE_URL` (server) / `SYSTEM_DATABASE_URL is required outside dev` (CronJob) | No BYPASSRLS DSN outside `local`/`dev`/`test` — the fallback would silently RLS-filter every cross-tenant sweep to zero rows | Add `SYSTEM_DATABASE_URL` (a `BYPASSRLS` role) to the Secret |
+| `startup aborted … MIGRATION_DATABASE_URL: required when PG_BOUNCER_MODE=true` | Migrations need a session-scoped advisory lock, which PgBouncer transaction pooling breaks — `DATABASE_URL` points at PgBouncer too | Set `MIGRATION_DATABASE_URL` to direct Postgres (port 5432) |
+| `panic: DLQ preflight: queue … has no usable RedrivePolicy` | A configured inbound queue has no DLQ | Add a RedrivePolicy (`maxReceiveCount` > `SQS_MAX_RECEIVE_COUNT`), or leave its URL empty |
+| `panic: init glue codec …` | An embedded event schema is not registered/`AVAILABLE` in `GLUE_REGISTRY_NAME` (lookup bounded to 20 s) | `make schema-verify`; see [`docs/runbook-schema-registry.md`](docs/runbook-schema-registry.md) |
+| `startup aborted … must set sslmode=require, verify-ca or verify-full` / `PG_SSLMODE: must be require…` | A Postgres DSN without TLS in `prod`/`staging` | Add `sslmode=require` (or `verify-*`) to every DSN |
+| `system database role … cannot bypass row-level security` / `… lacks UPDATE on users / rls_violation_log` | `SYSTEM_DATABASE_URL` points at a non-BYPASSRLS or read-only role | Use the BYPASSRLS migrator role (or a dedicated BYPASSRLS role with write grants) |
+| `PROMETHEUS_PUSHGATEWAY_URL is required outside dev` (CronJob) | No Pushgateway configured for the reconciler | Set `env.PROMETHEUS_PUSHGATEWAY_URL` |
+| `helm upgrade` fails: `env.<KEY> is required when env.APP_ENV=prod` | The prod render guard | Set it (`GLUE_REGISTRY_NAME`, `RAG_SERVICE_URL`, both queue URLs, `PROMETHEUS_PUSHGATEWAY_URL`) in the environment's values file |
+| Release job: `Set the HELM_EXISTING_SECRET …` | The repository/environment variable is missing | Set `HELM_EXISTING_SECRET` (and optionally `HELM_VALUES_FILE`) |
+| `startup aborted … VALKEY_URL: must use rediss://` | Plaintext Valkey in `staging`/`prod` | Use `rediss://` |
+
+---
+
+## Observability
+
+Everything goes through the platform libraries and follows the Enterprise Platform Observability Standard — [`docs/observability/`](docs/observability/README.md) is the reference: how the identity (`domain="iam"`, `service="iam-user-profile"`, `environment`) is set, which library records which metric, the generated [metric inventory](docs/observability/metric-registry.md), renamed metric names, and a [runbook](docs/observability/runbooks.md) for every alert.
+
+- **Metrics** on `METRICS_PORT` (9090) via `gincommon.MetricsHandler()`: gincommon (HTTP), platform-events (outbox, SNS/SQS, consumer lifecycle, DLQ, inbox duplicates), platform-pgcommon (`pool="default"` and `pool="system"`), and this service's registry-built Tier 2/3 collectors.
+- **Scraping:** the ServiceMonitor sets `honorLabels: true` so the app's `service` label is not overwritten by prometheus-operator's target label; the CronJob is never scraped and pushes to `PROMETHEUS_PUSHGATEWAY_URL` at the end of each run.
+- **RLS violations:** `iam_rls_violations_total` is exported every minute by claiming unexported `rls_violation_log` rows (`FOR UPDATE SKIP LOCKED`, stamped `exported_at`), so each row is counted exactly once across replicas and `sum()` over pods is the true count.
+- **Alerts:** 18 rules, identical in `deploy/monitoring/app-alerts.yml` and the Helm PrometheusRule, each with a `runbook` annotation; `service=` selectors use `APP_NAME`, never the release name.
+- **Traces:** `gincommon.InitTracingWithConfig` in both binaries; `db.query` spans via `gincommon.NewSpanTracer`; `OTEL_EXPORTER_OTLP_ENDPOINT=none` turns export off.
+- **CI:** `make metrics-lint` (also in `make ci` and Validate / Quality).
 
 ---
 
@@ -1061,17 +1166,18 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 
 | Topic | Guidance |
 |-------|---------|
-| **Trust boundary** | `x-user-id`, `x-tenant-id`, and `x-tenant-roles` must be injected by a **trusted API gateway** after authentication. Never allow clients to set these headers directly. |
+| **Trust boundary** | `x-user-id`, `x-tenant-id`, and `x-tenant-roles` must be injected by a **trusted API gateway** after authentication. Never allow clients to set these headers directly. The shared Envoy Gateway enforces this — it removes client-supplied values and sets them from validated JWT claims (accepted infrastructure dependency; see *Infrastructure dependencies*). |
 | **Row-Level Security** | Every PostgreSQL query runs with `app.user_id` and `app.tenant_id` GUCs set. RLS policies enforce tenant isolation at the database layer. A missing or mismatched GUC fails closed. |
-| **Signature tenant scope** | `object_key` is validated to start with `<tenant_id>/` before any S3 operation. Server-side SHA-256 verification prevents object substitution attacks. |
-| **Rate limiting** | `POST /users:batch` is rate-limited per caller (20 req/s, burst 5) — each unique `x-user-id` gets an independent in-process token bucket; idle buckets are evicted after 1 hour. Signature presign endpoint is rate-limited (10 req/window per user) via a Valkey fixed-window counter; fails open on cache error so a Valkey outage does not block uploads. All rate-limited endpoints return `X-RateLimit-*` headers on every response. |
+| **Signature scope** | `object_key` must be exactly the presign-issued `<tenant_id>/<user_id>/signature` before any S3 operation — a user can never bind (and later trigger erasure of) another user's object. Server-side SHA-256 verification prevents object substitution attacks. |
+| **Rate limiting** | `POST /users:batch` is rate-limited per caller (20 req/s, burst 5) — each unique `x-user-id` gets an independent in-process token bucket; idle buckets are evicted after 1 hour. Signature presign endpoint is rate-limited (10 req/min per caller) via a shared Valkey fixed-window counter; on a cache error it falls back to a per-replica in-memory counter, so a Valkey outage neither blocks uploads nor removes the limit. All rate-limited endpoints return `X-RateLimit-*` headers on every response. |
 | **Input validation** | All write endpoints return all validation errors (not fail-fast) as structured 422 responses. Validation logs emit field and code only — no PII values are logged. |
 | **PII / GDPR** | `DELETE /internal/users/:id` scrubs all PII fields (email, name, phone, credentials) with anonymous placeholders before soft-deleting. Signature keys are queued for async S3 deletion. |
 | **Username normalisation** | Usernames are normalised to lowercase on ingest from the IdP. The service validator (`ValidateUsername`) enforces `[a-z0-9_-]{3,64}` after normalisation. |
 | **Credentials** | Credential values are stored as a comma-separated list with a restricted character set (`[a-zA-Z0-9\-/(). ]`). Values containing `@`, `+`, or control characters are rejected at the API layer. |
-| **Internal endpoints** | `/internal/*` routes require the `iam-system` role. Enforce this at the API gateway; never expose internal routes to the public internet. |
-| **Valkey TLS** | `VALKEY_URL` must use `rediss://` (TLS) scheme in `production` and `staging` environments. The service fails to start if a plaintext URL is detected in those environments. |
-| **Developer tools auth** | When `APP_ENV=production`, `/swagger` and `/asyncapi` routes require `Authorization: Bearer <DOCS_AUTH_TOKEN>`. If `DOCS_AUTH_TOKEN` is not set, a startup warning is logged and the routes are unauthenticated. Disable `DOCS_ENABLED` in production to eliminate the routes entirely. |
+| **Internal endpoints** | `/internal/*` routes require the `iam-system` role, but that role is just a header — the real control is the network: the gateway does not route `/api/v1/internal`, and the chart's NetworkPolicy admits direct pod traffic only from `networkPolicy.internalCallers`. Keep that allow-list to the actual internal callers. |
+| **Postgres TLS** | In `prod`/`staging` every Postgres DSN (`DATABASE_URL`, `MIGRATION_DATABASE_URL`, `SYSTEM_DATABASE_URL`) and `PG_SSLMODE` must require TLS (`require`/`verify-ca`/`verify-full`); otherwise startup aborts. |
+| **Valkey TLS** | `VALKEY_URL` must use `rediss://` (TLS) scheme in `prod` and `staging` (`APP_ENV`) environments. The service fails to start if a plaintext URL is detected in those environments. |
+| **Developer tools auth** | When `APP_ENV=prod`, `/swagger` and `/asyncapi` are served only with `DOCS_ENABLED=true`, and then require `Authorization: Bearer <DOCS_AUTH_TOKEN>` (constant-time compare). Without a token they fail closed (404, startup warning). |
 
 ---
 
@@ -1082,7 +1188,7 @@ GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 **`validate-test` job** (single job — every step below runs in sequence, so a race-detector failure, an e2e failure, or a coverage-gate failure all block everything downstream):
 1. Race detector + coverage — unit + postgres + integration with `-race`, then merge coverage profiles
 2. Coverage gate — combined statement coverage must be **≥ 95%**; uploads `coverage.out` as an artifact and emits a `pct` output consumed by the PR summary
-3. E2E — `make test-e2e` (full-stack, real HTTP server + Postgres/LocalStack testcontainers, no external dependency beyond Docker). Writes no coverage profile, so it doesn't feed the gate above; `TestE2E_EventPublishing_GlueEncoding` self-skips since LocalStack Community has no Glue API
+3. E2E — `make test-e2e` (full-stack, real HTTP server + Postgres/floci testcontainers, no external dependency beyond Docker). Writes no coverage profile, so it doesn't feed the gate above; `TestE2E_EventPublishing_GlueEncoding` runs the real `GlueCodec` against floci's Glue Schema Registry
 4. Architecture lint — `go-arch-lint` (binary cached) enforces Clean Architecture dependency rules
 5. Swagger staleness check — `make swag` + assert `docs/swagger/` is up to date
 6. Event schema sync — `schema-gov extract --check` verifies `internal/eventschema/*.json` matches `api/asyncapi.yaml`
@@ -1092,8 +1198,9 @@ GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 8. Tidy drift — `go mod tidy` + diff check
 9. Vet — `go vet ./...`
 10. Lint — `golangci-lint` (with inline GHA annotations)
-11. Vulnerability scan — `govulncheck`
-12. Module integrity — `go mod verify`
+11. Observability standard — `check-metric-naming.sh` (collectors only from gincommon constructors, tier names/suffixes), `metrics-registry-lint.sh` (no Proposed Tier 1 metric in a live alert), `metricslint.sh` (platform-gincommon `metricslint` on a real scrape, metric references in `deploy/`/`docs/`, `docs/observability/metric-registry.md` drift) — locally `make metrics-lint`
+12. Vulnerability scan — `govulncheck`
+13. Module integrity — `go mod verify`
 
 **Additional CI jobs:**
 - `build-image` — lints the Dockerfile (Hadolint + `.dockerignore` check) as its first steps, then a Docker Buildx build cached to GHA + GHCR registry cache (fork-safe); `linux/amd64` only. A lint failure exits before the build starts — no separate lint job/job-minute.
@@ -1104,7 +1211,7 @@ GitHub Actions runs on push/PR to `main`. Jobs run in parallel where possible:
 
 **Push to `main`** — `push` job: builds and pushes a `linux/amd64` image to GHCR, signs it with Cosign keyless signing (Sigstore OIDC), and self-verifies the signature.
 
-**Release** (`v*` tags): validate → build → docker (CVE scan + SBOM + Cosign sign+verify) → **deploy-gate** (Helm upgrade + rollout verify + 2-min error-rate check; auto-rollback via `helm rollback` on failure) → GitHub Release with semver tags, `checksums.txt`, CycloneDX SBOM, and SLSA provenance. Schema registry jobs (`schema-registry.yml`) register event schemas to AWS Glue via `schema-gov register` and commit `docs/schema-changelog.md`. Operational procedures for the registry (drift, rollback, missing-schema recovery) are documented in [`docs/runbook-schema-registry.md`](docs/runbook-schema-registry.md).
+**Release** (`v*` tags): validate → build → docker (CVE scan + SBOM + Cosign sign+verify) → **deploy-gate** (Helm upgrade + rollout verify + 2-min error-rate check; auto-rollback via `helm rollback` on failure) → GitHub Release with semver tags, `checksums.txt`, CycloneDX SBOM, and SLSA provenance. Schema registry jobs (`schema-registry.yml`) register event schemas to AWS Glue via `schema-gov register` and commit `docs/schema-changelog.md`. Operational procedures for the registry (drift, rollback, missing-schema recovery) are documented in [`docs/runbook-schema-registry.md`](docs/runbook-schema-registry.md). Metrics, alerts and their runbooks: [`docs/observability/`](docs/observability/README.md); `make metrics-lint` runs the observability-standard checks CI runs.
 
 ---
 
@@ -1123,30 +1230,32 @@ The Helm CronJob template runs the same image with a `command: ["/reconciler"]` 
 
 ### What the bundled `docker-compose.yml` starts
 
-`docker-compose.yml` in this repo starts the **infrastructure dependencies only** — not the service itself. This is intentional: the service runs via `make run` or `go run` so you get fast rebuilds during development.
+**Database roles (local = production).** The Postgres container's `POSTGRES_USER` is a bootstrap superuser used only by `scripts/init-db.sql`, which creates `user_profile_migrator` (runs migrations; BYPASSRLS system pool; owns the schema) and `user_profile_app` (the service's pool via PgBouncer; `NOSUPERUSER NOBYPASSRLS`, so every query is subject to the tenant RLS policies). `cmd/server` refuses to start if its app role bypasses RLS. Verify with `make rls-check`. A volume created before this split still has a superuser app role: run `make docker-reset` once (drops local data). The `psql` examples in this README connect as `user_profile_migrator`, which sees every tenant; as `user_profile_app` they return no rows unless `app.tenant_id` is set.
+
+`make docker-up` starts the **infrastructure dependencies only** (`docker compose up -d postgres pgbouncer redis floci floci-ui`) — not the service itself. This is intentional: the service runs via `make run` or `go run` so you get fast rebuilds during development. The compose file also defines an `app` service (the image built from this repo, wired to the containers: PgBouncer, the BYPASSRLS `SYSTEM_DATABASE_URL` migrator role, both inbound queues, DLQ forwarding at the 4th delivery) for `docker compose up app`. No OTel collector runs in the stack, so `.env-example` and the `app` service set `OTEL_EXPORTER_OTLP_ENDPOINT=none` — trace and request IDs still work, nothing is exported.
 
 | Container | Image | Port | Purpose |
 |-----------|-------|------|---------|
-| `postgres` | `postgres:17-alpine` | `5432` | Primary store with RLS (direct connections for migrations) |
-| `pgbouncer` | `edoburu/pgbouncer` | `5433` | Connection pooler (transaction mode) — app connects here |
+| `postgres` | `postgres:17-alpine` | `5434 → 5432` | Primary store with RLS (direct connections: migrations, system pool) |
+| `pgbouncer` | `edoburu/pgbouncer` | `5433 → 5432` | Connection pooler (transaction mode) — app connects here |
 | `redis` | `valkey/valkey:8-alpine` | `6379` | Cache (Valkey is Redis-compatible) |
-| `floci` | `floci/floci:2.1.0-compat` | `4566` | S3, SNS, SQS, Glue Schema Registry — real `GlueCodec` locally, no Pro tier needed |
+| `floci` | `floci/floci:2.1.0-compat` | `4566` | S3, SNS, SQS, Glue Schema Registry — real `GlueCodec` locally, no Pro tier needed; `FLOCI_INIT_HOOKS_TIMEOUT_SECONDS=180` so `init-floci.sh` can finish |
 | `floci-ui` | `floci/floci-ui:0.5.0` | `4503 → 4500` | Web console for `floci` — http://localhost:4503 |
 
 > **floci vs LocalStack:** floci is an open-source (MIT), always-free drop-in LocalStack replacement. Unlike LocalStack Community, it includes Glue Schema Registry in its free tier, so `GLUE_REGISTRY_NAME=iam-events` is the `.env-example` default and the service runs with the real `GlueCodec` wire format locally out of the box — no Pro licence or auth token needed. Set `GLUE_REGISTRY_NAME=""` to fall back to `NoopCodec` (plain JSON, no wire-format header) instead.
 
 ```bash
 # Start all infrastructure containers
-make docker-up        # equivalent to: docker compose up -d
+make docker-up        # docker compose up -d postgres pgbouncer redis floci floci-ui
 
 # Stop and remove containers (data volumes preserved)
 make docker-down
 
-# Wipe volumes too (full reset)
-docker compose down -v
+# Wipe volumes too (full reset — re-runs scripts/init-db.sql and init-floci.sh)
+make docker-reset     # docker compose down -v
 ```
 
-The floci init script (`scripts/init-floci.sh`) automatically creates the `user-profile-signatures` S3 bucket, the `iam-user-events` SNS topic, three fan-out SQS queues (`user-audit-q`, `user-authz-q`, `user-wf-q`) with DLQs and SNS filter subscriptions, the inbound `tenant-lifecycle-user-profile-q`, and the `iam-events` Glue registry + all 4 schemas on first start.
+The floci init script (`scripts/init-floci.sh`) automatically creates the `user-profile-signatures` S3 bucket, the `iam-user-events` SNS topic, four fan-out SQS queues (`user-audit-q`, `user-authz-q`, `user-wf-q`, `delegation-cascade-q`) with SNS filter subscriptions, the two inbound queues (`tenant-lifecycle-user-profile-q`, `delegation-ended-user-profile-q`) — every queue with a `-dlq` RedrivePolicy — and the `iam-events` Glue registry + all 5 published schemas on first start.
 
 ---
 
@@ -1186,13 +1295,18 @@ services:
   iam-postgres:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER:     user_profile_app
+      # Bootstrap superuser for the init script only. The service refuses to
+      # start if its app role is a superuser or BYPASSRLS (RLS would not apply).
+      POSTGRES_USER:     postgres
       POSTGRES_PASSWORD: devpassword
       POSTGRES_DB:       user_profile
     volumes:
       - iam_postgres_data:/var/lib/postgresql/data
+      # Copy of this repo's scripts/init-db.sql: creates user_profile_migrator
+      # (migrations + BYPASSRLS system pool) and user_profile_app (RLS-bound).
+      - ./iam-user-profile-init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U user_profile_app -d user_profile"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d user_profile"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -1222,12 +1336,14 @@ services:
     environment:
       APP_ENV:          dev
       PG_HOST:          iam-postgres
-      PG_PORT:          "5433"
-      PG_BOUNCER_MODE:  "true"
+      PG_PORT:          "5432"        # direct Postgres — no PgBouncer in this snippet
+      PG_BOUNCER_MODE:  "false"       # "true" only behind PgBouncer, and then MIGRATION_DATABASE_URL is required
       PG_USER:          user_profile_app
       PG_PASSWORD:      devpassword
       PG_DBNAME:        user_profile
       PG_SSLMODE:       disable
+      MIGRATION_DATABASE_URL: postgres://user_profile_migrator:devpassword@iam-postgres:5432/user_profile?sslmode=disable
+      SYSTEM_DATABASE_URL:    postgres://user_profile_migrator:devpassword@iam-postgres:5432/user_profile?sslmode=disable
       VALKEY_URL:       iam-valkey:6379
       AWS_REGION:       ap-south-1
       AWS_ACCESS_KEY_ID:     test
@@ -1235,7 +1351,7 @@ services:
       AWS_ENDPOINT_URL: http://iam-floci:4566
       S3_BUCKET:        user-profile-signatures
       SNS_TOPIC_ARN:    arn:aws:sns:ap-south-1:000000000000:iam-user-events
-      OTEL_EXPORTER_OTLP_INSECURE: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: none   # no collector; keeps trace IDs, exports nothing
     depends_on:
       iam-postgres:
         condition: service_healthy
@@ -1334,7 +1450,7 @@ When calling from the **host machine** (e.g., `curl`, Go tests, your IDE):
 | What you want to reach | Hostname | Port |
 |------------------------|----------|------|
 | `iam-user-profile` API | `localhost` | `8080` |
-| PostgreSQL (direct — migrations only) | `localhost` | `5432` |
+| PostgreSQL (direct — migrations, system pool) | `localhost` | `5434` |
 | PgBouncer (app connections) | `localhost` | `5433` |
 | Valkey | `localhost` | `6379` |
 | floci | `localhost` | `4566` |
@@ -1347,7 +1463,7 @@ When calling from the **host machine** (e.g., `curl`, Go tests, your IDE):
 | Endpoint | Returns | Use for |
 |----------|---------|---------|
 | `GET /healthz` | `200 {"status":"ok"}` | Liveness probe — no auth required |
-| `GET /readyz` | `200 {"status":"ready"}` or `503` | Readiness probe — checks DB + cache connectivity |
+| `GET /readyz` | `200 {"status":"ready"}` or `503` | Readiness probe — gates on the app database and the outbox runner; cache and system pool are reported (`degraded`) but do not fail it |
 
 Use `readyz` in `depends_on.condition: service_healthy` so your service only starts once the database migrations have run and the pool is live.
 
@@ -1386,7 +1502,7 @@ curl -X POST http://iam-user-profile:8080/api/v1/internal/users \
 
 ### Minimum required environment variables
 
-The service will not start without these:
+The service will not start without these (outside `local`/`dev`/`test` it also requires `SNS_TOPIC_ARN`, `GLUE_REGISTRY_NAME`, `RAG_SERVICE_URL`, `SYSTEM_DATABASE_URL`, `SQS_QUEUE_URL` and `DELEGATION_EVENTS_QUEUE_URL`, plus TLS on Valkey and Postgres in `prod`/`staging`):
 
 ```bash
 # PostgreSQL — at least one of DATABASE_URL or PG_HOST+PG_DBNAME+PG_USER+PG_PASSWORD
@@ -1411,7 +1527,7 @@ Optional but required for event publishing:
 SNS_TOPIC_ARN=arn:aws:sns:ap-south-1:000000000000:iam-user-events
 ```
 
-If `SNS_TOPIC_ARN` is empty, the outbox runner is a no-op — events accumulate in `outbox_events` but are not published. This is intentional for local development when you don't need downstream consumers.
+If `SNS_TOPIC_ARN` is empty (dev only), a no-op publisher is wired — outbox rows are marked published without being sent anywhere. This is intentional for local development when you don't need downstream consumers.
 
 ---
 
@@ -1442,6 +1558,7 @@ Detailed reference docs live in `.claude/` — they are consumed by Claude Code 
 | [`.claude/api-and-events.md`](.claude/api-and-events.md) | Endpoint reference, cache keys, SNS event types and payloads |
 | [`.claude/flows-and-concurrency.md`](.claude/flows-and-concurrency.md) | Provisioning flow, OOO sweep, GDPR erasure, optimistic locking |
 | [`.claude/operations.md`](.claude/operations.md) | Observability, configuration, deployment, CI/CD |
+| [`docs/observability/`](docs/observability/README.md) | Enterprise Platform Observability Standard as implemented here: metric inventory (generated), migration of renamed names, alert runbooks |
 | [`.claude/development-guide.md`](.claude/development-guide.md) | Design decisions, extending the service, error codes, troubleshooting |
 
 ---

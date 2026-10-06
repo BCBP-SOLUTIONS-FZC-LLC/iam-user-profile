@@ -23,11 +23,11 @@ TEST_E2E_PKGS      := ./test/e2e/...
 
 # White-box (package-internal) tests that need no Docker.
 # Included in unit runs and coverage but kept separate so they build cleanly.
-TEST_INTERNAL_PKGS := ./internal/adapter/inbound/http/... \
-                      ./internal/adapter/outbound/eventbus/... \
-                      ./internal/adapter/outbound/postgres/... \
-                      ./internal/adapter/outbound/s3/... \
-                      ./internal/core/service/...
+# White-box tests next to the code. All of ./internal and ./cmd: a hand-kept
+# list had silently left out the consumer, metrics and both cmd packages, so
+# their tests (consumer DLQ/dedup, Pushgateway push, startup env checks)
+# never ran in CI.
+TEST_INTERNAL_PKGS := ./internal/... ./cmd/...
 
 # Source packages measured for coverage (excludes test helpers and cmd).
 # Uses tr+sed instead of paste -sd, because macOS BSD paste rejects combined flags.
@@ -59,6 +59,8 @@ help:
 	@echo "  make vet             - go vet (default build + every test build tag)"
 	@echo "  make lint            - run golangci-lint (default build + every test build tag)"
 	@echo "  make arch-lint       - run go-arch-lint against .go-arch-lint.yml"
+	@echo "  make metrics-lint    - observability standard: collector naming, ratification, metricslint on a real scrape"
+	@echo "  make metrics-inventory - regenerate docs/observability/metric-registry.md"
 	@echo "  make test            - unit + postgres + integration tests (requires Docker)"
 	@echo "  make test-ci         - test with race detector + coverage (used in CI)"
 	@echo "  make test-unit       - unit tests only (no Docker required)"
@@ -70,9 +72,11 @@ help:
 	@echo "  make build           - compile both binaries (server + reconciler) to bin/"
 	@echo "  make cover           - coverage profile + open HTML report"
 	@echo "  make cover-func      - coverage summary by function"
-	@echo "  make ci              - tidy + fmt-check + vet + lint + arch-lint + test-ci + build"
+	@echo "  make ci              - tidy + fmt-check + vet + lint + arch-lint + metrics-lint + test-ci + build"
 	@echo "  make docker-up       - start local infra with floci (S3/SNS/SQS/Glue, no token needed)"
 	@echo "  make docker-down     - stop local containers"
+	@echo "  make docker-reset    - stop local containers and drop their volumes (re-runs scripts/init-db.sql)"
+	@echo "  make rls-check       - prove row-level security is enforced on the local stack"
 	@echo "  make fmt-check       - verify gofmt formatting (no changes applied)"
 	@echo "  make mod-verify      - go mod verify (check module download integrity)"
 	@echo "  make vuln-check      - govulncheck on internal and pkg packages"
@@ -85,8 +89,10 @@ help:
 	@echo "  make pin-base-images  - fetch SHA digests and pin Dockerfile base images"
 	@echo ""
 	@echo "Schema governance (platform-schemagov 0.4):"
-	@echo " 
-	 - register event schemas to Glue (requires AWS/floci)"
+	@echo "  make schema-pull      - pull the schema-gov Docker image"
+	@echo "  make schema-validate  - validate AsyncAPI + event schemas — 8 passes (no AWS required)"
+	@echo "  make schema-diff      - diff two schema files: CURRENT=<path> PROPOSED=<path>"
+	@echo "  make schema-register  - register event schemas to Glue (requires AWS/floci)"
 	@echo "  make schema-verify    - pre-deploy check: each produced schema definition registered + AVAILABLE (requires AWS)"
 	@echo "  make schema-prune     - dry-run: list orphaned Glue schemas (requires AWS)"
 
@@ -123,6 +129,23 @@ lint:
 .PHONY: arch-lint
 arch-lint:
 	bash .github/scripts/arch-lint.sh
+
+# metrics-lint: the Enterprise Platform Observability Standard checks CI runs
+# (docs/observability/README.md): collectors built only with gincommon's
+# constructors and named per tier, no Proposed Tier 1 candidate queried by a
+# live alert, and platform-gincommon's metricslint over a real /metrics scrape
+# (plus metric-name references in deploy/ and docs/, and inventory drift).
+.PHONY: metrics-lint
+metrics-lint:
+	bash .github/scripts/check-metric-naming.sh
+	bash .github/scripts/metrics-registry-lint.sh
+	bash .github/scripts/metricslint.sh
+
+# metrics-inventory: regenerate docs/observability/metric-registry.md from the
+# pinned registry and a real scrape (metrics-lint fails when it is stale).
+.PHONY: metrics-inventory
+metrics-inventory:
+	METRICS_INVENTORY_WRITE=1 bash .github/scripts/metricslint.sh
 
 # -----------------------------
 # TESTS
@@ -238,8 +261,10 @@ run:
 build:
 	@echo "Building binaries..."
 	@mkdir -p bin
-	$(GO) build -ldflags "-X main.buildVersion=$(BUILD_VERSION)" -o bin/$(APP_NAME) ./cmd/server
-	$(GO) build -ldflags "-X main.buildVersion=$(BUILD_VERSION)" -o bin/$(APP_NAME)-reconciler ./cmd/reconciler
+	# No -X version stamp: both binaries read BUILD_VERSION from the
+	# environment at runtime (buildVersion is a local, not a linkable var).
+	$(GO) build -o bin/$(APP_NAME) ./cmd/server
+	$(GO) build -o bin/$(APP_NAME)-reconciler ./cmd/reconciler
 	@echo "Verifying library packages compile..."
 	$(GO) build ./internal/... ./pkg/...
 
@@ -257,14 +282,28 @@ docker-down:
 	@echo "Stopping local containers..."
 	docker compose down
 
+# docker-reset: stop the stack AND drop its volumes, so scripts/init-db.sql
+# runs again on the next docker-up (needed once for volumes created before the
+# postgres / user_profile_migrator / user_profile_app role split).
+.PHONY: docker-reset
+docker-reset:
+	@echo "Stopping local containers and removing their volumes (local data is lost)..."
+	docker compose down -v
+
+# rls-check: prove row-level security is enforced on the local stack — the
+# app role is not a superuser and cannot read or write across tenants.
+.PHONY: rls-check
+rls-check:
+	bash scripts/rls-check.sh
+
 .PHONY: pin-base-images
 pin-base-images:
 	@echo "Fetching SHA digests for Dockerfile base images..."
 	@GOLANG_DIGEST=$$(docker buildx imagetools inspect golang:1.26.6-alpine --format '{{.Manifest.Digest}}') && \
 	 DISTROLESS_DIGEST=$$(docker buildx imagetools inspect gcr.io/distroless/static-debian12:nonroot --format '{{.Manifest.Digest}}') && \
-	 sed -i.bak \
-	   -e "s|FROM golang:1.26.6-alpine|FROM golang:1.26.6-alpine@$$GOLANG_DIGEST|" \
-	   -e "s|FROM gcr.io/distroless/static-debian12:nonroot|FROM gcr.io/distroless/static-debian12:nonroot@$$DISTROLESS_DIGEST|" \
+	 sed -E -i.bak \
+	   -e "s|FROM golang:1.26.6-alpine(@sha256:[0-9a-f]+)?|FROM golang:1.26.6-alpine@$$GOLANG_DIGEST|" \
+	   -e "s|FROM gcr.io/distroless/static-debian12:nonroot(@sha256:[0-9a-f]+)?|FROM gcr.io/distroless/static-debian12:nonroot@$$DISTROLESS_DIGEST|" \
 	   Dockerfile && rm -f Dockerfile.bak && \
 	 echo "golang:1.26.6-alpine $$GOLANG_DIGEST" > .docker-digests && \
 	 echo "gcr.io/distroless/static-debian12:nonroot $$DISTROLESS_DIGEST" >> .docker-digests && \
@@ -275,7 +314,7 @@ pin-base-images:
 # -----------------------------
 
 .PHONY: ci
-ci: tidy fmt-check vet lint arch-lint test-ci build
+ci: tidy fmt-check vet lint arch-lint metrics-lint test-ci build
 
 # -----------------------------
 # COVERAGE

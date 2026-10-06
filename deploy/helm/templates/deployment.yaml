@@ -1,3 +1,4 @@
+{{- include "iam-user-profile.validateProdValues" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -14,11 +15,11 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      # maxSurge: 0 is required with hard pod anti-affinity on a 3-node cluster.
-      # A surge pod cannot be scheduled when every node already holds a replica —
-      # the rollout would stall indefinitely. Use maxUnavailable: 1 instead.
-      maxSurge: 0
-      maxUnavailable: 1
+      # Surge first: a new pod becomes ready before an old one stops, so a
+      # rollout never runs below the PDB's minAvailable. Topology spread
+      # (below) allows more pods than nodes, so the surge pod can schedule.
+      maxSurge: 1
+      maxUnavailable: 0
   template:
     metadata:
       labels:
@@ -44,7 +45,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      serviceAccountName: {{ if .Values.serviceAccount.create }}{{ include "iam-user-profile.fullname" . }}{{ else }}default{{ end }}
+      serviceAccountName: {{ include "iam-user-profile.serviceAccountName" . }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
@@ -64,14 +65,6 @@ spec:
           env:
             - name: BUILD_VERSION
               value: {{ include "iam-user-profile.imageTag" . | quote }}
-            {{- if .Values.signatureErasure.replicaBucket }}
-            - name: S3_REPLICA_BUCKET
-              value: {{ .Values.signatureErasure.replicaBucket | quote }}
-            {{- end }}
-            {{- if .Values.signatureErasure.replicaRegion }}
-            - name: S3_REPLICA_REGION
-              value: {{ .Values.signatureErasure.replicaRegion | quote }}
-            {{- end }}
             {{- range $key, $val := .Values.env }}
             - name: {{ $key }}
               value: {{ $val | quote }}
@@ -84,6 +77,16 @@ spec:
                   name: {{ $secretName }}
                   key: {{ . }}
             {{- end }}
+          {{- if gt (int .Values.preStopSleepSeconds) 0 }}
+          # Keep serving while the gateway and kube-proxy drop this pod from
+          # their endpoints; SIGTERM (and srv.Shutdown) comes after the sleep,
+          # so in-flight and just-routed requests are not reset. lifecycle.sleep
+          # needs no shell (the image is distroless) — Kubernetes ≥ 1.30.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ .Values.preStopSleepSeconds }}
+          {{- end }}
           startupProbe:
             {{- toYaml .Values.startupProbe | nindent 12 }}
           livenessProbe:
@@ -106,13 +109,21 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      affinity:
-        # Hard anti-affinity: require pods to land on different nodes.
-        # preferred (soft) anti-affinity allows all replicas on one node —
-        # a single node failure would take the service to zero despite the PDB.
-        podAntiAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            - labelSelector:
-                matchLabels:
-                  {{- include "iam-user-profile.selectorLabels" . | nindent 18 }}
-              topologyKey: kubernetes.io/hostname
+      # Spread, not hard anti-affinity: hostname skew ≤ 1 keeps replicas on
+      # different nodes while there are nodes to spare (one node failure never
+      # takes the service down), yet still schedules replicas 4..maxReplicas
+      # on a 3-node cluster — hard anti-affinity left HPA scale-ups Pending
+      # (no capacity added under load) and forced maxSurge: 0 rollouts.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              {{- include "iam-user-profile.selectorLabels" . | nindent 14 }}
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "iam-user-profile.selectorLabels" . | nindent 14 }}

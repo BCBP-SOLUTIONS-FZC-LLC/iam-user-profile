@@ -7,6 +7,7 @@ package http
 
 import (
 	"context"
+	"crypto/subtle"
 	"net/http"
 	"strings"
 	"time"
@@ -27,18 +28,25 @@ type Pinger interface {
 }
 
 // DocsConfig controls whether — and how — the interactive docs surface
-// (Swagger UI, AsyncAPI catalog) is exposed. Outside production it's always
-// on; in production it's opt-in via Enabled and, if AuthToken is set, gated
+// (Swagger UI, AsyncAPI catalog) is exposed. Outside production
+// (APP_ENV=prod) it's always on; in production it's opt-in via Enabled and, if AuthToken is set, gated
 // behind a bearer token so the API surface isn't exposed to the open
 // internet by default.
 type DocsConfig struct {
+	// Environment is APP_ENV: one of local/dev/test/staging/prod (the
+	// platform observability vocabulary — gincommon rejects any other value).
 	Environment string
 	Enabled     bool
 	AuthToken   string
 }
 
+// envProd is the production APP_ENV value. "production" is not accepted by
+// platform-gincommon's observability identity, so the service cannot start
+// with it.
+const envProd = "prod"
+
 func (d DocsConfig) active() bool {
-	return d.Environment != "production" || d.Enabled
+	return d.Environment != envProd || d.Enabled
 }
 
 // RouterConfig bundles every dependency NewRouter needs: the already-built
@@ -143,25 +151,23 @@ func (h *healthHandlers) readyz(c *gin.Context) {
 	} else {
 		checks["database"] = "ok"
 	}
-	// sysPostgres (BYPASSRLS pool) is a separate physical connection pool
-	// from the app pool above — a credential rotation or network partition
-	// specific to that role would otherwise go unnoticed by /readyz until
-	// the next cross-tenant sweep/reconciler run failed. Optional: skipped
-	// when unset (e.g. single-role local dev).
+	// sysPostgres (BYPASSRLS pool) and the cache are reported but do NOT
+	// gate readiness. Both are optional for serving requests: the system pool
+	// is used only by background sweeps and exporters, and the cache falls
+	// back to Postgres. Failing readiness on them took EVERY replica out of
+	// rotation at the same moment — a Valkey failover or a rotation of the
+	// system role's credential became a full service outage, although the
+	// pods could serve. Their outage shows as "degraded" here and in their
+	// own signals (sweep errors, cache-failure logs, Valkey alerts).
 	if h.sysPostgres != nil {
 		if err := h.sysPostgres.Health(ctx); err != nil {
-			checks["sys_database"] = "down"
-			healthy = false
+			checks["sys_database"] = "degraded"
 		} else {
 			checks["sys_database"] = "ok"
 		}
 	}
-	// Cache is advisory everywhere else, but /readyz still fails so the
-	// pod is removed from rotation while Valkey is down — otherwise
-	// every cache miss silently amplifies DB load.
 	if err := h.cache.Health(ctx); err != nil {
-		checks["cache"] = "down"
-		healthy = false
+		checks["cache"] = "degraded"
 	} else {
 		checks["cache"] = "ok"
 	}
@@ -202,22 +208,34 @@ func registerDocsRoutes(r *gin.Engine, cfg RouterConfig) {
 	}
 
 	var authMiddleware gin.HandlerFunc = func(c *gin.Context) { c.Next() }
-	if cfg.Docs.Environment == "production" {
+	if cfg.Docs.Environment == envProd {
 		// In production, gate docs behind a static bearer token. Leave
 		// AuthToken empty to skip the guard (logged as a warning — ensure
 		// the deployment is not internet-reachable).
 		if cfg.Docs.AuthToken != "" {
 			token := cfg.Docs.AuthToken
+			want := []byte("Bearer " + token)
 			authMiddleware = func(c *gin.Context) {
-				if c.GetHeader("Authorization") != "Bearer "+token {
+				// Constant-time: a byte-wise != leaks the token's prefix length.
+				if subtle.ConstantTimeCompare([]byte(c.GetHeader("Authorization")), want) != 1 {
 					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 						"code":    "unauthorized",
 						"message": "docs require Authorization: Bearer <DOCS_AUTH_TOKEN>",
 					})
 				}
 			}
-		} else if cfg.GinConfig.Logger != nil {
-			cfg.GinConfig.Logger.Warn("DOCS_ENABLED in production without DOCS_AUTH_TOKEN — API surface is unauthenticated", nil)
+		} else {
+			// Fail closed: production docs without a token are not served at
+			// all (they used to be served unauthenticated with a warning).
+			if cfg.GinConfig.Logger != nil {
+				cfg.GinConfig.Logger.Warn("DOCS_ENABLED in production without DOCS_AUTH_TOKEN — docs are not served; set DOCS_AUTH_TOKEN", nil)
+			}
+			authMiddleware = func(c *gin.Context) {
+				c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
+					"code":    "not_found",
+					"message": "docs are disabled: DOCS_AUTH_TOKEN is not set",
+				})
+			}
 		}
 	}
 
@@ -259,10 +277,10 @@ func registerAPIRoutes(r *gin.Engine, cfg RouterConfig) {
 	u := v1.Group("/users")
 	u.GET("/:id", userH.GetUser)
 	// LLD §5.4 (2): Google custom-method colon syntax — /users:batch (not
-	// /users/batch). A mid-segment colon is a literal in httprouter/gin
-	// (only a leading `:` is a param prefix), so this registers the exact
-	// "POST /api/v1/users:batch" path.
-	v1.POST("/users:batch", userH.BatchGetUsers)
+	// /users/batch). Gin treats ANY unescaped `:` as a param prefix, so
+	// "/users:batch" registered "/users" + param `batch` and also matched
+	// POST /api/v1/usersXYZ; the escaped colon registers the literal path.
+	v1.POST(`/users\:batch`, userH.BatchGetUsers)
 	u.PATCH("/:id", userH.PatchUser)
 	u.GET("/:id/availability", availH.GetAvailability)
 	u.PUT("/:id/availability", availH.PutAvailability)
@@ -274,9 +292,13 @@ func registerAPIRoutes(r *gin.Engine, cfg RouterConfig) {
 	u.PUT("/:id/signature", sigH.ConfirmSignature)
 	u.DELETE("/:id/signature", sigH.DeleteSignature)
 
-	// Internal routes — additionally gated to iam-system role callers.
-	// Network layer (Kubernetes NetworkPolicy) is the primary enforcement;
-	// RequireSystemRole is defense-in-depth.
+	// Internal routes — service-to-service only, gated to iam-system callers.
+	// The identity headers are trusted because the shared Envoy Gateway
+	// strips client-supplied values and sets them from validated JWT claims
+	// (accepted infrastructure dependency, LLD §10.2). Defence in depth here:
+	// the chart's HTTPRoute does not route /api/v1/internal at all
+	// (ingress.blockedPathPrefixes), RequireSystemRole gates the group, every
+	// handler re-checks the role, and NetworkPolicy limits in-cluster ingress.
 	i := v1.Group("/internal", RequireSystemRole())
 	i.GET("/users/:id/llm-context", llmH.GetLLMContext)
 	i.GET("/users/:id/signature", sigH.GetSignatureURL)

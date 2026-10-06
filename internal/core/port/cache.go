@@ -16,6 +16,26 @@ type Cache interface {
 	// false when the key already existed (concurrent caller).
 	SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
 	Delete(ctx context.Context, keys ...string) error
+	// Fill stores value under key for a read-through cache miss, only if the
+	// key is absent — neither a live entry nor an Invalidate tombstone. A
+	// reader that loaded a row just before a write committed therefore cannot
+	// put that pre-write snapshot back after the write's invalidation (the
+	// tombstone blocks it), e.g. serving a user's PII after a GDPR delete.
+	// A blocked fill is not an error.
+	Fill(ctx context.Context, key string, value []byte, ttl time.Duration) error
+	// Refresh stores value under key, replacing a live entry, unless the key
+	// holds an Invalidate tombstone. Use it where a read produced a strictly
+	// richer projection than the one cached (GetAvailability's user+availability
+	// over BatchGetUsers's user-only entry): Fill could never upgrade that
+	// entry, while a plain Set would reopen the stale-fill race Fill closes.
+	// A blocked refresh is not an error.
+	Refresh(ctx context.Context, key string, value []byte, ttl time.Duration) error
+	// Invalidate is the post-commit invalidation of entity cache keys: each
+	// key is replaced by a short-lived tombstone (not deleted), which Get and
+	// MGet report as a miss and which makes concurrent Fills of stale data
+	// no-ops until it expires. Use Delete only for keys that are not
+	// read-through entity caches (locks, evicting a corrupt entry).
+	Invalidate(ctx context.Context, keys ...string) error
 	// RateLimitIncr atomically increments a fixed-window counter. The TTL is set
 	// only on the first increment so the window is anchored to the first request.
 	// Returns the count after increment and the time at which the window resets.

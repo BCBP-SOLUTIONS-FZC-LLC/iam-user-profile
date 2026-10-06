@@ -239,7 +239,7 @@ func (r *alwaysErrorRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ 
 func (r *alwaysErrorRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *alwaysErrorRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *alwaysErrorRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *alwaysErrorRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -248,4 +248,10 @@ func (r *alwaysErrorRepo) CountSignatureErasurePending(_ context.Context) (int64
 
 func (r *alwaysErrorRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
 	return 0, nil
+}
+
+func (r *alwaysErrorRepo) Insert(_ context.Context, _ *domain.User) (bool, error) { return true, nil }
+
+func (r *alwaysErrorRepo) LockLive(_ context.Context, _, _ uuid.UUID, _ bool) (domain.UserStatus, error) {
+	return domain.UserStatusActive, nil
 }

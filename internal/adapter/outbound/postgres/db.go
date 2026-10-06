@@ -3,16 +3,13 @@ package postgres
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/puddle/v2"
 )
 
 // DSNFromEnv builds a PostgreSQL connection URL for the application pool by
@@ -29,39 +26,19 @@ import (
 // calls url.Parse on the DSN after prepending "pgx5://"; a keyword/value DSN
 // would produce invalid URL escapes (%20 for spaces) and fail at startup.
 // pgcommon builds the DSN via net/url, which already produces this format.
+//
+// PG_STATEMENT_TIMEOUT / PG_LOCK_TIMEOUT are not part of the DSN:
+// ConfigFromEnv reads them into Config.StatementTimeout / LockTimeout and
+// pgcommon applies them per transaction (SET LOCAL), which — unlike a DSN
+// startup option — holds behind PgBouncer transaction pooling.
 func DSNFromEnv() string {
 	cfg, _ := pgcommon.ConfigFromEnv()
-	if os.Getenv("DATABASE_URL") != "" {
-		// DATABASE_URL is returned verbatim by pgcommon.ConfigFromEnv — set
-		// statement_timeout via its own query string, not appended here.
-		return cfg.DSN
-	}
-	return ApplyStatementTimeout(cfg.DSN)
+	return cfg.DSN
 }
 
-// ApplyStatementTimeout appends a server-side statement_timeout option to dsn
-// so hung queries release pool connections instead of holding them for the
-// full 30 s HTTP deadline. PG_STATEMENT_TIMEOUT accepts a Go duration string
-// (e.g. "5s", "500ms"). This has no pgcommon equivalent — pgcommon.Config has
-// no statement-timeout field — so it remains a small extension layered on
-// top of the pgcommon-built DSN rather than a full DSN builder. Ignored when
-// dsn is empty, PG_STATEMENT_TIMEOUT is unset, or statement_timeout is
-// already present (idempotent).
-func ApplyStatementTimeout(dsn string) string {
-	if dsn == "" {
-		return dsn
-	}
-	if strings.Contains(dsn, "statement_timeout") {
-		return dsn
-	}
-	if t := os.Getenv("PG_STATEMENT_TIMEOUT"); t != "" {
-		if d, err := time.ParseDuration(t); err == nil && d > 0 {
-			// PostgreSQL expects milliseconds as an integer.
-			dsn += fmt.Sprintf("&options=-c%%20statement_timeout%%3D%d", d.Milliseconds())
-		}
-	}
-	return dsn
-}
+// SystemPoolName is the pool metric label of the BYPASSRLS system pool, so
+// its platform_db_* series stay separate from the app pool's ("default").
+const SystemPoolName = "system"
 
 // SystemPoolConfig returns pgcommon.Config for the BYPASSRLS system pool
 // (LLD §4.4), matching iam-org-membership. The system pool deliberately has
@@ -73,15 +50,25 @@ func ApplyStatementTimeout(dsn string) string {
 // transaction-pooling deployments even when the app pool correctly reads
 // PG_BOUNCER_MODE.
 //
-// Pool sizing, lifetimes, and SlowQueryThreshold are copied from
-// ConfigFromEnv so sysPool and the app pool share one env-driven source
-// of truth. Tracer is left unset — call sites wire NewOTelTracer so
-// db.query spans export through gincommon's TracerProvider.
+// Pool sizing, lifetimes, SlowQueryThreshold and Statement/LockTimeout are
+// copied from ConfigFromEnv so sysPool and the app pool share one
+// env-driven source of truth. PoolName is always SystemPoolName. Tracer is
+// left unset — call sites wire gincommon.NewSpanTracer so db.query spans
+// export through gincommon's TracerProvider.
 func SystemPoolConfig(dsn string, log port.Logger) pgcommon.Config {
 	cfg, _ := pgcommon.ConfigFromEnv()
-	cfg.DSN = ApplyStatementTimeout(dsn)
+	cfg.DSN = dsn
+	cfg.PoolName = SystemPoolName
 	cfg.GUCProvider = nil
 	cfg.PGBouncerMode = true
+	// ConfigFromEnv chose its MinConns default (2) for the PG_BOUNCER_MODE
+	// it read, before PgBouncer mode was forced on here. Unless PG_MIN_CONNS
+	// was set deliberately, zero it so NewPool applies the PgBouncer default
+	// (0 — let PgBouncer manage backends) instead of pinning 2 idle
+	// connections per replica through the pooler.
+	if _, set := os.LookupEnv("PG_MIN_CONNS"); !set {
+		cfg.MinConns = 0
+	}
 	cfg.Tracer = nil
 	if log != nil {
 		cfg.Logger = NewLoggerAdapter(log)
@@ -106,16 +93,15 @@ func SystemDSNFromEnv() string {
 	return DSNFromEnv()
 }
 
-// MigrationDSNFromEnv returns the DSN to use for schema migrations.
-// Migrations must bypass PgBouncer (transaction pooling) because golang-migrate
-// uses pg_advisory_lock which is session-scoped and breaks across pooled
-// connections. MIGRATION_DATABASE_URL overrides to a direct Postgres connection;
-// falls back to DSNFromEnv() when not set (safe for direct-Postgres setups).
+// MigrationDSNFromEnv returns the DSN for schema migrations:
+// MIGRATION_DATABASE_URL when set, else the app DSN (pgcommon's own
+// MigrationDSNFromEnv). Migrations MUST bypass PgBouncer because the
+// migration runner uses pg_advisory_lock, which is session-scoped and
+// breaks under transaction pooling, so MIGRATION_DATABASE_URL must be set
+// whenever PG_BOUNCER_MODE is on (validateRequiredEnv). No statement timeout
+// is applied: long DDL and the advisory-lock wait must not be cut short.
 func MigrationDSNFromEnv() string {
-	if dsn := os.Getenv("MIGRATION_DATABASE_URL"); dsn != "" {
-		return ApplyStatementTimeout(dsn)
-	}
-	return DSNFromEnv()
+	return pgcommon.MigrationDSNFromEnv()
 }
 
 // TxRunner wraps pgcommon.Pool to implement port.TxRunner.
@@ -182,19 +168,18 @@ func withPool(ctx context.Context, pool *pgcommon.Pool, fn func(pgx.Tx) error) e
 	}))
 }
 
-// wrapConnErr converts non-protocol database errors into
+// wrapConnErr converts database availability failures into
 // ErrDependencyUnavailable. SQL-protocol errors (*pgconn.PgError) that are
-// not connectivity/resource classes pass through so the service layer can
+// not availability classes pass through so the service layer can
 // distinguish an integrity violation from a network outage.
 //
-// SQLSTATE class 08 (connection exception), 53 (insufficient resources),
-// 57 (operator intervention) and 58 (system error) are remapped to
-// domain.ErrDependencyUnavailable here so HTTP handleError never needs to
-// inspect a raw *pgconn.PgError — those classes are availability failures
-// (503). puddle.ErrClosedPool (surfaced by pgxpool.Pool.BeginTx/Acquire on a
-// closed pool — pgcommon's own equivalent sentinel is unexported outside
-// that module, so puddle's is the one this package can actually check) is
-// the other positively-identifiable connectivity failure.
+// The classification is platform-pgcommon's: SQLSTATE class 08 (connection
+// exception), 53 (insufficient resources), 57 (operator intervention, plus
+// 57014 query_canceled — a statement_timeout here is still surfaced as a
+// 503, as before), 55P03 lock_not_available (PG_LOCK_TIMEOUT expired — the
+// same "database too slow right now" class) and 58 (system error), and a closed pool
+// (pgcommon.IsPoolClosed — pgcommon's own sentinel or pgxpool's), so HTTP
+// handleError never needs to inspect a raw *pgconn.PgError.
 //
 // Everything else — including a plain Go error a caller's own RunInTx/
 // withPool callback returns for its own business reasons — passes through
@@ -210,27 +195,22 @@ func wrapConnErr(err error) error {
 	if errors.As(err, &de) {
 		return err
 	}
-	if pgcommon.IsConnectionException(err) || pgcommon.IsInsufficientResources(err) || isOperatorOrSystemErrorSQLState(err) || isClosedPool(err) {
+	if isDBUnavailable(err) {
 		return domain.NewError(domain.ErrDependencyUnavailable, "database unavailable")
 	}
 	return err
 }
 
-// isOperatorOrSystemErrorSQLState reports whether err is a Postgres error
-// in SQLSTATE class 57 or 58. pgcommon v1.3.0 has dedicated helpers for
-// 08/53 but not these two; we classify via the pgconn Error() text
-// ("… (SQLSTATE 57P01)") so callers never import pgconn.
-func isOperatorOrSystemErrorSQLState(err error) bool {
-	if !pgcommon.IsPgError(err) {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "SQLSTATE 57") || strings.Contains(msg, "SQLSTATE 58")
+// isDBUnavailable reports whether err is a database availability failure.
+func isDBUnavailable(err error) bool {
+	return pgcommon.IsConnectionException(err) || pgcommon.IsInsufficientResources(err) ||
+		pgcommon.IsOperatorIntervention(err) || pgcommon.IsQueryCanceled(err) || pgcommon.IsLockNotAvailable(err) ||
+		pgcommon.IsSystemError(err) || pgcommon.IsPoolClosed(err)
 }
 
 // isNoRows reports whether err is the pgx "no rows" sentinel.
 //
-// pgcommon v1.3.0 does not re-export pgx.ErrNoRows, so this thin wrapper
+// pgcommon does not re-export pgx.ErrNoRows, so this thin wrapper
 // lives here to keep the pgx import confined to the postgres adapter package.
 // No code outside internal/adapter/outbound/postgres/ should import pgx
 // directly; call sites within this package use isNoRows instead of
@@ -240,15 +220,36 @@ func isNoRows(err error) bool {
 	return errors.Is(err, pgx.ErrNoRows)
 }
 
-// isClosedPool reports whether err is the puddle "closed pool" sentinel.
-//
-// puddle.ErrClosedPool is surfaced by pgcommon's Pool when Acquire/BeginTx
-// is called after the pool has been closed (e.g. during graceful shutdown
-// or after a test teardown). pgcommon v1.3.0 does not expose a public
-// IsClosedPool helper, so this wrapper keeps the puddle import isolated to
-// this file. puddle/v2 is a direct module dependency (go.mod, without
-// //indirect) because pgcommon's pool management exposes it at the package
-// boundary via the sentinel error.
-func isClosedPool(err error) bool {
-	return errors.Is(err, puddle.ErrClosedPool)
+// RolePosture is how the role a pool connects as relates to row-level
+// security: a superuser or BYPASSRLS role is not subject to the tenant
+// policies (FORCE ROW LEVEL SECURITY does not apply to them).
+type RolePosture struct {
+	Role      string
+	Superuser bool
+	BypassRLS bool
+	// CanWrite: UPDATE on users and rls_violation_log, which every system
+	// pool writer needs. True before the first migration creates them.
+	CanWrite bool
+}
+
+// BypassesRLS reports whether queries on this role skip the RLS policies.
+func (p RolePosture) BypassesRLS() bool { return p.Superuser || p.BypassRLS }
+
+// PoolRolePosture reads the attributes of the role pool connects as. The
+// app pool must NOT bypass RLS (tenant isolation would rest on application
+// code alone); the system pool MUST (its cross-tenant sweeps would otherwise
+// see zero rows). cmd/server and cmd/reconciler check both at startup.
+func PoolRolePosture(ctx context.Context, pool *pgcommon.Pool) (RolePosture, error) {
+	var p RolePosture
+	err := wrapConnErr(pgcommon.RunInTx(ctx, pool, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx,
+			`SELECT current_user, rolsuper, rolbypassrls,
+			        CASE WHEN to_regclass('public.users') IS NULL THEN true
+			             ELSE has_table_privilege('public.users', 'UPDATE') END
+			    AND CASE WHEN to_regclass('public.rls_violation_log') IS NULL THEN true
+			             ELSE has_table_privilege('public.rls_violation_log', 'UPDATE') END
+			 FROM pg_roles WHERE rolname = current_user`,
+		).Scan(&p.Role, &p.Superuser, &p.BypassRLS, &p.CanWrite)
+	}))
+	return p, err
 }

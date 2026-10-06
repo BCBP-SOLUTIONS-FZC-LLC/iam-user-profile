@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -288,21 +288,26 @@ func (r *AvailabilityRepository) ActivatePendingOOOAtomic(
 	//     in time -- clear the stale scheduling fields and leave status as
 	//     it already is, rather than activating a window that has already
 	//     closed.
+	//   - no ooo_until at all (a half window stored before SetAvailability
+	//     required one): cleared like an elapsed window. Activating it would
+	//     violate chk_ooo_window (status=ooo needs ooo_until), fail on every
+	//     tick, and back the whole sweep off for every tenant.
 	const updateOne = `
 		UPDATE user_availability
-		SET status = CASE WHEN ooo_until IS NULL OR ooo_until > now() THEN 'ooo' ELSE status END,
-		    ooo_from = CASE WHEN ooo_until IS NOT NULL AND ooo_until <= now() THEN NULL ELSE ooo_from END,
-		    ooo_until = CASE WHEN ooo_until IS NOT NULL AND ooo_until <= now() THEN NULL ELSE ooo_until END,
-		    delegate_id = CASE WHEN ooo_until IS NOT NULL AND ooo_until <= now() THEN NULL ELSE delegate_id END,
-		    note = CASE WHEN ooo_until IS NOT NULL AND ooo_until <= now() THEN '' ELSE note END
+		SET status = CASE WHEN ooo_until > now() THEN 'ooo' ELSE status END,
+		    ooo_from = CASE WHEN ooo_until IS NULL OR ooo_until <= now() THEN NULL ELSE ooo_from END,
+		    ooo_until = CASE WHEN ooo_until IS NULL OR ooo_until <= now() THEN NULL ELSE ooo_until END,
+		    delegate_id = CASE WHEN ooo_until IS NULL OR ooo_until <= now() THEN NULL ELSE delegate_id END,
+		    note = CASE WHEN ooo_until IS NULL OR ooo_until <= now() THEN '' ELSE note END
 		WHERE user_id = $1 AND tenant_id = $2
 		  AND status <> 'ooo' AND ooo_from IS NOT NULL AND ooo_from <= now()
-		RETURNING user_id, tenant_id, status`
+		RETURNING user_id, tenant_id, status, ooo_from, ooo_until, delegate_id, note`
 
 	runInTx := r.newRunInTxFn()
 	adaptedEnqueue := func(ctx context.Context, _ resetOneRowTx, a *activationPayload) error {
 		return enqueueFn(ctx, &domain.Availability{
 			UserID: a.UserID, TenantID: a.TenantID, Status: a.Status,
+			OOOFrom: a.OOOFrom, OOOUntil: a.OOOUntil, DelegateID: a.DelegateID, Note: a.Note,
 		})
 	}
 	var (

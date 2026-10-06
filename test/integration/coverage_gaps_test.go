@@ -364,9 +364,11 @@ func TestTxRunner_RunInTx_WithEventsPublisher(t *testing.T) {
 }
 
 // ── maintenance.go: NewMaintenanceSweeper + CleanOldRows ─────────────────────
+// processed_events is pruned by platform-events' inbox.Store.Prune (see
+// test/postgres/inbox_test.go); the sweeper owns only rls_violation_log.
 
-// TestMaintenanceSweeper_CleanOldRows_NoRows verifies CleanOldRows on empty
-// system tables returns zero deleted counts and no error.
+// TestMaintenanceSweeper_CleanOldRows_NoRows verifies CleanOldRows on an
+// empty rls_violation_log returns zero and no error.
 func TestMaintenanceSweeper_CleanOldRows_NoRows(t *testing.T) {
 	ctx := context.Background()
 	pool, _, cleanup := fixtures.NewTestDB(ctx, t)
@@ -376,80 +378,63 @@ func TestMaintenanceSweeper_CleanOldRows_NoRows(t *testing.T) {
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(uuid.New(), uuid.New()))
 
 	sweeper := pgadapter.NewMaintenanceSweeper(pool)
-	peDel, rlsDel, err := sweeper.CleanOldRows(appCtx, 1*time.Hour, 1*time.Hour)
+	rlsDel, err := sweeper.CleanOldRows(appCtx, 1*time.Hour)
 	require.NoError(t, err)
-	assert.Equal(t, int64(0), peDel)
 	assert.Equal(t, int64(0), rlsDel)
 }
 
-// TestMaintenanceSweeper_CleanOldRows_DeletesExpiredRows seeds old rows in
-// processed_events and rls_violation_log, then asserts they are removed.
+// TestMaintenanceSweeper_CleanOldRows_DeletesExpiredRows seeds an old and a
+// recent rls_violation_log row, then asserts only the old one is removed.
 func TestMaintenanceSweeper_CleanOldRows_DeletesExpiredRows(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
 	defer cleanup()
 
-	// Seed one old row in processed_events (processed_at 2 hours ago).
-	_, err := rawPool.Exec(ctx,
-		`INSERT INTO processed_events (event_id, consumer, processed_at) VALUES ($1, $2, $3)`,
-		uuid.New().String(), "test-consumer", time.Now().UTC().Add(-2*time.Hour),
-	)
-	require.NoError(t, err)
-
-	// Seed one old row in rls_violation_log (occurred_at 2 hours ago).
-	_, err = rawPool.Exec(ctx,
-		`INSERT INTO rls_violation_log (table_name, violation_type, occurred_at) VALUES ($1, $2, $3)`,
-		"users", "tenant_mismatch", time.Now().UTC().Add(-2*time.Hour),
-	)
-	require.NoError(t, err)
+	now := time.Now().UTC()
+	for _, row := range []struct {
+		age      time.Duration
+		exported bool
+	}{
+		{2 * time.Hour, true},       // expired and counted → deleted
+		{time.Minute, true},         // within TTL → kept
+		{2 * time.Hour, false},      // expired but never exported → kept (7-day grace)
+		{8 * 24 * time.Hour, false}, // past the grace too → deleted
+	} {
+		var exportedAt *time.Time
+		if row.exported {
+			exportedAt = &now
+		}
+		_, err := rawPool.Exec(ctx,
+			`INSERT INTO rls_violation_log (table_name, violation_type, occurred_at, exported_at) VALUES ($1, $2, $3, $4)`,
+			"users", "tenant_mismatch", now.Add(-row.age), exportedAt,
+		)
+		require.NoError(t, err)
+	}
 
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(uuid.New(), uuid.New()))
 	sweeper := pgadapter.NewMaintenanceSweeper(pool)
 
-	// TTL = 1 hour: rows older than 1h should be deleted.
-	peDel, rlsDel, err := sweeper.CleanOldRows(appCtx, 1*time.Hour, 1*time.Hour)
+	// TTL = 1 hour: exported rows older than 1h are deleted; unexported ones
+	// only once they are a week past it.
+	rlsDel, err := sweeper.CleanOldRows(appCtx, 1*time.Hour)
 	require.NoError(t, err)
-	assert.Equal(t, int64(1), peDel)
-	assert.Equal(t, int64(1), rlsDel)
+	assert.Equal(t, int64(2), rlsDel)
 }
 
-// TestMaintenanceSweeper_CleanOldRows_TableMissing covers `return e` inside CleanOldRows
-// when the first DELETE (processed_events) fails due to the table not existing.
-// Dropping the table before the call forces the Exec to fail → error path covered.
+// TestMaintenanceSweeper_CleanOldRows_TableMissing covers the error return
+// when the rls_violation_log DELETE fails.
 func TestMaintenanceSweeper_CleanOldRows_TableMissing(t *testing.T) {
 	ctx := context.Background()
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
 	defer cleanup()
 
-	// Drop processed_events so the first DELETE inside CleanOldRows fails.
-	_, err := rawPool.Exec(ctx, `DROP TABLE IF EXISTS processed_events`)
-	require.NoError(t, err, "must be able to drop table for this test")
-
-	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(uuid.New(), uuid.New()))
-	sweeper := pgadapter.NewMaintenanceSweeper(pool)
-
-	_, _, err = sweeper.CleanOldRows(appCtx, 1*time.Hour, 1*time.Hour)
-	// DELETE on a non-existent table returns a DB error → `return e` branch covered.
-	require.Error(t, err)
-}
-
-// TestMaintenanceSweeper_CleanOldRows_SecondTableMissing covers the second `return e`
-// inside CleanOldRows when rls_violation_log DELETE fails (processed_events succeeds).
-func TestMaintenanceSweeper_CleanOldRows_SecondTableMissing(t *testing.T) {
-	ctx := context.Background()
-	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
-	defer cleanup()
-
-	// Drop only rls_violation_log so the SECOND DELETE fails.
-	// processed_events still exists → first DELETE succeeds.
 	_, err := rawPool.Exec(ctx, `DROP TABLE IF EXISTS rls_violation_log CASCADE`)
 	require.NoError(t, err)
 
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(uuid.New(), uuid.New()))
 	sweeper := pgadapter.NewMaintenanceSweeper(pool)
 
-	_, _, err = sweeper.CleanOldRows(appCtx, 1*time.Hour, 1*time.Hour)
-	// First DELETE succeeds (processed_events exists); second fails → second `return e`.
+	_, err = sweeper.CleanOldRows(appCtx, 1*time.Hour)
 	require.Error(t, err)
 }
 

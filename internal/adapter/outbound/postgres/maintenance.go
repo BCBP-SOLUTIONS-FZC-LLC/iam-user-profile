@@ -4,33 +4,26 @@ import (
 	"context"
 	"time"
 
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
 	"github.com/jackc/pgx/v5"
 )
 
 // DefaultHousekeepingBatchLimit bounds each DELETE so a large backlog of
-// expired processed_events / rls_violation_log rows cannot hold a lock for
-// the full table scan — matching iam-org-membership's batched prune.
+// expired rls_violation_log rows cannot hold a lock for the full table scan —
+// matching iam-org-membership's batched prune.
 const DefaultHousekeepingBatchLimit = 1000
 
-// MaintenanceSweeper manages two housekeeping concerns that are NOT owned by
-// platform-events:
+// MaintenanceSweeper manages housekeeping that no platform library owns:
+// rls_violation_log, a local audit log for row-level-security violations.
 //
-//  1. processed_events — the local consumer dedup ledger. platform-events has
-//     no dedup-table API; per its doc pattern, consumers own the Envelope.ID +
-//     INSERT ON CONFLICT DO NOTHING table and its lifecycle entirely.
-//     CleanOldRows/pruneProcessedEvents handles this table exclusively.
+// NOTE: outbox_events (the transactional outbox) and processed_events (the
+// consumer dedup ledger) are NOT touched here. They are owned and pruned by
+// platform-events — outbox.Runner.PrunePublished and inbox.Store.Prune —
+// called from runMaintenanceSweep in cmd/server/main.go.
 //
-//  2. rls_violation_log — a local audit log for row-level-security violations,
-//     not part of any platform library.
+// pool    — app pool for housekeeping (rls_violation_log is a non-tenant
 //
-// NOTE: outbox_events (the transactional outbox) is NOT touched here. It is
-// owned and pruned by platform-events' outbox.Runner.PrunePublished, called
-// from runMaintenanceSweep in cmd/server/main.go.
-//
-// pool    — app pool for housekeeping (processed_events + rls_violation_log are
-//
-//	non-tenant tables so RLS is irrelevant).
+//	table so RLS is irrelevant).
 //
 // sysPool — optional BYPASSRLS *pgcommon.Pool for gauge exports that read
 //
@@ -51,53 +44,12 @@ func (s *MaintenanceSweeper) WithSysPool(sysPool *pgcommon.Pool) *MaintenanceSwe
 	return s
 }
 
-// CleanOldRows removes rows older than the given TTLs from housekeeping tables
-// and returns the number of rows deleted from each table. Deletes run in
-// batches of DefaultHousekeepingBatchLimit (org-membership PE-1 pattern) so
-// a large backlog cannot hold locks for an unbounded DELETE.
-func (s *MaintenanceSweeper) CleanOldRows(ctx context.Context, processedEventsTTL, rlsLogTTL time.Duration) (peDel, rlsDel int64, err error) {
-	now := time.Now().UTC()
-	peCutoff := now.Add(-processedEventsTTL)
-	rlsCutoff := now.Add(-rlsLogTTL)
-
-	peDel, err = s.pruneProcessedEvents(ctx, peCutoff, DefaultHousekeepingBatchLimit)
-	if err != nil {
-		return peDel, 0, err
-	}
-	rlsDel, err = s.pruneRLSViolationLog(ctx, rlsCutoff, DefaultHousekeepingBatchLimit)
-	return peDel, rlsDel, err
-}
-
-// pruneProcessedEvents deletes expired processed_events rows in LIMIT batches
-// until a short batch is returned (matching iam-org-membership PruneProcessedEvents).
-// processed_events is the local SQS consumer dedup ledger — NOT the platform-events
-// outbox. outbox_events pruning is handled by outbox.Runner.PrunePublished.
-func (s *MaintenanceSweeper) pruneProcessedEvents(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
-	var total int64
-	for {
-		var batch int64
-		err := withPool(ctx, s.pool, func(tx pgx.Tx) error {
-			tag, e := tx.Exec(ctx, `
-				DELETE FROM processed_events
-				WHERE (event_id, consumer) IN (
-					SELECT event_id, consumer FROM processed_events
-					WHERE processed_at < $1
-					LIMIT $2
-				)`, cutoff, limit)
-			if e != nil {
-				return e
-			}
-			batch = tag.RowsAffected()
-			return nil
-		})
-		if err != nil {
-			return total, err
-		}
-		total += batch
-		if batch < int64(limit) {
-			return total, nil
-		}
-	}
+// CleanOldRows removes rls_violation_log rows older than rlsLogTTL and
+// returns the number deleted. Deletes run in batches of
+// DefaultHousekeepingBatchLimit so a large backlog cannot hold locks for an
+// unbounded DELETE.
+func (s *MaintenanceSweeper) CleanOldRows(ctx context.Context, rlsLogTTL time.Duration) (int64, error) {
+	return s.pruneRLSViolationLog(ctx, time.Now().UTC().Add(-rlsLogTTL), DefaultHousekeepingBatchLimit)
 }
 
 func (s *MaintenanceSweeper) pruneRLSViolationLog(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
@@ -110,6 +62,10 @@ func (s *MaintenanceSweeper) pruneRLSViolationLog(ctx context.Context, cutoff ti
 				WHERE id IN (
 					SELECT id FROM rls_violation_log
 					WHERE occurred_at < $1
+					  -- Not-yet-exported rows get a week's grace: an exporter
+					  -- outage longer than the retention would otherwise
+					  -- delete violations before they ever reach the counter.
+					  AND (exported_at IS NOT NULL OR occurred_at < $1 - interval '7 days')
 					LIMIT $2
 				)`, cutoff, limit)
 			if e != nil {
@@ -165,30 +121,72 @@ func (s *MaintenanceSweeper) CountProvisionalStale(ctx context.Context, olderTha
 	return count, err
 }
 
-// RLSViolationCounts returns violation-count-by-type over the given window,
-// so the caller can update the iam_rls_violations_total counter (Tier 2, shared across IAM services) without
-// exposing the underlying audit table (LLD §11.2). Called every ~5m by the
-// server's background loop.
-func (s *MaintenanceSweeper) RLSViolationCounts(ctx context.Context, window time.Duration) (map[string]int64, error) {
-	var counts map[string]int64
-	err := withPool(ctx, s.pool, func(tx pgx.Tx) error {
-		var innerErr error
-		counts, innerErr = queryAndDrain(
-			func() (scanRows, error) {
-				return tx.Query(ctx, `
-					SELECT violation_type, COUNT(*)
-					FROM rls_violation_log
-					WHERE occurred_at >= $1
-					GROUP BY violation_type`,
-					time.Now().UTC().Add(-window),
-				)
-			},
-			scanViolationCountRows,
-		)
-		return innerErr
-	})
-	if counts == nil {
-		counts = make(map[string]int64)
+// DefaultRLSViolationClaimLimit bounds each claim batch of
+// ClaimRLSViolations so one burst of violations cannot hold row locks for an
+// unbounded UPDATE.
+const DefaultRLSViolationClaimLimit = 5000
+
+// ClaimRLSViolations marks every not-yet-exported rls_violation_log row as
+// exported and returns how many it claimed, by violation_type, so the caller
+// can add them to iam_rls_violations_total (Tier 2, shared across IAM
+// services) without exposing the audit table (LLD §11.2).
+//
+// Each row is counted exactly once across all replicas: rows are claimed with
+// FOR UPDATE SKIP LOCKED and stamped exported_at in the same statement, so two
+// replicas exporting concurrently split the rows between them and sum() over
+// pods is the true count. (The previous "rows in the last 5 minutes" query
+// had every replica report the same rows.) Batches of limit rows are claimed,
+// each in its own transaction, until a batch comes back short. On error the
+// counts claimed by already-committed batches are still returned.
+//
+// Prefers the BYPASSRLS sysPool (the migrator role owns the table); falls back
+// to the app pool, which then needs UPDATE on rls_violation_log.
+func (s *MaintenanceSweeper) ClaimRLSViolations(ctx context.Context, limit int) (map[string]int64, error) {
+	if limit <= 0 {
+		limit = DefaultRLSViolationClaimLimit
 	}
-	return counts, err
+	pool := s.pool
+	if s.sysPool != nil {
+		pool = s.sysPool
+	}
+	total := make(map[string]int64)
+	for {
+		var batch map[string]int64
+		err := withPool(ctx, pool, func(tx pgx.Tx) error {
+			var innerErr error
+			batch, innerErr = queryAndDrain(
+				func() (scanRows, error) {
+					return tx.Query(ctx, `
+						WITH claimed AS (
+							UPDATE rls_violation_log l
+							SET    exported_at = now()
+							WHERE  l.id IN (
+								SELECT id FROM rls_violation_log
+								WHERE  exported_at IS NULL
+								ORDER  BY id
+								LIMIT  $1
+								FOR UPDATE SKIP LOCKED
+							)
+							RETURNING l.violation_type
+						)
+						SELECT violation_type, COUNT(*) FROM claimed GROUP BY violation_type`,
+						limit,
+					)
+				},
+				scanViolationCountRows,
+			)
+			return innerErr
+		})
+		if err != nil {
+			return total, err
+		}
+		var n int64
+		for vType, c := range batch {
+			total[vType] += c
+			n += c
+		}
+		if n < int64(limit) {
+			return total, nil
+		}
+	}
 }

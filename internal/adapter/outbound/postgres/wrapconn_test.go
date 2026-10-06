@@ -12,11 +12,11 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// wrapConnErr remaps SQLSTATE class 08/53/57/58 (availability failures)
-// to domain.ErrDependencyUnavailable. Other PgErrors (e.g. 23505 unique_violation)
+// wrapConnErr remaps SQLSTATE class 08/53/57/58 (availability failures,
+// including 57014 statement_timeout, and 55P03 lock_timeout) to domain.ErrDependencyUnavailable. Other PgErrors (e.g. 23505 unique_violation)
 // still pass through so the service layer can classify them.
 func TestWrapConnErr_AvailabilitySQLStateMapsToDependencyUnavailable(t *testing.T) {
-	for _, code := range []string{"08006", "53300", "57P01", "58030"} {
+	for _, code := range []string{"08006", "53300", "55P03", "57P01", "57014", "58030"} {
 		t.Run(code, func(t *testing.T) {
 			pgErr := &pgconn.PgError{Code: code}
 			got := wrapConnErr(pgErr)

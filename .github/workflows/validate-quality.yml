@@ -87,6 +87,22 @@ jobs:
       - name: Lint
         run: make lint
 
+      # Enterprise Platform Observability Standard (docs/observability/):
+      # collectors built only with gincommon's constructors and named per tier.
+      - name: Metric construction and naming check
+        run: bash .github/scripts/check-metric-naming.sh
+
+      # A Proposed Tier 1 candidate with a Tier 3 predecessor may not be
+      # queried by a live alert or recording rule; the predecessor may.
+      - name: Metrics registry ratification check
+        run: bash .github/scripts/metrics-registry-lint.sh
+
+      # platform-gincommon's own metricslint: registry compliance and label
+      # vocabulary on a real scrape, plus legacy/unregistered names in alert
+      # rules and runbooks, and docs/observability/metric-registry.md drift.
+      - name: Observability standard lint (metricslint)
+        run: bash .github/scripts/metricslint.sh
+
       - name: Vulnerability check
         run: |
           if ! make vuln-check; then
@@ -105,3 +121,21 @@ jobs:
             exit 1
           fi
           echo "Dockerfile base images are digest-pinned."
+          # .docker-digests must record exactly the digests the Dockerfile uses
+          # (it drifted unnoticed for months while only pinning was checked).
+          fail=0
+          while read -r img dig; do
+            [ -z "$img" ] && continue
+            if ! grep -qF "FROM ${img}@${dig}" Dockerfile; then
+              echo "::error file=.docker-digests,title=Digest drift::.docker-digests pins ${img}@${dig} but the Dockerfile does not use it. Update both together (make pin-base-images)."
+              fail=1
+            fi
+          done < .docker-digests
+          for ref in $(grep -oE '^FROM [^ ]+@sha256:[0-9a-f]+' Dockerfile | sed 's/^FROM //'); do
+            if ! grep -qxF "${ref%@*} ${ref#*@}" .docker-digests; then
+              echo "::error file=Dockerfile,title=Digest drift::Dockerfile uses ${ref} which .docker-digests does not record. Update both together (make pin-base-images)."
+              fail=1
+            fi
+          done
+          [ "$fail" -eq 0 ] || exit 1
+          echo "Dockerfile and .docker-digests agree."

@@ -1,6 +1,6 @@
 sequenceDiagram
     participant Client
-    participant GW as API Gateway
+    participant GW as Envoy Gateway / API Gateway
     participant OBS as ObservabilityMiddlewares
     participant AUTH as RequireAuth + GUCBridge
     participant H as Gin Handler
@@ -14,7 +14,7 @@ sequenceDiagram
     Note over OBS: PanicRecovery · RequestID · Tracing<br/>CorrelationHeaders · Metrics · Logging
 
     OBS ->>+ AUTH: c.Next()
-    Note over AUTH: RequireAuth — 401 if headers absent/invalid<br/>ContextMiddleware — build RequestContext{UserID,TenantID,Roles}<br/>GUCBridgeMiddleware — set pgcommon.GUCSet for RLS injection
+    Note over AUTH: RequireAuth — 401 if headers absent/invalid<br/>ContextMiddleware — build RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}<br/>GUCBridgeMiddleware — set pgcommon.GUCSet for RLS injection
 
     AUTH ->>+ H: c.Next()
     Note over H: parse :id path param (uuid.Parse)<br/>authZ check — 403 if not self or admin
@@ -41,18 +41,18 @@ sequenceDiagram
 
         H ->>+ SVC: GetUser / UpdateUser / etc.
         SVC ->>+ DB: SELECT / UPDATE
-        Note over DB: RLS enforces tenant isolation via app.* GUCs<br/>missing GUC → empty result (fail closed)
+        Note over DB: RLS enforces tenant isolation via app.* GUCs<br/>missing GUC → empty result (fail closed)<br/>pgcommon SET LOCAL statement_timeout 5s · lock_timeout 2s<br/>(expiry / outage → 503 dependency_unavailable)
         DB -->>- SVC: rows
 
         opt write operation
-            Note over SVC,DB: RunInTx{ UPDATE business_row + INSERT outbox_events }<br/>cache DEL after commit
+            Note over SVC,DB: RunInTx{ UPDATE business_row + INSERT outbox_events }<br/>cache tombstone after commit
         end
 
         SVC -->>- H: entity or DomainError
     end
     deactivate Cache
 
-    H -->>- AUTH: response (200/201/204/4xx/5xx)
+    H -->>- AUTH: response (200/201/204/4xx/5xx — internal write endpoints return 200 per LLD §8.8)
     AUTH -->>- OBS: return
     OBS -->>- GW: return
     Note over OBS: http_request log written · metrics observed · OTel span ended

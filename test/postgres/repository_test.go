@@ -13,12 +13,13 @@ package postgres_test
 //   • ClearSignatureErasurePending                    — user_repository.go:320
 //   • CountSignatureErasurePending                    — user_repository.go:331
 //   • ClearInboundDelegates                           — availability_repository.go:249
-//   • RLSViolationCounts                              — maintenance.go:47
+//   • ClaimRLSViolations                              — maintenance.go
 //   • ResetExpiredOOOAtomic                           — availability_repository.go:164
 
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,7 +27,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -116,7 +117,7 @@ func TestUserRepository_SignatureErasureLifecycle(t *testing.T) {
 	assert.EqualValues(t, 1, count)
 
 	// T-64: Clear flips the flag; subsequent list is empty.
-	require.NoError(t, repo.ClearSignatureErasurePending(ctxWithGUC, tenantID, userID))
+	require.NoError(t, repo.ClearSignatureErasurePending(ctxWithGUC, tenantID, userID, pending[0].SignatureKey))
 	pending, err = repo.ListSignatureErasurePending(ctxWithGUC, 10)
 	require.NoError(t, err)
 	assert.Empty(t, pending, "flag must be cleared → list empty")
@@ -168,8 +169,11 @@ func TestUserRepository_SignatureVersionID_RoundTrip(t *testing.T) {
 	assert.Equal(t, "s3-version-2", replaced.SignatureVersionID)
 
 	// ClearSignatureErasurePending (confirmed S3 erasure) clears
-	// signature_version_id alongside signature_key/signature_image_hash.
-	require.NoError(t, repo.ClearSignatureErasurePending(ctxWithGUC, tenantID, userID))
+	// signature_version_id alongside signature_key/signature_image_hash —
+	// only while the row is still pending on the erased key.
+	replaced.SignatureErasurePending = true
+	require.NoError(t, repo.Update(ctxWithGUC, replaced, nil))
+	require.NoError(t, repo.ClearSignatureErasurePending(ctxWithGUC, tenantID, userID, replaced.SignatureKey))
 	cleared, err := repo.FindByID(ctxWithGUC, tenantID, userID)
 	require.NoError(t, err)
 	assert.Empty(t, cleared.SignatureVersionID)
@@ -303,52 +307,96 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 	}
 }
 
-// ── LLD-v10 T-67..69: RLSViolationCounts scrape ──────────────────────────────
+// ── LLD-v10 T-67..69: ClaimRLSViolations (exactly-once export) ──────────────
 
-func TestMaintenanceSweeper_RLSViolationCounts(t *testing.T) {
+func seedRLSViolations(t *testing.T, rawPool *dbseed.Pool, vTypes ...string) {
+	t.Helper()
+	for _, vType := range vTypes {
+		_, err := rawPool.Exec(context.Background(), `
+			INSERT INTO rls_violation_log (table_name, row_tenant_id, app_tenant_id, violation_type)
+			VALUES ('users', $1, $2, $3)`,
+			uuid.New(), uuid.New(), vType,
+		)
+		require.NoError(t, err)
+	}
+}
+
+func TestMaintenanceSweeper_ClaimRLSViolations(t *testing.T) {
 	pool, rawPool := setupTestDB(t)
 	ctx := context.Background()
 	sw := pgadapter.NewMaintenanceSweeper(pool)
 
-	// Insert a handful of violation-log rows directly (via superuser to
-	// bypass any grants — the exporter should count these).
-	now := time.Now().UTC()
-	rows := []struct {
-		vType string
-	}{
-		{"missing_or_invalid_guc"},
-		{"missing_or_invalid_guc"},
-		{"cross_tenant_access"},
+	seedRLSViolations(t, rawPool, "missing_or_invalid_guc", "missing_or_invalid_guc", "cross_tenant_access")
+
+	// T-67: the first claim returns every unexported row, by type.
+	counts, err := sw.ClaimRLSViolations(ctx, 0)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, counts["missing_or_invalid_guc"])
+	assert.EqualValues(t, 1, counts["cross_tenant_access"])
+
+	// T-68: claimed rows are never returned again — the bug was every
+	// replica (and every tick inside the window) re-reporting the same rows.
+	again, err := sw.ClaimRLSViolations(ctx, 0)
+	require.NoError(t, err)
+	assert.Empty(t, again, "already-exported rows must not be counted twice")
+
+	var unexported int
+	require.NoError(t, rawPool.QueryRow(ctx,
+		`SELECT count(*) FROM rls_violation_log WHERE exported_at IS NULL`).Scan(&unexported))
+	assert.Zero(t, unexported)
+
+	// T-69: only rows logged after the last claim are counted.
+	seedRLSViolations(t, rawPool, "cross_tenant_access")
+	next, err := sw.ClaimRLSViolations(ctx, 0)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int64{"cross_tenant_access": 1}, next)
+}
+
+func TestMaintenanceSweeper_ClaimRLSViolations_DrainsInBatches(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	sw := pgadapter.NewMaintenanceSweeper(pool)
+
+	types := make([]string, 7)
+	for i := range types {
+		types[i] = "missing_or_invalid_guc"
 	}
-	for _, r := range rows {
-		_, err := rawPool.Exec(ctx, `
-			INSERT INTO rls_violation_log (table_name, row_tenant_id, app_tenant_id, violation_type, occurred_at)
-			VALUES ($1, $2, $3, $4, $5)`,
-			"users", uuid.New(), uuid.New(), r.vType, now,
-		)
-		require.NoError(t, err)
+	seedRLSViolations(t, rawPool, types...)
+
+	counts, err := sw.ClaimRLSViolations(context.Background(), 3) // 3 + 3 + 1
+	require.NoError(t, err)
+	assert.EqualValues(t, 7, counts["missing_or_invalid_guc"])
+}
+
+// Replicas export concurrently; the per-replica counts must add up to the
+// number of logged rows — not rows × replicas.
+func TestMaintenanceSweeper_ClaimRLSViolations_ConcurrentReplicasCountOnce(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	const rows, replicas = 400, 4
+	types := make([]string, rows)
+	for i := range types {
+		types[i] = "cross_tenant_access"
 	}
+	seedRLSViolations(t, rawPool, types...)
 
-	// T-67: query over the last 5 minutes must include all seeded rows.
-	counts, err := sw.RLSViolationCounts(ctx, 5*time.Minute)
-	require.NoError(t, err)
-	assert.EqualValues(t, 2, counts["missing_or_invalid_guc"],
-		"two missing_or_invalid_guc rows seeded")
-	assert.EqualValues(t, 1, counts["cross_tenant_access"],
-		"one cross_tenant_access row seeded")
-
-	// T-68: query over a tiny past window (1 ns) returns zero — proves the
-	// window filter is applied.
-	old, err := sw.RLSViolationCounts(ctx, time.Nanosecond)
-	require.NoError(t, err)
-	assert.Empty(t, old, "no rows fall inside a 1-ns window")
-
-	// T-69: empty violation log returns an empty map, not an error.
-	_, err = rawPool.Exec(ctx, `DELETE FROM rls_violation_log`)
-	require.NoError(t, err)
-	empty, err := sw.RLSViolationCounts(ctx, time.Hour)
-	require.NoError(t, err)
-	assert.Empty(t, empty)
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		total int64
+	)
+	for range replicas {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sw := pgadapter.NewMaintenanceSweeper(pool)
+			counts, err := sw.ClaimRLSViolations(context.Background(), 25)
+			assert.NoError(t, err)
+			mu.Lock()
+			total += counts["cross_tenant_access"]
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	assert.EqualValues(t, rows, total, "sum over replicas must equal the rows logged")
 }
 
 // ── LLD-v10 T-72: ListSignatureErasurePending default limit branch ──────────
@@ -524,8 +572,8 @@ func TestPostgres_CancelledCtx_QueryErrors(t *testing.T) {
 		_, err := availRepo.ClearInboundDelegates(ctxWithGUC, rc.TenantID, uuid.New())
 		require.Error(t, err)
 	})
-	t.Run("RLSViolationCounts", func(t *testing.T) {
-		_, err := sw.RLSViolationCounts(cancelledCtx, time.Minute)
+	t.Run("ClaimRLSViolations", func(t *testing.T) {
+		_, err := sw.ClaimRLSViolations(cancelledCtx, 0)
 		require.Error(t, err)
 	})
 	t.Run("ResetExpiredOOOAtomic", func(t *testing.T) {
@@ -539,7 +587,7 @@ func TestPostgres_CancelledCtx_QueryErrors(t *testing.T) {
 		require.Error(t, err)
 	})
 	t.Run("ClearSignatureErasurePending", func(t *testing.T) {
-		err := userRepo.ClearSignatureErasurePending(ctxWithGUC, rc.TenantID, uuid.New())
+		err := userRepo.ClearSignatureErasurePending(ctxWithGUC, rc.TenantID, uuid.New(), "")
 		require.Error(t, err)
 	})
 }
@@ -608,4 +656,107 @@ func TestAvailabilityRepository_ResetExpiredOOOAtomic(t *testing.T) {
 		activeUser).Scan(&activeStatus)
 	require.NoError(t, err)
 	assert.Equal(t, "ooo", activeStatus, "non-expired row must remain OOO")
+}
+
+// Update compare-and-swaps on the snapshot's record_version even when the
+// caller pins none: a write from a stale snapshot must fail with
+// version_conflict instead of silently reverting a newer commit (e.g. an IdP
+// disable flipped back to active by a concurrent profile edit).
+func TestUserRepository_Update_StaleSnapshot_VersionConflict(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	repo := pgadapter.NewUserRepository(pool)
+
+	tenantID, userID := uuid.New(), uuid.New()
+	now := time.Now().UTC()
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO users (id, tenant_id, email, status, record_version, created_at, updated_at)
+		VALUES ($1, $2, $3, 'active', 1, $4, $4)`,
+		userID, tenantID, fmt.Sprintf("cas-%s@example.com", userID), now)
+	require.NoError(t, err)
+	ctxWithGUC := withGUC(ctx, &requestctx.RequestContext{UserID: userID, TenantID: tenantID})
+
+	stale, err := repo.FindByID(ctxWithGUC, tenantID, userID)
+	require.NoError(t, err)
+	fresh, err := repo.FindByID(ctxWithGUC, tenantID, userID)
+	require.NoError(t, err)
+
+	fresh.Status = domain.UserStatusDisabled
+	require.NoError(t, repo.Update(ctxWithGUC, fresh, nil))
+
+	stale.DisplayName = "edited from a stale snapshot"
+	err = repo.Update(ctxWithGUC, stale, nil)
+	require.ErrorIs(t, err, domain.ErrVersionConflict)
+
+	got, err := repo.FindByID(ctxWithGUC, tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.UserStatusDisabled, got.Status, "the concurrent disable must survive")
+}
+
+// ClearSignatureErasurePending only clears a row still pending on the key the
+// reconciler erased; a row whose key changed after the list keeps it.
+func TestUserRepository_ClearSignatureErasurePending_KeyMismatch_NoOp(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	repo := pgadapter.NewUserRepository(pool)
+
+	tenantID, userID := uuid.New(), uuid.New()
+	key := fmt.Sprintf("%s/%s/signature", tenantID, userID)
+	now := time.Now().UTC()
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO users (id, tenant_id, email, status, record_version, created_at, updated_at,
+		                   signature_key, signature_image_hash, signature_erasure_pending)
+		VALUES ($1, $2, $3, 'active', 1, $4, $4, $5, 'aa', true)`,
+		userID, tenantID, fmt.Sprintf("clr-%s@example.com", userID), now, key)
+	require.NoError(t, err)
+	ctxWithGUC := withGUC(ctx, &requestctx.RequestContext{UserID: userID, TenantID: tenantID})
+
+	require.NoError(t, repo.ClearSignatureErasurePending(ctxWithGUC, tenantID, userID, "some/other/key"))
+	got, err := repo.FindByID(ctxWithGUC, tenantID, userID)
+	require.NoError(t, err)
+	assert.True(t, got.SignatureErasurePending, "a different key must not clear the pending row")
+	assert.Equal(t, key, got.SignatureKey)
+
+	require.NoError(t, repo.ClearSignatureErasurePending(ctxWithGUC, tenantID, userID, key))
+	got, err = repo.FindByID(ctxWithGUC, tenantID, userID)
+	require.NoError(t, err)
+	assert.False(t, got.SignatureErasurePending)
+	assert.Empty(t, got.SignatureKey)
+}
+
+// SoftDelete on an already-deleted row affects nothing and reports not-found,
+// so a concurrent second delete emits no second UserDeleted.
+func TestUserRepository_SoftDelete_AlreadyDeleted_NotFound(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	repo := pgadapter.NewUserRepository(pool)
+
+	tenantID, userID := uuid.New(), uuid.New()
+	now := time.Now().UTC()
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO users (id, tenant_id, email, status, record_version, created_at, updated_at)
+		VALUES ($1, $2, $3, 'active', 1, $4, $4)`,
+		userID, tenantID, fmt.Sprintf("sd-%s@example.com", userID), now)
+	require.NoError(t, err)
+	ctxWithGUC := withGUC(ctx, &requestctx.RequestContext{UserID: userID, TenantID: tenantID})
+
+	require.NoError(t, repo.SoftDelete(ctxWithGUC, tenantID, userID))
+	require.ErrorIs(t, repo.SoftDelete(ctxWithGUC, tenantID, userID), domain.ErrUserNotFound)
+}
+
+// PoolRolePosture is the startup guard's input (cmd/server checkPoolRoles):
+// the app pool (user_profile_app) must not bypass RLS, and the role behind
+// the system pool here (the bootstrap superuser) is reported as bypassing it.
+func TestPoolRolePosture(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+
+	app, err := pgadapter.PoolRolePosture(ctx, pool)
+	require.NoError(t, err)
+	assert.Equal(t, "user_profile_app", app.Role)
+	assert.False(t, app.BypassesRLS(), "the application role must be subject to row-level security")
+
+	sys, err := pgadapter.PoolRolePosture(ctx, sysPoolFrom(t, ctx, rawPool))
+	require.NoError(t, err)
+	assert.True(t, sys.BypassesRLS())
 }

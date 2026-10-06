@@ -7,7 +7,7 @@ import (
 	"sync"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/eventschema"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -52,7 +52,7 @@ func NewValidatingCodec(inner events.Codec) (*ValidatingCodec, error) {
 	return c, nil
 }
 
-// NewSchemaValidator compiles the four event schemas and returns a
+// NewSchemaValidator compiles the published event schemas and returns a
 // ValidatingCodec wrapping platform-events NoopCodec — the production enqueue path.
 func NewSchemaValidator() (*ValidatingCodec, error) {
 	return NewValidatingCodec(events.NoopCodec{})

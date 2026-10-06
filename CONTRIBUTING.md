@@ -81,7 +81,7 @@ For full layout details see [CLAUDE.md](.claude/CLAUDE.md) and [ARCHITECTURE.md]
 
 ### Adding a new repository migration
 
-1. Add `NNNN_description.up.sql` and `NNNN_description.down.sql` to `internal/adapter/outbound/postgres/migrations/`. **Numbering is monotonic** — the only migration today is `000001_schema` (the entire schema, consolidated into one file since this service has never been deployed and has no rolling-upgrade history to preserve), so the next new migration starts at `000002`. Never reuse a number and never re-order existing ones once any environment has applied them.
+1. Add `NNNN_description.up.sql` and `NNNN_description.down.sql` to `internal/adapter/outbound/postgres/migrations/`. **Numbering is monotonic** — `000001_schema` is the entire schema, a single consolidated file: this service has never been deployed, so changes are folded into it rather than added as new files. Once any environment has applied it, the next change becomes `000002` (expand/contract, see below). Never reuse a number and never re-order existing ones once any environment has applied them.
 2. The embedded FS is recompiled on next build — no code changes needed.
 3. Verify: `make docker-up && make run` (migrations run automatically at startup).
 4. Add or update RLS policy tests in `test/postgres/rls_test.go` if the migration touches tenant-scoped tables.

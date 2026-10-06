@@ -25,6 +25,13 @@ spec:
     - {{ .host | quote }}
     {{- end }}
   rules:
+    {{- range .Values.ingress.blockedPathPrefixes }}
+    # Not routed (no backendRefs): see ingress.blockedPathPrefixes.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ . | quote }}
+    {{- end }}
     {{- range .Values.ingress.hosts }}
     {{- range .paths }}
     - matches:

@@ -1,7 +1,12 @@
 package http
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -30,7 +35,7 @@ func NewInternalHandler(prov *service.ProvisioningService, cache port.Cache, log
 // ProvisionUser provisions or JIT-creates a user profile record.
 //
 // @Summary      Provision user (internal)
-// @Description  Creates a new user profile record triggered by a Keycloak user-created event. Returns 409 if a profile for the given user_id already exists. email must be a valid lowercase RFC 5322 address. display_name must be 1-255 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 200 response is cached for 24h and returned verbatim on subsequent calls with the same key. Response status is 200 OK (LLD §8.8.15 sequence).
+// @Description  Creates a user profile from a Keycloak user-created event, or enriches the provisional stub left by a first login. Idempotent: a user that is already fully provisioned is returned unchanged (200, no event). 409 user_already_exists when the email/username belongs to another user in the tenant; 409 duplicate_request while another request with the same Idempotency-Key is in flight. tenant_id must equal the x-tenant-id header (400 tenant_mismatch). email must be a valid lowercase RFC 5322 address. display_name must be 1-200 chars with no control characters (optional). Supply Idempotency-Key to make the call safe for event-retry: the first successful 200 response is cached for 24h and returned verbatim on subsequent calls with the same key and body (a different body is 422 idempotency_key_reuse). Response status is 200 OK (LLD §8.8.15 sequence).
 // @Tags         Internal
 // @Accept       json
 // @Produce      json
@@ -40,7 +45,7 @@ func NewInternalHandler(prov *service.ProvisioningService, cache port.Cache, log
 // @Failure      400              {object}  ErrorResponse
 // @Failure      403              {object}  ErrorResponse  "caller lacks the iam-system role"
 // @Failure      409              {object}  ErrorResponse
-// @Failure      422              {object}  ErrorResponse  "input validation failed (email format or display_name)"
+// @Failure      422              {object}  ErrorResponse  "input validation failed (email format or display_name), or idempotency_key_reuse"
 // @Failure      500              {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID
@@ -72,11 +77,42 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_idempotency_key", "Idempotency-Key must be 128 characters or fewer", nil))
 		return
 	}
-	var cacheKey, lockKey string
+	// The replay cache answers a key with the response of the FIRST request
+	// that used it. Fingerprint the body so a key reused for a different
+	// user/payload is rejected (422 idempotency_key_reuse) instead of
+	// silently answered with someone else's record.
+	rawBody, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", "could not read request body", nil))
+		return
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(rawBody))
+	bodySum := sha256.Sum256(rawBody)
+	bodyFingerprint := []byte(hex.EncodeToString(bodySum[:]))
+	var cacheKey, lockKey, fpKey string
+	// lockHeld: this request owns lockKey. The deferred release frees it on
+	// every exit except a completed provision (whose response is then cached
+	// for replays) — previously an early 400/422 left the lock in place for
+	// idempotencyTTL (24 h), so a corrected retry with the same key got 409.
+	lockHeld, completed := false, false
+	defer func() {
+		if lockHeld && !completed {
+			_ = h.cache.Delete(ctx, lockKey)
+		}
+	}()
 	if idempotencyKey != "" {
-		cacheKey = "provision:idp:" + idempotencyKey
-		lockKey = "provision:lock:" + idempotencyKey
+		// Tenant-scoped: the key is caller-chosen, so two tenants' callers can
+		// reuse one (a user UUID, a request counter); unscoped, the second got
+		// the first tenant's cached record. The lock lives in its own
+		// namespace — "provision:lock:<userID>" is EnsureSelfProvisioned's.
+		cacheKey = "provision:idp:" + callerRC.TenantID.String() + ":" + idempotencyKey
+		lockKey = "provision:idemlock:" + callerRC.TenantID.String() + ":" + idempotencyKey
+		fpKey = "provision:idpfp:" + callerRC.TenantID.String() + ":" + idempotencyKey
 		if cached, err := h.cache.Get(ctx, cacheKey); err == nil && len(cached) > 0 {
+			if !h.sameIdempotentBody(ctx, fpKey, bodyFingerprint) {
+				c.JSON(http.StatusUnprocessableEntity, newErrorResponse(c, "idempotency_key_reuse", "this Idempotency-Key was already used with a different request body", nil))
+				return
+			}
 			c.Header("Idempotency-Key", idempotencyKey)
 			c.Data(http.StatusOK, "application/json; charset=utf-8", cached)
 			return
@@ -85,8 +121,14 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		// The loser checks for a completed response once more; if still missing it
 		// returns 409 so the caller retries after a backoff rather than racing the DB
 		// unique constraint.
-		if acquired, err := h.cache.SetNX(ctx, lockKey, []byte("1"), idempotencyTTL); err == nil && !acquired {
+		acquired, err := h.cache.SetNX(ctx, lockKey, []byte("1"), idempotencyTTL)
+		lockHeld = err == nil && acquired
+		if err == nil && !acquired {
 			if cached, err2 := h.cache.Get(ctx, cacheKey); err2 == nil && len(cached) > 0 {
+				if !h.sameIdempotentBody(ctx, fpKey, bodyFingerprint) {
+					c.JSON(http.StatusUnprocessableEntity, newErrorResponse(c, "idempotency_key_reuse", "this Idempotency-Key was already used with a different request body", nil))
+					return
+				}
 				c.Header("Idempotency-Key", idempotencyKey)
 				c.Data(http.StatusOK, "application/json; charset=utf-8", cached)
 				return
@@ -99,6 +141,13 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	var req ProvisionRequest
 	if err := bindJSONStrict(c, &req); err != nil {
 		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
+		return
+	}
+
+	// The tenant comes from the verified x-tenant-id header; a body tenant
+	// that differs is a caller bug, not something to silently override.
+	if req.TenantID != callerRC.TenantID {
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "tenant_mismatch", "tenant_id in the body does not match the x-tenant-id header", nil))
 		return
 	}
 
@@ -152,11 +201,8 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 
 	user, err := h.prov.Provision(ctx, input)
 	if err != nil {
-		// Release the lock so the caller can retry with the same Idempotency-Key
-		// after fixing the underlying error (e.g. validation failure, DB conflict).
-		if lockKey != "" {
-			_ = h.cache.Delete(ctx, lockKey)
-		}
+		// The deferred release frees the lock so the caller can retry with the
+		// same Idempotency-Key after fixing the underlying error.
 		handleError(c, err, h.log)
 		return
 	}
@@ -168,7 +214,10 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	resp := toUserResponse(user, nil, true) // internal iam-system caller — full record
 	if cacheKey != "" {
 		if data, err := json.Marshal(resp); err == nil {
-			_ = h.cache.Set(ctx, cacheKey, data, idempotencyTTL)
+			// Keep the lock only once the response is cached: a replay must
+			// get this response, not a 409 behind a lock with nothing cached.
+			completed = h.cache.Set(ctx, fpKey, bodyFingerprint, idempotencyTTL) == nil &&
+				h.cache.Set(ctx, cacheKey, data, idempotencyTTL) == nil
 		}
 		c.Header("Idempotency-Key", idempotencyKey)
 	}
@@ -181,7 +230,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 // PatchIdentity applies a Keycloak-sourced identity change to a user profile.
 //
 // @Summary      Patch user identity (internal)
-// @Description  Updates identity fields (email, username, display name, job title, attributes) derived from a Keycloak user-updated event. If provided, email must be a valid lowercase RFC 5322 address and display_name must be 1-255 chars with no control characters. `event_time` is intended for the Event Consumer only — it is the Keycloak webhook envelope timestamp used by the recency guard (LLD §8.8.16); direct callers should omit it. When `event_time` is supplied but is <= `users.last_idp_sync_at`, the patch is silently accepted as a no-op (HTTP 200 with the unchanged record) and the response carries `X-IdP-Sync-Skipped: true`.
+// @Description  Updates identity fields (email, username, display name, job title, attributes) derived from a Keycloak user-updated event. If provided, email must be a valid lowercase RFC 5322 address and display_name must be 1-200 chars with no control characters. `event_time` is intended for the Event Consumer only — it is the Keycloak webhook envelope timestamp used by the recency guard (LLD §8.8.16); direct callers should omit it. When `event_time` is supplied but is <= `users.last_idp_sync_at`, the patch is silently accepted as a no-op (HTTP 200 with the unchanged record) and the response carries `X-IdP-Sync-Skipped: true`.
 // @Tags         Internal
 // @Accept       json
 // @Produce      json
@@ -329,7 +378,7 @@ func (h *InternalHandler) DeleteUser(c *gin.Context) {
 	}
 
 	if err := h.prov.SoftDelete(ctx, rc.TenantID, userID); err != nil {
-		// user_not_found → 204: SoftDelete is idempotent; a missing or
+		// user_not_found → 200 (same as a fresh delete): SoftDelete is idempotent; a missing or
 		// already-deleted user is treated as success so the Event Consumer
 		// can safely retry without side-effects (LLD §5.4 #17, §8.7).
 		// Note: in production SoftDelete converts ErrUserNotFound → nil,
@@ -347,4 +396,15 @@ func (h *InternalHandler) DeleteUser(c *gin.Context) {
 	// LLD §8.8.17: soft-delete returns 200 OK (idempotent — the deletion is a
 	// no-op on already-deleted users and still succeeds).
 	c.Status(http.StatusOK)
+}
+
+// sameIdempotentBody reports whether a replayed Idempotency-Key carries the
+// body it was first used with. A missing fingerprint (an evicted entry) is
+// accepted — the replay cache is best-effort, not an authorization check.
+func (h *InternalHandler) sameIdempotentBody(ctx context.Context, fpKey string, fingerprint []byte) bool {
+	stored, err := h.cache.Get(ctx, fpKey)
+	if err != nil || len(stored) == 0 {
+		return true
+	}
+	return bytes.Equal(stored, fingerprint)
 }

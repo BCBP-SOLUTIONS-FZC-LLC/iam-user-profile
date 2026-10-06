@@ -224,33 +224,88 @@ func (m *MockEventPublisher) Reset() {
 
 // ── Mock Cache ───────────────────────────────────────────────────────────────
 
+// MockCache is an in-memory port.Cache. Invalidate writes a tombstone like
+// the Valkey adapter: Get/MGet report it as a miss and Fill does not
+// overwrite it until TombstoneTTL elapses.
 type MockCache struct {
-	store map[string][]byte
+	store        map[string][]byte
+	tombstones   map[string]time.Time
+	TombstoneTTL time.Duration
 }
 
 func NewMockCache() *MockCache {
-	return &MockCache{store: make(map[string][]byte)}
+	return &MockCache{store: make(map[string][]byte), tombstones: make(map[string]time.Time), TombstoneTTL: 60 * time.Second}
+}
+
+// tombstoned reports whether key holds an unexpired Invalidate tombstone.
+func (c *MockCache) tombstoned(key string) bool {
+	exp, ok := c.tombstones[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(c.tombstones, key)
+		return false
+	}
+	return true
 }
 
 func (c *MockCache) Get(_ context.Context, key string) ([]byte, error) {
+	if c.tombstoned(key) {
+		return nil, nil
+	}
 	return c.store[key], nil
 }
 
 func (c *MockCache) MGet(_ context.Context, keys []string) ([][]byte, error) {
 	out := make([][]byte, len(keys))
 	for i, k := range keys {
-		out[i] = c.store[k]
+		if !c.tombstoned(k) {
+			out[i] = c.store[k]
+		}
 	}
 	return out, nil
 }
 
+// Fill sets key only when it holds neither a value nor a tombstone.
+func (c *MockCache) Fill(_ context.Context, key string, value []byte, _ time.Duration) error {
+	if c.tombstoned(key) {
+		return nil
+	}
+	if _, exists := c.store[key]; exists {
+		return nil
+	}
+	c.store[key] = value
+	return nil
+}
+
+// Refresh replaces key's value unless it holds a tombstone.
+func (c *MockCache) Refresh(_ context.Context, key string, value []byte, _ time.Duration) error {
+	if c.tombstoned(key) {
+		return nil
+	}
+	c.store[key] = value
+	return nil
+}
+
+// Invalidate replaces keys with tombstones.
+func (c *MockCache) Invalidate(_ context.Context, keys ...string) error {
+	for _, k := range keys {
+		delete(c.store, k)
+		c.tombstones[k] = time.Now().Add(c.TombstoneTTL)
+	}
+	return nil
+}
+
 func (c *MockCache) Set(_ context.Context, key string, value []byte, _ time.Duration) error {
+	delete(c.tombstones, key)
 	c.store[key] = value
 	return nil
 }
 
 func (c *MockCache) SetNX(_ context.Context, key string, value []byte, _ time.Duration) (bool, error) {
-	if _, exists := c.store[key]; exists {
+	// A tombstone is a value in Valkey, so SETNX fails on it too.
+	if _, exists := c.store[key]; exists || c.tombstoned(key) {
 		return false, nil
 	}
 	c.store[key] = value
@@ -260,6 +315,7 @@ func (c *MockCache) SetNX(_ context.Context, key string, value []byte, _ time.Du
 func (c *MockCache) Delete(_ context.Context, keys ...string) error {
 	for _, k := range keys {
 		delete(c.store, k)
+		delete(c.tombstones, k)
 	}
 	return nil
 }
@@ -324,6 +380,30 @@ func (c *FailingMockCache) Delete(ctx context.Context, keys ...string) error {
 		return c.DeleteErr
 	}
 	return c.MockCache.Delete(ctx, keys...)
+}
+
+// Invalidate fails like Delete: both are the post-commit invalidation path.
+func (c *FailingMockCache) Invalidate(ctx context.Context, keys ...string) error {
+	if c.DeleteErr != nil {
+		return c.DeleteErr
+	}
+	return c.MockCache.Invalidate(ctx, keys...)
+}
+
+// Refresh fails like Set.
+func (c *FailingMockCache) Refresh(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	if c.SetErr != nil {
+		return c.SetErr
+	}
+	return c.MockCache.Refresh(ctx, key, value, ttl)
+}
+
+// Fill fails like Set: both are the read-through fill path.
+func (c *FailingMockCache) Fill(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	if c.SetErr != nil {
+		return c.SetErr
+	}
+	return c.MockCache.Fill(ctx, key, value, ttl)
 }
 
 func (c *FailingMockCache) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {

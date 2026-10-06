@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -600,58 +601,37 @@ func TestSignatureHash_MixedCase(t *testing.T) {
 }
 
 // ── ValidateSignatureKey ──────────────────────────────────────────────────────
+// Confirm accepts only the key PresignPut issues for the target user
+// (domain.SignatureObjectKey). A tenant-prefix check alone let user A confirm
+// user B's object as A's own signature — and A's later DELETE would erase B's.
 
-func TestSignatureKey_Valid(t *testing.T) {
+func TestSignatureKey_ExactUserKey_Valid(t *testing.T) {
 	t.Parallel()
-	tenantID := uuid.New()
-	cases := []string{
-		tenantID.String() + "/sig.png",
-		tenantID.String() + "/users/abc/sig.png",
-		tenantID.String() + "/deep/nested/path/file",
+	tenantID, userID := uuid.New(), uuid.New()
+	noErr(t, service.ValidateSignatureKey("object_key", domain.SignatureObjectKey(tenantID, userID), tenantID, userID), "issued key")
+}
+
+func TestSignatureKey_OtherUsersKeyInSameTenant_Rejected(t *testing.T) {
+	t.Parallel()
+	tenantID, userA, userB := uuid.New(), uuid.New(), uuid.New()
+	errs := service.ValidateSignatureKey("object_key", domain.SignatureObjectKey(tenantID, userB), tenantID, userA)
+	assert.True(t, hasErr(errs, "object_key", "invalid_key"), "user A must not confirm user B's object")
+}
+
+func TestSignatureKey_Rejected(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	for name, key := range map[string]string{
+		"other tenant":       domain.SignatureObjectKey(uuid.New(), userID),
+		"other object":       tenantID.String() + "/" + userID.String() + "/other.png",
+		"tenant prefix only": tenantID.String() + "/",
+		"arbitrary path":     tenantID.String() + "/deep/nested/path/file",
+		"no prefix":          "users/sig.png",
+		"empty":              "",
+	} {
+		errs := service.ValidateSignatureKey("object_key", key, tenantID, userID)
+		assert.True(t, hasErr(errs, "object_key", "invalid_key"), name)
 	}
-	for _, v := range cases {
-		noErr(t, service.ValidateSignatureKey("object_key", v, tenantID), v)
-	}
-}
-
-func TestSignatureKey_WrongTenant(t *testing.T) {
-	t.Parallel()
-	tenantID := uuid.New()
-	otherTenant := uuid.New()
-	key := otherTenant.String() + "/users/sig.png"
-	errs := service.ValidateSignatureKey("object_key", key, tenantID)
-	assert.True(t, hasErr(errs, "object_key", "invalid_key"))
-}
-
-func TestSignatureKey_NoPrefix(t *testing.T) {
-	t.Parallel()
-	tenantID := uuid.New()
-	errs := service.ValidateSignatureKey("object_key", "users/sig.png", tenantID)
-	assert.True(t, hasErr(errs, "object_key", "invalid_key"))
-}
-
-func TestSignatureKey_Empty(t *testing.T) {
-	t.Parallel()
-	tenantID := uuid.New()
-	errs := service.ValidateSignatureKey("object_key", "", tenantID)
-	assert.True(t, hasErr(errs, "object_key", "invalid_key"))
-}
-
-func TestSignatureKey_OnlyPrefixSlash(t *testing.T) {
-	t.Parallel()
-	// Exactly the prefix with trailing slash — passes (S3 layer validates object existence).
-	tenantID := uuid.New()
-	key := tenantID.String() + "/"
-	noErr(t, service.ValidateSignatureKey("object_key", key, tenantID), "prefix-only key")
-}
-
-func TestSignatureKey_PartialPrefixMatch(t *testing.T) {
-	t.Parallel()
-	// Key starts with a partial UUID that is not a proper prefix.
-	tenantID := uuid.MustParse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
-	key := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaX/file.png"
-	errs := service.ValidateSignatureKey("object_key", key, tenantID)
-	assert.True(t, hasErr(errs, "object_key", "invalid_key"))
 }
 
 // ── ValidateSignatureContentType: accepted types and SVG rejection (TC-NEW-06) ─

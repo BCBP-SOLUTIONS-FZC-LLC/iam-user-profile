@@ -16,17 +16,17 @@
 - **Internal write endpoints:** Called with reserved system principal header `x-user-id: iam-system`. `GUCBridgeMiddleware` stores the string `"iam-system"` in `GUCSet.UserID` (used for RLS), while the typed `RequestContext.UserID` receives `uuid.Nil` (all zeros) because `uuid.Parse("iam-system")` fails silently.
 
 **Hot endpoint:**
-- `POST /api/v1/users:batch` — up to 200 UUIDs, returns ordered profile + availability. Uses POST (not GET) because URL would exceed practical safe limits (~7,400 chars). Served from Valkey cache. p99 SLO: 30 ms. Path uses `:batch` (colon action verb, LLD v10) — not `/users/batch`.
+- `POST /api/v1/users:batch` — up to 200 UUIDs, returns ordered profile + availability. Uses POST (not GET) because URL would exceed practical safe limits (~7,400 chars). Served from Valkey cache. p99 SLO: 30 ms. Path uses `:batch` (colon action verb, LLD v10) — not `/users/batch`. Rate-limited in-process per caller (20 rps, burst 5, per replica → 429 `rate_limited`); `batchLimiterKey` uses the caller's user ID, and for `iam-system` callers (typed `UserID` = `uuid.Nil`) the client IP, so internal services don't share one bucket.
 
 **Phone gating (LLD v10):** `phone` is only returned on cross-user reads when the caller is the target user (self), or holds `tenant_admin` / `tenant_owner`. All other callers see `phone` omitted from the response. Internal handlers (`/internal/users/...`) always include `phone`. Enforced via `canSeePhone(rc, targetID)` fed into the DTO mapper.
 
-**Presign rate limit:** `POST /users/:id/signature` enforces a per-user fixed-window limit of 10 requests/minute via a Valkey counter (key: `up:rl:sig:{tenant}:{user}`). Fails open on cache error — a Valkey outage does not block uploads.
+**Presign rate limit:** `POST /users/:id/signature` enforces a per-user fixed-window limit of 10 requests/minute via a Valkey counter (key: `up:rl:sig:{tenant}:{user}`). On a Valkey error it falls back to a per-replica in-memory fixed window (`localRateWindows`, bounded at 10 000 keys) — it neither fails open nor blocks uploads.
 
 **Content-Type enforcement:** `RequireJSONContentType()` middleware runs on the `/api/v1` group. Any POST/PUT/PATCH with a non-empty body must declare `Content-Type: application/json` or the request is rejected with **415 `unsupported_media_type`** before the handler is invoked. GET/DELETE and empty-body requests bypass. Distinct from the 422 `invalid_content_type` returned by signature-body validation (LLD §17).
 
-**Idempotency-Key (endpoint 15):** `POST /internal/users` accepts an optional `Idempotency-Key` header (max 128 chars). The first successful response is cached in Valkey for 24h; retries with the same key return the original response byte-for-byte without re-executing. Concurrent races are serialised via `SetNX` on `provision:lock:{key}`; the loser gets **409 `duplicate_request`** if the winner has not yet written the cached response, or the cached response otherwise.
+**Idempotency-Key (endpoint 15):** `POST /internal/users` accepts an optional `Idempotency-Key` header (max 128 chars, else 400 `invalid_idempotency_key`). All keys are tenant-scoped: response cache `provision:idp:{tenant}:{key}`, lock `provision:idemlock:{tenant}:{key}`, body fingerprint (SHA-256) `provision:idpfp:{tenant}:{key}`. The first successful response is cached for 24 h; a retry with the same key and the same body gets it back byte-for-byte without re-executing, a retry with a **different body is 422 `idempotency_key_reuse`**. Concurrent races are serialised via `SetNX` on the lock; the loser gets **409 `duplicate_request`** if the winner has not yet written the cached response. The lock is released on every early return (400/422), so a corrected retry is not stuck behind it. Independently, a body `tenant_id` ≠ `x-tenant-id` is **400 `tenant_mismatch`**.
 
-**Key endpoints (18 total):**
+**Key endpoints (19 total):**
 
 | # | Method | Path | Purpose |
 |---|--------|------|---------|
@@ -48,6 +48,7 @@
 | 16 | `PATCH` | `/internal/users/:id` | Event Consumer — apply Keycloak-derived change; accepts optional `event_time` (RFC 3339); recency guard compares against `last_idp_sync_at` and skips (no-op, 200) if the event is older. **Rejects `status="deleted"` with 422 `invalid_status_transition`** — deletion must use endpoint 17. |
 | 17 | `DELETE` | `/internal/users/:id` | Event Consumer — soft-delete + PII scrub (GDPR). **Returns 200 OK** (LLD §8.8.17, not 204). Idempotent — repeated deletes for the same user id also return 200. |
 | 18 | `PUT` | `/internal/users/:id/availability` | Delegation Service (`iam-delegation`) — set OOO with delegation |
+| 19 | `DELETE` | `/internal/users/:id/availability/delegate` | Delegation Service (DEL-6) — clear only the `delegate_id` pointer (status/window/note kept); optional `?delegate_id=` clears only while the pointer still names that delegate. Idempotent |
 
 **Error envelope shape (LLD §17):** Every 4xx/5xx response uses a hybrid `ErrorResponse` that carries both the LLD-mandated `gincommon.ErrorResponse` fields AND the legacy fields for client backwards compatibility:
 
@@ -65,7 +66,9 @@
 
 The `error` and `code` fields carry the same value; new clients should read `error`, older clients continue to read `code`. `details` is populated only for 422 validation failures.
 
-**Concurrency:** All mutable responses include `record_version` and `updated_at`. `PATCH`/`PUT` use optimistic locking via `record_version` (monotonic counter maintained by DB trigger). Version conflicts return `409`. Version is optional; omitting it is last-writer-wins.
+**Concurrency:** All mutable responses include `record_version` and `updated_at`. `PATCH`/`PUT` use optimistic locking via `record_version` (monotonic counter maintained by DB trigger). Version conflicts return `409`. The version is optional for clients, but the user write always compare-and-swaps on the version the service read and re-applies on a conflict — omitting it never overwrites a concurrent commit; a pinned stale version is 409 even on a no-op.
+
+**Other 409s:** `signature_erasure_pending` (presign/confirm while the previous signature is being erased), `user_already_exists` (also an email/username collision on update), `duplicate_request` (tenant-scoped provision `Idempotency-Key` already in flight; the lock is released on every early return). An empty `PUT /llm-preferences` is a no-op 200. `POST /users:batch` is registered as the literal `/users\:batch`. Signature confirm requires `object_key == {tenant}/{user}/signature`.
 
 **LLD v10 payload renames & shape changes:**
 - Signature confirm: request/response field `signature_image_hash` renamed to `sha256`.
@@ -82,24 +85,26 @@ The `error` and `code` fields carry the same value; new clients should read `err
 
 | Key | Value | TTL | Invalidated by |
 |-----|-------|-----|-----------------|
-| `up:user:{tenant}:{user}` | Profile + availability projection | 300 s ± 30 s jitter | Local writes, inbound `UserUpdated` |
+| `up:user:{tenant}:{user}` | Profile + availability projection (`BatchGetUsers` fills it without availability; `GetUser`/`GetAvailability` upgrade it via `Refresh`) | 300 s ± 30 s jitter | Every local write to the user (profile, availability, signature, provision, delete) + delegate sweeps for affected delegators |
 | `up:llmctx:{tenant}:{user}` | LLM context projection | 300 s ± 30 s jitter | Local LLM pref/profile writes |
-| `up:sig:{tenant}:{user}` | — (invalidation-only) | n/a | DEL on signature PUT/DELETE; never SET by current implementation |
+| `up:sig:{tenant}:{user}` | — (invalidation-only) | n/a | Tombstoned on signature PUT/DELETE and soft-delete; never filled by current implementation |
 | `up:llmprefs:{tenant}:{user}` | LLM preferences JSON | 300 s ± 30 s jitter | Local LLM pref writes |
 | `up:notif:{tenant}:{user}` | Notification prefs array | 300 s ± 30 s jitter | Local notif pref writes |
 | `up:rl:sig:{tenant}:{user}` | Presign rate-limit counter | 60 s (fixed window) | Auto-expiry |
 
-Base TTL is set by `CACHE_TTL_SECONDS` (default 300); jitter is applied by `cacheTTL(CacheBaseTTL)` in `internal/core/service/helpers.go` on every Set to spread cache-storm risk after mass invalidations.
+**Invalidation is a tombstone, back-fill is `SET NX` (LLD rev 0.63).** Post-commit writes call `Cache.Invalidate`, which overwrites each key with a 60 s tombstone (`"\x00up:invalidated"`); `Get`/`MGet` treat it as a miss. Read-through back-fills call `Cache.Fill` (`SETNX`), which is skipped while a tombstone or value exists. Together they stop an in-flight read from re-caching its pre-write snapshot after the write invalidated the key; with a plain `DEL`, a deleted user's PII was served for a full TTL. `Cache.Delete` is only for corrupt-entry eviction and locks. `Cache.Refresh` (replace unless tombstoned) is for upgrading an entry to a richer projection: `GetUser`/`GetAvailability` over `BatchGetUsers`'s availability-less `up:user` entry. A batch `MGet` error is treated as all-miss. Never use `Set` for a read-through fill.
+
+Base TTL is set by `CACHE_TTL_SECONDS` (default 300); ±30 s jitter is applied by `cacheUserTTL()`/`cacheTTL(base)` in `internal/core/service/helpers.go` on every fill to spread cache-storm risk after mass invalidations.
 
 **Batch read algorithm (endpoint 2):**
 ```
 MGET all cache keys (single round-trip)
 For misses: SELECT WHERE id = ANY(misses) (RLS scopes tenant)
-Back-fill cache with jitter
+Back-fill cache with jitter (Fill = SET NX — never over a tombstone)
 Return hits + DB rows in request order
 ```
 
-**Invalidation:** Best-effort DELETE after transaction commit; short TTL self-heals. Cache unavailability degrades latency, not availability.
+**Invalidation:** Best-effort `Invalidate` (60 s tombstone) after transaction commit; a failed invalidation self-heals at TTL expiry. Cache unavailability degrades latency, not availability.
 
 # Events
 
@@ -116,7 +121,7 @@ Return hits + DB rows in request order
 |------|--------------|----------------|
 | `UserProvisioned` | First-time user created (endpoint 15) | Audit |
 | `UserUpdated` | Profile/preferences changed | Audit; AuthZ Enrichment (if email changed) |
-| `UserStatusChanged` | Status field transitions (co-emitted with `UserUpdated`) | Delegation Service (`delegation-cascade-q`) |
+| `UserStatusChanged` | Every status transition, same tx, carrying `previous_status`/`new_status`: `PatchIdentity` active↔disabled (with `UserUpdated`, whose payload also carries `status`), soft-delete →deleted (with `UserDeleted`; `previous_status` read under `LockLive`). Provisioning never changes status. | Audit; Delegation Service (`delegation-cascade-q`, acts on `new_status=disabled`) |
 | `UserAvailabilityChanged` | Availability/OOO set | Workflow Service (reassignment), AuthZ |
 | `UserDeleted` | Soft-delete + PII scrub (endpoint 17) | Audit, AuthZ, Workflow (safety-net) |
 
@@ -127,18 +132,23 @@ Return hits + DB rows in request order
 | `user-audit-q` | `user-audit-q-dlq` | all event types (no filter) |
 | `user-authz-q` | `user-authz-q-dlq` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` |
 | `user-wf-q` | `user-wf-q-dlq` | `UserAvailabilityChanged`, `UserDeleted` |
-| `delegation-cascade-q` | `delegation-cascade-q-dlq` | `UserStatusChanged` |
+| `delegation-cascade-q` | `delegation-cascade-q-dlq` | `UserUpdated`, `UserStatusChanged` — **cutover filter** (iam-delegation's disabled-delegate cascade, DLG-D26): its main build reacts to `UserUpdated{status}`, its `feat/user-status-changed-cascade` build to `UserStatusChanged{new_status=disabled}`; `EndForDisabledDelegate` is idempotent. Narrow to `UserStatusChanged` after the cutover |
 
 In production each consuming service owns its queue; `init-floci.sh` creates them so the full publish → fan-out pipeline works in local dev without running the consuming services.
 
 **Consuming:**
 - **Primary provisioning path is HTTP, not SQS** — Event Consumer calls endpoints 15/16 directly (LLD §7.1).
-- **One live SQS subscription:** `TenantOffboarded` on `iam.tenant.events` (produced by the Realm Provisioner), received on `tenant-lifecycle-user-profile-q` (DLQ `-dlq`), dispatched to `ProvisioningService.ScrubTenant` by `internal/adapter/inbound/consumer/user_event_consumer.go`. Drives the tenant-wide GDPR PII scrub (LLD §8.7a) — every not-already-deleted `users` row for the tenant is scrubbed in the same terminal state as a per-user delete, by replaying the per-user `SoftDelete` — so it emits one `UserDeleted` per scrubbed user plus one `UserAvailabilityChanged` per still-live delegator the J1 sweep clears (≤ 2N events for an N-user tenant; downstream queues must size for the burst). All other event types on that consumer are a no-op. This is the service's only inbound event; a future `billing.events` locale/currency projection would add a second queue (`billing-user-profile-q`) the same way.
-- Idempotency via `processed_events` table keyed on `(id, consumer)` — `consumer` is `domain.ProcessedEventsConsumer` (`internal/core/domain/events.go`), a typed string enum; the sole value today is `domain.ConsumerTenantLifecycle = "user_event_consumer"`. `port.ProcessedEventsStore{IsProcessed, MarkProcessed}` (`internal/core/port/processed_events.go`) is the multi-consumer-shaped dedup port — the column/key design already supports more than one consumer sharing the table, even though only one is wired today. Non-`TenantOffboarded` deliveries are acked (not error-retried) via `internal/adapter/inbound/consumer/dedup.go`'s `ackUnknown`, which marks processed unconditionally (no pre-check — there's no business logic to duplicate) and increments `iam_unknown_event_acknowledged_total{consumer, event_type}`.
+- **Two live SQS subscriptions** (both platform-events SQS consumers, `cmd/server/main.go`):
+- **`TenantOffboarded`** on `iam.tenant.events` (produced by the Realm Provisioner), received on `tenant-lifecycle-user-profile-q` (DLQ `-dlq`), dispatched to `ProvisioningService.ScrubTenant` by `internal/adapter/inbound/consumer/user_event_consumer.go`. Drives the tenant-wide GDPR PII scrub (LLD §8.7a) — every not-already-deleted `users` row for the tenant is scrubbed in the same terminal state as a per-user delete, by replaying the per-user `SoftDelete` — so it emits one `UserDeleted` per scrubbed user plus one `UserAvailabilityChanged` per still-live delegator the J1 sweep clears (≤ 2N events for an N-user tenant; downstream queues must size for the burst). All other event types on that consumer are a no-op (`ackUnknown`).
+- **`DelegationEnded`** on `iam.delegation.events` (produced by iam-delegation; SNS subscription owned there), received on `delegation-ended-user-profile-q` (DLQ `-dlq`, `DELEGATION_EVENTS_QUEUE_URL`), dispatched to `AvailabilityService.ClearDelegatePointer` by `delegation_event_consumer.go` — the self-healing path for a stale `delegate_id` when iam-delegation's synchronous DEL-6 call failed (Gap 7 Option C). Same `SQS_*` settings as the first consumer (only `QueueURL` differs).
+- **Dead-lettering:** both consumers use platform-events' `events.WithDLQForwarding` over `events.NewSQSDLQPublisherWithClient`: a malformed message, or one still failing at `SQS_MAX_RECEIVE_COUNT` (4, below the queues' RedrivePolicy `maxReceiveCount` 5), is forwarded to the DLQ resolved from the queue's own RedrivePolicy (counted in `platform_dlq_messages_total{operation="consume"}`, alert `IAMUserProfileInboundDeadLettered`). `consumer.RequireDLQ` runs at startup for each configured queue: no usable RedrivePolicy aborts startup. Requires `sqs:GetQueueUrl`/`sqs:SendMessage` on the DLQs only (`deploy/iam/policy.json` statement `ForwardToDLQ`; since v1.4 the inbound queues themselves are consume-only). Redrive the DLQ after fixing the cause — the inbox never records a dead-lettered message.
+- **Never-succeeding messages are dead-lettered, not acked:** the handler calls `rejectPermanent` → `DLQPublisher.SendToDLQ` (original body + attributes; metric `reason="explicit"`, cause in the `DLQReason` attribute): `invalid_tenant_id` (envelope tenant missing/not a UUID), `consumed_schema_violation` (TenantOffboarded missing `tenant_id`/`realm`/`export_s3_key`/`offboarded_at` or bad timestamp; DelegationEnded bad `delegator_id`/`delegate_id`), `tenant_id_mismatch` (TenantOffboarded payload tenant ≠ envelope tenant — the scrub is not run). The inbox does not record a dead-lettered message, so a redrive replays it. `DelegationEnded.delegate_id` is decoded and makes the clear conditional.
+- **Publish order:** every outbound event is enqueued with `outbox.EnqueueOrdered`, key `user/<tenant>/<user>` (`eventbus.orderingKey`) — one user's events publish one at a time in enqueue order (delivery is still unordered at-least-once). The OOO activation `UserAvailabilityChanged` carries `ooo_from`/`ooo_until`/`delegate_user_id`/`note`; enriching a provisional stub emits `UserUpdated`, not a second `UserProvisioned`.
+- Idempotency via `processed_events` table keyed on `(id, consumer)` — platform-events' `inbox`: each consumer wraps its handler in `inbox.Handler` over an `inbox.Store` named by `domain.ProcessedEventsConsumer` (`user_event_consumer` for TenantOffboarded, `delegation_events_consumer` for DelegationEnded). Check → handle → record only after success (both handlers are idempotent, so a crash in between just replays). A malformed/missing envelope ID is returned as an error — retried, then dead-lettered — forwarded by platform-events (`WithDLQForwarding`) at `SQS_MAX_RECEIVE_COUNT` (it cannot be deduplicated). Unwired event types are acked via `dedup.go`'s `ackUnknown` (logs, increments `iam_user_profile_unknown_event_acknowledged_total{consumer, event_type}`) and then recorded like any handled message. Glue-framed inbound messages are decoded with `events.GlueDecodeCodec`.
 
 # AsyncAPI Contract
 
-**Spec:** `api/asyncapi.yaml` (AsyncAPI 3.0). Source of truth for channel binding, message schemas, and schema version metadata. CI gate: `asyncapi validate api/asyncapi.yaml` must pass on every PR. Every message/operation carries a `components.tags` entry — `published` (the four outbound `user.*` events) or `consumed` (`TenantOffboarded`, above) — so the direction is explicit rather than inferred; the `GET /asyncapi` viewer renders the two as separate sections. The spec is compiled into the binary via `//go:embed` (`api/embed.go`), not read from disk at runtime — the Dockerfile's distroless final stage never copies the source tree into the image, so a disk read would 404/500 in the deployed pod (this bit the service until it was fixed; see `internal/adapter/inbound/http/asyncapi.go`).
+**Spec:** `api/asyncapi.yaml` (AsyncAPI 3.0). Source of truth for channel binding, message schemas, and schema version metadata. CI gates: `schema-gov extract --check` (validate-test.yml — `internal/eventschema/*.json` must match the spec) and `schema-gov validate` (schema-registry.yml; `make schema-validate` locally — pass 8 checks AsyncAPI structure). There is no separate `asyncapi` CLI step. Every message/operation carries a `components.tags` entry — `published` (the five PascalCase outbound events) or `consumed` (`TenantOffboarded`, `DelegationEnded`, above) — so the direction is explicit rather than inferred; the `GET /asyncapi` viewer renders the two as separate sections. The spec is compiled into the binary via `//go:embed` (`api/embed.go`), not read from disk at runtime — the Dockerfile's distroless final stage never copies the source tree into the image, so a disk read would 404/500 in the deployed pod (this bit the service until it was fixed; see `internal/adapter/inbound/http/asyncapi.go`).
 
 **Envelope + data structure (CloudEvents-aligned field names as of platform-events v1.3.0):** Each SNS message body carries the platform `EventEnvelope` with fields `(id, type, source, specversion, dataschema, tenant_id, subject, time, actor, trace_id, correlation_id, ip_address, user_agent, data)`:
 - `id` — RFC 4122 UUID v7, use as idempotency key in `processed_events(id, consumer)`
@@ -155,7 +165,7 @@ In production each consuming service owns its queue; `init-floci.sh` creates the
 
 # Glue Schema Registry Wire Format
 
-**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type. **Schema names in the registry are PascalCase** — `UserProvisioned`, `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` — used verbatim as the domain event type constant, with no translation layer (`domain.GlueSchemaName` was removed; LLD rev 0.46). The source JSON schema filenames under `internal/eventschema/` remain snake_case (`user_provisioned.json`, etc.) and are the input to `schema-gov extract`/`register` — file naming is an independent convention from the wire-level event type. Schema version 1 (initial). Local dev: `scripts/init-floci.sh` also registers under `iam-events` — floci (unlike LocalStack Community, which gated Glue behind Pro) includes Glue Schema Registry in its free tier, so the real `GlueCodec` wire format runs locally by default; the `NoopCodec` path is used only when `GLUE_REGISTRY_NAME` is explicitly left blank.
+**Registry:** `iam-events` (ap-south-1 in production, JSON data format). One schema per event type. **Schema names in the registry are PascalCase** — `UserProvisioned`, `UserUpdated`, `UserStatusChanged`, `UserAvailabilityChanged`, `UserDeleted` — used verbatim as the domain event type constant, with no translation layer (`domain.GlueSchemaName` was removed; LLD rev 0.46). The source JSON schema filenames under `internal/eventschema/` remain snake_case (`user_provisioned.json`, etc.) and are the output of `schema-gov extract`; `schema-register`/`schema-prune`/`schema-verify` and `schema-registry.yml` read a PascalCase, produced-only copy staged by `.github/scripts/stage-produced-event-schemas.sh` (schema-gov names a schema after its file stem, and the consumed schemas must never be registered from here). Schema version 1 (initial). Local dev: `scripts/init-floci.sh` also registers under `iam-events` — floci (unlike LocalStack Community, which gated Glue behind Pro) includes Glue Schema Registry in its free tier, so the real `GlueCodec` wire format runs locally by default; the `NoopCodec` path is used only when `GLUE_REGISTRY_NAME` is explicitly left blank.
 
 **Wire format (18-byte header prepended to JSON payload):**
 ```
@@ -180,11 +190,11 @@ json.Marshal(payload) → enqueueCodec.Encode(ctx, eventType, rawJSON) [validate
 - `snsCodec := buildGlueCodec(ctx, glueClient, os.Getenv("GLUE_REGISTRY_NAME"), schemaNames)` — `GLUE_REGISTRY_NAME` set → real `GlueCodec` (resolves each schema's version ID once at startup **by definition** — `glue:GetSchemaByDefinition` with the embedded `eventschema.ByEventType` file in `schema-gov register`'s exact compact form, requiring `AVAILABLE`; fails fast if any definition isn't registered; fixed for the process lifetime — no refresher, never "latest"); unset → `events.NoopCodec{}` (payload passes through unchanged, empty schema ID). Passed to `buildSNSPublisher(snsCodec, log)` → `events.NewSNSPublisher(..., events.WithCodec(snsCodec))` — used only at SNS-publish time.
 - Enqueue-time validation is independent of the Glue choice: `enqueueCodec` always validates the plain-JSON payload against its JSON Schema (`eventschema.ByEventType`) before the outbox INSERT, whether or not a Glue codec is configured for the SNS side.
 
-**Pod IAM role** must have on `GLUE_REGISTRY_ARN`:
-- `glue:GetRegistry`, `glue:GetSchema`, `glue:GetSchemaVersion`, `glue:GetSchemaByDefinition` (the startup lookup), `glue:QuerySchemaVersionMetadata`
+**Pod IAM role** must have on the Glue registry ARN (`glue_registry_arn` in `deploy/iam/policy.json`; not a pod env var):
+- `glue:GetRegistry`, `glue:GetSchema`, `glue:GetSchemaVersion`, `glue:GetSchemaByDefinition` (the startup lookup), `glue:ListSchemas`, `glue:QuerySchemaVersionMetadata` (statement `GlueSchemaRegistryReadOnly`)
 - Schema registration (`glue:CreateSchema`, `glue:RegisterSchemaVersion`) is CD pipeline only.
 
-**Failure mode:** Schema version IDs are cached in memory after the first fetch. A cold-start failure (Glue unreachable) panics the process rather than silently dropping events. Alert on `outbox_dead_letters_total` for delivery failures after startup.
+**Failure mode:** Schema version IDs are resolved once at startup (bounded to 20 s) and held for the process lifetime. A cold-start failure (Glue unreachable, or a definition not registered/`AVAILABLE`) panics the process rather than silently dropping events — run `make schema-verify` before deploying. Alert on `platform_dlq_messages_total{operation="outbox_publish"}` for delivery failures after startup.
 
 **Resolved — Glue encoding now happens at SNS-publish time, not at outbox-enqueue time:** Prior to platform-events v1.4.0, `Publisher.Enqueue` called `codec.Encode` directly, producing `[18-byte header][JSON bytes]` that flowed into the envelope's `Data` field and broke `json.Marshal` when writing to the JSONB `outbox_events.payload` column under PgBouncer simple-protocol mode. `main.go` used to guard against this by panicking at startup if `GLUE_REGISTRY_NAME` was set alongside `PG_BOUNCER_MODE=true` (the default in Helm), forcing production onto `NoopCodec`. This refactor moves wire-format encoding to the SNS publisher via platform-events v1.4.0's `events.WithCodec` hook: `GlueCodec`/`NoopCodec` (`internal/adapter/outbound/eventbus/codec.go`) implement platform-events' own `events.Codec` interface directly — there is no local `Codec` interface anywhere in this repo (not in `core/port`, not elsewhere). The transactional outbox now always stores plain JSON (validated by `eventbus.ValidatingCodec`, `internal/adapter/outbound/eventbus/validating_codec.go` — type-aliased as `SchemaValidator` for the pre-existing name; `validator.go` and its standalone `Validator` interface were removed), and Glue encoding is applied transiently by the SNS publisher immediately before publish — never touching Postgres. `GLUE_REGISTRY_NAME` and `PG_BOUNCER_MODE=true` are now fully compatible; the startup panic has been removed.
 
@@ -192,5 +202,4 @@ json.Marshal(payload) → enqueueCodec.Encode(ctx, eventType, rawJSON) [validate
 | Variable | Required in prod | Description |
 |----------|------------------|-------------|
 | `GLUE_REGISTRY_NAME` | Safe to set in any environment, including with `PG_BOUNCER_MODE=true` — encoding happens at SNS-publish time, never touching the JSONB outbox. See `.env-example` | Registry name (e.g. `iam-events`) |
-| `GLUE_REGISTRY_ARN` | Yes (for IAM scoping even when name is empty in prod-with-outbox-on-JSONB) | Full ARN — used by `schema-gov register` CD jobs |
 | `AWS_REGION` | Yes | `ap-south-1` for the Glue registry (prod and local dev) |

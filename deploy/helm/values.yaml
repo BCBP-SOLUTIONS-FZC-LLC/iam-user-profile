@@ -9,10 +9,14 @@ imagePullSecrets: []
 
 serviceAccount:
   create: true
-  # Annotations added to the ServiceAccount — use for IRSA on EKS:
-  #   eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/iam-user-profile-role
-  # When IRSA is configured, remove AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
-  # from envFromSecret / secretValues and rely on the pod's ambient IAM role instead.
+  # Defaults to the release fullname.
+  name: ""
+  # Annotations added to the API server's ServiceAccount — use for IRSA on EKS:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/iam-user-profile
+  # AWS access (signature upload/read, SNS, SQS + DLQs, Glue) comes from this
+  # IRSA role — deploy/iam/policy.json. The chart passes no static AWS keys.
+  # The signature-erasure CronJob has its own ServiceAccount and role
+  # (signatureErasure.serviceAccount).
   annotations: {}
 
 service:
@@ -31,7 +35,11 @@ autoscaling:
   maxReplicas: 10
   targetCPUUtilizationPercentage: 70
   targetMemoryUtilizationPercentage: 75
-  targetRPSPerReplica: 500
+  # Pods metric platform_http_requests_per_second — 0 disables it. Enable
+  # (e.g. 500) ONLY after prometheus-adapter serves the metric
+  # (deploy/monitoring/README.md): an HPA with an unavailable metric never
+  # scales down.
+  targetRPSPerReplica: 0
 
 resources:
   requests:
@@ -59,6 +67,17 @@ signatureErasure:
   # signature_erasure_pending. Leave both empty for single-region deployments.
   replicaBucket: ""
   replicaRegion: ""
+  # The reconciler's own ServiceAccount — a least-privilege IRSA role with
+  # deploy/iam/reconciler-policy.json (list + delete S3 object versions in the
+  # primary and replica buckets, nothing else). Kept separate so the API
+  # server's role cannot delete object versions and the reconciler holds no
+  # SNS/SQS/Glue/KMS access.
+  serviceAccount:
+    create: true
+    # Defaults to <fullname>-reconciler. Required when create is false.
+    name: ""
+    annotations: {}
+    #   eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/iam-user-profile-reconciler
   resources:
     requests:
       cpu: "100m"
@@ -68,7 +87,12 @@ signatureErasure:
       memory: "256Mi"
 
 env:
-  APP_ENV: "production"
+  APP_ENV: "prod"
+  # Observability identity: the `service` label on every metric (server and
+  # signature-erasure CronJob alike). PrometheusRule alerts filter on this
+  # value, never on the release fullname — keep it "iam-user-profile".
+  APP_NAME: "iam-user-profile"
+  OBSERVABILITY_DOMAIN: "iam"
   APP_PORT: "8080"
   METRICS_PORT: "9090"
   PG_SSLMODE: "require"
@@ -91,25 +115,78 @@ env:
   SQS_MAX_MESSAGES: "10"
   SQS_WAIT_SECONDS: "20"
   SQS_VISIBILITY_TIMEOUT: "30s"
+  # Consumer-side dead-letter threshold (platform-events WithDLQForwarding):
+  # a message still failing on its 4th delivery is forwarded to the queue's
+  # DLQ. Must stay strictly below the queues' RedrivePolicy maxReceiveCount
+  # (5), or SQS moves the message first.
+  SQS_MAX_RECEIVE_COUNT: "4"
+  # Retry backoff (platform-events v2.1 WithRetryBackoff): an unsettled
+  # message is hidden for base·2^(n-1) after its n-th delivery, capped, plus
+  # jitter. With the 4-delivery threshold above that is ~1m, 2m, 4m before
+  # dead-lettering — instead of three retries inside ~2 min of fixed
+  # visibility timeouts, which dead-lettered TenantOffboarded scrubs and
+  # DelegationEnded clears during any dependency outage longer than that.
+  # Uses sqs:ChangeMessageVisibility (IAM policy ConsumeInboundQueues).
+  SQS_RETRY_BACKOFF: "60s"
+  SQS_MAX_RETRY_BACKOFF: "15m"
+  # platform_queue_depth / platform_dlq_depth sampling (Proposed metrics).
+  SQS_QUEUE_DEPTH_INTERVAL: "60s"
+  # How long consumer Stop() waits for in-flight handlers on shutdown
+  # (default 30s). Shutdown is sequential — HTTP drain (≤30s), outbox drain
+  # (OUTBOX_DRAIN_TIMEOUT 30s), then SQS — so 10s keeps the total inside
+  # terminationGracePeriodSeconds (85, incl. the 5s preStop). An interrupted
+  # handler is redelivered.
+  SQS_DRAIN_TIMEOUT: "10s"
+  # SQS_HANDLER_TIMEOUT is deliberately unset (unbounded): a TenantOffboarded
+  # scrub of a large tenant can run long, and a per-message deadline would cut
+  # it off on every delivery until it dead-letters.
+  # DelegationEnded consumer (Gap 7 Option C) — delegation-ended-user-profile-q.
+  # Blank → idle consumer. Shares the SQS_* settings above.
+  DELEGATION_EVENTS_QUEUE_URL: ""
   PG_SLOW_QUERY_THRESHOLD: "200ms"
-  PG_STATEMENT_TIMEOUT: "5s"    # Server-side query timeout; prevents hung queries from draining the pool
+  PG_STATEMENT_TIMEOUT: "5s"    # platform-pgcommon: SET LOCAL statement_timeout on every transaction (holds behind PgBouncer)
+  PG_LOCK_TIMEOUT: "2s"         # platform-pgcommon: SET LOCAL lock_timeout — a blocked lock fails fast (503) instead of holding a pooled connection
   AWS_REGION: "ap-south-1"
   GLUE_REGISTRY_NAME: ""  # Set to Glue Schema Registry name; empty → NoopCodec (dev/test only)
   S3_PRESIGN_EXPIRY_SECONDS: "300"
-  OTEL_SERVICE_NAME: "iam-user-profile"
   OTEL_EXPORTER_OTLP_ENDPOINT: ""     # gRPC OTel collector endpoint (e.g. otelcollector:4317)
   OTEL_EXPORTER_OTLP_INSECURE: "false"
+  # platform-gincommon tracing/logging (same values as iam-org-membership).
+  # The OTel service.name is APP_NAME (gincommon Config.ServiceName) — there is
+  # no OTEL_SERVICE_NAME: cmd/server and cmd/reconciler pass the identity to
+  # InitTracingWithConfig explicitly.
+  OTEL_TRACES_SAMPLER_RATIO: "0.1"     # head sampling for root spans; children follow the parent
+  OTEL_PROPAGATOR_BAGGAGE: "false"
+  OTEL_TRACES_IGNORE_REMOTE_PARENT_SAMPLED: "false"
+  LOG_LEVEL: "info"
+  LOG_SAMPLING: "false"
+  # Swagger/AsyncAPI UI. Before setting "true", add DOCS_AUTH_TOKEN to
+  # envFromSecret (and secretValues / your existingSecret) — the Deployment only
+  # injects keys listed there; without the token the docs are not served at
+  # all in production (fail closed, startup warning).
+  DOCS_ENABLED: "false"
   RAG_SERVICE_URL: ""                  # Required — LLM model allow-list (RAG & Generation Service)
   RAG_MODELS_CACHE_TTL: "5m"
+  # Signature-erasure CronJob only: Prometheus Pushgateway URL its run's
+  # metrics are pushed to (grouped by cronjob="signature-erasure"). A CronJob
+  # pod is never scraped, so without it iam_user_profile_signature_erasure_failed_total
+  # never reaches Prometheus and IAMUserProfileSignatureErasureFailing cannot fire.
+  PROMETHEUS_PUSHGATEWAY_URL: ""
 
+# Every key must exist in the Secret (secretKeyRef is not optional).
+#   SYSTEM_DATABASE_URL — BYPASSRLS role DSN for the system pool (OOO sweep,
+#     delegate sweeps, compliance gauges, signature-erasure CronJob). Both
+#     binaries refuse to start without it outside dev: falling back to the
+#     RLS-scoped app DSN silently filters every cross-tenant query to 0 rows.
+# AWS credentials come from IRSA (serviceAccount.annotations), not static keys.
+# Running outside EKS? Add AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY here and
+# to secretValues.
 envFromSecret:
   - DATABASE_URL
   - MIGRATION_DATABASE_URL
+  - SYSTEM_DATABASE_URL
   - VALKEY_URL
   - SNS_TOPIC_ARN
-  - GLUE_REGISTRY_ARN
-  - AWS_ACCESS_KEY_ID
-  - AWS_SECRET_ACCESS_KEY
   - S3_BUCKET
 
 # existingSecret — preferred for production.
@@ -131,14 +208,16 @@ rotationEpoch: "0"
 secretValues:
   DATABASE_URL: ""
   MIGRATION_DATABASE_URL: ""
+  SYSTEM_DATABASE_URL: ""
   VALKEY_URL: ""
   SNS_TOPIC_ARN: ""
-  GLUE_REGISTRY_ARN: ""
-  AWS_ACCESS_KEY_ID: ""
-  AWS_SECRET_ACCESS_KEY: ""
   S3_BUCKET: ""
 
-terminationGracePeriodSeconds: 75   # 30 s HTTP drain + 30 s outbox drain + 15 s buffer
+# preStop sleep (seconds) before SIGTERM, while endpoints are being removed;
+# 0 disables it. Counts against terminationGracePeriodSeconds.
+preStopSleepSeconds: 5
+
+terminationGracePeriodSeconds: 85   # 5 s preStop + 30 s HTTP drain + 30 s outbox drain + 10 s SQS drain (both consumers in parallel, SQS_DRAIN_TIMEOUT) + 5 s pool drain + 5 s buffer
 
 podAnnotations: {}
 podLabels: {}
@@ -208,6 +287,9 @@ readinessProbe:
 # ingressControllerPodSelector to the Envoy pod labels so the NetworkPolicy
 # allows only gateway traffic, not arbitrary pods in that namespace.
 networkPolicy:
+  # Extra TCP egress ports for plain-HTTP in-cluster dependencies (RAG
+  # service, Pushgateway). Narrow with additionalEgressRules if needed.
+  httpEgressPorts: [80, 8080, 9091]
   enabled: true
   # Namespace label selector for the ingress controller / Envoy Gateway data-plane.
   # nginx-ingress:   kubernetes.io/metadata.name: ingress-nginx
@@ -229,6 +311,27 @@ networkPolicy:
     # Pod label selector for the Prometheus pod.
     podSelector:
       app.kubernetes.io/name: prometheus
+  # In-cluster workloads allowed to call the API port directly (bypassing the
+  # gateway). The service trusts x-user-id / x-tenant-id / x-tenant-roles, and
+  # only the gateway strips client copies and sets them from validated JWT
+  # claims, so any pod admitted here can claim iam-system for any tenant. List
+  # only the real internal callers. Each entry is a NetworkPolicy peer:
+  # podSelector and/or namespaceSelector (matchLabels). Omitting
+  # namespaceSelector means "this release's namespace". [] admits none.
+  #
+  # The defaults are the callers whose code lives in the IAM repos. Two more
+  # call /api/v1/internal (LLD §10.2) and MUST be added per environment with
+  # their real labels/namespaces, or their calls are dropped:
+  #   - RAG & Generation Service — GET /internal/users/:id/llm-context
+  #   - Tender / Approver workflow — GET /internal/users/:id/signature
+  # e.g. --set-json 'networkPolicy.internalCallers[3]={"podSelector":{"app.kubernetes.io/name":"rag-generation"},"namespaceSelector":{"kubernetes.io/metadata.name":"ai"}}'
+  internalCallers:
+    - podSelector:
+        app.kubernetes.io/name: iam-event-consumer   # Keycloak sync: provision / patch / delete
+    - podSelector:
+        app.kubernetes.io/name: iam-delegation       # OOO availability + delegate pointer
+    - podSelector:
+        app.kubernetes.io/name: iam-org-membership   # internal user lookups
   # Extra ingress rules (raw NetworkPolicy ingress spec entries).
   additionalIngressRules: []
   # Extra egress rules (raw NetworkPolicy egress spec entries).
@@ -251,10 +354,24 @@ serviceMonitor:
   relabelings: []
   # Restrict to this namespace; omit to match the release namespace.
   namespaceSelector: {}
+  # honorLabels keeps the app's own labels when they clash with a target
+  # label prometheus-operator adds. The clash that matters is `service`: the
+  # platform observability standard requires it to be the app's service
+  # name (gincommon Config.ServiceName = APP_NAME), but the operator's target
+  # label is the Kubernetes Service name. Without honorLabels the operator's
+  # value wins and the app's is renamed exported_service, so every
+  # service="iam-user-profile" alert selector silently matches nothing under
+  # a nameOverride/fullnameOverride. The app emits no job/namespace/pod/
+  # instance labels, so nothing else is affected.
+  honorLabels: true
 
 # Ingress — disabled by default.
 # type: HTTPRoute  — Envoy Gateway / any Gateway API-compatible controller (recommended)
 # type: Ingress    — classic nginx / traefik Ingress controller
+# Identity headers: the shared Envoy Gateway MUST strip client-supplied
+# x-user-id / x-tenant-id / x-tenant-roles and set them from validated JWT
+# claims before forwarding (accepted infrastructure dependency, LLD §10.2).
+# This service trusts those headers and does no JWT validation.
 ingress:
   enabled: false
   type: HTTPRoute
@@ -267,6 +384,17 @@ ingress:
           # HTTPRoute types: PathPrefix | Exact
           # Ingress types:   Prefix | Exact | ImplementationSpecific
           pathType: PathPrefix
+
+  # Path prefixes the HTTPRoute matches WITHOUT a backend, so the gateway
+  # answers them itself (Gateway API: 500 for a rule with no backendRefs)
+  # instead of forwarding. /api/v1/internal/* is service-to-service only
+  # (guarded by the iam-system role header) and must not be reachable from
+  # outside the cluster even if a gateway auth rule is misconfigured;
+  # in-cluster callers use the Service directly. Longest prefix wins, so
+  # these override the broader /api/v1 rule. (type: Ingress has no portable
+  # equivalent — block these paths in the ingress controller.)
+  blockedPathPrefixes:
+    - /api/v1/internal
 
   # ── Gateway API (type: HTTPRoute) ────────────────────────────────────────
   # Reference the Gateway resource that Envoy Gateway manages.
@@ -293,8 +421,9 @@ ingress:
     namespace: ""         # optional — defaults to the release namespace
     sectionName: ""       # optional — target a specific listener (e.g. "https")
 
-  # Envoy Gateway SecurityPolicy — CORS and gateway-level rate limiting.
-  # Requires gateway.envoyproxy.io/v1alpha1 CRD (Envoy Gateway v0.6+).
+  # Envoy Gateway policies: CORS (SecurityPolicy) and gateway-level rate
+  # limiting (BackendTrafficPolicy — Envoy Gateway has no rateLimit on
+  # SecurityPolicy). Requires the gateway.envoyproxy.io/v1alpha1 CRDs.
   # The in-process per-user token-bucket limiter remains active in all cases.
   securityPolicy:
     enabled: false
@@ -312,8 +441,9 @@ ingress:
       allowHeaders:
         - Authorization
         - Content-Type
-        - X-Tenant-ID
-        - X-User-ID
+        # Identity headers (X-User-ID, X-Tenant-ID, X-Tenant-Roles) are NOT
+        # allowed from browsers: they are set by the gateway's authentication
+        # (ext_authz / JWT claim mapping), never by the client.
         - X-Idempotency-Key
       maxAge: "86400"
     rateLimit:

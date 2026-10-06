@@ -162,7 +162,8 @@ func (h *AvailabilityHandler) InternalPutAvailability(c *gin.Context) {
 // @Summary      Clear delegate pointer (internal)
 // @Description  Clears only the delegate_id field on the user's availability record. Status, OOO window, and note are preserved. Idempotent — safe to retry.
 // @Tags         Internal
-// @Param        id   path      string  true  "User UUID"  format(uuid)
+// @Param        id           path      string  true   "User UUID"  format(uuid)
+// @Param        delegate_id  query     string  false  "Clear only if the pointer still names this delegate (the ended delegation's); omit to clear unconditionally"  format(uuid)
 // @Success      204  "No Content"
 // @Failure      400  {object}  ErrorResponse
 // @Failure      403  {object}  ErrorResponse  "caller lacks the iam-system role"
@@ -177,6 +178,12 @@ func (h *AvailabilityHandler) InternalDeleteDelegatePointer(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// Defence in depth on top of the /internal group's RequireSystemRole,
+	// like every other internal handler.
+	if !rc.HasRole("iam-system") {
+		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "internal endpoint requires iam-system role", nil))
+		return
+	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -184,7 +191,20 @@ func (h *AvailabilityHandler) InternalDeleteDelegatePointer(c *gin.Context) {
 		return
 	}
 
-	if err := h.svc.ClearDelegatePointer(ctx, rc.TenantID, userID); err != nil {
+	// Optional ?delegate_id= makes the clear conditional, like the
+	// DelegationEnded consumer's: if delegation A's late clear arrives after
+	// delegation B set a new pointer, B's pointer is left alone.
+	var endedDelegate *uuid.UUID
+	if raw := c.Query("delegate_id"); raw != "" {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid delegate_id", nil))
+			return
+		}
+		endedDelegate = &id
+	}
+
+	if err := h.svc.ClearDelegatePointer(ctx, rc.TenantID, userID, endedDelegate); err != nil {
 		handleError(c, err, h.log)
 		return
 	}

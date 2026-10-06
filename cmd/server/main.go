@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -21,8 +23,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/gin-gonic/gin"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	_ "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/docs/swagger"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/consumer"
@@ -32,17 +32,19 @@ import (
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	s3adapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/s3"
 	valkeyAdapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/valkey"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 
-	eventcfg "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/config"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/outbox"
+	eventcfg "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/config"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/inbox"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/outbox"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/logger"
-	pgmigrate "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/migrate"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgcommon"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/pkg/pgmetrics"
+	pgmigrate "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/migrate"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgmetrics"
 )
 
 func main() {
@@ -65,33 +67,70 @@ func main() {
 	// Register custom validators (username, phone, event_type) with Gin's engine.
 	httpadapter.RegisterValidators()
 
-	// 2. Tracing — always install gincommon's TracerProvider so in-process
-	// spans get valid trace IDs even when OTEL_EXPORTER_OTLP_ENDPOINT is unset
-	// (dev). ObservabilityMiddlewares' EnsureInitTelemetry is then a no-op.
-	shutdownTracing := gincommon.InitTracingFromEnv()
-
 	serviceName := envOr("APP_NAME", "iam-user-profile")
 	buildVersion := envOr("BUILD_VERSION", "dev")
 	cfg := gincommon.Config{
 		Logger:       log,
 		ServiceName:  serviceName,
 		BuildVersion: buildVersion,
+		// Observability identity (Enterprise Platform Observability Standard):
+		// every collector carries {domain, service, environment}. Domain is
+		// fixed for every IAM service; Environment must be one of
+		// local/dev/test/staging/prod, or ObservabilityMiddlewares panics.
+		Domain:      metrics.ObservabilityDomain,
+		Environment: appEnv,
+	}
+
+	// 2. Tracing — always install gincommon's TracerProvider so in-process
+	// spans get valid trace IDs even when OTEL_EXPORTER_OTLP_ENDPOINT is unset
+	// (dev; OTEL_EXPORTER_OTLP_ENDPOINT=none disables export entirely), with
+	// the SAME identity as metrics (service, version, domain, environment).
+	// ObservabilityMiddlewares' EnsureInitTelemetry is then a no-op.
+	shutdownTracing, err := gincommon.InitTracingWithConfig(gincommon.TracingConfig{
+		ServiceName:  cfg.ServiceName,
+		BuildVersion: cfg.BuildVersion,
+		Domain:       cfg.Domain,
+		Environment:  cfg.Environment,
+		Logger:       log,
+	})
+	if err != nil {
+		panic("init tracing: " + err.Error())
 	}
 	// ObservabilityMiddlewares is gincommon's public metrics-init API. Call
 	// it here (before any collector registration) so business / events /
 	// pgcommon metrics land on gincommon.MetricsRegisterer with matching
-	// {service, version} const labels. NewRouter applies the same middleware
-	// slice to the Gin engine; metrics.Init is sync.Once.
+	// {domain, service, environment} const labels. NewRouter applies the same
+	// middleware slice to the Gin engine; metrics.Init is sync.Once.
 	_ = gincommon.ObservabilityMiddlewares(cfg)
 
+	// Business metrics BEFORE events.InitMetrics: the registry-shared
+	// collectors (platform_duplicate_messages_total) are created here and
+	// platform-events adopts them instead of registering its own.
 	metrics.Register()
 
 	// platform-events outbox/publish/consume metrics and platform-pgcommon
 	// query/pool metrics share gincommon's registerer so a single /metrics
-	// scrape serves HTTP + business + outbox + pg collectors together.
+	// scrape serves HTTP + business + outbox + pg collectors together. Both
+	// libraries take the identity gincommon resolved, so all three report the
+	// same {domain, service, environment}. pgmetrics must be initialised before
+	// any pgcommon.NewPool call: NewPool registers the pool gauges only when
+	// the metrics are already initialised.
 	metricsReg := gincommon.MetricsRegisterer()
-	events.InitWithRegisterer(serviceName, buildVersion, metricsReg)
-	pgmetrics.InitWithRegisterer(serviceName, buildVersion, metricsReg)
+	identity := gincommon.MetricsConstLabels()
+	eventWarnings, err := events.InitMetrics(events.MetricsIdentityFromLabels(identity), metricsReg)
+	if err != nil {
+		panic(fmt.Sprintf("init platform-events metrics: %v", err))
+	}
+	for _, w := range eventWarnings {
+		log.Warn("platform-events metric not registered", map[string]interface{}{"metric": w.Metric, "error": w.Error()})
+	}
+	pgWarningsReg, err := pgmetrics.InitWithIdentity(pgmetrics.IdentityFromLabels(identity), metricsReg)
+	if err != nil {
+		panic(fmt.Sprintf("init platform-pgcommon metrics: %v", err))
+	}
+	for _, w := range pgWarningsReg {
+		log.Warn("platform-pgcommon metric not registered", map[string]interface{}{"metric": w.Metric, "error": w.Error()})
+	}
 
 	// 3. Database — pgcommon.ConfigFromEnv reads DATABASE_URL/PG_* directly so
 	// pool sizing, PgBouncer mode, and DSN assembly have exactly one
@@ -100,10 +139,9 @@ func main() {
 	for _, w := range pgWarnings {
 		log.Warn("postgres config warning", map[string]interface{}{"key": w.Key, "reason": w.Reason})
 	}
-	// DSNFromEnv (not a bare ApplyStatementTimeout(pgCfg.DSN)) so the
-	// DATABASE_URL bypass applies here too: PG_STATEMENT_TIMEOUT must be
-	// ignored when DATABASE_URL is set verbatim, per ApplyStatementTimeout's
-	// own contract.
+	// PG_STATEMENT_TIMEOUT / PG_LOCK_TIMEOUT are already on pgCfg
+	// (StatementTimeout / LockTimeout): pgcommon applies them per transaction
+	// with SET LOCAL, so they also hold behind PgBouncer.
 	dsn := pgadapter.DSNFromEnv()
 	// Migrations must bypass PgBouncer (transaction pooling) because golang-migrate
 	// uses pg_advisory_lock which is session-scoped and breaks in transaction pooling.
@@ -119,10 +157,10 @@ func main() {
 	// resolved by ConfigFromEnv above.
 	pgCfg.Logger = pgadapter.NewLoggerAdapter(log)
 	// db.query spans export through the TracerProvider
-	// gincommon.InitTracingFromEnv installed above — same OTLP pipeline as
+	// gincommon.InitTracingWithConfig installed above — same OTLP pipeline as
 	// HTTP spans from ObservabilityMiddlewares. Shared across app + sys
-	// pools so both use one instrumentation scope, matching realm-provisioner.
-	queryTracer := pgadapter.NewOTelTracer(serviceName)
+	// pools so both use one instrumentation scope.
+	queryTracer := gincommon.NewSpanTracer(serviceName)
 	pgCfg.Tracer = queryTracer
 	pool, err := pgcommon.NewPool(context.Background(), pgCfg)
 	if err != nil {
@@ -153,6 +191,9 @@ func main() {
 	if sysDSN == dsn {
 		log.Warn("SYSTEM_DATABASE_URL not set — sysPool reuses app DSN; cross-tenant queries will be RLS-filtered", nil)
 	}
+	roleCtx, cancelRoleCheck := context.WithTimeout(context.Background(), 10*time.Second)
+	checkPoolRoles(roleCtx, pool, sysPool, sysDSN != dsn, appEnv, log)
+	cancelRoleCheck()
 
 	// Create a cancellable root context for background goroutines (OOO sweep,
 	// model fetcher, SQS consumer). Cancelled during graceful shutdown after the
@@ -161,7 +202,13 @@ func main() {
 	ctx, cancelBackgroundWork := context.WithCancel(context.Background())
 	defer cancelBackgroundWork() // safety net — cancel() is also called explicitly in shutdown
 
-	if err := outbox.ApplySchema(ctx, &pgmigrate.Runner{DSN: migrationDSN}); err != nil {
+	// The outbox tables are platform-events'; after a rollback to an image
+	// with an older platform-events their recorded version is newer than the
+	// library's — keep running (its migrations are additive) instead of
+	// crash-looping the rollback, as RunMigrations does for the domain schema.
+	if err := outbox.ApplySchema(ctx, &pgmigrate.Runner{DSN: migrationDSN}); errors.Is(err, pgmigrate.ErrVersionNotInSource) {
+		log.Warn("outbox schema is newer than this image's platform-events — continuing (rollback)", map[string]interface{}{"error": err.Error()})
+	} else if err != nil {
 		panic(fmt.Sprintf("outbox schema: %v", err))
 	}
 	if err := pgadapter.RunMigrations(ctx, migrationDSN, log); err != nil {
@@ -205,7 +252,12 @@ func main() {
 	for name := range eventschemaByType() {
 		schemaNames = append(schemaNames, name)
 	}
-	snsCodec, err := buildGlueCodec(ctx, glueClient, os.Getenv("GLUE_REGISTRY_NAME"), schemaNames)
+	// Bounded: the startup schema lookup runs before the pod is ready, inside
+	// the startup probe's budget. A degraded Glue API fails this pod's start
+	// in 20 s with a clear panic instead of hanging until the probe kills it.
+	glueCtx, cancelGlue := context.WithTimeout(ctx, 20*time.Second)
+	snsCodec, err := buildGlueCodec(glueCtx, glueClient, os.Getenv("GLUE_REGISTRY_NAME"), schemaNames)
+	cancelGlue()
 	if err != nil {
 		panic(fmt.Sprintf("init glue codec: %v", err))
 	}
@@ -232,28 +284,21 @@ func main() {
 	prefsRepo := pgadapter.NewPreferencesRepository(pool)
 	presignExpiry := 5 * time.Minute
 	if s := os.Getenv("S3_PRESIGN_EXPIRY_SECONDS"); s != "" {
-		if n, err := strconv.Atoi(s); err == nil && n > 0 {
-			presignExpiry = time.Duration(n) * time.Second
+		// Bounded: a presigned URL is a bearer credential for the signature
+		// image (GET) or an upload slot (PUT); an hours-long one outlives
+		// any reason to hold it.
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 30 || n > 900 {
+			panic(fmt.Sprintf("S3_PRESIGN_EXPIRY_SECONDS must be an integer between 30 and 900, got %q", s))
 		}
+		presignExpiry = time.Duration(n) * time.Second
 	}
 	objectStore := s3adapter.New(s3Client, envOr("S3_BUCKET", "user-profile-signatures"), presignExpiry)
 
-	// LLD §8.7 K2: wire the CRR replica bucket for GDPR erasure when configured.
-	// The replica may live in a different region — build a second S3 client with
-	// that region if S3_REPLICA_REGION is set, otherwise reuse the primary
-	// client's region resolver (works when replica is in the same region under
-	// a different bucket name, or when running against floci).
-	if replicaBucket := os.Getenv("S3_REPLICA_BUCKET"); replicaBucket != "" {
-		replicaClient := s3Client
-		if replicaRegion := os.Getenv("S3_REPLICA_REGION"); replicaRegion != "" {
-			replicaCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(replicaRegion))
-			if err != nil {
-				panic(fmt.Sprintf("load aws config for replica region: %v", err))
-			}
-			replicaClient = s3.NewFromConfig(replicaCfg, s3Opts...)
-		}
-		objectStore.WithReplica(replicaClient, replicaBucket)
-	}
+	// No CRR replica wiring here: the server only presigns uploads/reads and
+	// hashes uploaded objects. Version-aware erasure in the primary and
+	// replica buckets is cmd/reconciler's job, under its own least-privilege
+	// IAM role (deploy/iam/reconciler-policy.json).
 
 	allowedModels := startModelFetcher(ctx, log)
 
@@ -262,7 +307,7 @@ func main() {
 	// Zap-backed sink the HTTP and consumer layers use — see logCtx.
 	userSvc := service.NewUserService(userRepo, availRepo, prefsRepo, cache, txRunner).WithLogger(log)
 	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, outboxPublisher, txRunner).WithLogger(log)
-	prefsSvc := service.NewPreferencesService(prefsRepo, cache, txRunner, allowedModels).WithLogger(log)
+	prefsSvc := service.NewPreferencesService(prefsRepo, cache, txRunner, allowedModels).WithLogger(log).WithUserLock(userRepo)
 	llmCtxSvc := service.NewLLMContextService(userRepo, availRepo, prefsRepo, cache).WithLogger(log)
 	// WithTenantScrubbing wires GAP-02's TenantOffboarded → ScrubTenant path:
 	// userRepo also implements port.TenantUserLister (ListActiveUserIDs),
@@ -302,13 +347,28 @@ func main() {
 			}
 		}
 	}
-	processedEventsRepo := pgadapter.NewProcessedEventsRepository(pool)
+	// Consumer dedup ledgers (IDEMP-2 / PE-1): platform-events' inbox, one
+	// Store per consumer name over the shared processed_events table.
+	tenantLifecycleInbox := mustInbox(pool, domain.ConsumerTenantLifecycle)
+	delegationEventsInbox := mustInbox(pool, domain.ConsumerDelegationEvents)
 	sqsEnv := eventcfg.LoadSQS()
 	eventcfg.LogWarningsTo(log, sqsEnv.Warnings)
 	// Probe may have cleared the URL; keep that override so a missing
 	// floci queue idles instead of spinning.
 	sqsEnv.QueueURL = sqsQueueURL
-	sqsConsumer, err := consumer.New(sqsClient, sqsEnv, log, processedEventsRepo, txRunner, provSvc)
+	// dlqPublisher is platform-events' DLQ forwarder over the same SQS client.
+	// It resolves each queue's DLQ from the queue's own RedrivePolicy (cached),
+	// and the consumers use it (WithDLQForwarding) for malformed messages and
+	// for messages past SQS_MAX_RECEIVE_COUNT deliveries.
+	dlqPublisher, err := events.NewSQSDLQPublisherWithClient(events.DLQConfig{
+		Region:       sqsEnv.Region,
+		ConsumerName: serviceName,
+		Logger:       log,
+	}, sqsClient)
+	if err != nil {
+		panic(fmt.Sprintf("build DLQ publisher: %v", err))
+	}
+	sqsConsumer, err := consumer.New(sqsClient, sqsEnv, log, dlqPublisher, tenantLifecycleInbox, provSvc)
 	if err != nil {
 		panic(fmt.Sprintf("create SQS consumer: %v", err))
 	}
@@ -316,13 +376,20 @@ func main() {
 	// Gap 7 Option C — DelegationEnded consumer (delegation-ended-user-profile-q).
 	// Clears stale delegate pointers when iam-delegation ends a delegation,
 	// regardless of whether Delegation's own fire-and-forget DEL-6 call succeeded.
-	delEventsEnv := eventcfg.SQSConfigEnv{
-		QueueURL: os.Getenv("DELEGATION_EVENTS_QUEUE_URL"),
-		Region:   envOr("AWS_REGION", "ap-south-1"),
-	}
-	delegationConsumer, err := consumer.NewDelegationConsumer(sqsClient, delEventsEnv, log, processedEventsRepo, txRunner, availSvc)
+	// Same SQS settings (region, concurrency, visibility timeout) as the
+	// tenant-lifecycle consumer, on its own queue.
+	delEventsEnv := sqsEnv
+	delEventsEnv.QueueURL = os.Getenv("DELEGATION_EVENTS_QUEUE_URL")
+	delegationConsumer, err := consumer.NewDelegationConsumer(sqsClient, delEventsEnv, log, dlqPublisher, delegationEventsInbox, availSvc)
 	if err != nil {
 		panic(fmt.Sprintf("create delegation events consumer: %v", err))
+	}
+	// DLQ preflight: a consumed queue with no usable RedrivePolicy is a
+	// deployment error — dead-lettered messages would be lost.
+	for _, url := range []string{sqsEnv.QueueURL, delEventsEnv.QueueURL} {
+		if err := consumer.RequireDLQ(ctx, dlqPublisher, url, log); err != nil {
+			panic(fmt.Sprintf("DLQ preflight: %v", err))
+		}
 	}
 
 	go func() {
@@ -342,7 +409,7 @@ func main() {
 	}
 	go runOOOSweep(ctx, availSvc, log)
 	sweeper := pgadapter.NewMaintenanceSweeper(pool).WithSysPool(sysPool)
-	go runMaintenanceSweep(ctx, sweeper, outboxRunner, processedEventsTTL, outboxRetention, log)
+	go runMaintenanceSweep(ctx, sweeper, outboxRunner, []*inbox.Store{tenantLifecycleInbox, delegationEventsInbox}, processedEventsTTL, outboxRetention, log)
 	go runRLSViolationExporter(ctx, sweeper, log)
 	go runProvisionalStaleExporter(ctx, sweeper, log)
 	go runSignatureErasurePendingExporter(ctx, userRepo, log)
@@ -440,22 +507,14 @@ func main() {
 	// API surface. Mirrors iam-org-membership's and iam-tender-acl's
 	// identical split.
 	//
-	// HandlerFor uses gincommon.MetricsRegisterer() (cast to Gatherer — safe
-	// because both prometheus.DefaultRegisterer and the isolated registry
-	// created by InitWithRegisterer implement prometheus.Gatherer) so the
-	// /metrics endpoint serves from the same registry that all business metrics
-	// (metrics.Register), gincommon middleware metrics, pgcommon, and
-	// platform-events all register into. This is the "pass through
-	// platform-gincommon" contract for metric serving.
-	metricsGatherer, ok := metricsReg.(prometheus.Gatherer)
-	if !ok {
-		panic("gincommon.MetricsRegisterer() does not implement prometheus.Gatherer — upgrade platform-gincommon")
-	}
+	// gincommon.MetricsHandler serves everything registered on
+	// gincommon.MetricsRegisterer() — gincommon's HTTP metrics, business
+	// metrics (metrics.Register), pgcommon and platform-events — and keeps
+	// serving the rest if one collector fails during a scrape
+	// (promhttp.ContinueOnError, rate-limited error log). This is the "pass
+	// through platform-gincommon" contract for metric serving.
 	metricsMux := http.NewServeMux()
-	metricsMux.Handle("/metrics", promhttp.HandlerFor(
-		metricsGatherer,
-		promhttp.HandlerOpts{EnableOpenMetrics: true},
-	))
+	metricsMux.Handle("/metrics", gincommon.MetricsHandler())
 	metricsServer := &http.Server{
 		Addr:              ":" + envOr("METRICS_PORT", "9090"),
 		Handler:           metricsMux,
@@ -520,12 +579,17 @@ func main() {
 	cancelBackgroundWork()
 
 	// 4. Drain SQS consumers — wait for any in-flight handlers to finish.
-	if err := sqsConsumer.Stop(); err != nil {
-		log.Error("SQS consumer stop error", map[string]interface{}{"error": err.Error()})
+	//    In parallel: each waits up to SQS_DRAIN_TIMEOUT, and run one after
+	//    the other they would take 2× that out of the grace period.
+	var consumersStopped sync.WaitGroup
+	for name, c := range map[string]events.Consumer{"SQS consumer": sqsConsumer, "delegation events consumer": delegationConsumer} {
+		consumersStopped.Go(func() {
+			if err := c.Stop(); err != nil {
+				log.Error(name+" stop error", map[string]interface{}{"error": err.Error()})
+			}
+		})
 	}
-	if err := delegationConsumer.Stop(); err != nil {
-		log.Error("delegation events consumer stop error", map[string]interface{}{"error": err.Error()})
-	}
+	consumersStopped.Wait()
 
 	// 5. Close Valkey client — drains the connection pool after all cache reads
 	//    from in-flight requests have completed (HTTP server already shut down).
@@ -537,10 +601,19 @@ func main() {
 	//    force-closes — pgcommon's documented graceful path. defer Close()
 	//    above remains a safety net for panic/early-return and is idempotent
 	//    after DrainAndClose returns (must not run concurrently).
-	if err := pool.DrainAndClose(shutdownCtx); err != nil {
+	//    Its own deadline: shutdownCtx (step 1's 30 s) has normally expired by
+	//    now — HTTP, outbox and SQS drains ran in between — and an expired ctx
+	//    would force-close without waiting. 5 s is the remaining
+	//    budget: 5 s preStop + 30 HTTP + 30 outbox + 10 SQS + 5 pool = 80 s,
+	//    inside terminationGracePeriodSeconds (85, deploy/helm values); the
+	//    request, outbox and consumer work that opens transactions has
+	//    already stopped, so only stragglers are waited for.
+	poolDrainCtx, cancelPoolDrain := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelPoolDrain()
+	if err := pool.DrainAndClose(poolDrainCtx); err != nil {
 		log.Error("app pool drain error", map[string]interface{}{"error": err.Error()})
 	}
-	if err := sysPool.DrainAndClose(shutdownCtx); err != nil {
+	if err := sysPool.DrainAndClose(poolDrainCtx); err != nil {
 		log.Error("sysPool drain error", map[string]interface{}{"error": err.Error()})
 	}
 
@@ -668,6 +741,23 @@ func fetchModels(ctx context.Context, ragURL string) ([]string, error) {
 // validateRequiredEnv panics with a descriptive message if any environment
 // variable that is required for correct operation is absent.
 // In dev mode the check is relaxed so local setups without SNS/S3 still start.
+// tlsSSLModes are the libpq sslmodes that refuse a plaintext connection.
+var tlsSSLModes = map[string]bool{"require": true, "verify-ca": true, "verify-full": true}
+
+// dsnRequiresTLS reports whether a URL or keyword/value Postgres DSN sets an
+// sslmode that refuses plaintext. A missing sslmode counts as insecure.
+func dsnRequiresTLS(dsn string) bool {
+	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		return tlsSSLModes[u.Query().Get("sslmode")]
+	}
+	for _, field := range strings.Fields(dsn) {
+		if v, ok := strings.CutPrefix(field, "sslmode="); ok {
+			return tlsSSLModes[strings.Trim(v, "'")]
+		}
+	}
+	return false
+}
+
 func validateRequiredEnv(appEnv string) {
 	type req struct {
 		key    string
@@ -680,8 +770,17 @@ func validateRequiredEnv(appEnv string) {
 		{"S3_BUCKET", false, "S3 bucket name is required for signature storage"},
 		{"SNS_TOPIC_ARN", true, "SNS topic ARN is required; events will queue but never publish without it"},
 		{"GLUE_REGISTRY_NAME", true, "Glue registry name required for schema-encoded events; noop codec used without it"},
-		{"GLUE_REGISTRY_ARN", true, "Glue registry ARN required for IAM policy scoping"},
+		// Unset falls back to the RLS-scoped app DSN (SystemDSNFromEnv) —
+		// the OOO expiry sweep, the delegate sweeps and the compliance gauge
+		// exporters then RLS-filter to zero rows instead of erroring, so no
+		// alert fires. devOK: local dev commonly runs one Postgres role.
+		{"SYSTEM_DATABASE_URL", true, "BYPASSRLS DSN for the system pool; without it cross-tenant sweeps and exporters silently RLS-filter to zero rows with no alert"},
 		{"RAG_SERVICE_URL", true, "RAG service URL required for LLM model allow-list; service starts on built-in defaults without it"},
+		// Empty means the consumer idles with an Info log: TenantOffboarded
+		// GDPR scrubs and DelegationEnded pointer clears would never run, and
+		// no consumer alert can fire because nothing is ever received.
+		{"SQS_QUEUE_URL", true, "TenantOffboarded queue; without it tenant offboarding never scrubs this service's PII"},
+		{"DELEGATION_EVENTS_QUEUE_URL", true, "DelegationEnded queue; without it ended delegations leave stale delegate pointers"},
 	}
 
 	var missing []string
@@ -689,7 +788,7 @@ func validateRequiredEnv(appEnv string) {
 		if os.Getenv(r.key) != "" {
 			continue
 		}
-		if r.devOK && (appEnv == "dev" || appEnv == "development" || appEnv == "local" || appEnv == "test") {
+		if r.devOK && (appEnv == "dev" || appEnv == "local" || appEnv == "test") {
 			continue
 		}
 		missing = append(missing, r.key+": "+r.reason)
@@ -702,20 +801,34 @@ func validateRequiredEnv(appEnv string) {
 		missing = append(missing, "DATABASE_URL (or PG_HOST + PG_USER + PG_PASSWORD): PostgreSQL connection is required for the application pool")
 	}
 
-	// MIGRATION_DATABASE_URL is optional — falls back to DSNFromEnv() when unset,
-	// which is safe for direct-Postgres setups (no PgBouncer). Required when
-	// PG_BOUNCER_MODE=true because advisory locks are session-scoped.
-	if os.Getenv("MIGRATION_DATABASE_URL") == "" && os.Getenv("PG_BOUNCER_MODE") == "true" &&
-		os.Getenv("DATABASE_URL") == "" {
+	// MIGRATION_DATABASE_URL is required with PG_BOUNCER_MODE=true, in every
+	// environment: migrations take a session-scoped advisory lock, which
+	// transaction pooling silently breaks, and the fallback would be the
+	// PgBouncer DSN. DATABASE_URL being set is no exemption — it is the app
+	// DSN and points at PgBouncer too (platform-pgcommon's own migrate CLI
+	// refuses the same fallback). Exact "true", matching pgcommon's own
+	// PG_BOUNCER_MODE parsing.
+	if os.Getenv("MIGRATION_DATABASE_URL") == "" && os.Getenv("PG_BOUNCER_MODE") == "true" {
 		missing = append(missing, "MIGRATION_DATABASE_URL: required when PG_BOUNCER_MODE=true — migrations must bypass PgBouncer (use the direct Postgres port 5432)")
 	}
 
 	// Enforce TLS on the Valkey connection in production/staging. A plaintext
 	// connection exposes session tokens and idempotency keys on the network.
-	isProd := appEnv == "production" || appEnv == "staging"
+	isProd := appEnv == "prod" || appEnv == "staging"
 	if isProd {
 		if valkeyURL := os.Getenv("VALKEY_URL"); valkeyURL != "" && !strings.HasPrefix(valkeyURL, "rediss://") {
 			missing = append(missing, "VALKEY_URL: must use rediss:// scheme in production/staging for TLS — got a plaintext URL")
+		}
+		// Same for Postgres. pgcommon only warns about a DSN without
+		// sslmode, and pgx then uses "prefer", which silently falls back to
+		// plaintext; SYSTEM_DATABASE_URL is the BYPASSRLS role.
+		for _, key := range []string{"DATABASE_URL", "MIGRATION_DATABASE_URL", "SYSTEM_DATABASE_URL"} {
+			if dsn := os.Getenv(key); dsn != "" && !dsnRequiresTLS(dsn) {
+				missing = append(missing, key+": must set sslmode=require, verify-ca or verify-full in production/staging")
+			}
+		}
+		if mode := os.Getenv("PG_SSLMODE"); mode != "" && !tlsSSLModes[mode] {
+			missing = append(missing, "PG_SSLMODE: must be require, verify-ca or verify-full in production/staging — got "+mode)
 		}
 	}
 
@@ -728,12 +841,84 @@ func validateRequiredEnv(appEnv string) {
 	}
 }
 
-func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, runner *outbox.Runner, processedEventsTTL, outboxRetention time.Duration, log port.Logger) {
+func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, runner *outbox.Runner, inboxes []*inbox.Store, processedEventsTTL, outboxRetention time.Duration, log port.Logger) {
+	const interval = 24 * time.Hour
+	// First pass shortly after start (jittered so a rollout's replicas do not
+	// all prune at once), then daily. Without it a pod restarted more often
+	// than every 24 h — routine rollouts, HPA churn — never pruned at all.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(time.Minute + time.Duration(rand.Int64N(int64(4*time.Minute)))):
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		runMaintenancePass(ctx, sweeper, runner, inboxes, processedEventsTTL, outboxRetention, log)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// runMaintenancePass prunes each housekeeping table until it is caught up.
+func runMaintenancePass(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, runner *outbox.Runner, inboxes []*inbox.Store, processedEventsTTL, outboxRetention time.Duration, log port.Logger) {
 	const (
-		interval         = 24 * time.Hour
 		rlsLogTTL        = 30 * 24 * time.Hour
-		outboxPruneLimit = 1000 // rows per call; keeps lock hold time bounded
+		outboxPruneLimit = 1000 // rows per DELETE; keeps each statement's lock hold short
+		inboxPruneBatch  = 1000
+		// maxOutboxPruneBatches bounds one pass (1M rows); the rest waits for
+		// the next pass rather than holding this goroutine indefinitely.
+		maxOutboxPruneBatches = 1000
 	)
+	rlsDel, err := sweeper.CleanOldRows(ctx, rlsLogTTL)
+	if err != nil {
+		log.Error("maintenance sweep error", map[string]any{"error": err.Error()})
+	} else {
+		log.Info("maintenance sweep completed", map[string]any{"rls_log_deleted": rlsDel})
+	}
+	// platform-events owns the processed_events ledger — prune it through
+	// each consumer's inbox.Store (which loops batches itself), never a
+	// hand-rolled DELETE.
+	for _, store := range inboxes {
+		peDel, err := store.Prune(ctx, processedEventsTTL, inboxPruneBatch)
+		if err != nil {
+			log.Error("processed_events prune error", map[string]any{"consumer": store.Consumer(), "error": err.Error()})
+		} else {
+			log.Info("processed_events prune completed", map[string]any{"consumer": store.Consumer(), "rows_deleted": peDel})
+		}
+	}
+	// platform-events owns outbox prune — never hand-roll DELETE FROM
+	// outbox_events. PrunePublished deletes ONE batch per call, so loop until
+	// a short batch: one call a day (1000 rows) is far below the rate every
+	// write enqueues events, and outbox_events would grow without bound.
+	var pruned int64
+	for i := 0; i < maxOutboxPruneBatches; i++ {
+		n, err := runner.PrunePublished(ctx, outboxRetention, outboxPruneLimit)
+		pruned += n
+		if err != nil {
+			log.Error("outbox prune error", map[string]any{"error": err.Error(), "rows_deleted": pruned})
+			return
+		}
+		if n < outboxPruneLimit {
+			break
+		}
+	}
+	log.Info("outbox prune completed", map[string]any{"rows_deleted": pruned})
+}
+
+// runRLSViolationExporter claims new rls_violation_log rows every minute and
+// adds them to iam_rls_violations_total. Every replica runs it, but each row
+// is claimed (stamped exported_at) by exactly one replica, so sum() across
+// pods is the true count rather than count × replicas. The counter is
+// monotone, so alerts use rate()/increase(); the audit table stays the
+// source of truth. A pod that dies between the claim's commit and the Add
+// loses that batch from the counter (at-most-once) — the rows remain in
+// rls_violation_log for forensics.
+func runRLSViolationExporter(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log port.Logger) {
+	const interval = time.Minute
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -741,48 +926,15 @@ func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSwee
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			peDel, rlsDel, err := sweeper.CleanOldRows(ctx, processedEventsTTL, rlsLogTTL)
+			counts, err := sweeper.ClaimRLSViolations(ctx, pgadapter.DefaultRLSViolationClaimLimit)
 			if err != nil {
-				log.Error("maintenance sweep error", map[string]any{"error": err.Error()})
-			} else {
-				log.Info("maintenance sweep completed", map[string]any{
-					"processed_events_deleted": peDel,
-					"rls_log_deleted":          rlsDel,
-				})
+				log.Warn("rls violation exporter claim failed", map[string]any{"error": err.Error()})
 			}
-			// platform-events owns outbox prune — never hand-roll DELETE FROM outbox_events.
-			pruned, err := runner.PrunePublished(ctx, outboxRetention, outboxPruneLimit)
-			if err != nil {
-				log.Error("outbox prune error", map[string]any{"error": err.Error()})
-			} else {
-				log.Info("outbox prune completed", map[string]any{"rows_deleted": pruned})
-			}
-		}
-	}
-}
-
-// runRLSViolationExporter scrapes rls_violation_log every 5 minutes and
-// increments iam_rls_violations_total by the delta observed in the window.
-// The counter is monotone (never decreases), so alerts use rate()/increase()
-// over the same window and get a stable signal even across pod restarts —
-// the audit table is the source of truth, not the counter's in-memory value.
-func runRLSViolationExporter(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log port.Logger) {
-	const window = 5 * time.Minute
-	ticker := time.NewTicker(window)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			counts, err := sweeper.RLSViolationCounts(ctx, window)
-			if err != nil {
-				log.Warn("rls violation exporter query failed", map[string]any{"error": err.Error()})
-				continue
-			}
+			// Rows from batches that committed before an error are claimed —
+			// record them, or they would never be counted.
 			for vType, n := range counts {
-				if n > 0 && metrics.RLSViolations != nil {
-					metrics.RLSViolations.WithLabelValues(vType).Add(float64(n))
+				if n > 0 {
+					metrics.AddRLSViolations(vType, float64(n))
 				}
 			}
 		}
@@ -919,4 +1071,61 @@ func runOOOSweep(ctx context.Context, availSvc *service.AvailabilityService, log
 			}
 		}
 	}
+}
+
+// mustInbox builds the platform-events inbox.Store recording under consumer.
+func mustInbox(pool *pgcommon.Pool, consumer domain.ProcessedEventsConsumer) *inbox.Store {
+	store, err := inbox.NewStore(pool, string(consumer))
+	if err != nil {
+		panic(fmt.Sprintf("create inbox store %s: %v", consumer, err))
+	}
+	return store
+}
+
+// checkPoolRoles enforces the row-level-security posture of the two pools at
+// startup (pgadapter.PoolRolePosture):
+//
+//   - The app pool must NOT bypass RLS, in every environment. A superuser or
+//     BYPASSRLS app role ignores the FORCE ROW LEVEL SECURITY tenant policies,
+//     so tenant isolation would rest on application code alone — and a local
+//     setup like that hides RLS bugs instead of exercising them.
+//   - The system pool MUST bypass RLS outside dev (it serves the cross-tenant
+//     sweeps, exporters and the erasure reconciler, which otherwise silently
+//     see zero rows). In dev without SYSTEM_DATABASE_URL it shares the app
+//     role, which is reported, not fatal.
+func checkPoolRoles(ctx context.Context, appPool, sysPool *pgcommon.Pool, sysConfigured bool, appEnv string, log port.Logger) {
+	app, err := pgadapter.PoolRolePosture(ctx, appPool)
+	if err != nil {
+		panic(fmt.Sprintf("read app pool role attributes: %v", err))
+	}
+	if app.BypassesRLS() {
+		panic(fmt.Sprintf("app database role %q bypasses row-level security (superuser=%t, bypassrls=%t): tenant isolation would not be enforced by the database. "+
+			"Connect DATABASE_URL / PG_USER as a NOSUPERUSER NOBYPASSRLS role (locally: user_profile_app — run `make docker-reset` if your volume predates scripts/init-db.sql's role split)",
+			app.Role, app.Superuser, app.BypassRLS))
+	}
+	sys, err := pgadapter.PoolRolePosture(ctx, sysPool)
+	if err != nil {
+		panic(fmt.Sprintf("read system pool role attributes: %v", err))
+	}
+	devLike := appEnv == "dev" || appEnv == "local" || appEnv == "test"
+	if !sys.BypassRLS && !sys.Superuser {
+		msg := fmt.Sprintf("system database role %q cannot bypass row-level security: cross-tenant sweeps, compliance gauges and signature erasure will see zero rows", sys.Role)
+		if !devLike || sysConfigured {
+			panic(msg + " — point SYSTEM_DATABASE_URL at the BYPASSRLS role")
+		}
+		log.Warn(msg+" (dev, SYSTEM_DATABASE_URL unset)", nil)
+	}
+	if !sys.CanWrite {
+		// e.g. the read-only admin_readonly compliance role: the reconciler's
+		// erasure clear, the OOO sweeps and the RLS export all UPDATE through
+		// this pool and would fail on every run.
+		msg := fmt.Sprintf("system database role %q lacks UPDATE on users / rls_violation_log", sys.Role)
+		if !devLike || sysConfigured {
+			panic(msg + " — SYSTEM_DATABASE_URL needs a BYPASSRLS role that can write (the migrator role), not a read-only one")
+		}
+		log.Warn(msg+" (dev, SYSTEM_DATABASE_URL unset)", nil)
+	}
+	log.Info("database role posture verified", map[string]interface{}{
+		"app_role": app.Role, "system_role": sys.Role, "system_bypassrls": sys.BypassRLS,
+	})
 }

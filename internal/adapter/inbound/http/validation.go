@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
@@ -156,16 +157,15 @@ func respondValidationErrors(c *gin.Context, log HandlerLogger, errs []service.F
 
 // checkPresignRateLimit enforces the shared per-user presign rate limit via a
 // Valkey fixed-window counter. Returns false (and writes a 429) when the caller
-// has exceeded limit requests within window. Fails open when the cache is
-// unavailable so a Valkey outage does not block signature uploads.
+// has exceeded limit requests within window. When Valkey is unavailable it
+// falls back to a per-replica counter (localRateWindows) rather than failing
+// open: uploads keep working during an outage, but the limit still holds —
+// per replica instead of cluster-wide.
 func checkPresignRateLimit(c *gin.Context, cache port.Cache, key string, limit int, window time.Duration, log HandlerLogger, msg string) bool { //nolint:unparam
 	count, resetAt, err := cache.RateLimitIncr(c.Request.Context(), key, window)
 	if err != nil {
 		log.Warn("presign_rate_limit_unavailable", map[string]any{"error": err.Error(), "key": key})
-		c.Header("X-RateLimit-Limit", strconv.Itoa(limit))
-		c.Header("X-RateLimit-Remaining", strconv.Itoa(limit))
-		c.Header("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(window).Unix(), 10))
-		return true
+		count, resetAt = localRateWindows.incr(key, window, time.Now())
 	}
 	remaining := max(limit-int(count), 0)
 	c.Header("X-RateLimit-Limit", strconv.Itoa(limit))
@@ -203,4 +203,41 @@ func checkRateLimit(c *gin.Context, l *rate.Limiter, burstLimit int, msg string)
 	c.Header("X-RateLimit-Remaining", strconv.Itoa(remaining))
 	c.Header("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(refill).Unix(), 10))
 	return true
+}
+
+// localRateWindows is the per-replica fixed-window fallback used while Valkey
+// is unreachable.
+var localRateWindows = &localWindowCounter{windows: make(map[string]localWindow)}
+
+type localWindow struct {
+	count   int64
+	resetAt time.Time
+}
+
+type localWindowCounter struct {
+	mu      sync.Mutex
+	windows map[string]localWindow
+}
+
+// localWindowCounterMax bounds memory during a long outage: past it, expired
+// windows are swept before a new key is added.
+const localWindowCounterMax = 10000
+
+func (l *localWindowCounter) incr(key string, window time.Duration, now time.Time) (int64, time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w, ok := l.windows[key]
+	if !ok || !now.Before(w.resetAt) {
+		if !ok && len(l.windows) >= localWindowCounterMax {
+			for k, old := range l.windows {
+				if !now.Before(old.resetAt) {
+					delete(l.windows, k)
+				}
+			}
+		}
+		w = localWindow{resetAt: now.Add(window)}
+	}
+	w.count++
+	l.windows[key] = w
+	return w.count, w.resetAt
 }

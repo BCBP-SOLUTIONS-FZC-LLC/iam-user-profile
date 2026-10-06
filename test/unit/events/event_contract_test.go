@@ -9,12 +9,16 @@ package events_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/eventschema"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -41,6 +45,17 @@ func TestQueueNameConstants_MatchAsyncAPIFanOut(t *testing.T) {
 	assert.Equal(t, "user-authz-q", domain.QueueAuthZ)
 	assert.Equal(t, "user-wf-q", domain.QueueWorkflow)
 	assert.Equal(t, "delegation-cascade-q", domain.QueueDelegationCascade)
+}
+
+// Every published schema must be registered in the test Glue registry, or a
+// new event type passes unit tests and only fails when GlueCodec meets it.
+func TestGlueEventSchemas_CoverEveryPublishedSchema(t *testing.T) {
+	t.Parallel()
+	var published []string
+	for name := range eventschema.ByEventType {
+		published = append(published, name)
+	}
+	assert.ElementsMatch(t, published, fixtures.GlueEventSchemas)
 }
 
 // ── EVT-03: SNS filter routing — which queues receive each event type ──────────
@@ -401,12 +416,13 @@ func TestSoftDelete_PublishesUserDeleted_WithRequiredPayloadFields(t *testing.T)
 	require.NoError(t, err)
 
 	events := pub.Events()
-	require.Len(t, events, 1)
+	require.Len(t, events, 2, "UserDeleted + UserStatusChanged")
 	assert.Equal(t, domain.EventUserDeleted, events[0].Type)
 	payload, ok := events[0].Data.(domain.UserDeletedPayload)
 	require.True(t, ok)
 	assert.Equal(t, userID, payload.UserID, "payload.user_id must be the deleted user")
 	assert.False(t, payload.DeletedAt.IsZero(), "payload.deleted_at must be set")
+	assert.Equal(t, domain.EventUserStatusChanged, events[1].Type)
 }
 
 // ── EVT-14: SoftDelete twice → only ONE UserDeleted event (idempotency) ───────
@@ -715,7 +731,153 @@ func TestPatchIdentity_NonStatusChange_NoUserStatusChangedEmitted(t *testing.T) 
 	}
 }
 
+// ── EVT-27: soft-delete → UserStatusChanged{previous_status, deleted} ────────
+// Every status transition emits UserStatusChanged, not only PatchIdentity's.
+func TestSoftDelete_EmitsUserStatusChanged_FromPreviousStatus(t *testing.T) {
+	t.Parallel()
+	for _, prev := range []domain.UserStatus{domain.UserStatusActive, domain.UserStatusDisabled} {
+		t.Run(string(prev), func(t *testing.T) {
+			tenantID, userID := uuid.New(), uuid.New()
+			repo := newFakeUserRepo()
+			u := fixtures.NewUser(tenantID, userID)
+			u.Status = prev
+			repo.users[userID] = u
+
+			pub := fixtures.NewMockEventPublisher()
+			svc := service.NewProvisioningService(
+				repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+				fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+			require.NoError(t, svc.SoftDelete(context.Background(), tenantID, userID))
+
+			sc := statusChangedEvents(pub)
+			require.Len(t, sc, 1)
+			assert.Equal(t, tenantID, sc[0].TenantID)
+			p := sc[0].Data.(domain.UserStatusChangedPayload)
+			assert.Equal(t, userID, p.UserID)
+			assert.Equal(t, prev, p.PreviousStatus, "previous_status is the status before the delete")
+			assert.Equal(t, domain.UserStatusDeleted, p.NewStatus)
+		})
+	}
+}
+
+// ── EVT-28: already-deleted user → no UserStatusChanged ───────────────────────
+func TestSoftDelete_AlreadyDeleted_NoUserStatusChanged(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.Status = domain.UserStatusDeleted
+	repo.users[userID] = u
+
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(
+		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	require.NoError(t, svc.SoftDelete(context.Background(), tenantID, userID))
+	assert.Empty(t, statusChangedEvents(pub))
+}
+
+// ── EVT-29: re-enable (disabled → active) also emits UserStatusChanged ────────
+func TestPatchIdentity_Reenable_EmitsUserStatusChanged(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.Status = domain.UserStatusDisabled
+	repo.users[userID] = u
+
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(
+		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	active := domain.UserStatusActive
+	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, Status: &active,
+	})
+	require.NoError(t, err)
+
+	sc := statusChangedEvents(pub)
+	require.Len(t, sc, 1)
+	p := sc[0].Data.(domain.UserStatusChangedPayload)
+	assert.Equal(t, domain.UserStatusDisabled, p.PreviousStatus)
+	assert.Equal(t, domain.UserStatusActive, p.NewStatus)
+}
+
+// ── EVT-30: provisioning never changes status ─────────────────────────────────
+// A Keycloak disable that overtakes the create webhook lands on the lazy
+// provisional stub. The late Provision used to upsert status=active over it,
+// silently re-enabling the user with no UserStatusChanged. Enrichment now
+// keeps the stub's status.
+func TestProvision_EnrichingDisabledStub_KeepsStatusAndEmitsNoStatusChange(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	stub := fixtures.NewUser(tenantID, userID)
+	stub.Provisional = true
+	stub.Status = domain.UserStatusDisabled
+	repo.users[userID] = stub
+
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(
+		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	got, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID: userID, TenantID: tenantID, Email: "late@example.com", Username: "late", DisplayName: "Late Create",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, domain.UserStatusDisabled, got.Status, "a late create must not re-enable a disabled user")
+	assert.False(t, got.Provisional)
+	assert.Empty(t, statusChangedEvents(pub))
+}
+
+// ── EVT-31: every emitted UserStatusChanged passes the published JSON Schema ──
+// The outbox publisher validates against internal/eventschema (the same file
+// iam-delegation validates its consumed copy against); a payload that drifted
+// from it would roll back the delete/disable transaction in production.
+func TestUserStatusChanged_PayloadMatchesPublishedSchema(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(
+		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	disabled := domain.UserStatusDisabled
+	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, Status: &disabled,
+	})
+	require.NoError(t, err)
+	require.NoError(t, svc.SoftDelete(context.Background(), tenantID, userID))
+
+	v, err := eventbus.NewSchemaValidator()
+	require.NoError(t, err)
+	sc := statusChangedEvents(pub)
+	require.Len(t, sc, 2, "disable, then delete")
+	for _, e := range sc {
+		raw, err := json.Marshal(e.Data)
+		require.NoError(t, err)
+		_, _, err = v.Encode(context.Background(), e.Type, raw)
+		assert.NoError(t, err, "payload %s", raw)
+	}
+}
+
 // ── helpers ───────────────────────────────────────────────────────────────────
+
+func statusChangedEvents(pub *fixtures.MockEventPublisher) []*domain.DomainEvent {
+	var out []*domain.DomainEvent
+	for _, e := range pub.Events() {
+		if e.Type == domain.EventUserStatusChanged {
+			out = append(out, e)
+		}
+	}
+	return out
+}
 
 func strPtr(s string) *string { return &s }
 
@@ -767,7 +929,7 @@ func (r *fakeUserRepo) TouchLastIdpSync(_ context.Context, _, _ uuid.UUID, _ tim
 func (r *fakeUserRepo) ListSignatureErasurePending(_ context.Context, _ int) ([]port.PendingErasure, error) {
 	return nil, nil
 }
-func (r *fakeUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID) error {
+func (r *fakeUserRepo) ClearSignatureErasurePending(_ context.Context, _, _ uuid.UUID, _ string) error {
 	return nil
 }
 func (r *fakeUserRepo) CountSignatureErasurePending(_ context.Context) (int64, error) {
@@ -776,4 +938,183 @@ func (r *fakeUserRepo) CountSignatureErasurePending(_ context.Context) (int64, e
 
 func (r *fakeUserRepo) CountSignatureErasurePendingStale(_ context.Context, _ time.Duration) (int64, error) {
 	return 0, nil
+}
+
+func (r *fakeUserRepo) Insert(_ context.Context, u *domain.User) (bool, error) {
+	if _, ok := r.users[u.ID]; ok {
+		return false, nil
+	}
+	r.users[u.ID] = u
+	return true, nil
+}
+
+func (r *fakeUserRepo) LockLive(_ context.Context, _, userID uuid.UUID, _ bool) (domain.UserStatus, error) {
+	u, ok := r.users[userID]
+	if !ok || u.Status == domain.UserStatusDeleted {
+		return "", domain.NewError(domain.ErrUserNotFound, "user not found")
+	}
+	return u.Status, nil
+}
+
+// staleReadRepo returns a pre-change copy from FindByID while the store
+// already holds the committed change — a write landing between a service's
+// snapshot read and its transaction.
+type staleReadRepo struct {
+	*fakeUserRepo
+	stale *domain.User
+}
+
+func (r *staleReadRepo) FindByID(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, error) {
+	if r.stale != nil {
+		s := r.stale
+		r.stale = nil
+		return s, nil
+	}
+	return r.fakeUserRepo.FindByID(ctx, tenantID, userID)
+}
+
+// ── EVT-32: soft-delete's previous_status comes from the locked row ───────────
+// A disable committing between SoftDelete's snapshot and its tx produced
+// active→deleted after active→disabled.
+func TestSoftDelete_PreviousStatusFromLockedRow_NotSnapshot(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	base := newFakeUserRepo()
+	current := fixtures.NewUser(tenantID, userID)
+	current.Status = domain.UserStatusDisabled
+	base.users[userID] = current
+	snapshot := *current
+	snapshot.Status = domain.UserStatusActive
+	repo := &staleReadRepo{fakeUserRepo: base, stale: &snapshot}
+
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+	require.NoError(t, svc.SoftDelete(context.Background(), tenantID, userID))
+
+	sc := statusChangedEvents(pub)
+	require.Len(t, sc, 1)
+	assert.Equal(t, domain.UserStatusDisabled, sc[0].Data.(domain.UserStatusChangedPayload).PreviousStatus)
+}
+
+// ── EVT-33: a provision that loses the insert race announces nothing ─────────
+// Two concurrent creates (no Idempotency-Key) both saw "no user" and both
+// emitted UserProvisioned; the second also reset availability.
+func TestProvision_LosesInsertRace_NoSecondUserProvisioned(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	base := newFakeUserRepo()
+	winner := fixtures.NewUser(tenantID, userID) // fully provisioned by the other request
+	base.users[userID] = winner
+	pub := fixtures.NewMockEventPublisher()
+	avail := fixtures.NewFakeAvailabilityRepo()
+	avail.Avails[userID] = &domain.Availability{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityBusy}
+	svc := service.NewProvisioningService(&notFoundFirstRepo{fakeUserRepo: base}, avail, fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	_, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID: userID, TenantID: tenantID, Email: "late@example.com",
+	})
+	require.NoError(t, err)
+	assert.Empty(t, pub.Events(), "the inserter already announced the user")
+	assert.Equal(t, domain.AvailabilityBusy, avail.Avails[userID].Status, "availability not reseeded")
+}
+
+// notFoundFirstRepo misses the first FindByID (the pre-tx snapshot).
+type notFoundFirstRepo struct {
+	*fakeUserRepo
+	missed bool
+}
+
+func (r *notFoundFirstRepo) FindByID(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, error) {
+	if !r.missed {
+		r.missed = true
+		return nil, domain.NewError(domain.ErrUserNotFound, "not found")
+	}
+	return r.fakeUserRepo.FindByID(ctx, tenantID, userID)
+}
+
+// touchRecordingRepo records TouchLastIdpSync and can fail the enrichment upsert.
+type touchRecordingRepo struct {
+	*fakeUserRepo
+	touched   map[uuid.UUID]time.Time
+	upsertErr error
+}
+
+func (r *touchRecordingRepo) TouchLastIdpSync(_ context.Context, _, userID uuid.UUID, at time.Time) error {
+	r.touched[userID] = at
+	return nil
+}
+
+func (r *touchRecordingRepo) Upsert(ctx context.Context, u *domain.User) error {
+	if r.upsertErr != nil {
+		return r.upsertErr
+	}
+	return r.fakeUserRepo.Upsert(ctx, u)
+}
+
+func provisionalStub(tenantID, userID uuid.UUID) *domain.User {
+	u := fixtures.NewUser(tenantID, userID)
+	u.Provisional = true
+	placeholder := "provisional+" + userID.String() + "@invalid"
+	u.Email = &placeholder
+	return u
+}
+
+// ── EVT-34: enriching a stub seeds the recency guard from event_time ─────────
+func TestProvision_EnrichStub_SeedsLastIdpSyncAndEmitsUserUpdated(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	base := newFakeUserRepo()
+	base.users[userID] = provisionalStub(tenantID, userID)
+	repo := &touchRecordingRepo{fakeUserRepo: base, touched: map[uuid.UUID]time.Time{}}
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	at := time.Now().UTC().Truncate(time.Second)
+	got, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID: userID, TenantID: tenantID, Email: "real@example.com", DisplayName: "Real", EventTime: &at,
+	})
+	require.NoError(t, err)
+	assert.False(t, got.Provisional)
+	assert.Equal(t, at, repo.touched[userID], "event_time seeds the recency guard")
+	require.Len(t, pub.Events(), 1)
+	assert.Equal(t, domain.EventUserUpdated, pub.Events()[0].Type, "enrichment is an update, not a second UserProvisioned")
+}
+
+// ── EVT-35: a stub deleted before enrichment commits stays deleted ───────────
+func TestProvision_EnrichStub_DeletedMeanwhile_NotFoundAndNoWrite(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	base := newFakeUserRepo()
+	deleted := provisionalStub(tenantID, userID)
+	deleted.Status = domain.UserStatusDeleted
+	base.users[userID] = deleted
+	snapshot := *provisionalStub(tenantID, userID) // what Provision read before the delete
+	repo := &staleReadRepo{fakeUserRepo: base, stale: &snapshot}
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	_, err := svc.Provision(context.Background(), service.ProvisionInput{UserID: userID, TenantID: tenantID, Email: "real@example.com"})
+	require.ErrorIs(t, err, domain.ErrUserNotFound)
+	assert.Equal(t, domain.UserStatusDeleted, base.users[userID].Status)
+	assert.Empty(t, pub.Events())
+}
+
+// ── EVT-36: an enrichment write failure rolls back with no event ─────────────
+func TestProvision_EnrichStub_UpsertFails_NoEvent(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	base := newFakeUserRepo()
+	base.users[userID] = provisionalStub(tenantID, userID)
+	repo := &touchRecordingRepo{fakeUserRepo: base, touched: map[uuid.UUID]time.Time{}, upsertErr: errors.New("db down")}
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	_, err := svc.Provision(context.Background(), service.ProvisionInput{UserID: userID, TenantID: tenantID, Email: "real@example.com"})
+	require.Error(t, err)
+	assert.Empty(t, pub.Events())
 }

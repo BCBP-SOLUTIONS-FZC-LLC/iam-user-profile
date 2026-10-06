@@ -147,7 +147,7 @@ func AsyncAPIHandler(c *gin.Context) {
 	}
 
 	var buf bytes.Buffer
-	renderPage(&buf, spec, os.Getenv("ENV"))
+	renderPage(&buf, spec, os.Getenv("APP_ENV"))
 
 	c.Header("Content-Type", "text/html; charset=utf-8")
 	c.String(http.StatusOK, buf.String())

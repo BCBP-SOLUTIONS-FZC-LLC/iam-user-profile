@@ -18,31 +18,33 @@ The service is organised in concentric Clean Architecture layers. Inner layers h
 ```mermaid
 graph TD
     subgraph cmd["Composition Roots  —  cmd/"]
-        main["server/main.go + server/wiring.go\nwire all dependencies (wiring.go: buildGlueCodec · buildSNSPublisher)\napp pool + sysPool (BYPASSRLS from SYSTEM_DATABASE_URL)\nrouter registration + RequireJSONContentType middleware\nbackground workers: runOOOSweep · runMaintenanceSweep\nrunRLSViolationExporter · runProvisionalStaleExporter\nrunSignatureErasurePendingExporter\ngraceful shutdown order: HTTP → outbox.Stop → cancelBg → SQS → cache"]
+        main["server/main.go + server/wiring.go\nwire all dependencies (wiring.go: buildGlueCodec · buildSNSPublisher)\napp pool + sysPool (BYPASSRLS from SYSTEM_DATABASE_URL)\nrouter registration + RequireJSONContentType middleware\ninbox.Store per consumer · DLQ publisher + RequireDLQ preflight\nbackground workers: runOOOSweep · runMaintenanceSweep (rls_violation_log,\noutbox PrunePublished, inbox Store.Prune) · runRLSViolationExporter\nrunProvisionalStaleExporter · runSignatureErasurePendingExporter\ncheckPoolRoles — app role NOSUPERUSER NOBYPASSRLS · sysPool BYPASSRLS + UPDATE\nS3_PRESIGN_EXPIRY_SECONDS 30–900 (default 300)\ngraceful shutdown order: HTTP → outbox.Stop → cancelBg → SQS → cache → pools"]
         swagger_info["server/swagger_info.go\nSwaggo API metadata annotations"]
-        reconciler["reconciler/main.go\nsignature-erasure reconciler binary\n(CronJob every 5 min — sibling of cmd/server/)\nsysPool + optional S3 replica client\nwalks users where signature_erasure_pending = true,\ncalls DeleteAllVersions on PRIMARY + REPLICA, clears the flag\nclassifies failures by error_reason label"]
+        reconciler["reconciler/main.go\nsignature-erasure reconciler binary\n(CronJob every 5 min — sibling of cmd/server/)\nown ServiceAccount / IRSA role / NetworkPolicy\nsysPool (startup check: BYPASSRLS + UPDATE) + optional S3 replica client\nwalks users where signature_erasure_pending = true (random order),\ncalls DeleteAllVersions on PRIMARY + REPLICA, clears the flag\nclassifies failures by error_reason label\nservice identity iam-user-profile; exits without SYSTEM_DATABASE_URL outside dev\npushMetrics → PROMETHEUS_PUSHGATEWAY_URL (cronjob=signature-erasure)"]
     end
 
     subgraph adapters_in["Inbound Adapters  —  internal/adapter/inbound/"]
         http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — respondValidationErrors · checkRateLimit · checkPresignRateLimit\nerrors.go — mustRC · unwrapDomainError\ndto.go — ErrorResponse · ValidationError · request/response DTOs"]
-        consumer["consumer/\nUserEventConsumer{Handle}\n(TenantOffboarded -> ScrubTenant)\ndedup.go — skipDuplicate · ackUnknown · markProcessedInTx"]
+        consumer["consumer/\nUserEventConsumer{Handle} (TenantOffboarded -> ScrubTenant)\nDelegationEventConsumer{Handle} (DelegationEnded -> ClearDelegatePointer)\ndedup.go — withDedup (platform-events inbox.Handler + countingLedger) · ackUnknown\nnewSQSConsumer (events.GlueDecodeCodec · events.WithDLQForwarding)\nRequireDLQ — startup DLQ preflight per configured queue"]
     end
 
     subgraph adapters_out["Outbound Adapters  —  internal/adapter/outbound/"]
-        postgres["postgres/\nUserRepository · AvailabilityRepository\nPreferencesRepository · OutboxPublisher (test-only, no schema validation)\nTxRunner · MaintenanceSweeper\nWithSysPool() on each cross-tenant repo\nSystemDSNFromEnv() (LLD §4.4)\nmigrations/ 000001-000031 (golang-migrate SQL)"]
-        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs keys\n(Signature key: invalidation-only) · RateLimitIncr"]
+        postgres["postgres/\nUserRepository (Insert · LockLive · Upsert · CAS Update)\nAvailabilityRepository · PreferencesRepository\nOutboxPublisher (legacy, not wired in production)\nTxRunner · MaintenanceSweeper (rls_violation_log prune · ClaimRLSViolations\n· CountProvisionalStale) · PoolRolePosture\nWithSysPool() on each cross-tenant repo\nDSNFromEnv / MigrationDSNFromEnv / SystemDSNFromEnv over pgcommon\nSystemPoolConfig (PoolName=system, PgBouncer mode) — LLD §4.4\nwrapConnErr (pgcommon Is* classifiers → ErrDependencyUnavailable)\nmigrations/ 000001_schema (single, consolidated)"]
+        valkey["valkey/\nCacheAdapter (go-redis/v9)\nUser · LLMCtx · LLMPrefs · NotifPrefs · Sig keys\nFill (SET NX) · Refresh (replace unless tombstoned)\nInvalidate (60 s tombstone) · MGet · RateLimitIncr"]
         eventbus["eventbus/\nPublisher (port.EventPublisher, takes events.Codec) · ValidatingCodec (aka SchemaValidator)\nGlueCodec (events.Codec, wired via events.WithCodec at SNS-publish\ntime — the real Glue pair, distinct from Publisher's enqueue-time codec).\nNo-op case uses platform-events' own events.NoopCodec directly (no local duplicate)"]
         s3["s3/\nObjectStore — PresignPut · PresignGet · ComputeHash · Delete\nDeleteAllVersions (paginated, primary + replica)\nWithReplica(client, bucket) — LLD §8.7 K2 CRR erasure"]
-        metrics["metrics/\nbusiness.go — Enterprise Platform Observability Standard (3 tiers):\nTier 1 platform_* {domain=iam}: platform_messages_received_total · processed · failed · duplicate_messages\nTier 2 iam_*: iam_rls_violations_total{violation_type}\nTier 3 iam_user_profile_*: users_provisioned · users_deleted · availability_changes\nsignatures_uploaded · signatures_deleted · stale_idp_sync_skipped\nprovisional_users_stale (gauge) · signature_erasure_pending (gauge)\nsignature_erasure_pending_stale (gauge) · signature_erasure_failed{error_reason}\nAll carry {service,version,environment}; Tier 1 additionally {domain=iam}"]
+        metrics["metrics/  (go-arch-lint component: observability)\nbusiness.go — Enterprise Platform Observability Standard (3 tiers):\nTier 1/2 from the registry (gincommon.NewSharedCounterVec):\nplatform_duplicate_messages_total · iam_rls_violations_total{violation_type} (AddRLSViolations)\n(platform_messages_received/processed/failed_total are recorded by platform-events)\nTier 3 iam_user_profile_* (gincommon.NewCounterVec / NewGauge):\nusers_provisioned · users_deleted · availability_changes\nsignatures_uploaded · signatures_deleted · stale_idp_sync_skipped\nprovisional_users_stale (gauge) · signature_erasure_pending (gauge)\nsignature_erasure_pending_stale (gauge) · signature_erasure_failed{error_reason}\nprocessed_events_duplicates{consumer} · unknown_event_acknowledged{consumer,event_type}\nAll carry {domain=iam,service,environment}\nstandard_test.go — registration order · obsregistry.Validate · metricslint scrape"]
     end
 
-    subgraph eventschema_grp["Generated Schemas  —  internal/eventschema/"]
-        eventschema["eventschema/\nJSON Schemas derived from api/asyncapi.yaml\n(make extract-schemas)"]
+    subgraph eventschema_grp["Leaf packages  —  internal/ · api/"]
+        eventschema["eventschema/\nJSON Schemas derived from api/asyncapi.yaml\n(make extract-schemas) — 5 published embedded\n+ tenant_offboarded.json (governance only)"]
+        api_spec["api/  (go-arch-lint component: api_spec)\nembed.go — AsyncAPISpec []byte (go:embed asyncapi.yaml)\nserved by GET /asyncapi · /asyncapi.yaml"]
+        glueformat["glueformat/\nGlue wire-format header PrependHeader · StripHeader\n(publish side; consumers use events.GlueDecodeCodec)"]
     end
 
     subgraph core["Core  —  internal/core/"]
         service["service/\nUserService · AvailabilityService\nPreferencesService · LLMContextService\nProvisioningService\nvalidator.go — ValidateDisplayName · ValidatePhone\nValidateTimezone · ValidateLocale · ValidateCredentials\nValidateOOOWindow · ValidateLLMTone\nValidateContextDocuments · ValidateTemplates\n(+ ~10 more — see validator.go)"]
-        port["port/\nUserRepository · AvailabilityRepository\nPreferencesRepository · Cache\nObjectStore · EventPublisher\nProcessedEventsStore{IsProcessed,MarkProcessed} · TxRunner"]
+        port["port/\nUserRepository · AvailabilityRepository\nPreferencesRepository · Cache\nObjectStore · EventPublisher · TxRunner\n(consumer dedup: platform-events inbox.Ledger — no local port)"]
         domain["domain/\nUser · Availability · LLMPreferences\nNotificationPreference · LLMContext\nDomainEvent · DomainError\nUserStatus · AvailabilityStatus\nUserProvisioned · UserUpdated · UserStatusChanged\nUserAvailabilityChanged · UserDeleted"]
     end
 
@@ -54,7 +56,7 @@ graph TD
         unit["unit/\nvalidator · user_service\navailability_service · preferences_service\nprovisioning_service · llm_context_service\ndomain · port · helpers · requestctx"]
         postgres_t["postgres/\nRLS policy enforcement (testcontainers)"]
         integration["integration/\ncross-layer tests"]
-        fixtures["fixtures/\nFakeAvailabilityRepo · MockCache · FailingMockCache\nFakeTxRunner · MockContextEventPublisher\nNewUser · NewRequestContext"]
+        fixtures["fixtures/\nFakeAvailabilityRepo · MockCache · FailingMockCache\nFakeTxRunner · MockContextEventPublisher\nNewUser · NewRequestContext\nInitMetrics · TestObservabilityConfig (one gincommon identity)"]
     end
 
     main        --> http_h
@@ -67,11 +69,15 @@ graph TD
     reconciler  --> postgres
     reconciler  --> s3
     reconciler  --> metrics
+    reconciler  --> service
     http_h      --> service
     http_h      --> port
     http_h      --> requestctx
     http_h      --> metrics
+    http_h      --> api_spec
     consumer    --> service
+    consumer    --> metrics
+    consumer    --> port
     service     --> port
     service     --> domain
     service     --> requestctx
@@ -80,7 +86,10 @@ graph TD
     valkey      --> port
     eventbus    --> port
     eventbus    --> eventschema
+    eventbus    --> glueformat
+    eventbus    --> domain
     s3          --> port
+    s3          --> domain
     port        --> domain
     unit        -.->|"imports"| service
     unit        -.->|"imports"| domain
@@ -90,7 +99,7 @@ graph TD
     integration -.-> fixtures
 ```
 
-**Rule:** `domain` ← `port` ← `service` ← `adapter` ← `cmd`. `core/service` may also import `pkg/requestctx` (allowed by `.go-arch-lint.yml`). Nothing in `core/` imports `adapter/`. Tests import service and domain packages but are not part of the production dependency chain. Enforced in CI by `go-arch-lint`.
+**Rule:** `domain` ← `port` ← `service` ← `adapter` ← `cmd`. `core/service` may also import `pkg/requestctx` (allowed by `.go-arch-lint.yml`). Nothing in `core/` imports `adapter/`. Tests import service and domain packages but are not part of the production dependency chain. Enforced in CI by `go-arch-lint` (`make arch-lint`), whose components are: `domain`, `port`, `service`, `requestctx`, the dependency-free leaves `eventschema`, `glueformat`, `api_spec` (`api/`) and `observability` (`adapter/outbound/metrics` — instrumentation, importable by both adapter groups), `adapters_inbound` (`http`, `consumer` → service/port/domain/requestctx/observability/api_spec), `adapters_outbound` (`postgres`, `valkey`, `eventbus`, `s3` → port/domain/eventschema/observability/glueformat — never service, never inbound), `docs_swagger`, and `cmd` (both binaries, may import everything). The two adapter groups never import each other: `eventbus` reads the active `pgx.Tx` through `port.TxFromContext`, not the postgres package.
 
 ---
 
@@ -119,13 +128,16 @@ graph LR
     prefs_svc(["core/service — PreferencesService"])
     llm_svc(["core/service — LLMContextService"])
     prov_svc(["core/service — ProvisioningService"])
+    sig_svc(["core/service — SignatureErasureService"])
     validator(["core/service — validator.go"])
 
     port(["core/port"])
     domain(["core/domain"])
     eventschema(["internal/eventschema"])
+    glueformat(["internal/glueformat\nGlue header prepend/strip"])
     requestctx(["pkg/requestctx"])
     api(["api\nAsyncAPISpec []byte — go:embed asyncapi.yaml"])
+    swag(["docs/swagger\nswaggo spec — blank import"])
 
     main        --> http_h
     main        --> consumer
@@ -139,6 +151,10 @@ graph LR
     main        --> prefs_svc
     main        --> llm_svc
     main        --> prov_svc
+    main        --> domain
+    main        --> port
+    main        --> eventschema
+    main        --> swag
 
     http_h      --> user_svc
     http_h      --> avail_svc
@@ -152,10 +168,18 @@ graph LR
     http_h      --> api
 
     consumer    --> prov_svc
+    consumer    --> avail_svc
+    consumer    --> port
+    consumer    --> domain
+    consumer    --> metrics
 
     reconciler  --> postgres
     reconciler  --> s3
     reconciler  --> metrics
+    reconciler  --> sig_svc
+    reconciler  --> port
+    sig_svc     --> port
+    sig_svc     --> domain
 
     user_svc    --> port
     user_svc    --> domain
@@ -175,7 +199,10 @@ graph LR
     valkey      --> port
     eventbus    --> port
     eventbus    --> eventschema
+    eventbus    --> glueformat
+    eventbus    --> domain
     s3          --> port
+    s3          --> domain
     http_h      --> metrics
 
     port        --> domain
@@ -183,7 +210,7 @@ graph LR
 
 `core/domain` is the dependency sink — it imports nothing from this module. `core/port` imports only `core/domain`. `api` (the embedded AsyncAPI spec, `api/embed.go`) is a leaf like `domain`/`requestctx` — only `adapter/inbound/http` imports it, to serve `GET /asyncapi`/`GET /asyncapi.yaml` without a disk read (see Developer tools below).
 
-*(This diagram was previously a hand-abbreviated summary that had drifted from its own `.mmd` source — missing the `consumer`, `metrics`, and `eventschema` nodes the source already had. Re-synced to match `docs/architecture/mermaid/package-dependencies.mmd` exactly, plus the new `api` node.)*
+The edges are the module-internal imports `go list` reports for each production package (`cmd/server` also blank-imports `docs/swagger` to register the generated OpenAPI spec). The block above is a verbatim copy of `docs/architecture/mermaid/package-dependencies.mmd`.
 
 ---
 
@@ -220,7 +247,7 @@ sequenceDiagram
 
     alt validation errors present
         VAL -->> H: []FieldError
-        H -->> Client: 422 {"errors":[{field,code,message},...]}
+        H -->> Client: 422 ErrorResponse{error, status, trace_id, request_id, code:validation_failed, message, details:[{field,code,message}]}
         Note over H: WARN log — field + code only, no PII
     else validation passes
         VAL -->> H: nil
@@ -237,11 +264,11 @@ sequenceDiagram
 
         H ->>+ SVC: GetUser / UpdateUser / etc.
         SVC ->>+ DB: SELECT / UPDATE
-        Note over DB: RLS enforces tenant isolation via app.* GUCs<br/>missing GUC → empty result (fail closed)
+        Note over DB: RLS enforces tenant isolation via app.* GUCs<br/>missing GUC → empty result (fail closed)<br/>pgcommon SET LOCAL statement_timeout 5s · lock_timeout 2s<br/>(expiry / outage → 503 dependency_unavailable)
         DB -->>- SVC: rows
 
         opt write operation
-            Note over SVC,DB: RunInTx{ UPDATE business_row + INSERT outbox_events }<br/>cache DEL after commit
+            Note over SVC,DB: RunInTx{ UPDATE business_row + INSERT outbox_events }<br/>cache tombstone after commit
         end
 
         SVC -->>- H: entity or DomainError
@@ -295,11 +322,11 @@ sequenceDiagram
     TX ->>+ DB: BEGIN
     DB -->> TX: tx started
 
-    TX ->>+ DB: UPDATE users SET ... WHERE id=$1 AND record_version=$2
+    TX ->>+ DB: UPDATE users SET ... WHERE id=$1 AND deleted_at IS NULL<br/>AND record_version=$2 (expected_version, else the snapshot's version)
     alt record_version mismatch (0 rows affected)
         DB -->> TX: 0 rows
-        TX -->> SVC: ErrVersionConflict
-        SVC -->> H: 409 version_conflict
+        TX -->> SVC: ErrVersionConflict (re-checked in the same tx: missing / soft-deleted → 404 user_not_found)
+        SVC -->> H: pinned expected_version → 409 version_conflict<br/>unpinned → retryOnVersionConflict re-reads + re-applies (3 attempts)
     else update succeeds
         DB -->>- TX: 1 row updated
 
@@ -307,7 +334,7 @@ sequenceDiagram
         Note over Validator: validates payload against registered JSON Schema (fail-closed).<br/>On invalid/unknown type → error → whole TX rolls back.<br/>No wire-format encoding here — Glue encoding (if GLUE_REGISTRY_NAME set)<br/>happens later, at SNS-publish time, via events.WithCodec.
         Validator -->>- TX: nil
 
-        TX ->>+ OB: INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)
+        TX ->>+ OB: outbox.EnqueueOrdered(key user/{tenant}/{user}) — INSERT outbox_events(id, event_type, payload JSONB, tenant_id, trace_id, created_at, scheduled_at)
         Note over OB: envelope written as json.RawMessage (PgBouncer-safe JSONB — see publisher.go)
         OB -->>- TX: inserted
 
@@ -317,8 +344,8 @@ sequenceDiagram
 
     TX -->>- SVC: nil (success)
 
-    SVC ->>+ Cache: DEL up:user:{tenant}:{user}
-    Note over Cache: best-effort — short TTL self-heals on cache miss
+    SVC ->>+ Cache: Invalidate(up:user:{tenant}:{user}) — SET 60 s tombstone
+    Note over Cache: best-effort — blocks an in-flight read's stale back-fill (Fill = SET NX),<br/>on failure the short TTL self-heals
     Cache -->>- SVC: ok
 
     SVC -->>- H: updated entity
@@ -351,41 +378,73 @@ sequenceDiagram
     participant PROV as ProvisioningService
     participant DB as PostgreSQL
     participant OB as outbox_events
+    participant Cache as Valkey
 
-    KC ->>+ EC: user.created webhook (HMAC signed)
-    Note over EC: verify HMAC · dedup via processed_events · extract fields
-    EC ->>+ API: POST /api/v1/internal/users<br/>{user_id, tenant_id, email, username, display_name, ...}
-    API ->>+ VAL: ValidateEmail · ValidateDisplayName · ValidateUsername
+    KC ->>+ EC: Keycloak user.created webhook (HMAC signed)
+    Note over EC: verify HMAC signature<br/>dedup: check the Event Consumer's own processed_events(id, consumer)<br/>extract: user_id, tenant_id, email, username, attributes
+
+    EC ->>+ API: POST /api/v1/internal/users<br/>{user_id, tenant_id, email, username, display_name, event_time?, ...}<br/>optional Idempotency-Key (cached response replayed)
+    Note over API: x-tenant-roles: iam-system<br/>GUCBridgeMiddleware sets RLS GUC
+
+    API ->>+ VAL: ValidateEmail, ValidateDisplayName, ValidateUsername
+    Note over VAL: email — RFC 5322, lowercase, max 254, TLD≥2<br/>username — 3-64 chars, [a-z0-9_-] after ToLower<br/>display_name — 1-200 chars, no control chars
+
     alt validation fails
         VAL -->> API: []FieldError
-        API -->> EC: 422 → NACK / retry
-    else passes
+        API -->> EC: 422 ErrorResponse{error, status, trace_id, request_id, code, message, details:[{field,code,message}]}
+        EC -->> KC: NACK / retry
+    else validation passes
         VAL -->>- API: nil
+
         API ->>+ PROV: Provision(ctx, input)
-        PROV ->>+ DB: INSERT users ... ON CONFLICT (id) DO UPDATE<br/>clears provisional=true · respects _overridden flags
-        DB -->>- PROV: upserted
-        PROV ->>+ DB: INSERT user_llm_preferences (defaults) ON CONFLICT DO NOTHING
-        PROV ->>+ DB: INSERT user_availability (available) ON CONFLICT DO NOTHING
-        PROV ->>+ OB: INSERT outbox_events(UserProvisioned) — same TX
-        OB -->>- PROV: inserted
-        PROV -->>- API: *domain.User
-        API -->>- EC: 200 UserResponse{provisional: false}
-        EC ->>+ DB: INSERT processed_events (idempotency key)
+        Note over PROV: snapshot FindByID — soft-deleted → 404 (never resurrected)<br/>live, non-provisional row → idempotent replay, no write, no event
+
+        PROV ->>+ DB: RunInTx{ … }
+        alt no row in the snapshot
+            PROV ->> DB: UserRepository.Insert — INSERT … ON CONFLICT DO NOTHING
+            alt inserted (this writer won)
+                PROV ->> DB: UpsertPrimaryEmail · seed user_availability (available) · seed user_llm_preferences<br/>TouchLastIdpSync(event_time) when supplied
+                PROV ->> OB: INSERT outbox_events(UserProvisioned) — ONLY the inserter announces the user
+            else lost the insert race (a concurrent create or lazy stub committed)
+                Note over PROV: fall through to enrichment below
+            end
+        end
+        opt row exists (normally the lazy self-provision stub)
+            PROV ->> DB: LockLive(user, FOR NO KEY UPDATE) — 404 if soft-deleted meanwhile
+            PROV ->> DB: re-read the row inside the tx — already non-provisional → idempotent no-op
+            PROV ->> DB: UserRepository.Upsert — enriches identity, clears provisional<br/>never writes status (a stub disabled by an earlier IdP PATCH stays disabled)<br/>respects display_name_overridden / job_title_overridden
+            PROV ->> DB: UpsertPrimaryEmail · TouchLastIdpSync(event_time) — defaults NOT reseeded
+            PROV ->> OB: INSERT outbox_events(UserUpdated{changed_fields}) — only if identity changed
+        end
+        DB -->>- PROV: committed atomically
+
+        PROV ->>+ Cache: Invalidate(up:user:{tenant}:{user}) — 60 s tombstone
+        Cache -->>- PROV: ok (best-effort)
+
+        PROV -->>- API: *domain.User (re-read)
+
+        API -->>- EC: 200 UserResponse{provisional: false} (LLD §8.8.15)
+
+        EC ->>+ DB: INSERT processed_events(id, consumer, processed_at) — the Event Consumer's own ledger, not this service's
+        DB -->>- EC: idempotency record stored
+
         EC -->>- KC: ACK
     end
 
-    Note over API,DB: Subsequent Keycloak update webhooks<br/>call PATCH /internal/users/:id and apply an IdP recency guard:<br/>if event_time <= users.last_idp_sync_at → no-op, no event,<br/>iam_stale_idp_sync_skipped_total++.<br/>Otherwise: apply patch, bump last_idp_sync_at, emit UserUpdated.
+    Note over EC,API: Subsequent Keycloak update events<br/>call PATCH /internal/users/:id instead<br/>— refreshes SAML attributes, email, username, status<br/><br/>IdP recency guard: if event_time <= users.last_idp_sync_at<br/>the patch is a no-op (no columns change, NO event emitted,<br/>iam_user_profile_stale_idp_sync_skipped_total is incremented).<br/>On successful apply, last_idp_sync_at is bumped in the same tx,<br/>a status change also emits UserStatusChanged next to UserUpdated<br/>(and status→disabled runs the inbound-delegate sweep).
 ```
 
-**Lazy self-provision:** If a user calls `GET /users/:id` (self) before the inbound consumer has run, the handler creates a minimal provisional row from the trusted identity headers and seeds defaults. The inbound consumer's later `POST /internal/users` enriches it via `ON CONFLICT DO UPDATE`.
+**Lazy self-provision:** If a user calls `GET /users/:id` (self) before the inbound consumer has run, `UserService.EnsureSelfProvisioned` creates a minimal provisional row (placeholder email `provisional+<id>@invalid`) from the trusted identity headers, seeds availability and LLM-preference defaults and emits `UserProvisioned` — through `UserRepository.Insert` (`ON CONFLICT DO NOTHING`), never an upsert, so a full provision that committed first is never overwritten.
 
-**IdP recency guard (`PATCH /internal/users/:id`):** Keycloak update webhooks carry an `event_time`. The handler compares it against `users.last_idp_sync_at` inside the same transaction — when `event_time <= users.last_idp_sync_at` the patch is a no-op: no columns change, no `UserUpdated` event is emitted, and `iam_stale_idp_sync_skipped_total` is incremented. On successful application, `last_idp_sync_at` is bumped in the same tx via `UserRepository.TouchLastIdpSync`. This makes out-of-order IdP webhook delivery order-independent — see also § Concurrency and optimistic locking.
+**Only the inserter announces the user.** `Provision` on a brand-new user also uses `Insert`: of two concurrent creates (a replayed webhook without an `Idempotency-Key`, or a first-login stub racing the webhook) exactly one inserts, seeds defaults and emits `UserProvisioned`; the loser falls through to enrichment. Enriching an existing provisional row runs under `UserRepository.LockLive` (`FOR NO KEY UPDATE` — a soft-delete that committed since the snapshot returns 404 instead of letting `UpsertPrimaryEmail` write the real email back into the scrubbed row) and re-reads the row inside the transaction, so the diff and the event describe the row as it is now. `UserRepository.Upsert` enriches identity and clears `provisional`, but **never writes `status`** — status moves only through `Update`/`SoftDelete`, which emit `UserStatusChanged`, so a stub disabled by an IdP PATCH that overtook its create webhook stays disabled. Enrichment emits `UserUpdated{changed_fields}` (only if an identity field changed), not a second `UserProvisioned`, and does not reseed availability or preferences.
+
+**IdP recency guard (`PATCH /internal/users/:id`):** Keycloak update webhooks carry an `event_time`. The handler compares it against `users.last_idp_sync_at` inside the same transaction — when `event_time <= users.last_idp_sync_at` the patch is a no-op: no columns change, no `UserUpdated` event is emitted, and `iam_user_profile_stale_idp_sync_skipped_total` is incremented. On successful application, `last_idp_sync_at` is bumped in the same tx via `UserRepository.TouchLastIdpSync`; a patch that changes `status` emits `UserStatusChanged` alongside `UserUpdated`, and `status → disabled` runs the inbound-delegate sweep in the same transaction. This makes out-of-order IdP webhook delivery order-independent — see also § Concurrency and optimistic locking.
 
 ---
 
 ## OOO with delegation
 
-Setting OOO with a delegate is a **two-service, ordered write** coordinated by the Delegation service. User Profile is written first — this ordering guarantees no `DelegationStarted` event without a matching availability record.
+Setting OOO with a delegate is a **two-service, ordered write** coordinated by the Delegation service. User Profile is written first — this ordering guarantees no `DelegationStarted` event without a matching availability record. Inside User Profile, `SetAvailability` runs under `LockLive` on the user (`FOR NO KEY UPDATE`, serialising with a GDPR soft-delete) and locks the delegate `FOR SHARE`, requiring it to be live and `active` — so a concurrent disable/delete of the delegate waits for this commit and its inbound-delegate sweep then sees, and clears, the new pointer.
 
 > Source: [`docs/architecture/mermaid/ooo-delegate-flow.mmd`](docs/architecture/mermaid/ooo-delegate-flow.mmd)
 
@@ -395,36 +454,78 @@ sequenceDiagram
     participant DEL as Delegation Service
     participant UPAvail as PUT /internal/users/:id/availability
     participant AvailSVC as AvailabilityService
-    participant UserSVC as UserService (delegate check)
     participant DB as PostgreSQL
+    participant OB as outbox_events
+    participant Cache as Valkey
 
-    User ->>+ DEL: POST /delegations {delegate_id, ooo_from, ooo_until}
-    Note over DEL: pre-flight: validate delegate active + same tenant
+    User ->>+ DEL: POST /delegations<br/>{delegate_id, ooo_from, ooo_until}
+    Note over DEL: pre-flight: load delegate user<br/>verify active + same tenant
 
-    alt delegate invalid
+    alt delegate invalid (not found / inactive / wrong tenant)
         DEL -->> User: 422 invalid_delegate
-    else valid
-        DEL ->>+ UPAvail: PUT /internal/users/:id/availability<br/>{status:ooo, ooo_from, ooo_until, delegate_id}
-        UPAvail ->>+ AvailSVC: SetAvailability(...)
-        AvailSVC ->>+ UserSVC: FindByID(delegate_id) — defence-in-depth re-validation
-        alt delegate raced to inactive
-            UserSVC -->> DEL: 422 invalid_delegate
-            DEL -->> User: 422
-        else still active
-            UserSVC -->>- AvailSVC: *domain.User (active)
-            AvailSVC ->>+ DB: RunInTx{ UPSERT user_availability · INSERT outbox_events(UserAvailabilityChanged) }
-            DB -->>- AvailSVC: committed
+    else delegate valid
+
+        DEL ->>+ UPAvail: PUT /api/v1/internal/users/:id/availability<br/>{status:ooo, ooo_from, ooo_until, delegate_id, ...}<br/>x-tenant-roles: iam-system
+        Note over UPAvail: validate OOO window (until>from, max 180 days)
+
+        UPAvail ->>+ AvailSVC: SetAvailability(ctx, tenantID, userID, input)
+        Note over AvailSVC: target must exist and not be soft-deleted (404)<br/>status=ooo needs BOTH ooo_from and ooo_until — a half window is rejected (422 invalid_ooo_window)<br/>non-ooo status + window already started → window cleared · future window kept (must be complete)<br/>delegate_id = self → 422 invalid_delegate
+
+        AvailSVC ->>+ DB: RunInTx{
+        AvailSVC ->> DB: LockLive(user, FOR NO KEY UPDATE) — serialises with a concurrent soft-delete
+        AvailSVC ->> DB: LockLive(delegate, FOR SHARE) — must be live AND active
+
+        alt delegate missing / soft-deleted / not active
+            DB -->> AvailSVC: status ≠ active
+            AvailSVC -->> UPAvail: ErrInvalidDelegate (tx rolled back)
+            UPAvail -->> DEL: 422 invalid_delegate
+            DEL -->> User: 422 (delegate no longer valid)
+        else delegate active — FOR SHARE holds off its disable/delete until commit
+            opt future-dated OOO (ooo_from > now) — scheduleFutureOOO
+                Note over AvailSVC,DB: not in an active absence → stored, status kept (activation sweep flips it at ooo_from)<br/>active absence + new window starts ≤ its end → EXTENDS it (keeps current start, later end)<br/>active absence + separate later window → 409 ooo_window_conflict
+            end
+            AvailSVC ->> DB: UPSERT user_availability (status, ooo_from, ooo_until, delegate_id, ...)
+            AvailSVC ->> OB: INSERT outbox_events(UserAvailabilityChanged) — EnqueueOrdered user/{tenant}/{user}
+            DB -->>- AvailSVC: committed — atomic, if either fails both roll back
+
+            AvailSVC ->>+ Cache: Invalidate(up:user:{tenant}:{user}, up:llmctx:{tenant}:{user}) — 60 s tombstones
+            Cache -->>- AvailSVC: ok
+
             AvailSVC -->>- UPAvail: *domain.Availability
             UPAvail -->>- DEL: 200 AvailabilityResponse
-            Note over DEL: ONLY now commits delegation row
-            DEL ->>+ DB: RunInTx{ INSERT delegations · INSERT outbox_events(DelegationStarted) }
+
+            Note over DEL: ONLY commits delegation row AFTER User Profile succeeds<br/>guarantees no DelegationStarted without matching availability record
+
+            DEL ->>+ DB: RunInTx{<br/>  INSERT delegations(...)<br/>  INSERT outbox_events(DelegationStarted)<br/>}
             DB -->>- DEL: committed
+
             DEL -->>- User: 201 DelegationResponse
         end
     end
 
-    Note over AvailSVC,DB: Inbound-delegate sweep — runs on soft-delete AND on status→disabled<br/>UPDATE user_availability SET delegate_id = NULL<br/>WHERE tenant_id = X AND delegate_id = target RETURNING user_id,<br/>then per delegator: emit UserAvailabilityChanged + DEL up:user:{tenant}:{delegator}
+    Note over AvailSVC,DB: runOOOSweep (sysPool, OOO_SWEEP_INTERVAL_SECONDS): ActivatePendingOOO then SweepExpiredOOO<br/>activation: ooo_from reached → status=ooo · ooo_until already passed OR missing (legacy half window)<br/>→ scheduling fields cleared instead (status=ooo without ooo_until would violate chk_ooo_window)
+
+    participant ProvSVC as ProvisioningService
+    Note over ProvSVC,DB: Inbound-delegate sweep (LLD §8.7 J1) — TRANSACTIONAL<br/>runs on user soft-delete AND on status→disabled<br/>ProvisioningService owns the sweep — AvailabilityRepo.ClearInboundDelegates is called inside RunInTx
+
+    ProvSVC ->>+ DB: RunInTx{
+    Note over DB: The users UPDATE, delegate-pointer clear,<br/>and per-delegator UserAvailabilityChanged events<br/>all commit atomically. A crash mid-sweep is impossible.
+    ProvSVC ->> DB: UPDATE users SET status=deleted (SoftDelete, under LockLive — + PII scrub) / disabled (PatchIdentity, CAS)<br/>+ UserDeleted or UserUpdated, plus UserStatusChanged
+    ProvSVC ->> DB: sweepInboundDelegatesTx:<br/>UPDATE user_availability<br/>SET delegate_id = NULL<br/>WHERE tenant_id = $1 AND delegate_id = $target<br/>RETURNING user_id → affected[]
+    loop for each delegator uid in affected[]
+        ProvSVC ->> OB: INSERT outbox_events(UserAvailabilityChanged for uid)<br/>via port.EventPublisherFromContext(txCtx)
+    end
+    DB -->>- ProvSVC: committed
+
+    Note over ProvSVC,Cache: Post-commit only: cache invalidation<br/>(pre-commit invalidation would race with concurrent reads and cache stale data)
+    loop for each delegator uid in affected[]
+        ProvSVC ->>+ Cache: Invalidate(up:user:{tenant}:{uid}, up:llmctx:{tenant}:{uid}) — tombstones
+        Cache -->>- ProvSVC: ok (best-effort, TTL heals on failure)
+    end
+    Note over ProvSVC,Cache: Guarantees no dangling delegate_id after a user goes inactive/deleted<br/>(a concurrent SetAvailability naming the target held FOR SHARE, so the sweep sees its pointer)
 ```
+
+**Scheduling rules.** The availability row holds one window. `status=ooo` requires both `ooo_from` and `ooo_until` (a half window is rejected, `422 invalid_ooo_window`; ≤ 180 days). A future-dated window (`ooo_from > now`) is stored without activating; `runOOOSweep` (`OOO_SWEEP_INTERVAL_SECONDS`, default 60) activates it when `ooo_from` is reached. While an absence is in progress, a new window that starts no later than the current one ends **extends** it (current start, later end); a separate later window is rejected with `409 ooo_window_conflict` until the current absence is over. A non-`ooo` status with a window that has already started clears that window (a future window is kept, and must be complete). The activation sweep clears — instead of activating — a window whose `ooo_until` already passed or is missing (a legacy half window would violate `chk_ooo_window` on every tick and back the sweep off for every tenant).
 
 ### Inbound-delegate sweep
 
@@ -437,114 +538,202 @@ UPDATE user_availability
 RETURNING user_id;
 ```
 
-For each returned `user_id` (the delegator whose delegate just went away) the service emits a `UserAvailabilityChanged` event via the outbox and invalidates the delegator's cache entry (`DEL up:user:{tenant}:{delegator}`). This guarantees dashboards and downstream authZ never observe a dangling `delegate_id` pointing at an inactive or deleted user, and it converges without requiring the Delegation service to reconcile.
+For each returned `user_id` (the delegator whose delegate just went away) the service emits a `UserAvailabilityChanged` event via the outbox and, after commit, tombstones the delegator's `up:user:{tenant}:{delegator}` and `up:llmctx:{tenant}:{delegator}` keys. This guarantees dashboards and downstream authZ never observe a dangling `delegate_id` pointing at an inactive or deleted user, and it converges without requiring the Delegation service to reconcile.
 
 ---
 
 ## Signature flow
 
-Signature upload uses a three-phase flow: the client uploads directly to S3 (no proxying through this service), and the service performs server-side SHA-256 verification before persisting the object key.
+Signature upload uses a three-phase flow: the client uploads directly to S3 (no proxying through this service), and the service performs server-side SHA-256 verification before persisting the object key. Upload is owner-only. The object key is fixed per user (`domain.SignatureObjectKey` = `{tenant}/{user}/signature`), presigned URLs live `S3_PRESIGN_EXPIRY_SECONDS` (30–900, default 300 — anything else panics at startup), and the presign response's `expires_in` reports that real lifetime. A new upload is refused with `409 signature_erasure_pending` while the previous signature still awaits erasure (presign and confirm both check), since the reconciler would erase the new object together with the old one.
 
 > Source: [`docs/architecture/mermaid/signature-flow.mmd`](docs/architecture/mermaid/signature-flow.mmd)
 
 ```mermaid
 sequenceDiagram
     participant Client
-    participant API1 as POST /users/:id/signature
+    participant Presign as POST /users/:id/signature
+    participant S3Store as s3.ObjectStore
     participant S3 as AWS S3
-    participant API2 as PUT /users/:id/signature
+    participant Confirm as PUT /users/:id/signature
     participant VAL as service/validator.go
     participant SVC as UserService
     participant DB as PostgreSQL
+    participant Cache as Valkey
+    participant Approver as Approver Workflow Service
 
     Note over Client,S3: Phase 1 — Request presigned upload URL
-    Client ->>+ API1: POST {content_type: "image/png"}
-    Note over API1: rate limit 10/burst · authZ: self or admin
-    API1 ->>+ S3: CreatePresignedPutObjectRequest (TTL 300s)
-    S3 -->>- API1: presigned URL
-    API1 -->>- Client: {upload_url, object_key, expires_in_seconds: 300}
 
-    Note over Client,S3: Phase 2 — Direct S3 upload (no proxy)
-    Client ->>+ S3: HTTP PUT {upload_url}  body: image bytes
-    S3 -->>- Client: 200 OK
+    Client ->>+ Presign: POST /api/v1/users/:id/signature<br/>{content_type: "image/png", byte_size}
+    Note over Presign: authZ: owner only (403 otherwise)<br/>rate limit: 10 req / 60 s per caller<br/>(Valkey fixed-window counter — RateLimitIncr, key up:rl:sig:{tenant}:{user})<br/>Valkey down → per-replica in-process counter (limit still holds, per replica)<br/>CheckSignatureWritable — 409 signature_erasure_pending while the previous signature awaits erasure
 
-    Note over Client,DB: Phase 3 — Confirm and store
-    Client ->>+ API2: PUT {object_key, signature_image_hash, expected_version}
-    API2 ->>+ VAL: ValidateSignatureHash — 64 lowercase hex chars
-    API2 ->>+ VAL: ValidateSignatureKey  — must start with {tenantID}/
+    Presign ->>+ S3Store: PresignPut(ctx, tenantID, userID, contentType, byteSize)
+    Note over S3Store: key = domain.SignatureObjectKey = {tenantID}/{userID}/signature<br/>Content-Type + ContentLength signed in · SSE-KMS<br/>expiry = S3_PRESIGN_EXPIRY_SECONDS (30–900, default 300, out of range → startup panic)
+
+    S3Store ->>+ S3: CreatePresignedPutObjectRequest
+    S3 -->>- S3Store: presigned URL
+
+    S3Store -->>- Presign: {URL, ObjectKey, ExpiresIn}
+    Presign -->>- Client: 200 {upload_url, object_key, expires_in} — the URL's real lifetime in seconds
+
+    Note over Client,S3: Phase 2 — Client uploads directly to S3 (no proxy)
+    Client ->>+ S3: HTTP PUT {upload_url}<br/>Content-Type: image/png<br/>body: image bytes
+    S3 -->>- Client: 200 OK (ETag, x-amz-checksum-sha256)
+
+    Note over Client,DB: Phase 3 — Confirm upload and store key
+
+    Note over Client,Confirm: Request field name is `sha256` (LLD §5.4 #11 rename),<br/>DB column + response field stay as `signature_image_hash`.
+    Client ->>+ Confirm: PUT /api/v1/users/:id/signature<br/>{object_key, sha256, expected_version?}
+
+    Confirm ->>+ VAL: ValidateSignatureHash("sha256", hash)
+    Note over VAL: must be 64 lowercase hex chars (SHA-256)
+    VAL -->>- Confirm: nil or []FieldError
+
+    Confirm ->>+ VAL: ValidateSignatureKey("object_key", key, tenantID, userID)
+    Note over VAL: must equal "{tenantID}/{userID}/signature" (the presign-issued key)
+    VAL -->>- Confirm: nil or []FieldError
+
     alt validation fails
-        VAL -->> Client: 422 {"errors":[...]}
-    else passes
-        API2 ->>+ S3: GetObject(object_key) → stream SHA-256
-        S3 -->>- API2: serverHash
-        alt serverHash ≠ clientHash
-            API2 -->> Client: 422 hash_mismatch
+        Confirm -->> Client: 422 ErrorResponse{error, status, trace_id, request_id, code:validation_failed, message, details:[{field,code,message}]}
+    else validation passes
+
+        Confirm ->>+ S3Store: ComputeHash(ctx, object_key)
+        Note over S3Store: fetches object from S3, streams SHA-256 (1 MB cap → 413)<br/>also returns the S3 versionId the upload created
+        S3Store ->>+ S3: GetObject(object_key)
+        S3 -->>- S3Store: object bytes + versionId
+        S3Store -->>- Confirm: serverHash, versionID
+
+        alt serverHash != client hash
+            Confirm -->> Client: 422 hash_mismatch<br/>"SHA-256 hash does not match uploaded object"
         else hashes match
-            API2 ->>+ SVC: GetUserForSignatureUpdate(objectKey, hash)
-            SVC ->>+ DB: UPDATE users SET signature_key, signature_image_hash
+
+            Confirm ->>+ SVC: GetUserForSignatureUpdate(ctx, tenantID, userID, objectKey, hash, versionID)
+            Note over SVC: 409 signature_erasure_pending while the previous signature awaits erasure<br/>(presign checks the same) · CAS on record_version, re-read + retry on conflict
+            SVC ->>+ DB: UPDATE users SET signature_key=?, signature_image_hash=?, signature_version_id=? WHERE record_version=?
             DB -->>- SVC: updated
-            SVC -->>- API2: *domain.User
-            API2 -->>- Client: 200 {user_id, signature_key, signature_image_hash}
+            SVC ->>+ Cache: Invalidate(up:user:{tenant}:{user}, up:sig:{tenant}:{user}) — 60 s tombstones
+            Cache -->>- SVC: ok
+            SVC -->>- Confirm: *domain.User
+
+            Confirm -->>- Client: 201 (first signature) / 200 (replaced) {user_id, signature_key, signature_image_hash, updated_at}
         end
     end
+
+    Note over Approver,S3: Phase 4 — Approver service retrieves signature
+    Approver ->>+ S3Store: GET /internal/users/:id/signature
+    Note over S3Store: GetSignatureRef — up:sig:{tenant}:{user} read-through (Fill = SET NX on miss)<br/>key masked while signature_erasure_pending · 404 signature_not_found if none
+    S3Store ->>+ S3: PresignGet(objectKey, versionID) — pinned to the confirmed version, S3_PRESIGN_EXPIRY_SECONDS
+    S3 -->>- S3Store: presigned GET URL
+    S3Store -->>- Approver: 200 {user_id, signature_url, signature_image_hash, updated_at}
+
+    Note over Approver: verify hash client-side if tamper detection required<br/>fetch fresh URL per render — do not cache presigned URL
+
+    Note over Client,S3: Phase 5 — GDPR erasure (two-stage, reconciler-driven)
+
+    Client ->>+ SVC: DELETE /internal/users/:id  (or SoftDelete via provisioning)
+    SVC ->>+ DB: RunInTx{ LockLive · UPDATE users SET status='deleted', signature_erasure_pending=(signature_key IS NOT NULL) · INSERT outbox_events(UserDeleted, UserStatusChanged) · sweepInboundDelegatesTx }
+    Note over DB: Stage 1 — synchronous soft-delete only flips the pending flag.<br/>BEFORE UPDATE trigger track_signature_erasure stamps signature_erasure_requested_at<br/>(cleared with the flag). No best-effort S3 delete inline (eliminates the previous race).<br/>Returns 200 OK per LLD §8.8.17 (was 204).
+    DB -->>- SVC: committed
+    SVC -->>- Client: 200 OK
+
+    Note over S3Store,S3: Stage 2 — asynchronous reconciler (cmd/reconciler/ CronJob, every 5 min).<br/>Uses sysPool (SYSTEM_DATABASE_URL — startup check: BYPASSRLS + UPDATE on users) for cross-tenant enumeration.<br/>Own ServiceAccount + IRSA role (reconciler-policy.json: S3 version list/delete only) + own NetworkPolicy (no ingress).
+    S3Store ->>+ DB: sysPool: SELECT tenant_id, id, signature_key FROM users WHERE signature_erasure_pending<br/>ORDER BY random() LIMIT batchSize — a row that keeps failing cannot starve the rest
+    DB -->>- S3Store: pending rows
+    loop for each pending row
+        S3Store ->>+ S3: ListObjectVersions(objectKey) — paginated, PRIMARY bucket
+        S3 -->>- S3Store: versions + delete markers
+        S3Store ->>+ S3: DeleteObjects(batch) — up to 1000 keys per call
+        S3 -->>- S3Store: deleted
+
+        alt S3_REPLICA_BUCKET is set (LLD §8.7 K2 — CRR erasure)
+            S3Store ->>+ S3: ListObjectVersions(objectKey) — REPLICA bucket
+            S3 -->>- S3Store: versions
+            S3Store ->>+ S3: DeleteObjects(batch) — REPLICA
+            S3 -->>- S3Store: deleted
+            Note over S3Store: replica failure wrapped with "replica bucket %q:" prefix →<br/>error_reason=delete_replica label on iam_user_profile_signature_erasure_failed_total
+        end
+
+        alt all versions removed (both buckets)
+            S3Store ->>+ DB: sysPool: UPDATE users SET signature_erasure_pending=false<br/>WHERE id=? AND signature_erasure_pending AND signature_key = erased key
+            DB -->>- S3Store: cleared
+        else S3 or DB failure
+            Note over S3Store: leave flag set for retry · iam_user_profile_signature_erasure_failed_total{error_reason=list_error|delete_primary|delete_replica|clear_flag}++
+        end
+    end
+    Note over S3Store: iam_user_profile_signature_erasure_pending gauge tracks backlog depth<br/>iam_user_profile_signature_erasure_pending_stale counts rows whose signature_erasure_requested_at is > 15 min old (stuck reconciler)<br/>Both gauges populated by runSignatureErasurePendingExporter in the long-running server (5-min tick)<br/>The CronJob is never scraped: at the end of each run it pushes its metrics<br/>(incl. the failure counter) to PROMETHEUS_PUSHGATEWAY_URL (cronjob=signature-erasure)
 ```
 
 ### GDPR erasure — two-stage reconciler pattern
 
 Signature deletion is split across two commits to guarantee crash-safe, at-least-once erasure of every S3 object version:
 
-**Stage 1 — synchronous soft-delete (`ProvisioningService.SoftDelete`):** the delete transaction flips `users.signature_erasure_pending = true` (durable marker) alongside the status change and outbox event. **No best-effort S3 delete is performed inline** — this eliminates the previous race where a failing S3 call left dangling versions.
+**Stage 1 — synchronous soft-delete (`ProvisioningService.SoftDelete`):** the delete transaction flips `users.signature_erasure_pending = true` (durable marker) alongside the status change and the `UserDeleted` + `UserStatusChanged` events; the `track_signature_erasure` BEFORE UPDATE trigger stamps `signature_erasure_requested_at` when the flag flips (on every path that sets it) and clears it with the flag — that column, not `updated_at`, is what the stale gauge measures. **No best-effort S3 delete is performed inline** — this eliminates the previous race where a failing S3 call left dangling versions.
 
-**Stage 2 — asynchronous reconciler (`cmd/reconciler/`, CronJob every 5 min):** walks the pending set, and for each row calls `ObjectStore.DeleteAllVersions(objectKey)` — which pages `ListObjectVersions` and issues `DeleteObjects` in batches until no versions or delete markers remain. On success, `signature_erasure_pending` is cleared. Failures leave the flag set for retry on the next run and increment `iam_signature_erasure_failed_total`; the pending gauge `iam_signature_erasure_pending` tracks backlog depth.
+**Stage 2 — asynchronous reconciler (`cmd/reconciler/`, CronJob every 5 min):** walks the pending set in random order (`ORDER BY random() LIMIT batchSize`, so rows whose erasure keeps failing cannot fill every batch and starve the rest), and for each row calls `ObjectStore.DeleteAllVersions(objectKey)` — which pages `ListObjectVersions` and issues `DeleteObjects` in batches until no versions or delete markers remain. On success, `signature_erasure_pending` is cleared. Failures leave the flag set for retry on the next run and increment `iam_user_profile_signature_erasure_failed_total` (the CronJob pushes it to `PROMETHEUS_PUSHGATEWAY_URL` at the end of the run — the pod is never scraped); the pending gauge `iam_user_profile_signature_erasure_pending` tracks backlog depth. The reconciler checks at startup that its `sysPool` role bypasses RLS **and** can `UPDATE users` (a read-only role would never clear a flag), and runs under its own ServiceAccount/IRSA role (`deploy/iam/reconciler-policy.json`: S3 version list/delete only) and its own NetworkPolicy (no ingress); its pods carry `reconcilerSelectorLabels`, not the Deployment's, so they stay out of the server's PDB, HPA and topology spread.
 
 ---
 
 ## Cache strategy
 
-All reads go through Valkey first. Write paths invalidate after commit. Short TTLs with jitter prevent thundering-herd cache stampedes.
+All reads go through Valkey first. Write paths invalidate after commit (`Cache.Invalidate`) by overwriting each key with a short-lived **tombstone** (60 s), and read-through back-fills use `Fill` (`SET NX`). Without the tombstone, a read that loaded a row *before* a write committed could back-fill its stale snapshot *after* the write's invalidation — and serve, for example, a GDPR-erased profile for a full TTL. Reads treat a tombstone as a miss; the cost is that a just-written key is served from Postgres for up to 60 s. Where a read builds a richer projection than the one cached (GetUser/GetAvailability over the batch path's availability-less entry) it uses `Refresh` — replace unless tombstoned — since `Fill` would never upgrade it. `POST /users:batch` reads every key with one `MGET`; an `MGET` error treats every key as a miss and reads all of them from Postgres (rather than reporting every user missing). Short TTLs with jitter prevent thundering-herd cache stampedes.
 
 > Source: [`docs/architecture/mermaid/cache-strategy.mmd`](docs/architecture/mermaid/cache-strategy.mmd)
 
 ```mermaid
 flowchart TD
-    subgraph keys["Cache Key Namespace (Valkey)"]
-        k1["up:user:{tenant}:{user}  →  Profile + Availability JSON  TTL: 300s ± 30s"]
-        k2["up:llmctx:{tenant}:{user}  →  LLM context projection  TTL: 300s ± 30s"]
-        k3["up:llmprefs:{tenant}:{user}  →  LLMPreferences JSON  TTL: 300s ± 30s"]
-        k4["up:notif:{tenant}:{user}  →  NotifPrefs array  TTL: 300s ± 30s"]
-        k5["up:sig:{tenant}:{user}  →  invalidation-only\n(signature in k1; DEL on write to pre-evict if ever cached)"]
+    subgraph keys["Cache Key Namespace  (Valkey)"]
+        k1["up:user:{tenant}:{user}\n→ Profile + Availability JSON\nTTL: 300s ± 30s jitter"]
+        k2["up:llmctx:{tenant}:{user}\n→ LLM context projection\nTTL: 300s ± 30s jitter"]
+        k3["up:llmprefs:{tenant}:{user}\n→ LLMPreferences JSON\nTTL: 300s ± 30s jitter"]
+        k4["up:notif:{tenant}:{user}\n→ NotificationPreference array\nTTL: 300s ± 30s jitter"]
+        k5["up:sig:{tenant}:{user}\n→ SignatureRef (key, hash, version_id)\nread-through for GET /internal/users/:id/signature\nonly populated refs cached · tombstoned on signature write / delete"]
     end
 
     subgraph read["Read Path"]
-        R1([GET /users/:id]) --> R2{Cache hit?}
-        R2 -- yes --> R3[Return from cache]
-        R2 -- no  --> R4[SELECT from DB — RLS scoped]
-        R4 --> R5[Back-fill cache with jitter]
-        R5 --> R6[Return entity]
+        R1([GET /users/:id or batch]) --> R2{Cache hit?}
+        R2 -- yes --> R3[Decode JSON → domain entity\nReturn immediately]
+        R2 -- no  --> R4[SELECT FROM users JOIN availability\nRLS enforces tenant isolation]
+        R4           --> R5["Back-fill with jitter — Fill = SET NX\nskipped if a tombstone or newer entry exists\nGetUser / GetAvailability use Refresh instead:\nreplace unless tombstoned — upgrades the batch\npath's availability-less entry\nTTL varies ±30s to prevent stampede"]
+        R5           --> R6[Return entity]
     end
 
-    subgraph batch["Batch Read  POST /users/batch\n(20 req/s · burst 5 per caller)"]
-        B1([MGET all N keys — 1 round-trip]) --> B2{Any misses?}
-        B2 -- no  --> B3[Return all from cache]
-        B2 -- yes --> B4[SELECT WHERE id = ANY misses — 1 query]
-        B4 --> B5[Back-fill misses · Return in request order]
+    subgraph batch["Batch Read  — POST /users:batch  (LLD §5.4(2) Google colon-verb path)\n(rate-limited 20 req/s · burst 5 per caller · response preserves request order)"]
+        B1([MGET all N cache keys\nsingle round-trip\ntombstones read as misses\nMGET error → every key a miss → all from DB]) --> B2{Any misses?}
+        B2 -- no misses --> B3[Return all from cache]
+        B2 -- has misses --> B4[SELECT WHERE id = ANY misses\nsingle query, RLS scoped]
+        B4 --> B5["Back-fill misses individually — Fill (SET NX)\nReturn hits + DB rows in request order"]
     end
 
-    subgraph write["Write / Invalidation"]
-        W1([PATCH/PUT]) --> W2[RunInTx — UPDATE + outbox INSERT]
+    subgraph write["Write / Invalidation Path"]
+        W1([PATCH/PUT mutation]) --> W2[RunInTx\nUPDATE business row\nINSERT outbox_events]
         W2 --> W3{Committed?}
-        W3 -- no  --> W4[No cache op — error returned]
-        W3 -- yes --> W5[DEL cache keys — best-effort]
-        W5 --> W6[Next read repopulates]
+        W3 -- no → rollback --> W4[No cache operation\ntransaction error returned]
+        W3 -- yes --> W5["Invalidate — SET a tombstone on each affected key, 60s TTL\nblocks an in-flight read's stale back-fill\n(best-effort — failure logged, not fatal)"]
+        W5 --> W6[Return updated entity\nNext read re-populates cache]
     end
+
+    subgraph sweep["Delegate Sweep Invalidation\n(soft-delete OR status→disabled) — LLD §8.7 J1"]
+        D1([target user becomes inactive]) --> D2["RunInTx starts:<br/>UPDATE users SET status=deleted/disabled<br/>sweepInboundDelegatesTx →<br/>UPDATE user_availability SET delegate_id=NULL<br/>WHERE tenant_id=X AND delegate_id=target<br/>RETURNING user_id → affected[]"]
+        D2 --> D3["emit UserAvailabilityChanged per uid in affected[]<br/>via tx-bound publisher (port.EventPublisherFromContext(txCtx))"]
+        D3 --> D3a["TX COMMITS — all writes + events atomic"]
+        D3a --> D4["POST-COMMIT ONLY:<br/>tombstone up:user:{tenant}:{delegator}, up:llmctx:{tenant}:{delegator}<br/>per affected delegator<br/>(pre-commit DEL would race with concurrent reads<br/>and re-populate stale data)"]
+    end
+
+    subgraph ttl["TTL Self-Healing"]
+        T1[Cache unavailable or tombstone write fails] --> T2[Stale entry expires\nat TTL boundary]
+        T2 --> T3[Next read fetches from DB\nand re-populates cache]
+    end
+
+    note1["Jitter ±30s prevents thundering herd\nwhen many keys expire simultaneously\n(e.g. after a deployment restart)"]
 ```
 
 **Key invariants:**
 - Tenant is part of every cache key — no cross-tenant data accessible via cache
 - Cache unavailability degrades latency, not correctness — all reads fall back to DB
 - Jitter (±30 s) prevents cache stampede on deployment restarts
+- A back-fill never overwrites an invalidation: `Invalidate` writes a 60 s tombstone, `Fill` is `SET NX`, and `Refresh` (replace unless tombstoned) is atomic with the tombstone check
+- `up:sig:{tenant}:{user}` is a real read-through key for `GET /internal/users/:id/signature` (`GetSignatureRef`; only populated refs are cached, the key is masked while erasure is pending)
 
-**Fan-out invalidation — inbound-delegate sweep.** When a user is soft-deleted or transitions to `status = disabled`, the delegate sweep clears `user_availability.delegate_id = NULL` for every delegator that pointed at them, and issues `DEL up:user:{tenant}:{delegator}` per affected `user_id` returned by the `RETURNING` clause. This is the only cache-invalidation path in the codebase that mutates keys for users other than the request target — every other write path invalidates only the target user's own keys.
+**Fan-out invalidation — inbound-delegate sweep.** When a user is soft-deleted or transitions to `status = disabled`, the delegate sweep clears `user_availability.delegate_id = NULL` for every delegator that pointed at them, and tombstones `up:user:{tenant}:{delegator}` and `up:llmctx:{tenant}:{delegator}` per affected `user_id` returned by the `RETURNING` clause. This is the only cache-invalidation path in the codebase that mutates keys for users other than the request target — every other write path invalidates only the target user's own keys.
 
 ---
 
@@ -566,6 +755,9 @@ sequenceDiagram
     participant SNS as AWS SNS  iam-user-events
     participant SQS as AWS SQS (subscriber)
     participant Consumer as Downstream Consumer
+    participant InQ as SQS inbound queue (tenant-lifecycle / delegation-ended)
+    participant Own as this service's consumer (inbox.Handler)
+    participant DLQ as inbound queue DLQ
 
     Note over SVC,OB: Phase 1 — Atomic write + event enqueue (same transaction)
 
@@ -582,7 +774,7 @@ sequenceDiagram
         TX ->> DB: ROLLBACK (business row change discarded too)
     else validation passes
         Validator -->> SVC: nil
-        SVC ->>+ OB: INSERT outbox_events(<br/>  id           UUID v7,<br/>  event_type   VARCHAR,<br/>  payload      JSONB  — plain JSON envelope + metadata,<br/>  tenant_id    UUID,<br/>  trace_id     TEXT,<br/>  created_at   TIMESTAMPTZ  NOW(),<br/>  scheduled_at TIMESTAMPTZ  NOW()<br/>)
+        SVC ->>+ OB: outbox.EnqueueOrdered(key user/{tenant}/{user}) — INSERT outbox_events(<br/>  id           UUID v7,<br/>  event_type   VARCHAR,<br/>  payload      JSONB  — plain JSON envelope + metadata,<br/>  tenant_id    UUID,<br/>  trace_id     TEXT,<br/>  created_at   TIMESTAMPTZ  NOW(),<br/>  scheduled_at TIMESTAMPTZ  NOW()<br/>)
         OB -->>- SVC: inserted
 
         TX ->>+ DB: COMMIT
@@ -602,7 +794,7 @@ sequenceDiagram
 
             loop for each event
                 Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher, via events.WithCodec
-                Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID resolved ONCE at startup by definition<br/>(glue:GetSchemaByDefinition with the embedded schema — never "latest",<br/>no refresher, no per-event Glue call).<br/>Schema names are PascalCase (UserProvisioned, UserUpdated, UserStatusChanged,<br/>UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
+                Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID resolved ONCE at startup by definition<br/>(glue:GetSchemaByDefinition with the embedded schema — never "latest",<br/>no refresher, no per-event Glue call).<br/>Schema names are PascalCase (UserProvisioned, UserUpdated,<br/>UserStatusChanged, UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
                 Codec -->> Runner: (encoded bytes, schemaID)
                 Runner ->>+ SNS: Publish(<br/>  TopicArn: iam-user-events,<br/>  Message: JSON envelope,<br/>  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}<br/>)
                 SNS -->>- Runner: MessageID
@@ -612,13 +804,13 @@ sequenceDiagram
 
                 alt publish fails (network / SNS unavailable)
                     Runner ->> OB: increment attempts<br/>retry up to OUTBOX_MAX_ATTEMPTS (5)
-                    Note over Runner: exponential backoff with jitter<br/>after max attempts → dead-letter alert
+                    Note over Runner: exponential backoff with jitter<br/>after max attempts → outbox_dead_letters,<br/>platform_dlq_messages_total{operation="outbox_publish"} → IAMUserProfileOutboxStuck
                 end
             end
         end
     end
 
-    SNS ->>+ SQS: fan-out to four queues (filtered by EventType MessageAttribute)<br/>user-audit-q: all events<br/>user-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted<br/>user-wf-q: UserAvailabilityChanged · UserDeleted<br/>delegation-cascade-q: UserStatusChanged
+    SNS ->>+ SQS: fan-out to four queues (filtered by EventType MessageAttribute)<br/>user-audit-q: all events<br/>user-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted<br/>user-wf-q: UserAvailabilityChanged · UserDeleted<br/>delegation-cascade-q: UserUpdated · UserStatusChanged<br/>(both during the iam-delegation cutover — narrow to UserStatusChanged after it)
     SQS -->>- Consumer: SQS message
 
     Consumer ->>+ DB: INSERT processed_events(id, consumer, processed_at)<br/>ON CONFLICT DO NOTHING
@@ -627,6 +819,28 @@ sequenceDiagram
 
     Consumer ->>+ SQS: DeleteMessage (ACK)
     SQS -->>- Consumer: deleted
+
+    Note over InQ,DLQ: Phase 3 — this service's own inbound consumers (platform-events)
+
+    InQ ->>+ Own: ReceiveMessage → events.GlueDecodeCodec strips a producer's Glue header
+    alt malformed envelope / Glue decode error
+        Own ->> DLQ: forwarded at once (events.WithDLQForwarding)
+    else envelope id not a UUID
+        Own -->> InQ: error — cannot dedup → retried, then forwarded to the DLQ
+    else already in processed_events (inbox.Store.IsProcessed)
+        Own -->> InQ: ack — duplicate (platform_duplicate_messages_total + iam_user_profile_processed_events_duplicates_total)
+    else new event
+        Own ->> Own: handler — TenantOffboarded → ScrubTenant · DelegationEnded → ClearDelegatePointer(delegate_id) · other types → ackUnknown
+        alt never-succeeding message (bad tenant_id, invalid payload, payload tenant ≠ envelope tenant)
+            Own ->> DLQ: rejectPermanent → SendToDLQ (DLQReason invalid_tenant_id / consumed_schema_violation / tenant_id_mismatch) — not recorded, redrive replays it
+        else handler succeeds
+            Own ->> Own: inbox.Store.MarkProcessed(id) — recorded only after success
+            Own -->> InQ: DeleteMessage (ACK)
+        else handler fails
+            Own -->> InQ: error — redelivered, at SQS_MAX_RECEIVE_COUNT (4) forwarded to the DLQ
+        end
+    end
+    deactivate Own
 ```
 
 **Published event types:**
@@ -636,10 +850,12 @@ sequenceDiagram
 | Type (`event_type` on the wire, IS the Glue schema name) | Data key fields | Key consumers |
 |------|--------------------|---------------|
 | `UserProvisioned` | `user_id, email, username` | Audit, AuthZ cache warmup |
-| `UserUpdated` | `user_id, changed_fields[], email?, status?` | Audit, AuthZ enrichment |
-| `UserStatusChanged` | `user_id, previous_status, new_status` | Delegation Service (`delegation-cascade-q`) — precise SNS-level filter, no consumer-side guard needed |
+| `UserUpdated` | `user_id, changed_fields[], email?` | Audit, AuthZ enrichment |
+| `UserStatusChanged` | `user_id, previous_status, new_status` | Audit, Delegation Service (`new_status=disabled` cascade; `deleted` acked as a no-op) |
 | `UserAvailabilityChanged` | `user_id, status, delegate_user_id?` | Workflow Service, AuthZ |
 | `UserDeleted` | `user_id` | Audit, AuthZ, Workflow safety-net |
+
+`UserStatusChanged` is never emitted alone: every status transition writes it in the same transaction as the event that carries the change — next to `UserUpdated` when `PATCH /internal/users/:id` changes `status`, and next to `UserDeleted` on soft delete (`new_status=deleted`). Enrichment of a lazy-provisioned stub emits `UserUpdated`, never a second `UserProvisioned`. The Delegation Service's `delegation-cascade-q` subscription filters on `["UserUpdated","UserStatusChanged"]` during the iam-delegation cutover (its `main` reacts to `UserUpdated{status}`, its new build to `UserStatusChanged`; the cascade is idempotent) — narrow it to `["UserStatusChanged"]` once the cutover is done (`scripts/init-floci.sh` mirrors this).
 
 **Schema name convention.** `event_type` is PascalCase on the wire, used verbatim as the Glue Schema Registry schema name — no translation layer, matching the HLD's Event Catalog (§9.4) and every sibling IAM service (`iam-delegation`'s `DelegationStarted`, `iam-realm-provisioner`'s `TenantOffboarded`, etc.). Migrated from dot-notation (`user.provisioned`, ...) while this service was still undeployed — the old `domain.GlueSchemaName(eventType)` mapping function was removed; see CHANGELOG.md and LLD rev 0.46. If a new event is added, its PascalCase constant in `internal/core/domain/events.go` is the only name to register — in `eventschema.ByEventType` (`internal/eventschema/schemas.go`) and `api/asyncapi.yaml`.
 
@@ -649,13 +865,15 @@ This service is a producer for the five events above and, separately, a **consum
 
 | Type (`EventType` SNS attribute) | Producer | Queue this service owns | Data key fields | Drives |
 |------|------|------|--------------------|---------------|
-| `TenantOffboarded` | Realm Provisioner | `tenant-lifecycle-user-profile-q` (DLQ `-dlq`) | `tenant_id` | Tenant-wide GDPR PII scrub (LLD §8.7a) — per-user `SoftDelete` for every active user, idempotent via `processed_events`; emits one `UserDeleted` per user plus J1 `UserAvailabilityChanged` for cleared delegators (≤ 2N events) |
+| `TenantOffboarded` | Realm Provisioner | `tenant-lifecycle-user-profile-q` (DLQ `-dlq`) | `tenant_id` | Tenant-wide GDPR PII scrub (LLD §8.7a) — per-user `SoftDelete` for every active user, idempotent via `processed_events`; emits one `UserDeleted` + one `UserStatusChanged` per user plus J1 `UserAvailabilityChanged` for cleared delegators (≤ 3N events) |
 
-Canonical schema ownership for `TenantOffboarded` sits with the Realm Provisioner's own AsyncAPI spec, not this repo — the `TenantOffboardedEnvelope`/`TenantOffboardedPayload` schemas in `api/asyncapi.yaml` are this service's consumer-side documentation and must be kept in sync with the upstream contract manually; they deliberately do not extend `EventEnvelopeBase` (whose `type` enum is scoped to this service's own `user.*` events) for that reason.
+Canonical schema ownership for `TenantOffboarded` sits with the Realm Provisioner's own AsyncAPI spec, not this repo — the `TenantOffboardedEnvelope`/`TenantOffboardedPayload` schemas in `api/asyncapi.yaml` are this service's consumer-side documentation and must be kept in sync with the upstream contract manually; they deliberately do not extend `EventEnvelopeBase` (whose `type` enum is scoped to this service's own published `User*` events) for that reason.
 
 **Consumer contract — events are informational, not authorization grants**
 
 Events describe what happened in this service at the time they were published. They are **not** an authorization mechanism and must not be treated as one.
+
+**Per-user publish order.** Every event is enqueued with `outbox.EnqueueOrdered` under the key `user/<tenant>/<user>` (`eventbus.orderingKey`): the outbox runner publishes one user's events one at a time, in enqueue order, across replicas — so `OUTBOX_PUBLISH_CONCURRENCY` can no longer reverse an `ooo` → `available` pair for consumers that apply last-write-wins. SNS→SQS delivery is still at-least-once and unordered, which is why payloads stay self-contained snapshots.
 
 > **Do not make irreversible access-control decisions based solely on an event payload.** Events are delivered at-least-once, may arrive out of order, and reflect a point-in-time snapshot that can be superseded by subsequent writes before the event is consumed. A consumer that revokes a user's access or grants a privilege purely on the basis of an event — without re-reading authoritative state — is vulnerable to race conditions and replay attacks.
 
@@ -680,43 +898,78 @@ Two observability concerns run per request: Prometheus metrics (synchronous, in-
 
 ```mermaid
 graph LR
-    subgraph request["Per-request middleware"]
-        panic["PanicRecovery\n· defer recover()\n· log panic + stack\n· OTel error annotation\n· http_panic_total\n· return 500 JSON"]
-        reqid["RequestID\n· read or generate UUID\n· echo X-Request-ID"]
-        trace["Tracing\n· extract W3C traceparent\n· start OTel HTTP span\n· echo X-Trace-ID"]
-        metrics["Metrics\n· http_active_requests +1\n· defer: duration, sizes, status class"]
-        logging["Logging\n· defer: http_request log\n· sanitize headers (≤256 bytes)"]
+    subgraph request["Per-request (gincommon ObservabilityMiddlewares + GUC bridge)"]
+        panic["PanicRecovery\n· defer recover()\n· log panic + stack\n· record OTel error on span\n· emit platform_http_panics_total\n· return 500 JSON"]
+        reqid["RequestID\n· read x-request-id or generate UUID\n· store in Gin context\n· echo X-Request-ID header"]
+        trace["Tracing (OTel)\n· extract W3C traceparent\n· start HTTP server span\n· set attributes: method, route, status\n· echo X-Trace-ID header"]
+        metrics["Metrics\n· increment platform_http_active_requests\n· defer: duration, sizes, status class\n· log WARN on 429"]
+        logging["Logging\n· defer: structured http_request log\n· sanitize header values\n  (control chars stripped, ≤256 bytes)"]
+        guc["GUCBridgeMiddleware\n· set pgcommon.GUCSet{UserID,TenantID,Roles}\n· pgx injects GUC on every transaction\n· enables PostgreSQL RLS enforcement"]
     end
 
-    subgraph prom["Prometheus  →  /metrics"]
-        p1["http_requests_total"]
-        p2["http_request_duration_seconds"]
-        p3["http_request/response_size_bytes"]
-        p4["http_active_requests"]
-        p5["http_panic_total"]
-        p6["build_info{service,version} = 1"]
-        p7["iam_stale_idp_sync_skipped_total\n(PATCH /internal/users skipped\nbecause event_time <= last_idp_sync_at)"]
-        p8["iam_provisional_users_stale\n(gauge — provisional=true rows\nolder than freshness threshold)"]
-        p9["iam_signature_erasure_pending\n(gauge — rows with\nsignature_erasure_pending = true)"]
-        p10["iam_signature_erasure_failed_total\n(reconciler S3 DeleteAllVersions failures)"]
-        p11["iam_rls_violations_total{violation_type}\n(scraped from rls_violation_log\nby runRLSViolationExporter — 5m interval)"]
+    subgraph prom["Prometheus metrics  →  gincommon.MetricsHandler() on METRICS_PORT 9090\nevery series: {domain=iam, service=iam-user-profile, environment}"]
+        p1["platform-gincommon\nplatform_http_requests_total · platform_http_request_duration_seconds\n{method, route, status_class, error_class}\nplatform_http_active_requests · platform_http_panics_total\nplatform_build_info{version} · platform_library_info"]
+        pe["platform-events\nplatform_messages_received/processed/failed_total{queue,…}\nplatform_dlq_messages_total{operation,event_type,reason}\nplatform_duplicate_messages_total (inbox) · platform_outbox_*\nplatform_dependency_request_seconds (sns · sqs · codec)\nplatform_queue_depth · platform_dlq_depth"]
+        pg["platform-pgcommon\nplatform_db_* {pool=default | system}\nslow queries · pool acquire · connections"]
+        p11["Tier 2 · iam_rls_violations_total{violation_type}\nclaimed from rls_violation_log (exported_at, once per row\nacross replicas) by runRLSViolationExporter (every 1m) via AddRLSViolations\ncross_tenant_access · missing_or_invalid_guc\nmissing_primary_email · other"]
+        p7["Tier 3 · iam_user_profile_stale_idp_sync_skipped_total\nPATCH /internal/users no-ops where\nevent_time <= last_idp_sync_at"]
+        p8["Tier 3 · iam_user_profile_provisional_users_stale\ngauge — provisional=true rows\nolder than freshness threshold"]
+        p9["Tier 3 · iam_user_profile_signature_erasure_pending\ngauge — signature_erasure_pending=true"]
+        p9a["Tier 3 · iam_user_profile_signature_erasure_pending_stale\ngauge — signature_erasure_requested_at > 15 min ago\n(trigger-stamped when the flag flips; stuck-reconciler signal, LLD §11.2 K2)"]
+        p10["Tier 3 · iam_user_profile_signature_erasure_failed_total\n{error_reason}: list_error, delete_primary,\ndelete_replica, clear_flag"]
+        pdup["Tier 3 · iam_user_profile_processed_events_duplicates_total{consumer}\n(authoritative until platform_duplicate_messages_total is ratified)\n· unknown_event_acknowledged_total{consumer,event_type}\n· users_provisioned/deleted · availability_changes · signatures_*"]
     end
 
-    subgraph otel["OpenTelemetry  →  Tempo"]
-        ot1["HTTP server span\n· service.name = iam-user-profile\n· attributes: method, route,\n  status_code, user_id, tenant_id"]
-        ot2["OTLP/gRPC → OTel Collector → Tempo"]
+    subgraph scrape["Collection"]
+        sm["ServiceMonitor (honorLabels: true)\nscrapes the server pods —\nthe app's service label wins over the operator's"]
+        pgw["Prometheus Pushgateway\nPROMETHEUS_PUSHGATEWAY_URL\njob=iam-user-profile-reconciler · cronjob=signature-erasure"]
+        alerts["PrometheusRule / app-alerts.yml\n18 rules, each with a runbook annotation\n→ docs/observability/runbooks.md\nSignatureErasureFailing: max_over_time(failed_total[15m]) > 0\n(per-run pushed counts, not a growing total)"]
     end
 
-    subgraph logs["Structured Logs  →  Loki"]
-        l1["http_request\nInfo(2xx) · Warn(4xx) · Error(5xx)\nfields: method, route, status,\nduration_ms, trace_id, request_id"]
-        l2["input_validation_failed\nWarn — field, code, user_id, tenant_id, trace_id\nNO PII values"]
-        l3["panic recovered\nError — stack, route, trace_id, duration_ms"]
+    subgraph otel["OpenTelemetry Traces (gincommon.InitTracingWithConfig)"]
+        ot1["OTel HTTP span\n· service.name = APP_NAME (iam-user-profile)\n· attributes: http.method, http.route,\n  http.status_code, user_id, tenant_id\n· span error recorded on panic"]
+        otdb["db.query spans\ngincommon.NewSpanTracer on both pools"]
+        ot2["OTLP/gRPC export\n→ OTel Collector → Tempo\n(OTEL_EXPORTER_OTLP_ENDPOINT=none: export off,\ntrace IDs kept — local default)"]
     end
 
-    metrics --> p1 & p2 & p3 & p4
-    panic   --> p5
-    trace   --> ot1 --> ot2
+    subgraph logs["Structured Logs  (gincommon Zap → Loki)"]
+        l1["http_request log\n· level: Info (2xx) / Warn (4xx,429) / Error (5xx)\n· fields: method, route, status, duration_ms,\n  request_id, trace_id, user_id, tenant_id"]
+        l2["input_validation_failed log\n· level: Warn\n· fields: field, code, user_id, tenant_id, trace_id\n· NO PII values logged"]
+        l3["panic recovered log\n· level: Error\n· fields: error, stack, route, trace_id, duration_ms"]
+        l4["outbox / consumer logs\n· published / failed events · DLQ forwards\n· slow queries > PG_SLOW_QUERY_THRESHOLD (200ms)"]
+    end
+
+    metrics --> p1
+    panic   --> p1
+
+    subgraph bg["Background goroutines (cmd/server/main.go)"]
+        rlsx["runRLSViolationExporter\n· sysPool claim of unexported rls_violation_log rows every 1m\n(UPDATE … exported_at, SKIP LOCKED — exactly once across replicas)"]
+        provx["runProvisionalStaleExporter\n· sysPool COUNT users WHERE provisional AND created_at < now()-15min\n· every 5m"]
+        sigx["runSignatureErasurePendingExporter\n· sysPool COUNT on signature_erasure_pending\n(+ signature_erasure_requested_at > 15 min → stale)\n· every 5m"]
+        consumers["SQS consumers (platform-events)\n· inbox.Handler dedup · WithDLQForwarding"]
+    end
+
+    subgraph cron["cmd/reconciler (CronJob, every 5m — never scraped)"]
+        reconciler["· startup check: sysPool role BYPASSRLS + UPDATE\n· sysPool ListSignatureErasurePending (ORDER BY random())\n· DeleteAllVersions on PRIMARY + REPLICA buckets\n· ClearSignatureErasurePending on both-buckets success\n· classifies failures via error_reason label\n· pushMetrics at the end of the run"]
+    end
+
+    rlsx --> p11
+    provx --> p8
+    sigx --> p9
+    sigx --> p9a
+    consumers --> pe
+    consumers --> pdup
+    reconciler --> p10
+    reconciler --> pgw
+    prom --> sm
+    sm --> alerts
+    pgw --> alerts
+    trace   --> ot1
+    panic   --> ot1
+    ot1     --> ot2
+    otdb    --> ot2
     logging --> l1
+    logging --> l2
     panic   --> l3
 ```
 
@@ -724,45 +977,46 @@ graph LR
 
 **Business metrics — Enterprise Platform Observability Standard (see `internal/adapter/outbound/metrics/business.go`):**
 
-All metrics carry `{service, version, environment}` const labels (injected centrally via `gincommonLabels()`). The `/metrics` endpoint is served via `promhttp.HandlerFor(gincommon.MetricsRegisterer(), ...)`.
+All metrics carry the `{domain, service, environment}` const labels (`domain="iam"`), injected by platform-gincommon's constructors: Tier 1/2 from the Platform Observability Registry (`gincommon.NewSharedCounterVec`), Tier 3 via `gincommon.NewCounterVec`/`NewGauge` (which enforce the `iam_user_profile_` prefix). The build version is only on `platform_build_info{version}`. The `/metrics` endpoint is served by `gincommon.MetricsHandler()`.
 
-**Tier 1 — `platform_*` (cross-domain, additionally carries `domain="iam"`):**
-- `platform_messages_received_total{queue, event_type}` — inbound SQS messages before dedup/dispatch. Emitted by `handleWithMetrics` in `consumer/dedup.go` for all consumers.
-- `platform_messages_processed_total{queue, event_type}` — handler completed successfully (incl. forward-compat acks).
-- `platform_messages_failed_total{queue, event_type, reason}` — handler error; `reason="handler_error"`.
-- `platform_duplicate_messages_total{queue, event_type}` — IDEMP-4 dedup hit; supersedes legacy Tier 3 counter during parallel-emit window.
+**Tier 1 — `platform_*` (cross-domain), recorded by platform-events, not by this service:**
+- `platform_messages_received_total{queue}`, `platform_messages_processed_total{queue, event_type}`, `platform_messages_failed_total{queue, event_type, reason}` — per message by platform-events' SQS consumer. `queue` is the SQS queue name (`tenant-lifecycle-user-profile-q`, `delegation-ended-user-profile-q`); `reason` ∈ `handler_error`, `handler_panic`, `malformed`, `decode_error`, `dead_letter_error`.
+- `platform_duplicate_messages_total{queue, event_type}` — redelivery skipped by the inbox ledger (Proposed). The Tier 3 `iam_user_profile_processed_events_duplicates_total{consumer}` stays authoritative until ratification.
 
 **Tier 2 — `iam_*` (domain-shared):**
-- `iam_rls_violations_total{violation_type}` — scraped from `rls_violation_log` every 5 min by `runRLSViolationExporter`.
+- `iam_rls_violations_total{violation_type}` — claimed from `rls_violation_log` every minute by `runRLSViolationExporter` (each row stamped `exported_at` by exactly one replica, so `sum()` over pods is the true count), recorded through `metrics.AddRLSViolations` (types outside `cross_tenant_access`/`missing_or_invalid_guc`/`missing_primary_email`/`other` → `other`).
 
 **Tier 3 — `iam_user_profile_*` (service-specific):**
 - `iam_user_profile_stale_idp_sync_skipped_total` — `PatchIdentity` skipped because `event_time <= last_idp_sync_at`.
 - `iam_user_profile_provisional_users_stale` — gauge of `provisional=true` rows past freshness threshold.
 - `iam_user_profile_signature_erasure_pending` — gauge of rows with `signature_erasure_pending=true`. Populated by `runSignatureErasurePendingExporter` (sysPool) and the reconciler.
-- `iam_user_profile_signature_erasure_pending_stale` — gauge of rows whose flag exceeds the 15-min SLA. Non-zero is a stuck-reconciler signal.
+- `iam_user_profile_signature_erasure_pending_stale` — gauge of rows whose `signature_erasure_requested_at` (trigger-stamped when the flag flips) is older than the 15-min SLA. Non-zero is a stuck-reconciler signal.
 - `iam_user_profile_signature_erasure_failed_total{error_reason}` — reconciler failures by `error_reason ∈ {list_error, delete_primary, delete_replica, clear_flag}`.
 
-**Alert rules** (both `deploy/monitoring/app-alerts.yml` and `deploy/helm/templates/prometheusrule.yaml`):
-- `IAMUserProfileConsumerHandlerFailing` — `rate(platform_messages_failed_total[5m]) > 0` for 5 min (warning).
-- `IAMUserProfileConsumerNotProcessing` — messages received but none processed for 10 min (critical).
-- HTTP error-rate alerts use `status_class="5xx"` (the label platform-gincommon v1.3.0 emits; NOT `status=~"5.."`).
-- GDPR/compliance alerts on signature erasure gauges and `iam_rls_violations_total` remain unchanged.
+**Alert rules** — 18, identical in `deploy/monitoring/app-alerts.yml` and `deploy/helm/templates/prometheusrule.yaml`, each with a `runbook` annotation pointing at [`docs/observability/runbooks.md`](docs/observability/runbooks.md) (availability, HTTP errors/latency, outbox dead-letters, provisioning spike, signature-erasure compliance, IdP sync, provisional users, RLS, inbound consumer). Notably:
+- `IAMUserProfileConsumerHandlerFailing` — `rate(platform_messages_failed_total[5m]) > 0` for 5 min (warning); `IAMUserProfileConsumerNotProcessing` — received but none processed for 10 min (critical); both on platform-events' own consumer metrics.
+- `IAMUserProfileSignatureErasureFailing` — `max_over_time(iam_user_profile_signature_erasure_failed_total[15m]) > 0`: the CronJob pushes a fresh registry each run (every `error_reason` prewarmed to 0), so the series is a per-run count, not a growing total — `increase()` would resolve while the same user kept failing.
+- `IAMUserProfileInboundDeadLettered` — `platform_dlq_messages_total{operation="consume"}` (a `TenantOffboarded` there means a tenant was not scrubbed).
+- HTTP error-rate alerts use `status_class="5xx"` (the label platform-gincommon emits; NOT `status=~"5.."`); rules on Proposed registry metrics (`platform_http_*`, `iam_rls_violations_total`) carry `metric_status: proposed`.
+- The Helm rules' `service=` selectors use `APP_NAME` (`iam-user-profile.metricsService`); the ServiceMonitor's `honorLabels: true` keeps that label intact.
+- `make metrics-lint` (CI) checks collector construction, that no Proposed Tier 1 metric with a Tier 3 predecessor sources an alert, and runs platform-gincommon's `metricslint` on a real scrape.
 
 ### sysPool architecture (LLD §4.4)
 
 The server maintains **two** `*pgcommon.Pool` instances:
 
 - `pool` — the RLS-enforced app pool, GUC-injected via `pgcommon.GUCSetFromContext`. Built from `pgcommon.ConfigFromEnv()` (env-driven `PGBouncerMode`, pool sizing, slow-query threshold). Used for every tenant-scoped request path.
-- `sysPool` — a BYPASSRLS pool built from `SYSTEM_DATABASE_URL` via `pgadapter.SystemPoolConfig` (`PGBouncerMode: true` forced unconditionally — the sysPool still routes through PgBouncer in production even without `GUCProvider`). Used ONLY by:
-  - `AvailabilityRepository.ResetExpiredOOOAtomic` (OOO expiry sweep).
+- `sysPool` — a BYPASSRLS pool built from `SYSTEM_DATABASE_URL` via `pgadapter.SystemPoolConfig` (`PGBouncerMode: true` forced unconditionally — the sysPool still routes through PgBouncer in production even without `GUCProvider`; `MinConns` dropped to 0 unless `PG_MIN_CONNS` is set; `PoolName = "system"`, so its `platform_db_*` series stay separate from the app pool's `pool="default"`). It inherits pool sizing, slow-query threshold and `PG_STATEMENT_TIMEOUT`/`PG_LOCK_TIMEOUT` from `pgcommon.ConfigFromEnv()`. Used ONLY by:
+  - `AvailabilityRepository.ResetExpiredOOO`/`ResetExpiredOOOAtomic`/`ActivatePendingOOOAtomic` (OOO sweeps). (`ClearInboundDelegates` is tenant-scoped and runs on the app pool, inside the soft-delete/disable transaction.)
   - `UserRepository.ListSignatureErasurePending` / `ClearSignatureErasurePending` / `CountSignatureErasurePending` / `CountSignatureErasurePendingStale`.
-  - `MaintenanceSweeper.CountProvisionalStale`.
+  - `MaintenanceSweeper.CountProvisionalStale` and `ClaimRLSViolations` (compliance exporters).
+  - The signature-erasure CronJob (`cmd/reconciler`), through `UserRepository.WithSysPool`.
 
-In production `SYSTEM_DATABASE_URL` must target a `BYPASSRLS` role (`user_profile_migrator` or the compliance `admin_readonly` role provisioned in `000001_schema.up.sql`). In dev it falls back to `DATABASE_URL` with a startup warning; cross-tenant queries then return 0 rows under RLS.
+`SYSTEM_DATABASE_URL` must target a `BYPASSRLS` role that can **write** — `UPDATE` on `users` and `rls_violation_log` (the migrator role; locally `user_profile_migrator`). The compliance `admin_readonly` role created in `000001_schema.up.sql` is `NOLOGIN` + `SELECT`-only and is **not** a valid system-pool role: the erasure clear, the OOO sweeps and the RLS claim all `UPDATE` through this pool. At startup `checkPoolRoles` (`cmd/server`) and the reconciler read each pool's role posture (`pgadapter.PoolRolePosture`): the app pool's role must be `NOSUPERUSER NOBYPASSRLS` (always fatal otherwise), and the system pool's must bypass RLS and hold `UPDATE` (fatal outside dev, or whenever `SYSTEM_DATABASE_URL` is set; a warning in dev without it). **Outside `local`/`dev`/`test` both binaries refuse to start without `SYSTEM_DATABASE_URL`** (`validateRequiredEnv`; the reconciler's own guard) — the fallback would silently RLS-filter every cross-tenant query to zero rows with no error and no alert. In dev it falls back to `DATABASE_URL` with a startup warning. Helm passes it from the Secret.
 
 ### Cross-region GDPR erasure (LLD §8.7 K2)
 
-`ObjectStore.WithReplica(client, bucket)` attaches a secondary S3 client + bucket for the CRR replica. `DeleteAllVersions` sweeps both primary and replica; failures on the replica are wrapped with a `"replica bucket %q:"` prefix so the reconciler classifies by `error_reason=delete_replica`. Configured via `S3_REPLICA_BUCKET` / `S3_REPLICA_REGION` env vars; wired into the deployment and the signature-erasure CronJob templates. IAM policy adds `SignatureReplicaListForGDPRErasure` + `SignatureReplicaDeleteForGDPRErasure` SIDs scoped to the replica bucket ARN with a `GDPRErasureReplica` tag condition.
+`ObjectStore.WithReplica(client, bucket)` attaches a secondary S3 client + bucket for the CRR replica. `DeleteAllVersions` sweeps both primary and replica; failures on the replica are wrapped with a `"replica bucket %q:"` prefix so the reconciler classifies by `error_reason=delete_replica`. Configured via `S3_REPLICA_BUCKET` / `S3_REPLICA_REGION`, wired into the signature-erasure CronJob only — the API server never erases and has no replica access. The reconciler runs under its own least-privilege IRSA role (`deploy/iam/reconciler-policy.json`: version list/delete on the primary bucket, and on the replica bucket scoped by a `GDPRErasureReplica` tag condition); the server's role cannot delete or list object versions.
 
 ---
 
@@ -777,32 +1031,54 @@ sequenceDiagram
     participant MW as GUCBridgeMiddleware
     participant RC as requestctx.RequestContext
     participant GUC as pgcommon.GUCSet
-    participant Pool as pgx Pool
+    participant Pool as pgx Pool (platform-pgcommon)
     participant DB as PostgreSQL (RLS)
+
+    Note over Pool,DB: At startup (cmd/server checkPoolRoles · cmd/reconciler, via PoolRolePosture):<br/>app pool role must be NOSUPERUSER NOBYPASSRLS (locally user_profile_app) — otherwise panic,<br/>sysPool role must bypass RLS AND hold UPDATE on users + rls_violation_log (locally user_profile_migrator,<br/>the read-only admin_readonly role is rejected) — panic outside dev, warning in dev with SYSTEM_DATABASE_URL unset
+
+    Note over MW,GUC: On every protected request — runs after ContextMiddleware
 
     MW ->>+ RC: requestctx.FromContext(ctx)
     RC -->>- MW: {UserID, TenantID, Roles, ClientIP, UserAgent}
-    MW ->> GUC: g.UserID = rc.UserID.String()
+
+    MW ->>+ GUC: pgcommon.GUCSetFromContext(ctx)
+    GUC -->>- MW: zero-value GUCSet
+
+    MW ->> GUC: g.UserID   = rc.UserID.String()
     MW ->> GUC: g.TenantID = rc.TenantID.String()
+    MW ->> GUC: g.TenantRoles = platformRc.Roles  (raw gincommon roles — matches middleware.go)
     MW ->> GUC: pgcommon.WithGUCSet(ctx, g)
+    Note over MW: GUCSet stored in context — available to all downstream calls
 
-    Note over Pool,DB: On every SQL query
+    Note over Pool,DB: On every transaction — injected by platform-pgcommon<br/>(PG_BOUNCER_MODE=true: transaction-local set_config(..., true) at the start of each RunInTx/WithConn,<br/>so values clear at COMMIT and never leak across PgBouncer-pooled backends)
 
-    Pool ->>+ DB: SET LOCAL app.user_id   = '{userID}'
-    Pool ->>+ DB: SET LOCAL app.tenant_id = '{tenantID}'
+    Pool ->>+ DB: set_config('app.user_id', '{userID}', true)
+    Pool ->>+ DB: set_config('app.tenant_id', '{tenantID}', true)
+    Pool ->>+ DB: set_config('app.tenant_roles', '{role1,role2}', true)
+    Pool ->>+ DB: SET LOCAL statement_timeout = PG_STATEMENT_TIMEOUT (5s) · lock_timeout = PG_LOCK_TIMEOUT (2s)
+    Note over DB: GUC values available to RLS policies<br/>for the duration of the current transaction
+
     Pool ->>+ DB: SELECT / UPDATE / INSERT (your query)
-    Note over DB: RLS POLICY USING<br/>(tenant_id = current_setting('app.tenant_id')::uuid)<br/>enforces tenant isolation at DB layer<br/>fails closed — missing GUC → empty result
+    Note over DB: RLS POLICY USING (rls_check_tenant(tenant_id, table)) — ENABLE + FORCE on users,<br/>user_availability, user_llm_preferences, user_notification_preferences, user_emails<br/>fails closed: missing GUC → empty result set, not error
+
     DB -->>- Pool: rows (tenant-scoped)
+
+    Note over DB: No cross-tenant data leakage is possible<br/>even if application code omits a WHERE tenant_id = ? clause
+
+    Note over DB: Migration 000001 — rls_check_tenant() is STABLE STRICT SECURITY DEFINER with pinned search_path.<br/>On violation it writes rls_violation_log with violation_type ∈ {missing_or_invalid_guc, cross_tenant_access}<br/>(a trigger also logs missing_primary_email) plus user_id, session_role, query_text.<br/>runRLSViolationExporter (every 1m, sysPool) claims unexported rows exactly once across replicas<br/>(UPDATE … SET exported_at, FOR UPDATE SKIP LOCKED) → metrics.AddRLSViolations → iam_rls_violations_total{violation_type}.
+
+    Note over Pool,DB: sysPool (SYSTEM_DATABASE_URL, BYPASSRLS role with UPDATE, pool="system") has no GUC provider —<br/>OOO sweeps, compliance exporters / RLS claim and the signature-erasure CronJob only
 ```
 
-**RLS policies on all tables:**
+**RLS policies on all tenant tables** (`users`, `user_availability`, `user_llm_preferences`, `user_notification_preferences`, `user_emails` — all `ENABLE` + `FORCE`):
 ```sql
--- users table (example)
-ALTER TABLE users ENABLE ROW LEVEL SECURITY;
-
-CREATE POLICY tenant_isolation ON users
-    USING (tenant_id = current_setting('app.tenant_id', true)::uuid);
+-- users table (example; the other four are identical)
+CREATE POLICY users_rls ON public.users
+    USING      (rls_check_tenant(tenant_id, 'users'))
+    WITH CHECK (rls_check_tenant(tenant_id, 'users'));
 ```
+
+**Database roles.** `FORCE ROW LEVEL SECURITY` binds the table owner too, but a `SUPERUSER` or `BYPASSRLS` role skips every policy — so the app pool connects as a `NOSUPERUSER NOBYPASSRLS` DML-only role, and `cmd/server` refuses to start otherwise. Locally `scripts/init-db.sql` creates three roles: the bootstrap superuser `postgres` (only creates the other two), `user_profile_migrator` (`BYPASSRLS`, owns the schema — `MIGRATION_DATABASE_URL` and `SYSTEM_DATABASE_URL`) and `user_profile_app` (`NOSUPERUSER NOBYPASSRLS`, default-privileged DML — the app pool via PgBouncer). A volume created before that role split needs `make docker-reset`; `make rls-check` proves RLS is enforced on the running stack (app role not privileged, no cross-tenant read/write).
 
 No cross-tenant data leakage is possible even if application code omits a `WHERE tenant_id = ?` clause.
 
@@ -819,30 +1095,36 @@ if _, ok := pgcommon.GUCSetFromContext(ctx); !ok {
 
 > **Note:** `pgcommon.HasGUC` does not exist. The correct idiom is `pgcommon.GUCSetFromContext(ctx)` which returns `(GUCSet, bool)` — the boolean is `false` when no GUCSet was placed on the context.
 
-Intentional exception: `AvailabilityRepository.ResetExpiredOOO`/`ResetExpiredOOOAtomic` and their forward-direction counterpart `ActivatePendingOOOAtomic` (cross-service future-OOO bug fix — activates a row once `ooo_from` is reached, deferred there by `SetAvailability`'s future-`ooo_from` guard) use `sysPool` (`*pgxpool.Pool`, not `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — they deliberately bypass RLS. This is the **only** sanctioned bypass in the codebase. All other repository methods must go through the GUC-injecting `pgcommon.Pool`. The service-layer methods `SweepExpiredOOO`/`ActivatePendingOOO` wrap these repo calls and emit a `UserAvailabilityChanged` event per affected row; `runOOOSweep` in `main.go` calls both — `availSvc.ActivatePendingOOO(ctx)` then `availSvc.SweepExpiredOOO(ctx)` — on the same ticker each tick. `ActivatePendingOOOAtomic`'s single `UPDATE` also handles the "missed window" edge case (the service was down through an entire OOO window) by clearing the stale scheduling fields instead of activating a window that's already closed — see `000002_ooo_activation_sweep_index` and `port.OOOActivator`.
+Intentional exception: `AvailabilityRepository.ResetExpiredOOO`/`ResetExpiredOOOAtomic` and their forward-direction counterpart `ActivatePendingOOOAtomic` (cross-service future-OOO bug fix — activates a row once `ooo_from` is reached, deferred there by `SetAvailability`'s future-`ooo_from` guard) use `sysPool` (a GUC-less BYPASSRLS `*pgcommon.Pool`) to execute a cross-tenant OOO sweep — they deliberately bypass RLS. This is the **only** sanctioned bypass that writes tenant availability data; the other `sysPool` users (compliance exporters, RLS-violation claim, signature-erasure reconciler — see sysPool architecture above) touch only `users` flags/counts and `rls_violation_log`. All other repository methods must go through the GUC-injecting `pgcommon.Pool`. The service-layer methods `SweepExpiredOOO`/`ActivatePendingOOO` wrap these repo calls and emit a `UserAvailabilityChanged` event per affected row; `runOOOSweep` in `main.go` calls both — `availSvc.ActivatePendingOOO(ctx)` then `availSvc.SweepExpiredOOO(ctx)` — on the same ticker each tick. `ActivatePendingOOOAtomic`'s single `UPDATE` also handles the "missed window" edge case (the service was down through an entire OOO window) — and a legacy half window with no `ooo_until` — by clearing the stale scheduling fields instead of activating a window that's already closed — see `user_availability_ooo_activation_idx` in `000001_schema` and `port.OOOActivator`.
 
-**Migration 000024 — hardened RLS violation logging.** The `rls_check_tenant` trigger function was rewritten as `STRICT` with an explicit `search_path` (locks lookups to `pg_catalog` and prevents object-shadowing attacks) and now distinguishes two violation types when writing to `rls_violation_log`:
+**Hardened RLS violation logging (migration `000001`).** `rls_check_tenant(tenant_id, table)` — the function every tenant-table policy calls — is `STABLE STRICT SECURITY DEFINER` with a pinned `search_path` (prevents object-shadowing attacks) and writes `rls_violation_log` (via `log_rls_violation`) before failing closed:
 
 | `violation_type` | Meaning |
 |---|---|
-| `missing_guc` | `current_setting('app.tenant_id', true)` returned NULL — the request path did not run `GUCBridgeMiddleware` (or an equivalent) before touching a tenant-scoped table |
-| `tenant_mismatch` | GUC value did not match the row's `tenant_id` — cross-tenant access attempt |
+| `missing_or_invalid_guc` | `app_tenant_id()` returned NULL — the request path did not run `GUCBridgeMiddleware` (or an equivalent) before touching a tenant-scoped table |
+| `cross_tenant_access` | The GUC did not match the row's `tenant_id` — cross-tenant access attempt (pages: `IAMUserProfileRLSCrossTenantAccess`) |
+| `missing_primary_email` | Written by a `user_emails` trigger, not by `rls_check_tenant` |
 
-`rls_violation_log` gained columns `user_id`, `session_role`, `client_addr`, `application_name`, and `query_text` alongside the existing `tenant_id` and `table_name`, giving operators the full audit trail needed to attribute a violation to a specific caller. The `runRLSViolationExporter` goroutine in `cmd/server/main.go` polls this table every 5 minutes and increments `iam_rls_violations_total{violation_type}` by the delta observed since the last scrape.
+Each row carries `table_name`, `row_tenant_id`, `app_tenant_id`, `user_id`, `session_role` and `query_text`. The `runRLSViolationExporter` goroutine in `cmd/server/main.go` claims unexported rows every minute (sysPool; `UPDATE … SET exported_at` over a `FOR UPDATE SKIP LOCKED` subselect, so each row is counted by exactly one replica) and adds the claimed counts to the registry-shared `iam_rls_violations_total{violation_type}` through `metrics.AddRLSViolations`, which records any type outside the registry's fixed set as `other`.
 
 ---
 
 ## Concurrency and optimistic locking
 
-All mutable responses include `record_version` (monotonic counter, not a timestamp). Writers must pass back the version they last read as `expected_version`. A mismatch returns `409 version_conflict` with the current version so the caller can re-read and retry.
+All mutable responses include `record_version` (monotonic counter, not a timestamp). Clients may pass back the version they last read as `expected_version`; a mismatch returns `409 version_conflict` (no current version in the body — re-read and retry), even when the request would change nothing.
+
+**The write is never unguarded.** `UserRepository.Update` writes every column from a snapshot the service read before its transaction, so without a pinned `expected_version` it compare-and-swaps on the snapshot's own `record_version`. The service re-reads and re-applies on that conflict (`retryOnVersionConflict`, 3 attempts) — "omit the version" means "apply my fields to the latest row", never "overwrite a concurrent commit": a profile PATCH cannot re-enable a user the IdP just disabled or undo a signature-erasure request. The same loop covers `PatchIdentity`, signature confirm/delete; `ClearDelegatePointer` CASes the availability row.
 
 ```sql
--- Repositories UPDATE only the changed columns; touch_row() trigger bumps
--- record_version + updated_at (guarded by OLD.* IS DISTINCT FROM NEW.*).
+-- touch_row() trigger bumps record_version + updated_at (guarded by
+-- OLD.* IS DISTINCT FROM NEW.*). $3 = the caller's expected_version, else the
+-- version of the snapshot the service read.
 UPDATE users
-   SET display_name = $1
- WHERE id = $2 AND record_version = $3;
--- 0 rows affected → application returns 409 version_conflict
+   SET display_name = $1, ...
+ WHERE id = $2 AND deleted_at IS NULL AND record_version = $3;
+-- 0 rows: checked in the same tx — a live row whose version moved →
+-- version_conflict (pinned: 409; unpinned: re-read, re-apply); a missing or
+-- soft-deleted row → user_not_found (404)
 ```
 
 **When to use optimistic locking:**
@@ -850,11 +1132,11 @@ UPDATE users
 | Scenario | Recommended |
 |----------|------------|
 | User editing their own profile (profile form) | Pass `expected_version` — prevents silent overwrites on double-submit |
-| System/event-driven updates (IdP sync) | Omit `expected_version` — last-writer-wins acceptable |
+| System/event-driven updates (IdP sync) | Omit `expected_version` — the server CAS + retry still prevents lost updates |
 | OOO window with delegate | Pass version — concurrent OOO updates must be serialised |
-| Notification preferences (low contention) | Omit — last-writer-wins acceptable |
+| Notification preferences (low contention) | Omit — no version guard on this resource |
 
-**IdP recency guard — second layer of order-independence.** `record_version` protects against concurrent user-driven edits, but Keycloak update webhooks are pushed at-least-once and can arrive out of order — an older webhook can land after a newer one. To prevent an older event from clobbering fresher data, `ProvisioningService.PatchIdentity` reads `users.last_idp_sync_at` in the same transaction and compares it to the incoming `event_time`. If `event_time <= last_idp_sync_at`, the patch is silently skipped (no columns change, no `UserUpdated` event, `iam_stale_idp_sync_skipped_total++`); otherwise the fields are applied and `last_idp_sync_at` is bumped to `event_time` via `UserRepository.TouchLastIdpSync` inside the same tx. This layer is orthogonal to `record_version` — user-driven writes still take the version path, while IdP-driven writes are ordered by `event_time`.
+**IdP recency guard — second layer of order-independence.** `record_version` protects against concurrent user-driven edits, but Keycloak update webhooks are pushed at-least-once and can arrive out of order — an older webhook can land after a newer one. To prevent an older event from clobbering fresher data, `ProvisioningService.PatchIdentity` reads `users.last_idp_sync_at` in the same transaction and compares it to the incoming `event_time`. If `event_time <= last_idp_sync_at`, the patch is silently skipped (no columns change, no `UserUpdated` event, `iam_user_profile_stale_idp_sync_skipped_total++`); otherwise the fields are applied and `last_idp_sync_at` is bumped to `event_time` via `UserRepository.TouchLastIdpSync` inside the same tx. This layer is orthogonal to `record_version` — user-driven writes still take the version path, while IdP-driven writes are ordered by `event_time`.
 
 ---
 
@@ -862,19 +1144,25 @@ UPDATE users
 
 | Component | Failure mode | Impact | Fallback |
 |-----------|-------------|--------|----------|
-| **Valkey cache** | Unreachable | Read latency increases; write DEL skipped | All reads fall through to PostgreSQL; short TTL self-heals |
-| **SNS / outbox runner** | SNS unreachable | Events queued in `outbox_events`, not published | Retry up to `OUTBOX_MAX_ATTEMPTS`; DLQ alert after max |
+| **Valkey cache** | Unreachable | Read latency increases; post-commit tombstones skipped | All reads fall through to PostgreSQL (a batch `MGET` error reads every id from the DB); short TTL self-heals; the presign rate limit falls back to a per-replica in-process counter (limit still enforced, per replica) |
+| **SNS / outbox runner** | SNS unreachable | Events queued in `outbox_events`, not published | Retry up to `OUTBOX_MAX_ATTEMPTS`; then `outbox_dead_letters` + `platform_dlq_messages_total{operation="outbox_publish"}` → `IAMUserProfileOutboxStuck` |
+| **Inbound SQS consumer** | Handler keeps failing (DB/S3 down) or message malformed | `TenantOffboarded` scrub / `DelegationEnded` pointer clear delayed | Redelivered; at `SQS_MAX_RECEIVE_COUNT` (4) — or at once if malformed — platform-events forwards it to the queue's DLQ (`IAMUserProfileInboundDeadLettered`); redrive after the fix. The inbox records an id only after success, so a redriven message is processed |
+| **Inbound queue without DLQ** | Missing RedrivePolicy | Dead-lettered messages would be lost | `consumer.RequireDLQ` aborts `cmd/server` startup; a transient resolution error is only logged |
 | **Outbox runner (in-process)** | API traffic spike starves runner goroutine | Event publishing backlog grows; `outbox_events` rows accumulate but are not lost | `outbox_events` is durable — events publish when CPU recovers; alert on `published_at IS NULL AND created_at < now() - interval '2m'` |
 | **Outbox runner (in-process)** | SNS latency spike starves request handlers | Handler p99 latency increases while outbox goroutine holds CPU during blocking SNS calls | `OUTBOX_BATCH_SIZE` caps per-cycle work; long-term mitigation: extract runner to a separate worker deployment |
 | **S3** | Unreachable on presign | Handler returns 5xx | Client retries; presigned URL generation is stateless |
 | **S3** | Unreachable on hash compute | 500 on confirm | Client retries PUT /signature after S3 recovers |
 | **OTel Collector** | Unreachable | Spans not exported to Tempo | Traces get valid IDs but are not persisted; metrics and logs unaffected |
 | **PostgreSQL** | Unreachable | All handlers return 5xx | HPA + pod readiness probe; `/readyz` returns 503 to shed load |
+| **Valkey / system pool** | Unreachable | Cache: reads fall back to PostgreSQL (latency); sysPool: background sweeps and exporters fail | `/readyz` reports `degraded` but stays 200 — failing readiness on them took every replica out of rotation at once |
+| **Database role posture** | App role is `SUPERUSER`/`BYPASSRLS`, or the system role cannot bypass RLS / lacks `UPDATE` | Tenant isolation would rest on application code alone; or sweeps, gauges and erasure would silently see zero rows / fail every run | `checkPoolRoles` (server) and the reconciler's own check panic at startup naming the role (system-pool problems only warn in dev without `SYSTEM_DATABASE_URL`) |
+| **OOO scheduling** | Separate later window requested during an active absence; half window | Would end the current absence early or fail the activation sweep for every tenant | `409 ooo_window_conflict` / `422 invalid_ooo_window`; the activation sweep clears legacy half windows instead of activating them |
 | **Panic in handler** | Any panic | `PanicRecovery` returns 500 JSON | Recorded in metrics and log; other in-flight requests unaffected |
 | **Valkey cache (corrupt entry)** | Mismatched schema version or truncated write leaves an undecodable entry | Without defensive eviction: `GetUser` would return 500 instead of falling back to DB | All cache-read paths evict the corrupt key on decode failure and fall through to PostgreSQL; a `Warn` is emitted through the injected `port.Logger` (gincommon-backed in production; a nil logger is a no-op, never a stdlib `slog` fallback) |
-| **Maintenance sweep** | Daily background job fails | `processed_events` and `rls_violation_log` accumulate; outbox published rows grow | Log alert on `maintenance sweep error`; tables self-limit via partial indexes; no correctness impact |
-| **Signature erasure reconciler** (`cmd/reconciler/`) | CronJob unschedulable / S3 unreachable | Rows with `signature_erasure_pending = true` accumulate; deleted users retain S3 signature versions until reconciler catches up | `signature_erasure_pending` is the durable marker — failures leave the flag set and the next run retries; alert on `iam_signature_erasure_pending` gauge or `iam_signature_erasure_failed_total` rate |
-| **RLS violation exporter** (`runRLSViolationExporter`) | Goroutine crashes or DB read fails | `iam_rls_violations_total` counter stalls (does not decrement) — dashboards go silent, not wrong | `rls_violation_log` is durable; next successful scrape emits accumulated delta; no data loss |
+| **Maintenance sweep** | Daily background job fails | `processed_events` (pruned by `inbox.Store.Prune` in the same sweep) and `rls_violation_log` accumulate; outbox published rows grow | Log alert on `maintenance sweep error`; tables self-limit via partial indexes; no correctness impact |
+| **Signature erasure reconciler** (`cmd/reconciler/`) | CronJob unschedulable / S3 unreachable | Rows with `signature_erasure_pending = true` accumulate; deleted users retain S3 signature versions until reconciler catches up | `signature_erasure_pending` is the durable marker — failures leave the flag set and the next run retries; alerts on the `iam_user_profile_signature_erasure_pending{,_stale}` gauges (server pods) and on `iam_user_profile_signature_erasure_failed_total` (pushed by the CronJob) |
+| **Pushgateway** | Unset or unreachable | The CronJob's run metrics are lost (`IAMUserProfileSignatureErasureFailing` cannot fire) | Logged as a warning, never fails the job; the server-side pending gauges still alert |
+| **RLS violation exporter** (`runRLSViolationExporter`) | Goroutine crashes or DB read fails | `iam_rls_violations_total` counter stalls (does not decrement) — dashboards go silent, not wrong | `rls_violation_log` is durable; unclaimed rows are claimed by the next successful run. A pod dying between the claim commit and the counter `Add` drops that batch from the counter (rows stay in the table) |
 
 **Outbox runner deployment options** (in order of operational complexity):
 
@@ -894,11 +1182,12 @@ The `outbox_events` table is the durability backstop for all three options — e
 | Event atomicity (no dual-write) | Business row + outbox row committed in the same `pgcommon.RunInTx` |
 | Cache never serves stale data across tenants | Tenant UUID is part of every cache key |
 | Validation errors never log PII | `respondValidationErrors` logs `field` and `code` only — message field excluded from log |
-| Signature tenant scope | `ValidateSignatureKey` enforces `{tenantID}/` prefix before any S3 call |
+| Signature tenant scope | `ValidateSignatureKey` requires exactly `domain.SignatureObjectKey` (`{tenantID}/{userID}/signature`) — the key presign issued — before any S3 call |
 | Username always lowercase | Handler normalises with `strings.ToLower` before `ValidateUsername` runs |
-| Idempotent provisioning | `INSERT ... ON CONFLICT (id) DO UPDATE` — safe to replay Keycloak webhooks |
+| Idempotent provisioning | `UserRepository.Insert` (`ON CONFLICT DO NOTHING`) for a new user — only the inserter seeds defaults and emits `UserProvisioned`; enrichment of a stub runs under `LockLive` with an in-tx re-read and emits `UserUpdated`; a live, non-provisional row is returned unchanged — safe to replay Keycloak webhooks |
+| Enrichment never changes status | `UserRepository.Upsert`'s conflict branch does not write `status`; status moves only through `Update`/`SoftDelete`, which emit `UserStatusChanged` |
 | OOO delegate ordering | User Profile write succeeds before the Delegation service commits delegation — no orphan `DelegationStarted` |
-| Presigned URL not cached | Approver service must fetch a fresh URL per render — TTL 300 s |
+| Presigned URL not cached | Approver service must fetch a fresh URL per render — lifetime `S3_PRESIGN_EXPIRY_SECONDS` (30–900, default 300), reported as `expires_in` |
 | Optimistic lock version is monotonic | DB trigger increments `record_version`; application never sets it directly |
 | `payload.tenant_id` never present in events | `domain/events.go` comment + AsyncAPI `components/schemas` note; `envelope.tenant_id` is authoritative — payload structs intentionally omit it to eliminate mismatch risk |
 | GUC context required for tenant-scoped repository calls | All code paths outside `GUCBridgeMiddleware` (SQS consumer, cron) must check `pgcommon.GUCSetFromContext(ctx)` before calling tenant-scoped repos; `ResetExpiredOOO`/`ActivatePendingOOOAtomic` are the only sanctioned bypasses (both use `sysPool`) |
@@ -908,9 +1197,12 @@ The `outbox_events` table is the durability backstop for all three options — e
 | SoftDelete is idempotent | `ProvisioningService.SoftDelete` returns `nil` when the user is not found — Keycloak may retry `UserDeleted` events after the row is already gone; treating not-found as success prevents event-processing loops. |
 | Soft-deleted users are visible via FindByID and FindManyByIDs | `user_repository.go` — no `status != 'deleted'` filter; callers receive `status: "deleted"` rows (LLD §5.4) |
 | `touch_row()` only bumps `record_version` when data actually changes | `WHEN (OLD.* IS DISTINCT FROM NEW.*)` guard on the trigger — no-op UPDATE leaves `record_version` unchanged; prevents spurious event publishing on idempotent writes |
-| IdP recency guard on `PATCH /internal/users/:id` | `ProvisioningService.PatchIdentity` — event_time <= `users.last_idp_sync_at` short-circuits the patch (no columns, no event, `iam_stale_idp_sync_skipped_total++`); orthogonal to `record_version`, protects against out-of-order Keycloak webhooks |
+| IdP recency guard on `PATCH /internal/users/:id` | `ProvisioningService.PatchIdentity` — event_time <= `users.last_idp_sync_at` short-circuits the patch (no columns, no event, `iam_user_profile_stale_idp_sync_skipped_total++`); orthogonal to `record_version`, protects against out-of-order Keycloak webhooks |
+| Consumer dedup never records an unprocessed message | platform-events `inbox.Handler` (`consumer/dedup.go`): ledger check → handler → `MarkProcessed` only on success and only when the message was not dead-lettered; a non-UUID envelope id is an error, never processed unguarded |
+| Cross-tenant work never runs on the RLS-scoped pool by accident | `SYSTEM_DATABASE_URL` required outside dev in both binaries |
 | GDPR signature erasure is crash-safe | `SoftDelete` only flips `signature_erasure_pending = true`; `cmd/reconciler/` calls `DeleteAllVersions` (paginated `ListObjectVersions` + `DeleteObjects` loop) and clears the flag on success — a failed reconciler run leaves the flag set for retry on the next run |
-| No dangling `delegate_id` after user goes inactive | Inbound-delegate sweep on soft-delete and status→disabled: `UPDATE user_availability SET delegate_id = NULL … RETURNING user_id`, then `UserAvailabilityChanged` per delegator + `DEL up:user:{tenant}:{delegator}` |
+| No dangling `delegate_id` after user goes inactive | Inbound-delegate sweep on soft-delete and status→disabled: `UPDATE user_availability SET delegate_id = NULL … RETURNING user_id`, then `UserAvailabilityChanged` per delegator + post-commit tombstones on `up:user:` / `up:llmctx:{tenant}:{delegator}`; a concurrent `SetAvailability` naming the target holds it `FOR SHARE`, so the sweep always sees the pointer |
+| App pool cannot bypass RLS | `checkPoolRoles` panics at startup unless the app role is `NOSUPERUSER NOBYPASSRLS`; the system role must bypass RLS and hold `UPDATE` |
 | Glue schema names are PascalCase, no translation layer | `domain.EventUser*` constants (`internal/core/domain/events.go`) are PascalCase and used verbatim as the Glue schema name — `GlueCodec` fetches schema version IDs at startup keyed directly by event type; any new event type only needs one registration (`eventschema.ByEventType`) |
 
 ---
@@ -923,10 +1215,10 @@ The `Dockerfile` builds and copies **two** entrypoints into the distroless final
 
 | Binary | Path in image | Purpose |
 |---|---|---|
-| `iam-user-profile` | `/iam-user-profile` (image `ENTRYPOINT`) | HTTP server (`cmd/server`) — long-running, serves the public/internal REST API, runs the outbox runner, the SQS consumer, and five background sweepers (`runOOOSweep`, `runMaintenanceSweep`, `runRLSViolationExporter`, `runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`) |
+| `iam-user-profile` | `/iam-user-profile` (image `ENTRYPOINT`) | HTTP server (`cmd/server`) — long-running, serves the public/internal REST API, runs the outbox runner, the two SQS consumers (inbox dedup, DLQ forwarding), and five background sweepers (`runOOOSweep`, `runMaintenanceSweep`, `runRLSViolationExporter`, `runProvisionalStaleExporter`, `runSignatureErasurePendingExporter`) |
 | `reconciler` | `/reconciler` | Single-purpose signature-erasure reconciler (`cmd/reconciler`) — one-shot, invoked by the signature-erasure K8s CronJob every 5 minutes (LLD §8.7 K2, §11.1 erasure SLA) |
 
-Two-stage Dockerfile: a Go builder stage (base image pinned to a SHA digest, tracked in `.docker-digests` and updated via `make pin-base-images`) compiles both binaries with `CGO_ENABLED=0`, the runtime stage is `gcr.io/distroless/static-debian12:nonroot` (no shell, no package manager, runs as non-root, `EXPOSE 8080 9090`). The deployed container copies only the two compiled binaries, never the source tree — which is why `api/asyncapi.yaml` must be compiled in via `//go:embed` rather than read from disk at runtime (see Developer tools below).
+Two-stage Dockerfile: a Go builder stage (base image pinned to a SHA digest, tracked in `.docker-digests` and updated via `make pin-base-images`; CI — `validate-quality.yml` — fails when `.docker-digests` and the Dockerfile's `@sha256:` pins disagree in either direction) compiles both binaries with `CGO_ENABLED=0` and `-ldflags="-s -w"` (no `-X` version stamp: both binaries read `BUILD_VERSION` from the environment at runtime). The runtime stage is `gcr.io/distroless/static-debian12:nonroot` (no shell, no package manager, runs as non-root, `EXPOSE 8080 9090`). The deployed container copies only the two compiled binaries, never the source tree — which is why `api/asyncapi.yaml` must be compiled in via `//go:embed` rather than read from disk at runtime (see Developer tools below).
 
 ### Helm chart
 
@@ -934,9 +1226,18 @@ Two-stage Dockerfile: a Go builder stage (base image pinned to a SHA digest, tra
 
 | Setting | Value | Notes |
 |---|---|---|
-| Replicas | 3–10 | HPA on CPU (70%) + memory (75%) utilization, `targetRPSPerReplica: 500` as an optional third metric |
+| Replicas | 3–10 | HPA on CPU (70%) + memory (75%) utilization; the RPS Pods metric is opt-in — `autoscaling.targetRPSPerReplica` defaults to `0` (off); set it (e.g. 500) only once prometheus-adapter serves `platform_http_requests_per_second`, since an HPA with an unavailable metric never scales down |
 | PodDisruptionBudget | `minAvailable: 2` | requires `replicaCount >= 3` |
-| `terminationGracePeriodSeconds` | 75 s | 30 s HTTP drain + 30 s outbox drain + 15 s buffer — see the shutdown-order note in Failure domains |
+| `terminationGracePeriodSeconds` | 85 s | sequential: 5 s `preStop` sleep (`preStopSleepSeconds`) + 30 s HTTP drain + 30 s outbox drain (`OUTBOX_DRAIN_TIMEOUT`) + 10 s SQS drain (`SQS_DRAIN_TIMEOUT`, both consumers in parallel) + 5 s pool drain + 5 s buffer |
+| Scheduling / rollout | `topologySpreadConstraints`, `maxSurge: 1` / `maxUnavailable: 0` | hostname skew ≤ 1 (`DoNotSchedule`), zone best-effort — replaces hard anti-affinity, which left HPA scale-ups past the node count Pending |
+| HTTPRoute | `ingress.blockedPathPrefixes` (`/api/v1/internal`) | matched with no backend, so internal routes are not reachable through the public gateway; CORS allow-list excludes identity headers; gateway rate limit is a `BackendTrafficPolicy` |
+| Prod render guard | `validateProdValues` | `prod`/`staging` without `env.GLUE_REGISTRY_NAME` or `env.RAG_SERVICE_URL` (the server refuses to start) — or without `env.SQS_QUEUE_URL`, `env.DELEGATION_EVENTS_QUEUE_URL` or, when the CronJob is enabled, `env.PROMETHEUS_PUSHGATEWAY_URL` (empty, the work silently never runs) — fails `helm template`; the release job passes `HELM_EXISTING_SECRET` (required) and `HELM_VALUES_FILE` |
+| NetworkPolicy (server) | ingress: gateway namespace/pods → API port · `networkPolicy.internalCallers` → API port · monitoring namespace → metrics port only | `internalCallers` is an explicit allow-list of NetworkPolicy peers — default `iam-event-consumer`, `iam-delegation`, `iam-org-membership` (by `app.kubernetes.io/name`); `[]` admits none. Never `podSelector: {}`: the service trusts identity headers, so any admitted pod can claim `iam-system` for any tenant. Egress: DNS, 443, Postgres/PgBouncer, Valkey, OTLP, `httpEgressPorts` (RAG, Pushgateway) |
+| NetworkPolicy (reconciler) | `<fullname>-reconciler`, selects `reconcilerSelectorLabels` | no ingress at all; same egress as the server. The CronJob pods carry their own labels (`<name>-reconciler`, `component: signature-erasure-reconciler`), so the server's policy, PDB, HPA and topology spread never select them |
+| Migrations | at pod start, expand/contract | after `helm rollback` the older image continues on the newer schema (warning) instead of crash-looping |
+| Secret (`existingSecret` / `secretValues`) | `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `SYSTEM_DATABASE_URL`, `VALKEY_URL`, `SNS_TOPIC_ARN`, `S3_BUCKET` | `envFromSecret`; every key must exist. Shared by the Deployment and the CronJob |
+| ServiceMonitor | `honorLabels: true` | keeps the app's `service="iam-user-profile"` label instead of prometheus-operator's Kubernetes-Service-name target label (`exported_service` otherwise) |
+| PrometheusRule | 18 alerts, `runbook` annotations | `service=` selectors use `iam-user-profile.metricsService` (= `APP_NAME`), never the release fullname, so `nameOverride`/`fullnameOverride` cannot silence them; same rules as `deploy/monitoring/app-alerts.yml` |
 | `startupProbe` | `GET /healthz`, 24 × 5 s = 120 s budget | covers the migration window on cold start; liveness/readiness take over once it passes |
 | `livenessProbe` / `readinessProbe` | `GET /healthz` (15 s period) / `GET /readyz` (10 s period) | `startupProbe` owns the initial delay for both |
 | `/metrics` | separate `service.metricsPort` (9090), separate `http.Server` from the API port | lets a NetworkPolicy grant the monitoring namespace scrape access without also granting it reach to the tenant-facing API surface — mirrors `iam-org-membership`'s and `iam-tender-acl`'s identical split |
@@ -945,29 +1246,34 @@ Two-stage Dockerfile: a Go builder stage (base image pinned to a SHA digest, tra
 
 | CronJob | Schedule | Purpose |
 |---|---|---|
-| `<release>-signature-erasure` | `*/5 * * * *` (`signatureErasure.schedule`) | LLD §8.7 K2 / §11.1 erasure SLA: lists `users` rows with `signature_erasure_pending=true` (batches of `signatureErasure.batchSize`, default 100), deletes every S3 object version + delete marker for each user's signature key — and the CRR replica bucket's versions too when `signatureErasure.replicaBucket` is set, since S3 does not replicate version-specific deletes — then clears the flag on confirmed erasure |
+| `<release>-signature-erasure` | `*/5 * * * *` (`signatureErasure.schedule`) | LLD §8.7 K2 / §11.1 erasure SLA: lists `users` rows with `signature_erasure_pending=true` (batches of `signatureErasure.batchSize`, default 100), deletes every S3 object version + delete marker for each user's signature key — and the CRR replica bucket's versions too when `signatureErasure.replicaBucket` is set, since S3 does not replicate version-specific deletes — then clears the flag on confirmed erasure. Runs as `service="iam-user-profile"`, exits outside dev without `SYSTEM_DATABASE_URL`, and pushes its metrics to `PROMETHEUS_PUSHGATEWAY_URL` (it is never scraped) |
 
 `concurrencyPolicy: Forbid` (never two runs overlapping) and `activeDeadlineSeconds: 360` mirror the reconciler's own ~5-minute client-side context timeout, so a hung run cannot outlive its schedule and pile up; `signatureErasure.enabled: false` skips rendering the CronJob entirely (e.g. local dev, where GDPR erasure is out of scope). Dedicated `resources` (CPU 100m/500m, memory 128Mi/256Mi) are set separately from the server `Deployment`'s.
 
-Pod AWS access (SNS/SQS/S3/Glue) is via the ServiceAccount's IRSA annotation (`eks.amazonaws.com/role-arn`) when configured; falls back to `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` env vars otherwise. `deploy/iam/` documents the reference IAM policy — notably the `s3:ListBucketVersions`/`s3:DeleteObjectVersion`/`s3:GetObjectVersion` SIDs the erasure reconciler needs that a plain read/write signature policy would not otherwise grant.
+Pod AWS access is via IRSA (`eks.amazonaws.com/role-arn`) — one ServiceAccount and role **per binary**: `serviceAccount` for the server and `signatureErasure.serviceAccount` (default `<fullname>-reconciler`) for the CronJob. The chart passes no static AWS keys (add `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` to `envFromSecret` only outside EKS). `deploy/iam/` documents the reference policies (**v1.4**): `policy.json` (server — signature upload/read and KMS, SNS publish, Glue read-only, SQS receive/delete on the two inbound queues, and `sqs:SendMessage` **only on their DLQs**, for platform-events' DLQ forwarding) and `reconciler-policy.json` (S3 object-version list/delete on the primary bucket and the tagged replica — no KMS, SNS, SQS or Glue). The server role cannot list or delete object versions.
 
 ### Migration safety
 
-Rolling deploy. `migrate.Runner` appends `lock_timeout=30s` to the migration DSN to avoid long lock waits during deploys. Because this service has never been deployed, the base schema was consolidated into one file, `000001_schema.up.sql`/`.down.sql` (see Row-Level Security below and `.claude/database.md`) rather than an incremental migration history — there is no rolling-upgrade compatibility constraint to satisfy yet. A second migration, `000002_ooo_activation_sweep_index` (the cross-service future-OOO bug fix's forward activation sweep — `CREATE INDEX CONCURRENTLY user_availability_ooo_activation_idx`), was added on top of that consolidated base rather than folded back into `000001`, since a partial index addition doesn't need the "still-undeployed, so squash it" treatment a full-schema consolidation does. Future changes should follow CONTRIBUTING's "Adding a new repository migration" checklist: new indexes on tenant tables via `CREATE INDEX CONCURRENTLY` (a plain `CREATE INDEX` takes an `AccessExclusiveLock` and stalls writes), and column drops split across two releases (deprecate-then-drop) to stay compatible with a rolling deploy of 3–10 replicas once a real deployment exists.
+Rolling deploy. `migrate.Runner` appends `lock_timeout=30s` to the migration DSN to avoid long lock waits during deploys. Because this service has never been deployed, the base schema was consolidated into one file, `000001_schema.up.sql`/`.down.sql` (see Row-Level Security below and `.claude/database.md`) rather than an incremental migration history — there is no rolling-upgrade compatibility constraint to satisfy yet. Everything — including the OOO activation index, `rls_violation_log.exported_at` (exactly-once RLS export) and `users.signature_erasure_requested_at` with its trigger — lives in that one file; later additions were folded back into it while the service is still undeployed. Future changes should follow CONTRIBUTING's "Adding a new repository migration" checklist: new indexes on tenant tables via `CREATE INDEX CONCURRENTLY` (a plain `CREATE INDEX` takes an `AccessExclusiveLock` and stalls writes), and column drops split across two releases (deprecate-then-drop) to stay compatible with a rolling deploy of 3–10 replicas once a real deployment exists.
+
+### Local development stack
+
+`docker-compose.yml` (`make docker-up`) runs PostgreSQL, PgBouncer, Valkey and floci (S3/SNS/SQS/Glue) next to the service. Postgres is bootstrapped by `scripts/init-db.sql` with **three roles**: the `postgres` superuser (bootstrap only), `user_profile_migrator` (`BYPASSRLS`, schema owner — `MIGRATION_DATABASE_URL` and `SYSTEM_DATABASE_URL`) and `user_profile_app` (`NOSUPERUSER NOBYPASSRLS` — `PG_USER`, reached through PgBouncer), so the local stack exercises RLS exactly as production does and `checkPoolRoles` passes. `make docker-reset` drops the volumes so `init-db.sql` re-runs (needed once for a volume that predates the role split); `make rls-check` proves the app role is unprivileged and cannot read or write across tenants. floci provisions the topic, the two inbound queues + DLQs, the four downstream fan-out queues with their filter policies and the `iam-events` Glue registry with all five schemas via `scripts/init-floci.sh`; `FLOCI_INIT_HOOKS_TIMEOUT_SECONDS=180` gives that hook room to finish before the healthcheck (which waits for the last Glue schema) gates the service's start.
 
 ---
 
 ## Testing strategy
 
 - **Unit** (`test/unit/`, no Docker) — one package per service/adapter under test (`user_service`, `availability_service`, `preferences_service`, `llm_context_service`, `provisioning_service`, `signature_erasure_service`, `validator`, `helpers`, `port`, `domain`, `events`, `cache`, `eventbus`, `handler`, `metrics`, `s3`, `postgres`, `requestctx`), each using `testify/mock` fakes of the relevant `core/port` interface. `make test-unit` runs this tree alongside the white-box internal tests below.
-- **White-box internal tests** (`TEST_INTERNAL_PKGS` in the Makefile: `internal/adapter/inbound/http`, `internal/adapter/outbound/eventbus`, `internal/adapter/outbound/postgres`, `internal/adapter/outbound/s3`, `internal/core/service`) — package-internal tests colocated with the code they cover, needing no Docker (e.g. `asyncapi_test.go`, `ratelimit_test.go`, `scan_helpers_test.go`, `reset_one_row_test.go`).
+- **White-box internal tests** (`TEST_INTERNAL_PKGS := ./internal/... ./cmd/...` in the Makefile) — package-internal tests colocated with the code they cover, needing no Docker (e.g. `asyncapi_test.go`, `ratelimit_test.go`, `scan_helpers_test.go`, `reset_one_row_test.go`, the consumer tests, `cmd/server/env_test.go`, `cmd/reconciler/push_test.go`). The wildcard means a new package's tests run without editing the Makefile.
 - **Postgres / RLS** (`test/postgres/`, testcontainers-go, real PG, full migration suite, `-tags=integration`):
   - RLS fail-closed cases (`rls_test.go`) — same-tenant reads succeed, cross-tenant reads/writes return not-found, missing GUC fails closed.
   - `TestRLSForceEnabledOnTenantTables` / `TestAppRoleLacksBypassRLS` — durable schema checks against `pg_class.relrowsecurity`/`relforcerowsecurity` and `pg_roles`, not just behavioral RLS assertions, so a future migration that silently drops `FORCE ROW LEVEL SECURITY` or grants `BYPASSRLS` to the app role is caught even though `ENABLE ROW LEVEL SECURITY` alone would still pass the behavioral tests.
   - `outbox_pgbouncer_test.go` — exercises `eventbus.Publisher.Enqueue` with `PGBouncerMode: true` (`pgx.QueryExecModeSimpleProtocol`), the one protocol mode `test/fixtures/db.go`'s default (`PGBouncerMode: false`, extended protocol) does not cover — the class of bug this catches is a JSONB column silently encoded via `fmt.Sprintf("%v", ...)` under simple-protocol mode instead of proper binary encoding.
-  - `processed_events_repository_test.go` — SQS consumer idempotency-ledger behavior.
+  - `inbox_test.go` — platform-events `inbox.Store`/`inbox.Handler` against the migrated `processed_events` schema (dedup, per-consumer independence, prune).
 - **Integration** (`test/integration/`, `-tags=integration`, real Postgres): repository-level tests — `user_repository_test.go`, `availability_repository_test.go`, `preferences_repository_test.go`, `outbox_publisher_test.go`, `idempotency_test.go` — plus dedicated coverage-gap files (`coverage_gaps_test.go`, `repo_error_paths_test.go`, `syspool_coverage_test.go`) exercising less-common branches (scan errors, `sysPool` fallback paths) not otherwise reachable from the main flow tests.
-- **E2E** (`test/e2e/`, `-tags=e2e`, requires Docker + LocalStack for SNS/SQS/S3): full-stack tests against a real server process — `TestE2E_UserLifecycle`, `TestE2E_RLSCrossTenantIsolation`, `TestE2E_PatchIdentity_OverrideFlags`, `TestE2E_All18APIs_1By1_WithSQSVerification` (every HTTP endpoint driven through a real `httptest.Server`, each expected outbound event polled off its actual SQS queue one API at a time), and the event-publishing suite (`TestE2E_EventPublishing_OutboxPipeline`/`_GlueEncoding`/`_OutboxSubjectAndActor`/`_FullPipeline`, `TestE2E_SNSFilterPolicies_QueueRouting`, `TestE2E_DLQ_PoisonMessage_E2E13`). The DLQ test accounts for LocalStack evaluating a queue's `RedrivePolicy` lazily — only when a receive is next attempted against the source queue — unlike real AWS SQS's background sweep. Any test wiring its own `outbox.Runner` against LocalStack must explicitly set `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (`t.Setenv`) — without them the AWS SDK's default credential chain falls through to EC2 IMDS and every publish times out, which is exactly how `TestE2E_All18APIs_1By1_WithSQSVerification` failed before this was added. Wired into CI (`validate-test.yml`'s `test` job, `make test-e2e`) as of the e2e-CI-wiring change — previously local-only.
+- **E2E** (`test/e2e/`, `-tags=e2e`, requires Docker; floci testcontainer for S3/SNS/SQS/Glue): full-stack tests against a real server process — `TestE2E_UserLifecycle`, `TestE2E_RLSCrossTenantIsolation`, `TestE2E_PatchIdentity_OverrideFlags`, `TestE2E_All18APIs_1By1_WithSQSVerification` (every HTTP endpoint driven through a real `httptest.Server`, each expected outbound event polled off its actual SQS queue one API at a time), and the event-publishing suite (`TestE2E_EventPublishing_OutboxPipeline`/`_GlueEncoding`/`_OutboxSubjectAndActor`/`_FullPipeline`, `TestE2E_SNSFilterPolicies_QueueRouting`, `TestE2E_DLQ_PoisonMessage_E2E13`). The DLQ test accounts for floci evaluating a queue's `RedrivePolicy` lazily — only when a receive is next attempted against the source queue — unlike real AWS SQS's background sweep. Any test wiring its own `outbox.Runner` against floci must explicitly set `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (`t.Setenv`) — without them the AWS SDK's default credential chain falls through to EC2 IMDS and every publish times out, which is exactly how `TestE2E_All18APIs_1By1_WithSQSVerification` failed before this was added. Wired into CI (`validate-test.yml`'s `test` job, `make test-e2e`) as of the e2e-CI-wiring change — previously local-only.
+- **Observability standard** — `internal/adapter/outbound/metrics/standard_test.go` (production registration order: no platform-events/pgcommon collector refused, `version` only on `platform_build_info`, scrape passes `obsregistry.Validate`; with `METRICS_SCRAPE_OUT` it writes the scrape `make metrics-lint` feeds to platform-gincommon's `metricslint`), `cmd/reconciler/push_test.go` (Pushgateway grouping), and `fixtures.InitMetrics()` — the one gincommon identity every test binary uses.
 - **Smoke** (`make test-smoke`, CI only, `.github/scripts/smoke-tests.sh`) — inspects the CI-built image (`/healthz` 200) without making an HTTP request against a live deployment; builds the image locally first when run outside CI.
 
 Coverage is measured over `./internal/...` and `./pkg/...` only (`-coverpkg`), merged across the unit, postgres, and integration suites (`scripts/merge_coverage.py`, max-count-per-block strategy across the three profiles) into one `coverage.out`. The CI gate (`coverage-gate.sh`) fails the build below **95%** combined statement coverage. E2E runs as its own CI gate (`make test-e2e`, no `-coverpkg`) — it must still pass, it simply doesn't contribute to this percentage. `make test` runs unit + postgres + integration in parallel for local development (~60 s wall-clock vs. ~120 s sequential); `make test-ci` additionally runs with `-race` and coverage-gates — used by `make ci`.
@@ -1127,19 +1433,22 @@ STRIDE analysis of `iam-user-profile`. Threats marked **External** are dependenc
 | STRIDE | Threat | Component | Mitigation |
 |--------|--------|-----------|------------|
 | **Spoofing** | Forged SQS message bypasses tenant scope | SQS consumer | `aws:SourceArn` condition on SQS resource policy; SNS Signature V1 for HTTP/S endpoints |
-| **Spoofing** | Caller impersonates another tenant via crafted identity header | HTTP inbound | `GUCBridgeMiddleware` extracts identity from Keycloak-validated JWT claims via `gincommon`; raw headers are never used as identity |
-| **Tampering** | Direct PostgreSQL write bypasses RLS and tenant isolation | PostgreSQL | DB access restricted to service VPC; per-role credentials; RLS `FORCE` policies (only `SUPERUSER` can bypass, and the app role is not a superuser) |
+| **Spoofing** | Caller impersonates another user or tenant via crafted identity headers | HTTP inbound | **External (accepted infrastructure dependency):** the shared Envoy Gateway removes any client-supplied `x-user-id`, `x-tenant-id` and `x-tenant-roles` headers and sets them from validated JWT claims (`jwt_authn` + `ext_authz` / claim-to-header mapping) before forwarding. This service performs no JWT validation: it trusts those headers, and `RequireAuth` only validates their presence and shape. |
+| **Elevation of Privilege** | External caller reaches an internal (`iam-system`) route | HTTP inbound | Defence in depth on top of the gateway control: the HTTPRoute matches `/api/v1/internal` with no backend (`ingress.blockedPathPrefixes`), so internal routes are not reachable through the gateway; every internal route also requires the `iam-system` role (`RequireSystemRole` + a per-handler check); NetworkPolicy limits in-cluster ingress |
+| **Tampering** | Direct PostgreSQL write bypasses RLS and tenant isolation | PostgreSQL | DB access restricted to service VPC; per-role credentials; RLS `FORCE` policies (only `SUPERUSER`/`BYPASSRLS` roles bypass; the app role is `NOSUPERUSER NOBYPASSRLS`, verified by `checkPoolRoles` at startup) |
 | **Tampering** | Corrupt or type-confused Valkey entry causes wrong data to be served | Valkey cache | Defensive decode: corrupt entries are evicted on unmarshal failure and re-read from DB; a `Warn` is emitted through the injected `port.Logger` (gincommon-backed) |
-| **Repudiation** | Write mutation with no auditable actor | All write paths | `actor` field (caller UUID or `"iam-system"` for background workers) in every `DomainEvent` via `platform-events v1.3.0 WithActor`; outbox provides an immutable per-tenant event log |
+| **Repudiation** | Write mutation with no auditable actor | All write paths | `actor` field (caller UUID or `"iam-system"` for background workers) in every `DomainEvent` via platform-events/v2 `events.WithActor`; outbox provides an immutable per-tenant event log |
 | **Information Disclosure** | Cross-tenant row read | PostgreSQL | RLS `tenant_isolation` policy on every table; GUC injection on every pool connection |
 | **Information Disclosure** | PII leaked through validation error logs | HTTP handlers | `respondValidationErrors` logs `field` + `code` only; the submitted value is never logged |
-| **Information Disclosure** | Presigned S3 URL intercepted | Signature workflow | URL TTL 300 s; URL not persisted in DB or cache; HTTPS enforced at the S3 bucket level |
+| **Information Disclosure** | Presigned S3 URL intercepted | Signature workflow | URL lifetime `S3_PRESIGN_EXPIRY_SECONDS` (30–900, default 300); GET pinned to the confirmed version; URL not persisted in DB or cache; HTTPS enforced at the S3 bucket level |
+| **Elevation of Privilege** | In-cluster pod calls the API directly with forged identity headers | HTTP inbound | NetworkPolicy admits only the gateway and the `networkPolicy.internalCallers` allow-list (default `iam-event-consumer`, `iam-delegation`, `iam-org-membership`) on the API port — never `podSelector: {}` |
 | **Denial of Service** | Outbox runner goroutine starves API handlers under CPU spike | In-process runner | `OUTBOX_BATCH_SIZE` caps per-cycle work; HPA scales replicas on RPS; escalation: extract runner to a separate worker deployment |
 | **Denial of Service** | Valkey unavailability cascades to DB overload | Cache layer | Cache failure is non-fatal; all reads fall through to PostgreSQL; short TTL self-heals on recovery |
 | **Elevation of Privilege** | Non-HTTP code path (SQS consumer, cron) calls tenant-scoped repo without GUC context | Background workers | `pgcommon.GUCSetFromContext` guardrail check before any tenant-scoped repo call; `ResetExpiredOOO`/`ActivatePendingOOOAtomic` (repo) are the only sanctioned bypasses (both use `sysPool`); service-layer `SweepExpiredOOO`/`ActivatePendingOOO` wrap them |
 | **Elevation of Privilege** | Consumer treats event payload as authorization grant | Downstream consumers | Consumer contract (see § above): events are informational; consumers must re-read authoritative state before decision-critical access changes |
 
 **Out of scope (platform controls):**
+- Identity-header integrity at the edge — the shared Envoy Gateway strips client-supplied `x-user-id` / `x-tenant-id` / `x-tenant-roles` and derives them from validated JWT claims (accepted infrastructure dependency, LLD §10.2)
 - JWT issuance, MFA, Keycloak session management — owned by `iam-keycloakclient`
 - Role assignments — owned by Org & Membership Service; delegation grants — owned by the Delegation Service
 - AWS account-level IAM, VPC, and SNS topic policies — owned by platform infrastructure
@@ -1148,7 +1457,7 @@ STRIDE analysis of `iam-user-profile`. Threats marked **External** are dependenc
 
 ## Developer tools
 
-Two API documentation viewers are registered in `cmd/server/main.go` when `APP_ENV != "production"`. Both use the BCBP Solutions brand theme (purple→magenta→red gradient, Poppins font, dark/light mode toggle). Neither viewer imports from `core/` — they are pure inbound adapters.
+Two API documentation viewers are registered in `cmd/server/main.go` when `APP_ENV != "prod"`. Both use the BCBP Solutions brand theme (purple→magenta→red gradient, Poppins font, dark/light mode toggle). Neither viewer imports from `core/` — they are pure inbound adapters.
 
 | Handler | File | Route | Purpose |
 |---------|------|-------|---------|

@@ -11,7 +11,7 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/eventschema"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/glueformat"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/pkg/events"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
 	"github.com/aws/aws-sdk-go-v2/service/glue"
 	gluetypes "github.com/aws/aws-sdk-go-v2/service/glue/types"
 )
@@ -27,10 +27,9 @@ import (
 // applied transiently by the SNS publisher immediately before publish.
 //
 // The Glue wire-format header itself (prepend/strip) lives in
-// internal/glueformat, not here — the inbound SQS consumer needs the same
-// header-stripping logic (glueformat.DecodeCodec) to decode messages
-// published by other services, and adapters_inbound may not import this
-// outbound adapters_outbound package (go-arch-lint).
+// internal/glueformat. The inbound SQS consumer decodes other services'
+// Glue-framed messages with platform-events' events.GlueDecodeCodec, which
+// reads the same header.
 
 // GlueCodec prepends the AWS Glue Schema Registry wire-format header to each payload:
 //

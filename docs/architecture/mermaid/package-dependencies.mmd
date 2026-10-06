@@ -16,13 +16,16 @@ graph LR
     prefs_svc(["core/service — PreferencesService"])
     llm_svc(["core/service — LLMContextService"])
     prov_svc(["core/service — ProvisioningService"])
+    sig_svc(["core/service — SignatureErasureService"])
     validator(["core/service — validator.go"])
 
     port(["core/port"])
     domain(["core/domain"])
     eventschema(["internal/eventschema"])
+    glueformat(["internal/glueformat\nGlue header prepend/strip"])
     requestctx(["pkg/requestctx"])
     api(["api\nAsyncAPISpec []byte — go:embed asyncapi.yaml"])
+    swag(["docs/swagger\nswaggo spec — blank import"])
 
     main        --> http_h
     main        --> consumer
@@ -36,6 +39,10 @@ graph LR
     main        --> prefs_svc
     main        --> llm_svc
     main        --> prov_svc
+    main        --> domain
+    main        --> port
+    main        --> eventschema
+    main        --> swag
 
     http_h      --> user_svc
     http_h      --> avail_svc
@@ -49,10 +56,18 @@ graph LR
     http_h      --> api
 
     consumer    --> prov_svc
+    consumer    --> avail_svc
+    consumer    --> port
+    consumer    --> domain
+    consumer    --> metrics
 
     reconciler  --> postgres
     reconciler  --> s3
     reconciler  --> metrics
+    reconciler  --> sig_svc
+    reconciler  --> port
+    sig_svc     --> port
+    sig_svc     --> domain
 
     user_svc    --> port
     user_svc    --> domain
@@ -72,7 +87,10 @@ graph LR
     valkey      --> port
     eventbus    --> port
     eventbus    --> eventschema
+    eventbus    --> glueformat
+    eventbus    --> domain
     s3          --> port
+    s3          --> domain
     http_h      --> metrics
 
     port        --> domain

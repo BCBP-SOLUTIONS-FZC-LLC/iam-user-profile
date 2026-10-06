@@ -12,7 +12,7 @@ info:
       byte 1     : compression    (0x00 = none)
       bytes 2-17 : schema version UUID (big-endian)
 
-    Glue registry : iam-user-events  (ap-south-1, JSON data format)
+    Glue registry : iam-events — shared by the IAM services (GLUE_REGISTRY_NAME; ap-south-1, JSON data format)
     Schemas       : one per event type, named by the PascalCase event type string
                     itself (e.g. UserProvisioned) — no translation layer. The
                     same PascalCase string is the Glue registry schema name AND
@@ -48,9 +48,9 @@ info:
       2. Confirm schema-registry.yml registered THIS commit's schemas (the error
          names the schema); a definition that differs from every registered
          version won't resolve.
-      3. Verify the pod IAM role has glue:GetSchemaByDefinition on GLUE_REGISTRY_ARN.
+      3. Verify the pod IAM role has glue:GetSchemaByDefinition on the Glue registry ARN (deploy/iam/policy.json).
       4. Fix the root cause — the pod will recover automatically on the next restart.
-    Alert on outbox_dead_letters_total for events that fail after a successful startup.
+    Alert on platform_dlq_messages_total{operation="outbox_publish"} for events that fail after a successful startup.
 
     ── Message Size Limit ───────────────────────────────────────────────────────
     SNS hard limit: 256 KB per message (total wire size including the 18-byte Glue
@@ -72,6 +72,7 @@ info:
     Payload budget guidance (per event type):
       • UserProvisioned         — fields are small strings; size is not a concern.
       • UserUpdated             — changed_fields is a bounded string array; size is not a concern.
+      • UserStatusChanged       — three fields (user_id + previous/new status); size is not a concern.
       • UserAvailabilityChanged — bounded; size is not a concern.
       • UserDeleted             — two fields (user_id + deleted_at); size is not a concern.
 
@@ -272,7 +273,7 @@ servers:
     protocol: sns
     description: |
       AWS SNS in ap-south-1. Topic ARN is configured via the SNS_TOPIC_ARN env var.
-      Pod IAM role requires on GLUE_REGISTRY_ARN:
+      Pod IAM role requires on the Glue registry ARN (deploy/iam/policy.json):
         glue:GetRegistry, glue:GetSchema, glue:GetSchemaVersion, glue:QuerySchemaVersionMetadata
       Schema registration (glue:CreateSchema, glue:RegisterSchemaVersion) is CD-only.
     security:
@@ -289,7 +290,7 @@ servers:
       SQS queue for the Audit Log consumer.
       Queue: user-audit-q  |  DLQ: user-audit-q-dlq  (maxReceiveCount=5)
       Owned and managed by: Audit Log Service
-      SNS subscription filter: no filter (subscribes to all four event types)
+      SNS subscription filter: no filter (subscribes to all five event types)
     security:
       - $ref: '#/components/securitySchemes/iamRole'
 
@@ -325,7 +326,10 @@ servers:
       SQS queue for the Delegation Service delegate-disabled cascade consumer.
       Queue: delegation-cascade-q  |  DLQ: delegation-cascade-q-dlq  (maxReceiveCount=5)
       Owned and managed by: Delegation Service (iam-delegation)
-      SNS subscription filter: EventType = UserStatusChanged
+      SNS subscription filter: EventType IN [UserUpdated, UserStatusChanged] during the
+        cutover to UserStatusChanged (iam-delegation main reacts to UserUpdated{status},
+        its UserStatusChanged consumer is not yet deployed everywhere); target state is
+        EventType = UserStatusChanged.
         (Delegation ends any active delegation where the disabled user is the delegate,
          emitting DelegationEnded with ended_reason=delegate_disabled — LLD §8.8.16,
          Bug 2/DLG-D26, rev 0.44)
@@ -466,7 +470,7 @@ channels:
       Audit Log         user-audit-q         user-audit-q-dlq         (all event types)
       AuthZ Enrichment  user-authz-q         user-authz-q-dlq         UserUpdated, UserAvailabilityChanged, UserDeleted
       Workflow Service  user-wf-q            user-wf-q-dlq            UserAvailabilityChanged, UserDeleted
-      Delegation Svc    delegation-cascade-q delegation-cascade-q-dlq UserStatusChanged (precise SNS-level filter — no consumer-side guard needed)
+      Delegation Svc    delegation-cascade-q delegation-cascade-q-dlq UserStatusChanged (+ UserUpdated during the cutover)
 
       All queues: maxReceiveCount=5, standard (non-FIFO).
       See servers.sqsAuditLog / sqsAuthZEnrichment / sqsWorkflowService and the
@@ -500,6 +504,8 @@ channels:
         $ref: '#/components/messages/UserProvisioned'
       UserUpdated:
         $ref: '#/components/messages/UserUpdated'
+      UserStatusChanged:
+        $ref: '#/components/messages/UserStatusChanged'
       UserAvailabilityChanged:
         $ref: '#/components/messages/UserAvailabilityChanged'
       UserDeleted:
@@ -515,13 +521,15 @@ channels:
     servers:
       - $ref: '#/servers/sqsAuditLog'
     description: |
-      SQS queue subscribed to all four event types. Audit Log archives every
+      SQS queue subscribed to all five event types. Audit Log archives every
       IAM user event for 7-year compliance retention (HLD §13.3).
     messages:
       UserProvisioned:
         $ref: '#/components/messages/UserProvisioned'
       UserUpdated:
         $ref: '#/components/messages/UserUpdated'
+      UserStatusChanged:
+        $ref: '#/components/messages/UserStatusChanged'
       UserAvailabilityChanged:
         $ref: '#/components/messages/UserAvailabilityChanged'
       UserDeleted:
@@ -607,7 +615,7 @@ channels:
     servers:
       - $ref: '#/servers/sqsDelegationCascade'
     description: |
-      SQS queue subscribed to UserStatusChanged only.
+      SQS queue subscribed to UserStatusChanged — and, during the cutover, UserUpdated.
       Owned and managed by the Delegation Service (iam-delegation).
       When a user's status transitions to "disabled", the Delegation Service ends
       any active delegation where that user is the delegate, emitting DelegationEnded
@@ -616,14 +624,23 @@ channels:
       workflow tasks. The UserStatusChanged payload carries previous_status and new_status
       so iam-delegation can react specifically to disable transitions without needing
       a consumer-side guard on changed_fields.
-      SNS subscription filter policy:
+      SNS subscription filter policy — cutover, then target:
+        { "EventType": ["UserUpdated", "UserStatusChanged"] }
         { "EventType": ["UserStatusChanged"] }
-      UserStatusChanged is emitted co-transactionally with UserUpdated whenever
-      status changes. Because it is a distinct event type, the SNS filter is
+      Either single filter loses the disabled-delegate cascade for one
+      iam-delegation build (each acks the other's event type as unknown);
+      EndForDisabledDelegate is idempotent, so receiving both is safe. Narrow
+      the filter only once every iam-delegation deployment consumes
+      UserStatusChanged.
+      UserStatusChanged is emitted in the same transaction as every status
+      transition — with UserUpdated for active <-> disabled, with UserDeleted
+      for -> deleted. iam-delegation acts on new_status=disabled only. Because it is a distinct event type, the SNS filter is
       precise — profile edits (phone, job_title, preferred_model, etc.) never
       produce UserStatusChanged, so they are dropped at the SNS level before
       reaching this queue. No consumer-side guard is needed in iam-delegation.
     messages:
+      UserUpdated:
+        $ref: '#/components/messages/UserUpdated'
       UserStatusChanged:
         $ref: '#/components/messages/UserStatusChanged'
     bindings:
@@ -778,7 +795,7 @@ operations:
         The platform-events outbox runner retries failed SNS publishes with
         exponential backoff (initial 1 s, doubles each attempt, capped at 5 min).
         Events that exhaust all retries are moved to the outbox_dead_letters table
-        and increment the outbox_dead_letters_total Prometheus counter. Alert on
+        and increment the platform_dlq_messages_total{operation="outbox_publish"} Prometheus counter. Alert on
         this counter so dead-lettered events are investigated promptly.
 
       SNS → SQS subscriber:
@@ -852,6 +869,7 @@ operations:
     messages:
       - $ref: '#/channels/iamUserEvents/messages/UserProvisioned'
       - $ref: '#/channels/iamUserEvents/messages/UserUpdated'
+      - $ref: '#/channels/iamUserEvents/messages/UserStatusChanged'
       - $ref: '#/channels/iamUserEvents/messages/UserAvailabilityChanged'
       - $ref: '#/channels/iamUserEvents/messages/UserDeleted'
 
@@ -871,13 +889,14 @@ operations:
     description: |
       Consumer: Audit Log Service
       Queue   : user-audit-q  |  DLQ: user-audit-q-dlq
-      Filter  : none — subscribes to all four event types
+      Filter  : none — subscribes to all five event types
       Purpose : Append-only compliance archival. Every IAM user event is stored
                 with strict tenant-scoped RLS isolation (HLD §5.7, §13.3).
       Idempotency key: (id, consumer="audit-log") in processed_events.
     messages:
       - $ref: '#/channels/auditLogQueue/messages/UserProvisioned'
       - $ref: '#/channels/auditLogQueue/messages/UserUpdated'
+      - $ref: '#/channels/auditLogQueue/messages/UserStatusChanged'
       - $ref: '#/channels/auditLogQueue/messages/UserAvailabilityChanged'
       - $ref: '#/channels/auditLogQueue/messages/UserDeleted'
 
@@ -977,11 +996,11 @@ operations:
       Offboarding an N-user tenant therefore emits N UserDeleted plus 0..N
       UserAvailabilityChanged — at most 2N events (LLD §8.7a, rev 0.54).
 
-      Idempotency key: (id, consumer="user_event_consumer") in processed_events —
-      the same consumer name this service's one inbound SQS consumer always
-      uses (internal/adapter/outbound/postgres/processed_events_repository.go's
-      consumerName is hardcoded, not per-event-type, since today it is the only
-      consumer this service has; see that file's own doc comment).
+      Idempotency key: (id, consumer="user_event_consumer") in processed_events,
+      recorded by platform-events' inbox (inbox.Handler over an inbox.Store for
+      that consumer name) after the handler succeeds. The envelope id must be a
+      UUID; anything else is retried and then forwarded to the queue's DLQ
+      (platform-events WithDLQForwarding at SQS_MAX_RECEIVE_COUNT).
     messages:
       - $ref: '#/channels/tenantOffboardedQueue/messages/TenantOffboarded'
 
@@ -1009,24 +1028,28 @@ operations:
       succeeded. The two paths are fully idempotent: if DEL-6 already cleared the
       pointer, ClearDelegatePointer is a no-op.
 
-      On receipt of DelegationEnded:
-        1. Validate envelope id (UUID) and tenant_id — malformed fields are logged
-           and acked without retry (nilerr: re-delivery cannot fix a structurally
-           bad message).
-        2. Dedup on (id, consumer="delegation_events_consumer") in processed_events —
-           skip (ack) if already applied.
-        3. Parse delegator_id from payload.
+      On receipt of DelegationEnded (platform-events inbox.Handler over the
+      processed_events ledger, consumer="delegation_events_consumer"):
+        1. Envelope id must be a UUID — otherwise the message is returned as an
+           error, retried, and forwarded to the queue's DLQ at SQS_MAX_RECEIVE_COUNT
+           by platform-events WithDLQForwarding (it
+           cannot be deduplicated).
+        2. Dedup on (id, consumer) — skip (ack) if already recorded.
+        3. Validate tenant_id and parse delegator_id from payload — malformed
+           fields are logged and acked without retry (re-delivery cannot fix a
+           structurally bad message).
         4. Call AvailabilityService.ClearDelegatePointer(tenantID, delegatorID):
              a. Confirm delegator exists (ErrUserNotFound → log + ack, no-op).
              b. RunInTx: UPSERT user_availability SET delegate_id=NULL
                 (status/ooo_from/ooo_until/note preserved) + outbox.Enqueue
                 UserAvailabilityChanged.
              c. Post-commit: evict up:user:{tenant}:{id} and up:llmctx:{tenant}:{id}.
-        5. Mark processed_events in the same tx as step 4b.
+        5. Record the id in processed_events after step 4 succeeds (its own
+           transaction; a crash in between replays the idempotent step 4).
 
-      Non-DelegationEnded event types (forward-compat): acked via dedup.ackUnknown
-      (logs, increments iam_user_profile_unknown_event_acknowledged_total, marks
-      processed — unconditionally, no pre-check).
+      Non-DelegationEnded event types (forward-compat): acked via ackUnknown
+      (logs, increments iam_user_profile_unknown_event_acknowledged_total) and
+      recorded like any handled message.
     messages:
       - $ref: '#/channels/delegationEndedQueue/messages/DelegationEnded'
 
@@ -1043,8 +1066,8 @@ components:
       name: published
       description: |
         This service is the producer. Emitted onto the iam-user-events SNS topic
-        via the transactional outbox (LLD §7.3/§7.4); the four UserProvisioned /
-        UserUpdated / UserAvailabilityChanged / UserDeleted messages, the
+        via the transactional outbox (LLD §7.3/§7.4); the five UserProvisioned /
+        UserUpdated / UserStatusChanged / UserAvailabilityChanged / UserDeleted messages, the
         publishUserEvents send operation, and the downstream fan-out receive
         operations (Audit/AuthZ/Workflow — informational, documenting how other
         teams consume what this service publishes) all carry this tag.
@@ -1156,8 +1179,10 @@ components:
       name: UserStatusChanged
       title: User Status Changed
       summary: |
-        Emitted co-transactionally with UserUpdated whenever a user's status
-        field transitions. Carries previous_status and new_status.
+        Emitted in the same transaction as every change to a user's status:
+        with UserUpdated for active <-> disabled (PatchIdentity), with
+        UserDeleted for -> deleted (soft-delete, including a TenantOffboarded
+        scrub). Carries previous_status and new_status.
         delegation-cascade-q subscribes to this event type only — no consumer-side
         guard on changed_fields needed in iam-delegation.
       x-lifecycle:
@@ -1408,7 +1433,8 @@ components:
               branch on changed_fields values, not assume a full-record update.
             UserStatusChanged: >-
               A user's status field transitioned (active→disabled, disabled→active,
-              etc.). Emitted co-transactionally with UserUpdated when status changes.
+              → deleted). Emitted in the same transaction as UserUpdated (active ↔
+              disabled) or UserDeleted (→ deleted).
               Carries previous_status and new_status so consumers can react to the
               exact transition without inspecting UserUpdated.changed_fields.
               delegation-cascade-q subscribes to this event type only.
@@ -1453,7 +1479,7 @@ components:
           description: |
             Glue schema version UUID echoed from the 18-byte wire-format header
             (bytes 2–17). Uniquely identifies the exact schema definition in the
-            iam-user-events Glue registry that was used to validate this payload.
+            iam-events Glue registry that was used to validate this payload.
             Consumers can call glue:GetSchemaVersion with this UUID to retrieve
             the full JSON Schema definition.
             Absent when no Glue registry is configured (dev/test, NoopCodec).
@@ -1567,6 +1593,16 @@ components:
           properties:
             data:
               $ref: '#/components/schemas/UserUpdatedPayload'
+
+    UserStatusChangedEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelopeBase'
+        - type: object
+          required:
+            - data
+          properties:
+            data:
+              $ref: '#/components/schemas/UserStatusChangedPayload'
 
     UserAvailabilityChangedEnvelope:
       allOf:
@@ -1773,6 +1809,36 @@ components:
           description: |
             Display pointer to the designated delegate.
             Authoritative delegation grants are owned by the Delegation Service.
+
+    UserStatusChangedPayload:
+      type: object
+      required:
+        - user_id
+        - previous_status
+        - new_status
+      additionalProperties: true
+      description: |
+        Emitted in the same transaction as the write that changes users.status:
+        PatchIdentity (active <-> disabled, alongside UserUpdated) and the
+        soft-delete (-> deleted, alongside UserDeleted, including each user of a
+        TenantOffboarded scrub). previous_status always differs from new_status.
+        Provisioning never changes status, so it never emits this event.
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        previous_status:
+          type: string
+          enum:
+            - active
+            - disabled
+            - deleted
+        new_status:
+          type: string
+          enum:
+            - active
+            - disabled
+            - deleted
 
     UserDeletedPayload:
       type: object

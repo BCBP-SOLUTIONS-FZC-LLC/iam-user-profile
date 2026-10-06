@@ -9,6 +9,8 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 )
 
 // FieldError describes a single input validation failure.
@@ -371,11 +373,13 @@ func ValidateSignatureHash(field, v string) []FieldError {
 	return nil
 }
 
-// ValidateSignatureKey checks v starts with the tenant-scoped S3 prefix (<tenantID>/).
-func ValidateSignatureKey(field, v string, tenantID uuid.UUID) []FieldError {
-	prefix := tenantID.String() + "/"
-	if !strings.HasPrefix(v, prefix) {
-		return []FieldError{fe(field, "invalid_key", "object key must be scoped under the caller's tenant prefix")}
+// ValidateSignatureKey checks v is exactly the target user's signature key
+// (domain.SignatureObjectKey) — the key PresignPut issued. A tenant-prefix
+// check alone let a user confirm another user's object as their own, and a
+// later DELETE would then erase that other user's signature.
+func ValidateSignatureKey(field, v string, tenantID, userID uuid.UUID) []FieldError {
+	if v != domain.SignatureObjectKey(tenantID, userID) {
+		return []FieldError{fe(field, "invalid_key", "object key must be the key issued by the presign call for this user")}
 	}
 	return nil
 }

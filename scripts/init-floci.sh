@@ -2,7 +2,7 @@
 # Floci ready-hook — provisions the user-profile-signatures S3 bucket, the
 # iam-user-events SNS topic, this service's one inbound SQS queue, the
 # downstream fan-out queues owned by consuming services, and the Glue Schema
-# Registry + all 4 schemas. Runs automatically on container start via the
+# Registry + all 5 schemas. Runs automatically on container start via the
 # volume mount to /etc/floci/init/ready.d/.
 #
 #   S3 (LLD §8.7):
@@ -17,8 +17,10 @@
 #   - user-audit-q / -dlq         — Audit Log Service        (all event types)
 #   - user-authz-q / -dlq         — AuthZ Enrichment          filter: UserUpdated, UserAvailabilityChanged, UserDeleted
 #   - user-wf-q / -dlq            — Workflow Service          filter: UserAvailabilityChanged, UserDeleted
-#   - delegation-cascade-q / -dlq — Delegation Service        filter: UserStatusChanged
-#       precise SNS-level filter — only status transitions reach delegation-cascade-q
+#   - delegation-cascade-q / -dlq — Delegation Service        filter: UserUpdated + UserStatusChanged
+#       (transition: iam-delegation main consumes UserUpdated, its
+#       UserStatusChanged consumer is not merged yet — narrow to
+#       UserStatusChanged once every iam-delegation deployment has it)
 #
 #   INBOUND (this service consumes):
 #   - tenant-lifecycle-user-profile-q / -dlq — TenantOffboarded (GAP-02),
@@ -35,7 +37,7 @@
 #       here so the DelegationEventConsumer can be exercised locally (INFRA-2 fix).
 #
 #   GLUE SCHEMA REGISTRY (LLD §7.3.1):
-#   - iam-events registry — 4 schemas, one per published event type,
+#   - iam-events registry — 5 schemas, one per published event type,
 #     registered from the same JSON Schema Draft-07 files eventbus.GlueCodec
 #     ships, so GLUE_REGISTRY_NAME can stay set in docker-compose.yml and the
 #     app runs with the real Glue wire-format codec locally — floci includes
@@ -179,7 +181,7 @@ provision_queue "delegation-ended-user-profile-q"
 echo ""
 echo "==> Downstream subscribers (Audit, AuthZ, Workflow):"
 
-# Audit Log — all four event types, no filter (immutable audit trail)
+# Audit Log — all five event types, no filter (immutable audit trail)
 provision_subscriber "user-audit-q" ""
 
 # AuthZ Enrichment — needs to know about changes that affect authorization context
@@ -191,12 +193,15 @@ provision_subscriber "user-wf-q" \
   '{"EventType":["UserAvailabilityChanged","UserDeleted"]}'
 
 # Delegation Service — disabled-delegate cascade (INFRA-1 fix, DLG-D26 / Bug 2).
-# UserStatusChanged is emitted co-transactionally with UserUpdated whenever
-# status changes. delegation-cascade-q subscribes to UserStatusChanged only —
-# profile edits (phone, job_title, preferred_model, etc.) never produce this
-# event type, so SNS drops them before they reach the queue.
+# UserStatusChanged is emitted co-transactionally with every status change.
+# The filter carries BOTH types during the cutover: iam-delegation main reacts
+# to UserUpdated{status} and acks UserStatusChanged as unknown, its
+# feat/user-status-changed-cascade build does the reverse, and
+# EndForDisabledDelegate is idempotent — so the disabled-delegate cascade
+# holds whichever build is running. Either single filter would drop it for
+# one of them. Narrow to ["UserStatusChanged"] after the cutover.
 provision_subscriber "delegation-cascade-q" \
-  '{"EventType":["UserStatusChanged"]}'
+  '{"EventType":["UserUpdated","UserStatusChanged"]}'
 
 # ── Glue Schema Registry — registered LAST, deliberately ─────────────────────
 # The floci healthcheck (docker-compose.yml) polls for the last schema
@@ -220,11 +225,11 @@ echo "Floci init complete."
 echo ""
 echo "Resources:"
 echo "  S3 bucket    : user-profile-signatures"
-echo "  Glue registry: iam-events (4 schemas)"
+echo "  Glue registry: iam-events (5 schemas)"
 echo "  SNS topic    : $TOPIC_ARN"
 echo "  Inbound  q   : tenant-lifecycle-user-profile-q     (TenantOffboarded — from iam-realm-provisioner)"
 echo "  Inbound  q   : delegation-ended-user-profile-q     (DelegationEnded  — from iam-delegation)"
 echo "  Subscriber   : user-audit-q          (all events — no filter)"
 echo "  Subscriber   : user-authz-q          (UserUpdated, UserAvailabilityChanged, UserDeleted)"
 echo "  Subscriber   : user-wf-q             (UserAvailabilityChanged, UserDeleted)"
-echo "  Subscriber   : delegation-cascade-q  (UserStatusChanged — precise SNS-level filter)"
+echo "  Subscriber   : delegation-cascade-q  (UserUpdated + UserStatusChanged — cutover)"

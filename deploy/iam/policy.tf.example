@@ -1,6 +1,14 @@
-# Terraform snippet — attach the reference policy in deploy/iam/policy.json to
-# an IRSA role. This file is *illustrative*, not applied by the application.
-# Platform Terraform owns the authoritative version of this resource.
+# Terraform snippet — the service's two IRSA roles. This file is
+# *illustrative*, not applied by the application. Platform Terraform owns the
+# authoritative version of these resources.
+#
+# Two roles, least privilege per binary:
+#   iam-user-profile             — the API server (Deployment):
+#                                  deploy/iam/policy.json
+#   iam-user-profile-reconciler  — the signature-erasure CronJob:
+#                                  deploy/iam/reconciler-policy.json
+# The server can only upload/read signatures; only the reconciler can list
+# and delete object versions (GDPR erasure), and it has nothing else.
 
 # 1. Trust policy — the ServiceAccount `iam-user-profile` in namespace `iam`
 #    assumes this role via IRSA.
@@ -32,18 +40,111 @@ resource "aws_iam_role" "iam_user_profile" {
 # 2. Permission policy — templated from deploy/iam/policy.json.
 resource "aws_iam_policy" "iam_user_profile" {
   name = "iam-user-profile"
+  # templatefile fails on any placeholder in policy.json left unset, so every
+  # one is listed here.
   policy = templatefile("${path.module}/policy.json", {
-    signatures_bucket       = aws_s3_bucket.signatures.id
-    signatures_kms_key_arn  = aws_kms_key.signatures.arn
-    user_events_topic_arn   = aws_sns_topic.user_events.arn
-    user_profile_queue_arn  = aws_sqs_queue.user_profile.arn
-    glue_registry_arn       = aws_glue_registry.iam_user_events.arn
-    aws_region              = data.aws_region.current.name
-    aws_account_id          = data.aws_caller_identity.current.account_id
+    signatures_bucket              = aws_s3_bucket.signatures.id
+    signatures_kms_key_arn         = aws_kms_key.signatures.arn
+    user_events_topic_arn          = aws_sns_topic.user_events.arn
+    user_profile_queue_arn         = aws_sqs_queue.user_profile.arn
+    user_profile_queue_dlq_arn     = aws_sqs_queue.user_profile_dlq.arn
+    delegation_ended_queue_arn     = aws_sqs_queue.delegation_ended_user_profile.arn
+    delegation_ended_queue_dlq_arn = aws_sqs_queue.delegation_ended_user_profile_dlq.arn
+    glue_registry_arn              = aws_glue_registry.iam_user_events.arn
+    aws_region                     = data.aws_region.current.name
+    aws_account_id                 = data.aws_caller_identity.current.account_id
   })
 }
 
 resource "aws_iam_role_policy_attachment" "iam_user_profile" {
   role       = aws_iam_role.iam_user_profile.name
   policy_arn = aws_iam_policy.iam_user_profile.arn
+}
+
+# 3. Reconciler role — assumed only by the CronJob's own ServiceAccount
+#    (Helm: signatureErasure.serviceAccount, default name
+#    `<fullname>-reconciler`), never by the API server's.
+data "aws_iam_policy_document" "iam_user_profile_reconciler_trust" {
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.eks.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "${replace(aws_iam_openid_connect_provider.eks.url, "https://", "")}:sub"
+      values   = ["system:serviceaccount:iam:iam-user-profile-reconciler"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "${replace(aws_iam_openid_connect_provider.eks.url, "https://", "")}:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "iam_user_profile_reconciler" {
+  name               = "iam-user-profile-reconciler"
+  assume_role_policy = data.aws_iam_policy_document.iam_user_profile_reconciler_trust.json
+}
+
+resource "aws_iam_policy" "iam_user_profile_reconciler" {
+  name = "iam-user-profile-reconciler"
+  policy = templatefile("${path.module}/reconciler-policy.json", {
+    signatures_bucket         = aws_s3_bucket.signatures.id
+    signatures_replica_bucket = aws_s3_bucket.signatures_replica.id
+    aws_region                = data.aws_region.current.name
+    aws_account_id            = data.aws_caller_identity.current.account_id
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "iam_user_profile_reconciler" {
+  role       = aws_iam_role.iam_user_profile_reconciler.name
+  policy_arn = aws_iam_policy.iam_user_profile_reconciler.arn
+}
+
+# 4. Recommended (platform-owned): only the producer SNS topic may enqueue on
+#    each inbound queue. policy.json (v1.4) already denies the service itself
+#    sqs:SendMessage on these queues; this closes it for every other principal.
+data "aws_iam_policy_document" "tenant_lifecycle_queue" {
+  statement {
+    actions   = ["sqs:SendMessage"]
+    resources = [aws_sqs_queue.user_profile.arn]
+    principals {
+      type        = "Service"
+      identifiers = ["sns.amazonaws.com"]
+    }
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:SourceArn"
+      values   = [var.tenant_events_topic_arn] # iam.tenant.events (Realm Provisioner)
+    }
+  }
+}
+
+resource "aws_sqs_queue_policy" "tenant_lifecycle_queue" {
+  queue_url = aws_sqs_queue.user_profile.id
+  policy    = data.aws_iam_policy_document.tenant_lifecycle_queue.json
+}
+
+data "aws_iam_policy_document" "delegation_ended_queue" {
+  statement {
+    actions   = ["sqs:SendMessage"]
+    resources = [aws_sqs_queue.delegation_ended_user_profile.arn]
+    principals {
+      type        = "Service"
+      identifiers = ["sns.amazonaws.com"]
+    }
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:SourceArn"
+      values   = [var.delegation_events_topic_arn] # iam.delegation.events (Delegation Service)
+    }
+  }
+}
+
+resource "aws_sqs_queue_policy" "delegation_ended_queue" {
+  queue_url = aws_sqs_queue.delegation_ended_user_profile.id
+  policy    = data.aws_iam_policy_document.delegation_ended_queue.json
 }
