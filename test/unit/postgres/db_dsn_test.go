@@ -1,5 +1,5 @@
 // Package postgres_test — additional DSN construction tests.
-// Covers where the statement/lock timeouts live and NewOutboxPublisher construction,
+// Covers where the statement/lock timeouts live and fixtures.OutboxPublisher construction,
 // which complement the baseline cases already in db_test.go.
 package postgres_test
 
@@ -8,6 +8,7 @@ import (
 	"time"
 
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -46,12 +47,12 @@ func TestDSNFromEnv_DATABASE_URL_TakesPrecedence(t *testing.T) {
 	assert.Equal(t, "postgres://x:y@h:5432/d?sslmode=disable", pgadapter.DSNFromEnv())
 }
 
-// TestNewOutboxPublisher_NotNil verifies that NewOutboxPublisher returns a
+// TestNewOutboxPublisher_NotNil verifies that fixtures.NewOutboxPublisher returns a
 // non-nil publisher for any source string, including the empty string.
 func TestNewOutboxPublisher_NotNil(t *testing.T) {
 	cases := []string{"iam-user-profile", "test-source", ""}
 	for _, src := range cases {
-		pub := pgadapter.NewOutboxPublisher(src)
-		assert.NotNil(t, pub, "NewOutboxPublisher(%q) must not return nil", src)
+		pub := fixtures.NewOutboxPublisher(src)
+		assert.NotNil(t, pub, "fixtures.NewOutboxPublisher(%q) must not return nil", src)
 	}
 }
