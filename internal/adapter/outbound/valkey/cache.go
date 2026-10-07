@@ -67,13 +67,6 @@ func New(addr string) *Cache {
 	if opts.WriteTimeout == 0 {
 		opts.WriteTimeout = 50 * time.Millisecond
 	}
-	// Explicit pool size so go-redis doesn't silently grow connections under
-	// load. 20 covers typical request concurrency (HPA target: 70% CPU on 3–10
-	// replicas) with headroom; the tight timeouts above shed load before the
-	// pool becomes a bottleneck.
-	if opts.PoolSize == 0 {
-		opts.PoolSize = 20
-	}
 	return &Cache{client: redis.NewClient(opts)}
 }
 
