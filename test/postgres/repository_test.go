@@ -40,7 +40,7 @@ import (
 // out-of-band setup/verification SQL throughout this file.
 func sysPoolFrom(t *testing.T, ctx context.Context, rawPool *dbseed.Pool) *pgcommon.Pool {
 	t.Helper()
-	sysPool, err := pgcommon.NewPool(ctx, pgadapter.SystemPoolConfig(rawPool.Config().ConnString(), nil))
+	sysPool, err := pgcommon.NewPool(ctx, pgadapter.SystemPoolConfig(rawPool.DSN(), nil))
 	require.NoError(t, err)
 	t.Cleanup(sysPool.Close)
 	return sysPool

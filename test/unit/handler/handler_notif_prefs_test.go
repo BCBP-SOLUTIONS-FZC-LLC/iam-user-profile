@@ -645,7 +645,11 @@ func TestPutNotifPrefs_NP20_MissingUrgencyThreshold_Returns422(t *testing.T) {
 }
 
 // NP-21: Empty preferences array → 400 (binding min=1).
-func TestPutNotifPrefs_NP21_EmptyPreferencesArray_Returns400(t *testing.T) {
+// NP-21 (updated): Empty preferences array clears all preferences → 200.
+// min=0 is intentional: PUT [] means "I want system defaults for all event
+// types." A user must have the option to opt out of all custom notification
+// preferences without deleting their account.
+func TestPutNotifPrefs_NP21_EmptyPreferencesArray_ClearsPrefs_Returns200(t *testing.T) {
 	t.Parallel()
 	tenantID, userID, userRepo, _, _, _, h := newPrefsHandlerTestHarness(t)
 	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
@@ -659,7 +663,7 @@ func TestPutNotifPrefs_NP21_EmptyPreferencesArray_Returns400(t *testing.T) {
 		h.PutNotifPrefs,
 		body, "application/json",
 	)
-	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code, "NP-21: empty array must clear all preferences (200, not 400)")
 }
 
 // NP-22: Preferences array exceeds 50 items → 400 (binding max=50).

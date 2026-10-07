@@ -341,7 +341,7 @@ func TestTxRunner_RunInTx_WithEventsPublisher(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	seedUser(ctx, t, rawPool, tenantID, userID, "txrunner-events@example.com")
 
-	pub := pgadapter.NewOutboxPublisher("iam-user-profile")
+	pub := fixtures.NewOutboxPublisher("iam-user-profile")
 	txRunner := pgadapter.NewTxRunner(pool, pub)
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 

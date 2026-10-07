@@ -8,6 +8,78 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — production-readiness hardening (2026-10-07)
+
+- **Panic recovery** — Every background goroutine (`runOOOSweep`,
+  `runMaintenanceSweep`, RLS/provisional/signature-erasure exporters, both SQS
+  consumers, model fetcher, HTTP and metrics servers, outbox runner) now has
+  `defer goroutineRecover(name, log)` so a nil dereference or unexpected panic
+  does not crash the server process. The OOO sweep tick body is additionally
+  wrapped in a per-tick closure recovery so the ticker loop survives a single
+  bad tick without stopping all OOO processing until pod restart.
+
+- **Idempotency-Key required on provision** — `POST /internal/users` now
+  returns `400 invalid_idempotency_key` when the `Idempotency-Key` header is
+  absent or blank. A missing key previously silently disabled the atomic lock,
+  allowing concurrent duplicate provision calls to race the DB unique
+  constraint. Updated test helpers (`postProvisionUser`, `fireProvision`,
+  `serveHTTP`) to supply a UUID key; added
+  `TestProvisionUser_I00_EmptyIdempotencyKey_Returns400`.
+
+- **Outbox runner health in /readyz** — `/readyz` now returns unhealthy if the
+  outbox runner goroutine exits unexpectedly (non-context-cancelled). Previously
+  the pod stayed Ready while events queued without publishing.
+
+- **Swallowed cache errors logged** — `cache.Delete` calls on corrupt-entry
+  eviction in `availability_service.go` and `user_service.go` now log at `Warn`
+  instead of `_ = ...`. The idempotency lock release in `internal_handler.go`
+  logs at `Error` on failure (a failed release leaves the lock for 24 h).
+
+- **S3 and Glue OTel spans** — `PresignPut`, `PresignGet`, `ComputeHash`, and
+  `DeleteAllVersions` each start a child span under the
+  `iam-user-profile/s3` instrumentation scope. Glue `GetSchemaByDefinition`
+  calls during startup codec resolution are traced under `iam-user-profile/glue`.
+
+- **Cache hit/miss metrics** — Added `iam_user_profile_cache_hits_total` and
+  `iam_user_profile_cache_misses_total` Tier 3 counters labelled by operation
+  (`user`, `llmctx`, `sig`, `llmprefs`, `notif`). The Valkey adapter calls a
+  `port.CacheObserver` hooked in `cmd/server/main.go` after `metrics.Register()`.
+
+- **SQS queue-depth alert** — Added `IAMUserProfileQueueDepthHigh` to both
+  `deploy/monitoring/app-alerts.yml` and `deploy/helm/templates/prometheusrule.yaml`.
+  Fires when `platform_queue_depth > 100` for 5 minutes (requires
+  `SQS_QUEUE_DEPTH_INTERVAL` to be set; Helm default `60s` covers production).
+  Runbook entry added in `docs/observability/runbooks.md`.
+
+- **delegation_ended.json backward compatibility** — Removed `delegate_id`
+  from the `required` array. The consumer already handles its absence
+  (falls back to unconditional clear); marking it required would reject
+  messages from pre-field iam-delegation producers.
+
+- **OTEL endpoint warning** — `cmd/server/main.go` now logs a `Warn` at
+  startup when `OTEL_EXPORTER_OTLP_ENDPOINT` is unset in staging/prod so
+  operators notice dropped spans without waiting for a trace-less incident.
+
+- **Structured success logs** — `provisioning_service.go` now emits
+  `Info("user provisioned")`, `Info("user soft-deleted (gdpr erasure)")`, and
+  `Info/Warn("tenant scrub complete")` with `user_id`/`tenant_id` correlation
+  fields. `contextLogger` gained an `Info` method so success-path events are no
+  longer incorrectly logged at `Warn`.
+
+- **NetworkPolicy documented callers** — `deploy/helm/values.yaml`
+  `internalCallers` now includes commented-out example entries for the
+  RAG service and Tender/Approver workflow (LLD §10.2), with instructions
+  to un-comment per deployment target.
+
+- **FakeAvailabilityRepo.ActivatePendingOOOAtomic** — Added missing stub to
+  `test/fixtures/helpers.go` so unit tests for `ActivatePendingOOO` can use
+  the standard fake.
+
+- **Dependency updates** — Bumped 13 direct dependencies to latest minor/patch
+  versions; confirmed zero reachable vulnerabilities via `govulncheck`.
+
+---
+
 ### Fixed — schema registration never ran on `main`
 
 - The "Check schema freeze" step in `schema-registry.yml` (staging and

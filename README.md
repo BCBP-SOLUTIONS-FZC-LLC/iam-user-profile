@@ -170,7 +170,7 @@ iam-user-profile/
 │   └── lld/                           # Low-Level Design — the runtime contract in full
 ├── deploy/
 │   ├── helm/                          # Helm chart: Deployment, signature-erasure CronJob, ServiceMonitor (honorLabels), PrometheusRule; classic Ingress or Envoy Gateway HTTPRoute
-│   ├── monitoring/                    # README (incl. enabling RPS autoscaling), flat copies of the alert rules (app-alerts.yml — same 18 rules as the PrometheusRule), schema-registry alerts, prometheus-adapter HPA rule
+│   ├── monitoring/                    # README (incl. enabling RPS autoscaling), flat copies of the alert rules (app-alerts.yml — same 19 rules as the PrometheusRule), schema-registry alerts, prometheus-adapter HPA rule
 │   └── iam/                           # Reference IRSA policies — policy.json (server) + reconciler-policy.json (CronJob), v1.4 — Terraform snippet, rollout notes
 ├── .github/scripts/                   # CI scripts — incl. metricslint.sh, metrics-inventory.py, check-metric-naming.sh, metrics-registry-lint.sh (make metrics-lint)
 ├── scripts/                           # Local dev + build tooling only (governance lives in platform-schemagov)
@@ -1156,8 +1156,9 @@ Everything goes through the platform libraries and follows the Enterprise Platfo
 - **Metrics** on `METRICS_PORT` (9090) via `gincommon.MetricsHandler()`: gincommon (HTTP), platform-events (outbox, SNS/SQS, consumer lifecycle, DLQ, inbox duplicates), platform-pgcommon (`pool="default"` and `pool="system"`), and this service's registry-built Tier 2/3 collectors.
 - **Scraping:** the ServiceMonitor sets `honorLabels: true` so the app's `service` label is not overwritten by prometheus-operator's target label; the CronJob is never scraped and pushes to `PROMETHEUS_PUSHGATEWAY_URL` at the end of each run.
 - **RLS violations:** `iam_rls_violations_total` is exported every minute by claiming unexported `rls_violation_log` rows (`FOR UPDATE SKIP LOCKED`, stamped `exported_at`), so each row is counted exactly once across replicas and `sum()` over pods is the true count.
-- **Alerts:** 18 rules, identical in `deploy/monitoring/app-alerts.yml` and the Helm PrometheusRule, each with a `runbook` annotation; `service=` selectors use `APP_NAME`, never the release name.
-- **Traces:** `gincommon.InitTracingWithConfig` in both binaries; `db.query` spans via `gincommon.NewSpanTracer`; `OTEL_EXPORTER_OTLP_ENDPOINT=none` turns export off.
+- **Alerts:** 19 rules, identical in `deploy/monitoring/app-alerts.yml` and the Helm PrometheusRule, each with a `runbook` annotation; `service=` selectors use `APP_NAME`, never the release name. Includes `IAMUserProfileQueueDepthHigh` (fires when `platform_queue_depth > 100` for 5 min; requires `SQS_QUEUE_DEPTH_INTERVAL` to be set — Helm default `60s`).
+- **Traces:** `gincommon.InitTracingWithConfig` in both binaries; `db.query` spans via `gincommon.NewSpanTracer`; S3 operations (PresignPut/Get, ComputeHash, DeleteAllVersions) and Glue schema lookups emit their own spans under `iam-user-profile/s3` and `iam-user-profile/glue` instrumentation scopes; `OTEL_EXPORTER_OTLP_ENDPOINT=none` turns export off.
+- **Cache metrics:** `iam_user_profile_cache_hits_total{operation}` and `iam_user_profile_cache_misses_total{operation}` track Valkey read outcomes per key prefix (user/llmctx/sig/llmprefs/notif).
 - **CI:** `make metrics-lint` (also in `make ci` and Validate / Quality).
 
 ---

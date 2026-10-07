@@ -177,3 +177,17 @@ The two consumers: `tenant-lifecycle-user-profile-q` (`TenantOffboarded` → ten
 **Meaning.** Messages are received on a queue but none reached `processed` in 10 minutes.
 
 **Triage.** Handler panics or hangs (`platform_message_processing_duration_seconds`, `platform_message_timeouts_total`), Postgres unreachable, or a visibility timeout (`SQS_VISIBILITY_TIMEOUT`, 30 s) shorter than a tenant scrub so messages keep reappearing — a large tenant's `ScrubTenant` can exceed it; raise it or `SQS_CONCURRENCY` accordingly.
+
+### IAMUserProfileQueueDepthHigh
+
+`runbook: iam-user-profile/consumer-not-processing`
+
+**Meaning.** `platform_queue_depth` for one of the two inbound queues exceeds 100 messages for 5 minutes — the consumer is not receiving at all (stopped, crashed, not started) or is processing far slower than the publish rate.
+
+**Triage.**
+1. `kubectl get pods -l app.kubernetes.io/name=iam-user-profile` — confirm pods are running and Ready.
+2. Check logs for consumer-startup errors: `kubectl logs -l ... | grep -E "consumer|queue"`.
+3. Check that `SQS_QUEUE_URL` / `DELEGATION_EVENTS_QUEUE_URL` are set; an empty URL starts the idle consumer which never polls.
+4. Verify the SQS queue still exists and IAM allows `sqs:ReceiveMessage` (check for `AccessDenied` in logs).
+5. If `IAMUserProfileConsumerNotProcessing` also fires, the consumer IS running but handlers fail — follow that runbook.
+6. If queue depth keeps growing, consider raising `SQS_CONCURRENCY` or investigating upstream message rate spikes.

@@ -7,6 +7,18 @@ import (
 	"github.com/google/uuid"
 )
 
+// CacheObserver is an optional hook the Valkey adapter calls on every Get and
+// MGet outcome. Define it in port so the Valkey adapter can accept it without
+// importing the metrics adapter (which would violate Clean Architecture layer
+// rules). main.go wires the concrete implementation from metrics.CacheObserver.
+type CacheObserver interface {
+	// CacheHit records one cache read that found a live entry.
+	// op is the key-prefix/operation name (e.g. "user", "llmctx", "sig").
+	CacheHit(op string)
+	// CacheMiss records one cache read that found nothing (miss or tombstone).
+	CacheMiss(op string)
+}
+
 type Cache interface {
 	Get(ctx context.Context, key string) ([]byte, error)
 	MGet(ctx context.Context, keys []string) ([][]byte, error)

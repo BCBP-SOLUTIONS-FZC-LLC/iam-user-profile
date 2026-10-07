@@ -70,6 +70,8 @@ Registered for the `iam` domain but not emitted by this service: `iam_auth_event
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `iam_user_profile_availability_changes_total` | counter | `status` | Total number of availability status changes, by new status. |
+| `iam_user_profile_cache_hits_total` | counter | `operation` | Valkey reads that found a live entry, by operation (key-prefix: user, llmctx, sig, llmprefs, notif). |
+| `iam_user_profile_cache_misses_total` | counter | `operation` | Valkey reads that found nothing (cache miss or tombstone), by operation. |
 | `iam_user_profile_processed_events_duplicates_total` | counter | `consumer` | Inbound SQS messages skipped because event_id was already in processed_events. Authoritative alerting source until platform_duplicate_messages_total (Proposed) is ratified. |
 | `iam_user_profile_provisional_users_stale` | gauge | - | Number of provisional users older than the freshness threshold. |
 | `iam_user_profile_signature_erasure_failed_total` | counter | `error_reason` | Erasure reconciler attempts that failed. error_reason: list_error, delete_primary, delete_replica, clear_flag. |

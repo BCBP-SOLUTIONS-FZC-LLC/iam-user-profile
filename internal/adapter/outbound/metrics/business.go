@@ -105,6 +105,15 @@ var (
 	// (registry-shared, Proposed). platform-events' inbox increments it on a
 	// duplicate delivery; this package only holds the shared collector.
 	DuplicateMessages *prometheus.CounterVec
+
+	// CacheHits counts successful Valkey reads (live entry found), labelled by
+	// operation (key-prefix: user, llmctx, sig, llmprefs, notif).
+	CacheHits *prometheus.CounterVec
+
+	// CacheMisses counts Valkey reads that found nothing (cache miss or
+	// tombstone), labelled by operation. rate(hits)/rate(hits+misses) gives the
+	// hit ratio per operation.
+	CacheMisses *prometheus.CounterVec
 )
 
 // ObservabilityDomain is the `domain` const label value of every metric this
@@ -223,6 +232,14 @@ func registerServiceMetrics() {
 		"iam_user_profile_unknown_event_acknowledged_total",
 		"Inbound events with no handler registered — acknowledged without processing.",
 		"consumer", "event_type"))
+	CacheHits = must(gincommon.NewCounterVec(nil,
+		"iam_user_profile_cache_hits_total",
+		"Valkey reads that found a live entry, by operation (key-prefix: user, llmctx, sig, llmprefs, notif).",
+		"operation"))
+	CacheMisses = must(gincommon.NewCounterVec(nil,
+		"iam_user_profile_cache_misses_total",
+		"Valkey reads that found nothing (cache miss or tombstone), by operation.",
+		"operation"))
 }
 
 // rlsViolationTypes is the registry's fixed violation_type set for
@@ -239,6 +256,21 @@ func AddRLSViolations(violationType string, n float64) {
 		violationType = "other"
 	}
 	RLSViolations.WithLabelValues(violationType).Add(n)
+}
+
+// RecordCacheHit increments iam_user_profile_cache_hits_total for op. Called
+// by the port.CacheObserver implementation wired in cmd/server/main.go.
+func RecordCacheHit(op string) {
+	if CacheHits != nil {
+		CacheHits.WithLabelValues(op).Inc()
+	}
+}
+
+// RecordCacheMiss increments iam_user_profile_cache_misses_total for op.
+func RecordCacheMiss(op string) {
+	if CacheMisses != nil {
+		CacheMisses.WithLabelValues(op).Inc()
+	}
 }
 
 // prewarm initialises every bounded label combination so the first scrape
@@ -259,6 +291,10 @@ func prewarm() {
 	// internal/core/domain (arch rule: observability anyVendorDeps only).
 	for _, c := range []string{"user_event_consumer", "delegation_events_consumer"} {
 		ProcessedEventsDuplicates.WithLabelValues(c)
+	}
+	for _, op := range []string{"user", "llmctx", "sig", "llmprefs", "notif"} {
+		CacheHits.WithLabelValues(op)
+		CacheMisses.WithLabelValues(op)
 	}
 	for _, s := range []string{"available", "busy", "ooo"} {
 		AvailabilityChanges.WithLabelValues(s)

@@ -42,6 +42,7 @@ func TestProvisionUser_Success_201(t *testing.T) {
 		[]gin.HandlerFunc{withRC(uuid.New(), tenantID, "iam-system")},
 		h.ProvisionUser,
 		body, "application/json",
+		map[string]string{"Idempotency-Key": uuid.New().String()},
 	)
 	assert.Equal(t, http.StatusOK, w.Code)
 	var resp map[string]any
@@ -80,6 +81,7 @@ func TestProvisionUser_InvalidEmail_422(t *testing.T) {
 		[]gin.HandlerFunc{withRC(uuid.New(), tenantID, "iam-system")},
 		h.ProvisionUser,
 		body, "application/json",
+		map[string]string{"Idempotency-Key": uuid.New().String()},
 	)
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]any
@@ -224,6 +226,24 @@ func TestProvisionUser_I05_IdempotencyKeyExactly128Chars_Returns201(t *testing.T
 
 	w := fireProvision(t, h, uuid.New(), tenantID, body, key128, "")
 	assert.Equal(t, http.StatusOK, w.Code, "I-05: Exactly-128-char key must be accepted")
+}
+
+// I-00: Empty (blank) Idempotency-Key header → 400 (M-2 fix).
+// An absent key silently disables idempotency protection; the handler must
+// reject it so provision calls always opt into the atomic lock.
+func TestProvisionUser_I00_EmptyIdempotencyKey_Returns400(t *testing.T) {
+	t.Parallel()
+	h, _, _ := buildProvisionHandler(t)
+	tenantID, userID := uuid.New(), uuid.New()
+	body := minimalProvisionBody(t, userID, tenantID, "i00@example.com")
+
+	w := fireProvision(t, h, uuid.New(), tenantID, body, " ", "") // blank key
+	assert.Equal(t, http.StatusBadRequest, w.Code,
+		"I-00: blank Idempotency-Key must be rejected with 400")
+	var resp map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal(t, "invalid_idempotency_key", resp["code"],
+		"I-00: error code must be invalid_idempotency_key")
 }
 
 // GAP-1 / I-07: Idempotency-Key exactly 129 chars → 400.
@@ -566,6 +586,7 @@ func TestProvisionUser_DBUnavailable_Returns503(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(),
 		http.MethodPost, "/internal/users", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	r.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
@@ -610,6 +631,7 @@ func TestProvisionUser_VersionConflict_Returns409(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(),
 		http.MethodPost, "/internal/users", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	r.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusConflict, w.Code)
@@ -653,6 +675,7 @@ func TestProvisionUser_MetricsIncrement_Coverage98(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/users",
 		bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -891,6 +914,7 @@ func TestProvisionUser_WithUsername_NormalizesLowercase(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/users",
 		bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -916,6 +940,7 @@ func TestProvisionUser_WithDisplayName_ValidatesDisplayName(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/users",
 		bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -941,6 +966,7 @@ func TestProvisionUser_WithCredentials_Succeeds(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/users",
 		bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -966,6 +992,7 @@ func TestProvisionUser_WithSource_Validation(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/users",
 		bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
@@ -991,6 +1018,7 @@ func TestProvisionUser_WithDisplayName_ValidatesDisplayName99(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/users",
 		bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -1016,6 +1044,7 @@ func TestProvisionUser_WithJobTitle_ValidatesJobTitle99(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/users",
 		bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -1042,6 +1071,7 @@ func TestProvisionUser_DisplayName_TooLong_Returns422(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/users",
 		strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.True(t, w.Code == http.StatusBadRequest || w.Code == http.StatusUnprocessableEntity)
@@ -1067,6 +1097,7 @@ func TestProvisionUser_Username_Invalid_Returns422(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/users",
 		strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.NotEqual(t, http.StatusOK, w.Code)
@@ -1093,6 +1124,7 @@ func TestProvisionUser_JobTitle_TooLong_Returns422(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/users",
 		strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.True(t, w.Code == http.StatusBadRequest || w.Code == http.StatusUnprocessableEntity)
@@ -1347,6 +1379,7 @@ func TestPatchIdentity_WithDisplayNamePointer_ValidatesDisplayName(t *testing.T)
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPatch,
 		"/internal/users/"+userID.String()+"/identity", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -1376,6 +1409,7 @@ func TestPatchIdentity_WithJobTitle_ValidatesJobTitle(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPatch,
 		"/internal/users/"+userID.String()+"/identity", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -1405,6 +1439,7 @@ func TestPatchIdentity_EmptyDisplayName_SkipsValidation(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPatch,
 		"/internal/users/"+userID.String()+"/identity", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.NotEqual(t, http.StatusInternalServerError, w.Code)
@@ -1450,6 +1485,7 @@ func TestPatchIdentity_NoRC_Returns401Last(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPatch,
 		"/internal/users/"+uuid.New().String()+"/identity", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
@@ -1481,6 +1517,7 @@ func TestPatchIdentity_DisplayName_Validation(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPatch,
 		"/internal/users/"+userID.String()+"/identity", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.True(t, w.Code == http.StatusBadRequest || w.Code == http.StatusUnprocessableEntity)

@@ -90,7 +90,7 @@ All in `Validate / Quality` (`.github/workflows/validate-quality.yml`), and loca
 
 | Check | What it enforces |
 |---|---|
-| `check-metric-naming.sh` | Every collector in `business.go` is built with a gincommon constructor; `registerShared` builds only registry names; `registerServiceMetrics` builds only `iam_user_profile_*` names with the right suffixes |
+| `check-metric-naming.sh` | **(1) Codebase-wide:** no non-test Go file outside `internal/adapter/outbound/metrics/` uses `prometheus.New*` directly — every collector must be built with gincommon constructors so the `{domain, service, environment}` const labels are injected centrally. **(2) Metrics package:** every collector uses a gincommon constructor; `registerShared` builds only registry names (`platform_*` or domain-shared `iam_*`); `registerServiceMetrics` builds only `iam_user_profile_*` names with correct suffixes. **(3) Label vocabulary:** Tier 3 label names are snake_case and do not use prohibited high-cardinality patterns (`*_id`, `email`, `*_ip`). |
 | `metrics-registry-lint.sh` | No proposed Tier 1 candidate with a Tier 3 predecessor is queried by a live alert or recording rule |
 | `metricslint.sh` | platform-gincommon's `metricslint check` on a real scrape (registry compliance, label vocabulary, cardinality), with `-allow-proposed-owner platform-gincommon,platform-events,platform-pgcommon`; `metricslint refs deploy docs` (no removed or unregistered names in alerts or runbooks); the inventory in [`metric-registry.md`](metric-registry.md) matches the code |
 | `TestStandard_LibrariesShareRegistryCollectors` | Production registration order; no library collector refused; `version` only on `platform_build_info`; `obsregistry.Validate` passes |

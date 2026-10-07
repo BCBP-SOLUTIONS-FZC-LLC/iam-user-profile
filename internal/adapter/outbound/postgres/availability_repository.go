@@ -108,42 +108,20 @@ func (r *AvailabilityRepository) ResetExpiredOOO(ctx context.Context) ([]*domain
 		WHERE status = 'ooo' AND ooo_until IS NOT NULL AND ooo_until < now()
 		RETURNING user_id, tenant_id`
 
-	scanRows := func(rows pgx.Rows) ([]*domain.Availability, error) {
-		defer rows.Close()
-		var result []*domain.Availability
-		for rows.Next() {
-			a := &domain.Availability{Status: domain.AvailabilityAvailable}
-			if err := rows.Scan(&a.UserID, &a.TenantID); err != nil {
-				return nil, err
-			}
-			result = append(result, a)
-		}
-		return result, rows.Err()
-	}
-
-	// Use the privileged system pool when available so the sweep can touch all
-	// tenants' rows without being filtered by the per-tenant RLS policy.
+	// Prefer the privileged system pool so the sweep touches all tenants'
+	// rows without being filtered by the per-tenant RLS policy.
+	pool := r.pool
 	if r.sysPool != nil {
-		var result []*domain.Availability
-		err := withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
-			rows, err := tx.Query(ctx, q)
-			if err != nil {
-				return err
-			}
-			result, err = scanRows(rows)
-			return err
-		})
-		return result, err
+		pool = r.sysPool
 	}
-
 	var result []*domain.Availability
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, q)
-		if err != nil {
-			return err
-		}
-		result, err = scanRows(rows)
-		return err
+	err := withPool(ctx, pool, func(tx pgx.Tx) error {
+		var innerErr error
+		result, innerErr = queryAndDrain(
+			func() (scanRows, error) { return tx.Query(ctx, q) },
+			scanExpiredOOORows,
+		)
+		return innerErr
 	})
 	return result, err
 }

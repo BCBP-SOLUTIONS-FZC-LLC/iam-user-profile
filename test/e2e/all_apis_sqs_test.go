@@ -152,7 +152,7 @@ func TestE2E_All18APIs_1By1_WithSQSVerification(t *testing.T) {
 	// matches TestE2E_SNSFilterPolicies_QueueRouting's pattern; the runner's
 	// background polling has no request-scoped tenant GUC to inject.
 	runnerPool, err := pgcommon.NewPool(ctx, pgcommon.Config{
-		DSN: rawPool.Config().ConnString(),
+		DSN: rawPool.DSN(),
 	})
 	require.NoError(t, err, "must create runner pool")
 	defer runnerPool.Close()

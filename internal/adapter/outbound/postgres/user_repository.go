@@ -631,7 +631,7 @@ func (r *UserRepository) CountSignatureErasurePending(ctx context.Context) (int6
 	var n int64
 	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
-			SELECT COUNT(*) FROM users WHERE signature_erasure_pending = true`).Scan(&n)
+			SELECT COUNT(*)::bigint FROM users WHERE signature_erasure_pending = true`).Scan(&n)
 	})
 	return n, err
 }

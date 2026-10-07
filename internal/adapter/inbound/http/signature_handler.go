@@ -46,6 +46,7 @@ func NewSignatureHandler(users *service.UserService, store port.ObjectStore, cac
 // @Failure      403      {object}  ErrorResponse
 // @Failure      404      {object}  ErrorResponse  "user not found"
 // @Failure      409      {object}  ErrorResponse  "signature_erasure_pending — the previous signature is still being erased"
+// @Failure      415      {object}  ErrorResponse  "Content-Type must be application/json"
 // @Failure      422      {object}  ErrorResponse
 // @Failure      429      {object}  ErrorResponse
 // @Header       429      {integer} X-RateLimit-Limit     "Maximum requests per burst window"
@@ -127,6 +128,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 // @Failure      404      {object}  ErrorResponse  "user not found"
 // @Failure      409      {object}  ErrorResponse  "version_conflict, or signature_erasure_pending — the previous signature is still being erased"
 // @Failure      413      {object}  ErrorResponse  "uploaded object exceeds 1 MB limit"
+// @Failure      415      {object}  ErrorResponse  "Content-Type must be application/json"
 // @Failure      422      {object}  ErrorResponse  "input validation failed (hash format, or object_key is not the key issued by presign for this user)"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID

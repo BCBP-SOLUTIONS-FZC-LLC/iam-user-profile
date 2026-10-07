@@ -30,7 +30,7 @@ import (
 // out-of-band setup/verification SQL throughout this package.
 func sysPoolFrom(t *testing.T, ctx context.Context, rawPool *dbseed.Pool) *pgcommon.Pool {
 	t.Helper()
-	sysPool, err := pgcommon.NewPool(ctx, pgadapter.SystemPoolConfig(rawPool.Config().ConnString(), nil))
+	sysPool, err := pgcommon.NewPool(ctx, pgadapter.SystemPoolConfig(rawPool.DSN(), nil))
 	require.NoError(t, err)
 	t.Cleanup(sysPool.Close)
 	return sysPool
@@ -176,7 +176,7 @@ func TestAvailabilityRepository_ResetExpiredOOOAtomic_BeginTxError(t *testing.T)
 	// Build a second sysPool against the same live container, then close it —
 	// *pgcommon.Pool.NewPool pings at construction, so it must be built while
 	// still reachable; closing it afterward is what forces the error.
-	brokenSys, err := pgcommon.NewPool(ctx, pgcommon.Config{DSN: rawPool.Config().ConnString()})
+	brokenSys, err := pgcommon.NewPool(ctx, pgcommon.Config{DSN: rawPool.DSN()})
 	require.NoError(t, err)
 	brokenSys.Close()
 

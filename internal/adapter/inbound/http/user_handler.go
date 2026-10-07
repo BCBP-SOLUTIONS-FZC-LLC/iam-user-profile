@@ -204,6 +204,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 // @Header       200      {integer} X-RateLimit-Remaining "Remaining tokens in the current window"
 // @Header       200      {integer} X-RateLimit-Reset     "Unix timestamp when the bucket is fully replenished"
 // @Failure      400      {object}  ErrorResponse
+// @Failure      415      {object}  ErrorResponse  "Content-Type must be application/json"
 // @Failure      422      {object}  ErrorResponse
 // @Failure      429      {object}  ErrorResponse  "rate limited"
 // @Header       429      {integer} X-RateLimit-Limit     "Sustained requests per second per replica"
@@ -279,6 +280,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 // @Failure      400      {object}  ErrorResponse
 // @Failure      403      {object}  ErrorResponse
 // @Failure      409      {object}  ErrorResponse
+// @Failure      415      {object}  ErrorResponse  "Content-Type must be application/json"
 // @Failure      422      {object}  ErrorResponse  "input validation failed"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID

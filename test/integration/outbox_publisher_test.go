@@ -33,7 +33,7 @@ func TestOutboxPublisher_Enqueue_WritesRow(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	pub := pgadapter.NewOutboxPublisher("iam-user-profile")
+	pub := fixtures.NewOutboxPublisher("iam-user-profile")
 	evt := &domain.DomainEvent{
 		ID:         uuid.New().String(),
 		Type:       domain.EventUserProvisioned,
@@ -63,7 +63,7 @@ func TestOutboxPublisher_Enqueue_RollsBackWithTx(t *testing.T) {
 	defer cleanup()
 
 	tenantID, userID := uuid.New(), uuid.New()
-	pub := pgadapter.NewOutboxPublisher("iam-user-profile")
+	pub := fixtures.NewOutboxPublisher("iam-user-profile")
 	evt := &domain.DomainEvent{
 		ID:       uuid.New().String(),
 		Type:     domain.EventUserUpdated,
