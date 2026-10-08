@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"os"
 	"testing"
@@ -28,6 +29,9 @@ var sharedValkeyAddr string
 // TestMain starts one Valkey container for the entire integration_test package
 // and tears it down after all tests complete.
 func TestMain(m *testing.M) {
+	// flag.Parse must be called before testing.Short() or any flag access.
+	// The test binary does not parse flags before calling TestMain.
+	flag.Parse()
 	if testing.Short() {
 		os.Exit(m.Run()) // short mode: startValkey() will skip each test
 	}
