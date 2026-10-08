@@ -471,6 +471,10 @@ waitReady:
 			req.Header.Set("x-tenant-roles", "tenant_admin,iam-system")
 			req.Header.Set("x-roles", "tenant_admin,iam-system")
 			req.Header.Set("Content-Type", "application/json")
+			// POST /internal/users requires Idempotency-Key (added in M-2 fix).
+			if st.method == "POST" && st.endpointTemplate == "/api/v1/internal/users" {
+				req.Header.Set("Idempotency-Key", uuid.New().String())
+			}
 
 			resp, doErr := client.Do(req)
 			require.NoError(t, doErr)
