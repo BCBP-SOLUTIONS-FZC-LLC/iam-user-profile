@@ -152,7 +152,7 @@ func TestE2E_All18APIs_1By1_WithSQSVerification(t *testing.T) {
 	// matches TestE2E_SNSFilterPolicies_QueueRouting's pattern; the runner's
 	// background polling has no request-scoped tenant GUC to inject.
 	runnerPool, err := pgcommon.NewPool(ctx, pgcommon.Config{
-		DSN: rawPool.Config().ConnString(),
+		DSN: rawPool.DSN(),
 	})
 	require.NoError(t, err, "must create runner pool")
 	defer runnerPool.Close()
@@ -471,6 +471,10 @@ waitReady:
 			req.Header.Set("x-tenant-roles", "tenant_admin,iam-system")
 			req.Header.Set("x-roles", "tenant_admin,iam-system")
 			req.Header.Set("Content-Type", "application/json")
+			// POST /internal/users requires Idempotency-Key (added in M-2 fix).
+			if st.method == "POST" && st.endpointTemplate == "/api/v1/internal/users" {
+				req.Header.Set("Idempotency-Key", uuid.New().String())
+			}
 
 			resp, doErr := client.Do(req)
 			require.NoError(t, doErr)

@@ -183,7 +183,7 @@ func TestAvailabilityRepository_ResetExpiredOOO_SysPoolClosed(t *testing.T) {
 	// error. *pgcommon.Pool.NewPool pings at construction, so it must be
 	// built while still reachable — closing it afterward is what forces the
 	// error withPool then surfaces.
-	closedPool, err := pgcommon.NewPool(ctx, pgcommon.Config{DSN: rawPool.Config().ConnString()})
+	closedPool, err := pgcommon.NewPool(ctx, pgcommon.Config{DSN: rawPool.DSN()})
 	require.NoError(t, err)
 	closedPool.Close()
 

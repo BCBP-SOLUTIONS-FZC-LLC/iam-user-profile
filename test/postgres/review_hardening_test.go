@@ -280,7 +280,7 @@ func TestPoolRolePosture_DetectsReadOnlySystemRole(t *testing.T) {
 	require.NoError(t, err)
 	_, err = rawPool.Exec(ctx, `GRANT CONNECT ON DATABASE user_profile TO ro_sys; GRANT USAGE ON SCHEMA public TO ro_sys; GRANT SELECT ON ALL TABLES IN SCHEMA public TO ro_sys`)
 	require.NoError(t, err)
-	roDSN := strings.Replace(rawPool.Config().ConnString(), "postgres:testpassword@", "ro_sys:ro@", 1)
+	roDSN := strings.Replace(rawPool.DSN(), "postgres:testpassword@", "ro_sys:ro@", 1)
 	roPool, err := pgcommon.NewPool(ctx, pgadapter.SystemPoolConfig(roDSN, nil))
 	require.NoError(t, err)
 	t.Cleanup(roPool.Close)

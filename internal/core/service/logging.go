@@ -8,9 +8,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// contextLogger enriches every Warn call with correlation attributes pulled
-// from ctx (trace_id, user_id, tenant_id) before delegating to log. LLD
-// §11.3 requires every structured log line in the request path to carry
+// contextLogger enriches every Info/Warn call with correlation attributes
+// pulled from ctx (trace_id, user_id, tenant_id) before delegating to log.
+// LLD §11.3 requires every structured log line in the request path to carry
 // these fields so downstream tools (Loki, Grafana, Kibana) can join by
 // trace/tenant. Callers use it exactly like before, so no call site needs
 // to remember to attach the correlation fields by hand.
@@ -43,8 +43,20 @@ func logCtx(ctx context.Context, log port.Logger) contextLogger {
 	return contextLogger{log: log, base: attrs}
 }
 
-// Warn logs msg with kv (alternating string keys and values, slog-style)
-// merged with the correlation attributes captured at logCtx time.
+// Info logs msg at Info level with kv merged with correlation attributes.
+// Use for normal successful operations (provisioning, deletions, scrubs).
+func (l contextLogger) Info(msg string, kv ...any) {
+	if l.log == nil {
+		return
+	}
+	fields := make(map[string]interface{}, (len(l.base)+len(kv))/2)
+	addPairs(fields, l.base)
+	addPairs(fields, kv)
+	l.log.Info(msg, fields)
+}
+
+// Warn logs msg at Warn level with kv merged with correlation attributes.
+// Use for degraded-path events: cache failures, partial-scrub results, etc.
 func (l contextLogger) Warn(msg string, kv ...any) {
 	if l.log == nil {
 		return

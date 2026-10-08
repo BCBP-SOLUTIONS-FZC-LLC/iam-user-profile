@@ -39,12 +39,13 @@ func NewInternalHandler(prov *service.ProvisioningService, cache port.Cache, log
 // @Tags         Internal
 // @Accept       json
 // @Produce      json
-// @Param        Idempotency-Key  header    string            false  "Client-generated idempotency key (UUID recommended, max 128 chars). Successful responses are cached for 24h; retries with the same key return the original 200 without re-executing."  format(uuid)
+// @Param        Idempotency-Key  header    string            true   "Required. Client-generated idempotency key (UUID recommended, max 128 chars). Blank or missing → 400 invalid_idempotency_key. Successful responses are cached for 24h; retries with the same key return the original 200 without re-executing."  format(uuid)
 // @Param        request          body      ProvisionRequest  true   "User provisioning payload"
 // @Success      200              {object}  UserResponse
-// @Failure      400              {object}  ErrorResponse
+// @Failure      400              {object}  ErrorResponse  "invalid_idempotency_key (blank/missing header or > 128 chars), invalid_request, tenant_mismatch, bad_request"
 // @Failure      403              {object}  ErrorResponse  "caller lacks the iam-system role"
-// @Failure      409              {object}  ErrorResponse
+// @Failure      409              {object}  ErrorResponse  "user_already_exists, duplicate_request (concurrent same-key), version_conflict"
+// @Failure      415              {object}  ErrorResponse  "Content-Type must be application/json"
 // @Failure      422              {object}  ErrorResponse  "input validation failed (email format or display_name), or idempotency_key_reuse"
 // @Failure      500              {object}  ErrorResponse
 // @Security     UserID
@@ -73,6 +74,13 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	// First caller acquires the lock (SetNX succeeds); second caller gets the cached
 	// response from the first caller's write after provisioning completes.
 	idempotencyKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	// Blank key silently disables idempotency: two concurrent identical requests
+	// with no key would race the DB unique constraint without the atomic Valkey lock.
+	// Require the header so callers always opt in explicitly.
+	if len(idempotencyKey) == 0 {
+		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_idempotency_key", "Idempotency-Key header is required for provisioning", nil))
+		return
+	}
 	if len(idempotencyKey) > 128 {
 		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_idempotency_key", "Idempotency-Key must be 128 characters or fewer", nil))
 		return
@@ -97,7 +105,11 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	lockHeld, completed := false, false
 	defer func() {
 		if lockHeld && !completed {
-			_ = h.cache.Delete(ctx, lockKey)
+			if err := h.cache.Delete(ctx, lockKey); err != nil {
+				h.log.Error("idempotency lock release failed — lock will expire after TTL", map[string]any{
+					"lock_key": lockKey, "error": err.Error(),
+				})
+			}
 		}
 	}()
 	if idempotencyKey != "" {

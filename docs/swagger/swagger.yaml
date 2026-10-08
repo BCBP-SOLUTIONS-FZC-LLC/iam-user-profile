@@ -490,10 +490,13 @@ definitions:
   http.PutNotifPrefsRequest:
     properties:
       preferences:
+        description: |-
+          min=0 intentional: an empty array clears all preferences (user opts into
+          system defaults for every event type). min=1 would prevent that.
         items:
           $ref: '#/definitions/http.NotifPrefItem'
         maxItems: 50
-        minItems: 1
+        minItems: 0
         type: array
     required:
     - preferences
@@ -676,12 +679,14 @@ paths:
         on subsequent calls with the same key and body (a different body is 422 idempotency_key_reuse).
         Response status is 200 OK (LLD §8.8.15 sequence).'
       parameters:
-      - description: Client-generated idempotency key (UUID recommended, max 128 chars).
-          Successful responses are cached for 24h; retries with the same key return
-          the original 200 without re-executing.
+      - description: Required. Client-generated idempotency key (UUID recommended,
+          max 128 chars). Blank or missing → 400 invalid_idempotency_key. Successful
+          responses are cached for 24h; retries with the same key return the original
+          200 without re-executing.
         format: uuid
         in: header
         name: Idempotency-Key
+        required: true
         type: string
       - description: User provisioning payload
         in: body
@@ -697,7 +702,8 @@ paths:
           schema:
             $ref: '#/definitions/http.UserResponse'
         "400":
-          description: Bad Request
+          description: invalid_idempotency_key (blank/missing header or > 128 chars),
+            invalid_request, tenant_mismatch, bad_request
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "403":
@@ -705,7 +711,12 @@ paths:
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "409":
-          description: Conflict
+          description: user_already_exists, duplicate_request (concurrent same-key),
+            version_conflict
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "415":
+          description: Content-Type must be application/json
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "422":
@@ -1076,6 +1087,10 @@ paths:
           description: Conflict
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "415":
+          description: Content-Type must be application/json
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "422":
           description: input validation failed
           schema:
@@ -1163,6 +1178,10 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
         "409":
           description: Conflict
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "415":
+          description: Content-Type must be application/json
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "422":
@@ -1315,8 +1334,10 @@ paths:
     put:
       consumes:
       - application/json
-      description: Replaces all notification preferences for the user. Users may only
-        update their own preferences unless they hold the admin role.
+      description: 'Replaces all notification preferences for the user. Users may
+        only update their own preferences unless they hold the admin role. An empty
+        preferences array (preferences: []) clears all custom preferences and reverts
+        to system defaults for every event type.'
       parameters:
       - description: User UUID
         format: uuid
@@ -1324,7 +1345,8 @@ paths:
         name: id
         required: true
         type: string
-      - description: Notification preferences payload
+      - description: Notification preferences payload. Pass an empty array to clear
+          all preferences.
         in: body
         name: request
         required: true
@@ -1345,8 +1367,13 @@ paths:
           description: Forbidden
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "415":
+          description: Content-Type must be application/json
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "422":
-          description: Unprocessable Entity
+          description: validation_failed (duplicate event_type, invalid channel or
+            urgency threshold)
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "500":
@@ -1459,6 +1486,10 @@ paths:
             being erased
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "415":
+          description: Content-Type must be application/json
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "422":
           description: Unprocessable Entity
           schema:
@@ -1545,6 +1576,10 @@ paths:
           description: uploaded object exceeds 1 MB limit
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "415":
+          description: Content-Type must be application/json
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "422":
           description: input validation failed (hash format, or object_key is not
             the key issued by presign for this user)
@@ -1599,6 +1634,10 @@ paths:
             $ref: '#/definitions/http.BatchUsersResponse'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "415":
+          description: Content-Type must be application/json
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "422":

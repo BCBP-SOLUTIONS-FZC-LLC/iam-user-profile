@@ -281,6 +281,57 @@ func TestDelegationEventConsumer_HandlerError_NotMarkedProcessed(t *testing.T) {
 	assert.False(t, ledger.isProcessed(eventID))
 }
 
+// DelegationEnded carrying the same delegate_id as the current pointer must
+// clear it — the normal (non-stale) conditional path.
+func TestDelegationEventConsumer_ConditionalClear_MatchingDelegate(t *testing.T) {
+	c, availRepo, userRepo, _ := setupConsumerTest()
+	tenantID, delegatorID, delegateID := uuid.New(), uuid.New(), uuid.New()
+	userRepo.users[delegatorID] = newUser(tenantID, delegatorID)
+	availRepo.Avails[delegatorID] = &domain.Availability{
+		UserID:     delegatorID,
+		TenantID:   tenantID,
+		Status:     domain.AvailabilityOOO,
+		DelegateID: &delegateID,
+	}
+
+	payload, _ := json.Marshal(map[string]string{
+		"delegator_id": delegatorID.String(),
+		"delegate_id":  delegateID.String(),
+	})
+	env := events.Envelope[json.RawMessage]{
+		ID:       uuid.New().String(),
+		Type:     "DelegationEnded",
+		TenantID: tenantID.String(),
+		Payload:  payload,
+	}
+
+	require.NoError(t, c.Handle(context.Background(), env))
+	assert.Nil(t, availRepo.Avails[delegatorID].DelegateID, "matching delegate_id must be cleared")
+}
+
+// DelegationEnded with a malformed (non-UUID) delegate_id must be acked without
+// retry — it can never succeed, so retrying would spin the queue needlessly.
+// (In production the DLQ path additionally dead-letters the raw SQS message;
+// that requires a real source-message context not present in unit tests.)
+func TestDelegationEventConsumer_InvalidDelegateUUID_AckedWithoutRetry(t *testing.T) {
+	c, _, _, dedup := setupConsumerTest()
+
+	eventID := uuid.New().String()
+	payload, _ := json.Marshal(map[string]string{
+		"delegator_id": uuid.New().String(),
+		"delegate_id":  "not-a-uuid",
+	})
+	env := events.Envelope[json.RawMessage]{
+		ID:       eventID,
+		Type:     "DelegationEnded",
+		TenantID: uuid.New().String(),
+		Payload:  payload,
+	}
+
+	require.NoError(t, c.Handle(context.Background(), env), "malformed delegate_id must be acked to prevent redelivery loop")
+	assert.True(t, dedup.isProcessed(eventID), "event must be marked processed so it is not redelivered")
+}
+
 // A DelegationEnded for an older delegation (delegate_id B) arriving after a
 // newer delegation set delegate C must leave C in place.
 func TestDelegationEventConsumer_StaleDelegationEnded_KeepsNewerDelegate(t *testing.T) {

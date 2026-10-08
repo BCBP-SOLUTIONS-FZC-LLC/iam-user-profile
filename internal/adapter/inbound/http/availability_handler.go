@@ -69,6 +69,7 @@ func (h *AvailabilityHandler) GetAvailability(c *gin.Context) {
 // @Failure      400      {object}  ErrorResponse
 // @Failure      403      {object}  ErrorResponse
 // @Failure      409      {object}  ErrorResponse
+// @Failure      415      {object}  ErrorResponse  "Content-Type must be application/json"
 // @Failure      422      {object}  ErrorResponse  "input validation failed (ooo_window)"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID

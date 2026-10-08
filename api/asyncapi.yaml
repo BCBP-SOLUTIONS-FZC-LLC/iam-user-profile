@@ -389,6 +389,15 @@ channels:
         • Provision-on-demand: if UserUpdated arrives for an unknown subject, create a
           minimal record and backfill via the HTTP API rather than dropping the event.
 
+      Producer-side per-user serialisation:
+        iam-user-profile uses outbox.EnqueueOrdered with ordering key
+        "user/<tenant_id>/<user_id>" so all events about the same user are
+        published to SNS in enqueue order within this service's outbox runner.
+        This is a best-effort producer guarantee — SNS standard topics do not
+        preserve this order end-to-end, but within a low-latency publish window
+        events for one user are typically delivered in the correct sequence.
+        Consumers should use id-ordering on the same subject as documented below.
+
       Throughput and burst behaviour:
         SNS standard topics deliver messages concurrently without ordering guarantees
         and without a per-subscription rate cap (subject to per-account SNS TPS limits).

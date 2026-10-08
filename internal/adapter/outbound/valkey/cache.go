@@ -36,7 +36,8 @@ return {count, pttl}
 
 // Cache implements port.Cache backed by Valkey (Redis-compatible).
 type Cache struct {
-	client *redis.Client
+	client   *redis.Client
+	observer port.CacheObserver // optional; nil is a no-op
 }
 
 var _ port.Cache = (*Cache)(nil)
@@ -73,6 +74,35 @@ func NewFromClient(client *redis.Client) *Cache {
 	return &Cache{client: client}
 }
 
+// WithObserver attaches an optional port.CacheObserver that is called on every
+// Get/MGet outcome. Pass nil to disable observation. The observer is called
+// with the key-prefix label (e.g. "user", "llmctx", "sig") derived from the
+// cache key so metrics stay low-cardinality.
+func (c *Cache) WithObserver(obs port.CacheObserver) *Cache {
+	c.observer = obs
+	return c
+}
+
+// keyOp extracts the operation label from a cache key by taking the segment
+// between the "up:" namespace prefix and the first UUID, e.g.:
+//
+//	"up:user:<tenant>:<user>"   → "user"
+//	"up:llmctx:<tenant>:<user>" → "llmctx"
+//	"up:sig:<tenant>:<user>"    → "sig"
+func keyOp(key string) string {
+	const prefix = "up:"
+	if len(key) <= len(prefix) {
+		return "other"
+	}
+	rest := key[len(prefix):]
+	for i, r := range rest {
+		if r == ':' {
+			return rest[:i]
+		}
+	}
+	return rest
+}
+
 // tombstone is the value Invalidate writes in place of an entity cache entry.
 // It is never a valid JSON cache payload, so it cannot collide with one.
 const tombstone = "\x00up:invalidated"
@@ -90,12 +120,21 @@ func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
 	val, err := c.client.Get(ctx, key).Bytes()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
+			if c.observer != nil {
+				c.observer.CacheMiss(keyOp(key))
+			}
 			return nil, nil
 		}
 		return nil, err
 	}
 	if string(val) == tombstone {
+		if c.observer != nil {
+			c.observer.CacheMiss(keyOp(key))
+		}
 		return nil, nil
+	}
+	if c.observer != nil {
+		c.observer.CacheHit(keyOp(key))
 	}
 	return val, nil
 }
@@ -108,10 +147,18 @@ func (c *Cache) MGet(ctx context.Context, keys []string) ([][]byte, error) {
 	out := make([][]byte, len(vals))
 	for i, v := range vals {
 		if v == nil {
+			if c.observer != nil && i < len(keys) {
+				c.observer.CacheMiss(keyOp(keys[i]))
+			}
 			continue
 		}
 		if s, ok := v.(string); ok && s != tombstone {
 			out[i] = []byte(s)
+			if c.observer != nil && i < len(keys) {
+				c.observer.CacheHit(keyOp(keys[i]))
+			}
+		} else if c.observer != nil && i < len(keys) {
+			c.observer.CacheMiss(keyOp(keys[i]))
 		}
 	}
 	return out, nil

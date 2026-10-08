@@ -425,4 +425,24 @@ spec:
               handler may be panicking, the database may be unreachable, or the
               SQS visibility timeout may be too short for the workload.
               Check pod logs and database connectivity.
+
+        - alert: IAMUserProfileQueueDepthHigh
+          expr: |
+            platform_queue_depth{
+              domain="iam",
+              service={{ include "iam-user-profile.metricsService" . | quote }}
+            } > 100
+          for: 5m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            runbook: "iam-user-profile/consumer-not-processing"
+            summary: iam-user-profile SQS queue depth above 100 for 5 minutes
+            description: >-
+              Queue {{ "{{ $labels.queue }}" }} has more than 100 unconsumed messages. The
+              consumer may be stopped, stuck, or restarting. Check that the consumer
+              goroutine is running (pod logs) and that DLQ is not filling
+              (IAMUserProfileInboundDeadLettered). Resolve the underlying cause before
+              redriving DLQ messages.
 {{- end }}

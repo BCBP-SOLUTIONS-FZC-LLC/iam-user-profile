@@ -6,6 +6,7 @@ import (
 
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -13,7 +14,7 @@ import (
 // TestOutboxPublisher_Enqueue_UnmarshalablePayload covers the json.Marshal
 // error path. A channel value cannot be marshaled to JSON.
 func TestOutboxPublisher_Enqueue_UnmarshalablePayload(t *testing.T) {
-	pub := pgadapter.NewOutboxPublisher("iam-user-profile")
+	pub := fixtures.NewOutboxPublisher("iam-user-profile")
 	evt := &domain.DomainEvent{
 		ID:   uuid.New().String(),
 		Type: domain.EventUserProvisioned,

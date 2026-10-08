@@ -121,7 +121,9 @@ type NotifPrefItem struct {
 }
 
 type PutNotifPrefsRequest struct {
-	Preferences []NotifPrefItem `json:"preferences" binding:"required,min=1,max=50,dive"`
+	// min=0 intentional: an empty array clears all preferences (user opts into
+	// system defaults for every event type). min=1 would prevent that.
+	Preferences []NotifPrefItem `json:"preferences" binding:"required,min=0,max=50,dive"`
 }
 
 // ── Signature ─────────────────────────────────────────────────────────────────

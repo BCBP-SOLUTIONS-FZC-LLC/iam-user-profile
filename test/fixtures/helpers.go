@@ -107,6 +107,17 @@ func (r *FakeAvailabilityRepo) ResetExpiredOOOAtomic(
 	return 0, nil
 }
 
+// ActivatePendingOOOAtomic mirrors the production repository's forward sweep.
+// The fake has no pending-OOO row store; it returns (0, nil) by default.
+// Tests that need non-empty behaviour can set r.PendingOOO and provide an
+// enqueueFn that inspects the callback args.
+func (r *FakeAvailabilityRepo) ActivatePendingOOOAtomic(
+	ctx context.Context,
+	enqueueFn func(ctx context.Context, avail *domain.Availability) error,
+) (int, error) {
+	return 0, nil
+}
+
 // ClearInboundDelegates clears any delegate pointer in the fake's in-memory
 // store that points at targetUserID within tenantID, and returns each
 // affected delegator's actual (post-clear) availability row — mirroring the

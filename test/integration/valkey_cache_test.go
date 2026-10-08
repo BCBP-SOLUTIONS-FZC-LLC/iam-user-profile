@@ -4,6 +4,9 @@ package integration_test
 
 import (
 	"context"
+	"flag"
+	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -17,11 +20,20 @@ import (
 	valkeyadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/valkey"
 )
 
-// startValkey runs a real Valkey (the production cache engine) for the test.
-func startValkey(t *testing.T) *valkeyadapter.Cache {
-	t.Helper()
+// sharedValkeyAddr holds the host:port of the single Valkey container started
+// by TestMain and reused across all tests in this package. Using one container
+// instead of six cuts startup overhead from ~180 s to ~30 s, keeping the suite
+// well within the 300 s integration test budget.
+var sharedValkeyAddr string
+
+// TestMain starts one Valkey container for the entire integration_test package
+// and tears it down after all tests complete.
+func TestMain(m *testing.M) {
+	// flag.Parse must be called before testing.Short() or any flag access.
+	// The test binary does not parse flags before calling TestMain.
+	flag.Parse()
 	if testing.Short() {
-		t.Skip("skipping Valkey integration test in short mode")
+		os.Exit(m.Run()) // short mode: startValkey() will skip each test
 	}
 	ctx := context.Background()
 	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
@@ -32,13 +44,39 @@ func startValkey(t *testing.T) *valkeyadapter.Cache {
 		},
 		Started: true,
 	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = c.Terminate(ctx) })
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "valkey_cache_test: start shared container: %v\n", err)
+		os.Exit(1)
+	}
 	host, err := c.Host(ctx)
-	require.NoError(t, err)
+	if err != nil {
+		_ = c.Terminate(ctx)
+		fmt.Fprintf(os.Stderr, "valkey_cache_test: container host: %v\n", err)
+		os.Exit(1)
+	}
 	port, err := c.MappedPort(ctx, "6379")
-	require.NoError(t, err)
-	cache := valkeyadapter.New(host + ":" + port.Port())
+	if err != nil {
+		_ = c.Terminate(ctx)
+		fmt.Fprintf(os.Stderr, "valkey_cache_test: container port: %v\n", err)
+		os.Exit(1)
+	}
+	sharedValkeyAddr = host + ":" + port.Port()
+
+	code := m.Run()
+	_ = c.Terminate(ctx)
+	os.Exit(code)
+}
+
+// startValkey returns a Cache backed by the shared Valkey container.
+// Each test gets its own Cache client (separate connection pool) but shares
+// the same Valkey instance; use key prefixes unique per test to avoid
+// cross-test interference.
+func startValkey(t *testing.T) *valkeyadapter.Cache {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping Valkey integration test in short mode")
+	}
+	cache := valkeyadapter.New(sharedValkeyAddr)
 	t.Cleanup(func() { _ = cache.Close() })
 	return cache
 }

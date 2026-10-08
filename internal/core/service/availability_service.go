@@ -66,7 +66,9 @@ func (s *AvailabilityService) GetAvailability(ctx context.Context, tenantID, use
 			// through; the DB read below upgrades it with Refresh.
 		} else {
 			logCtx(ctx, s.log).Warn("cache decode failed, evicting key", "op", "get_availability", "key", userKey)
-			_ = s.cache.Delete(ctx, userKey)
+			if err := s.cache.Delete(ctx, userKey); err != nil {
+				logCtx(ctx, s.log).Warn("cache eviction failed", "op", "get_availability", "key", userKey, "error", err.Error())
+			}
 		}
 	}
 
@@ -219,7 +221,9 @@ func (s *AvailabilityService) SweepExpiredOOO(ctx context.Context) (int64, error
 			return 0, err
 		}
 		for _, a := range expired {
-			_ = s.cache.Invalidate(ctx, s.cache.UserKey(a.TenantID, a.UserID), s.cache.LLMContextKey(a.TenantID, a.UserID))
+			if err := s.cache.Invalidate(ctx, s.cache.UserKey(a.TenantID, a.UserID), s.cache.LLMContextKey(a.TenantID, a.UserID)); err != nil {
+				logCtx(ctx, s.log).Warn("cache invalidation failed after ooo reset", "user_id", a.UserID.String(), "error", err.Error())
+			}
 		}
 		logCtx(ctx, s.log).Warn("OOO sweep ran without event publisher — events not emitted", "reset_count", len(expired))
 		return int64(len(expired)), nil

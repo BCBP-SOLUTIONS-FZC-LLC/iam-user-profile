@@ -14,6 +14,9 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
 	"github.com/aws/aws-sdk-go-v2/service/glue"
 	gluetypes "github.com/aws/aws-sdk-go-v2/service/glue/types"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
 // GlueCodec implements platform-events' events.Codec directly
@@ -122,6 +125,12 @@ func (g *GlueCodec) versionID(ctx context.Context, schemaName string) (string, e
 }
 
 func (g *GlueCodec) fetchVersionID(ctx context.Context, schemaName string) (string, error) {
+	ctx, span := otel.Tracer("iam-user-profile/glue").Start(ctx, "glue.get_schema_by_definition",
+		oteltrace.WithAttributes(
+			attribute.String("schema.name", schemaName),
+			attribute.String("glue.registry", g.registryName),
+		))
+	defer span.End()
 	// schemaName IS the Glue registry schema name — no translation. Event
 	// type constants (domain.EventUserProvisioned, etc.) are already
 	// PascalCase and used verbatim, same as iam-delegation's convention.

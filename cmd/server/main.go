@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -95,6 +96,11 @@ func main() {
 	})
 	if err != nil {
 		panic("init tracing: " + err.Error())
+	}
+	// Warn when tracing export is disabled in production/staging so operators
+	// notice missing spans without waiting for an on-call incident.
+	if (appEnv == "prod" || appEnv == "staging") && os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") == "" {
+		log.Warn("OTEL_EXPORTER_OTLP_ENDPOINT is unset — OTel spans will be dropped in "+appEnv, nil)
 	}
 	// ObservabilityMiddlewares is gincommon's public metrics-init API. Call
 	// it here (before any collector registration) so business / events /
@@ -215,8 +221,11 @@ func main() {
 		panic(fmt.Sprintf("domain migrations: %v", err))
 	}
 
-	// 4. Cache
-	cache := valkeyAdapter.New(envOr("VALKEY_URL", "localhost:6379"))
+	// 4. Cache — wire the metrics observer after Register() so the counters exist.
+	// cacheObs implements port.CacheObserver here (not in the metrics package) to
+	// keep the observability component free of core/port imports per go-arch-lint.
+	cache := valkeyAdapter.New(envOr("VALKEY_URL", "localhost:6379")).
+		WithObserver(cacheObs{})
 
 	// 5. AWS
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
@@ -392,9 +401,17 @@ func main() {
 		}
 	}
 
+	// outboxRunnerHealthy tracks whether the runner is still active. It starts
+	// true and flips to false on an unexpected exit (non-context-cancelled error).
+	// The /readyz Outbox pinger reads this so a permanently-stopped runner
+	// removes the pod from load-balancing rather than silently losing events.
+	var outboxRunnerHealthy atomic.Bool
+	outboxRunnerHealthy.Store(true)
 	go func() {
-		if err := outboxRunner.Start(ctx); err != nil {
-			log.Error("outbox runner stopped", map[string]interface{}{"error": err.Error()})
+		defer goroutineRecover("outbox-runner", log)
+		if err := outboxRunner.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Error("outbox runner stopped unexpectedly", map[string]interface{}{"error": err.Error()})
+			outboxRunnerHealthy.Store(false)
 		}
 	}()
 	processedEventsTTL := 8 * 24 * time.Hour
@@ -417,6 +434,7 @@ func main() {
 	// An empty URL means MVP idle mode — no goroutine, no queue probe spam.
 	if sqsQueueURL != "" {
 		go func() {
+			defer goroutineRecover("sqs-tenant-lifecycle-consumer", log)
 			if err := sqsConsumer.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				log.Error("SQS consumer stopped", map[string]interface{}{"error": err.Error()})
 			}
@@ -425,6 +443,7 @@ func main() {
 	// Gap 7 Option C: start the DelegationEnded consumer when the queue URL is set.
 	if os.Getenv("DELEGATION_EVENTS_QUEUE_URL") != "" {
 		go func() {
+			defer goroutineRecover("sqs-delegation-events-consumer", log)
 			if err := delegationConsumer.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				log.Error("delegation events consumer stopped", map[string]interface{}{"error": err.Error()})
 			}
@@ -478,6 +497,11 @@ func main() {
 		}),
 		Cache: cache,
 		Outbox: pingerFunc(func(context.Context) error {
+			// First check the liveness flag: if the runner goroutine exited
+			// after startup, mark unhealthy so the pod drains from load-balancing.
+			if !outboxRunnerHealthy.Load() {
+				return errors.New("outbox runner stopped unexpectedly — events not publishing")
+			}
 			select {
 			case <-outboxRunner.Ready():
 				return nil
@@ -531,12 +555,14 @@ func main() {
 		"addr":    srv.Addr,
 	})
 	go func() {
+		defer goroutineRecover("http-server", log)
 		log.Info("server listening", map[string]interface{}{"addr": srv.Addr})
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("server error", map[string]interface{}{"error": err.Error()})
 		}
 	}()
 	go func() {
+		defer goroutineRecover("metrics-server", log)
 		log.Info("metrics server starting", map[string]interface{}{"addr": metricsServer.Addr})
 		if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("metrics server error", map[string]interface{}{"error": err.Error()})
@@ -627,6 +653,30 @@ func main() {
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
+// cacheObs implements port.CacheObserver by delegating to the Tier 3 cache
+// hit/miss counters in the metrics package. It lives here (not in metrics/)
+// because go-arch-lint restricts the observability component to vendor deps
+// only — it must not import core/port.
+type cacheObs struct{}
+
+var _ port.CacheObserver = cacheObs{} // compile-time: cacheObs must satisfy port.CacheObserver
+
+func (cacheObs) CacheHit(op string)  { metrics.RecordCacheHit(op) }
+func (cacheObs) CacheMiss(op string) { metrics.RecordCacheMiss(op) }
+
+// goroutineRecover is deferred at the entry of every long-running goroutine.
+// A panic in the goroutine body is caught, logged, and the goroutine exits
+// cleanly — the server process survives. The goroutine name is included in
+// the log so operators can identify the affected worker.
+func goroutineRecover(name string, log port.Logger) {
+	if r := recover(); r != nil {
+		log.Error("background goroutine panic — goroutine exiting", map[string]any{
+			"goroutine": name,
+			"panic":     fmt.Sprintf("%v", r),
+		})
+	}
+}
+
 // pingerFunc adapts a plain function to httpadapter.Pinger so /readyz checks
 // (Postgres, outbox) can be wired without the http package importing the
 // concrete pgcommon/outbox types.
@@ -680,6 +730,7 @@ func startModelFetcher(ctx context.Context, log port.Logger) func() []string {
 	}
 
 	go func() {
+		defer goroutineRecover("model-fetcher", log)
 		// Fetch immediately so the allow-list reflects the RAG service's current
 		// state from the first request, not after the first poll interval elapses.
 		if fetched, err := fetchModels(ctx, ragURL); err == nil && len(fetched) > 0 {
@@ -842,6 +893,7 @@ func validateRequiredEnv(appEnv string) {
 }
 
 func runMaintenanceSweep(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, runner *outbox.Runner, inboxes []*inbox.Store, processedEventsTTL, outboxRetention time.Duration, log port.Logger) {
+	defer goroutineRecover("maintenance-sweep", log)
 	const interval = 24 * time.Hour
 	// First pass shortly after start (jittered so a rollout's replicas do not
 	// all prune at once), then daily. Without it a pod restarted more often
@@ -918,6 +970,7 @@ func runMaintenancePass(ctx context.Context, sweeper *pgadapter.MaintenanceSweep
 // loses that batch from the counter (at-most-once) — the rows remain in
 // rls_violation_log for forensics.
 func runRLSViolationExporter(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log port.Logger) {
+	defer goroutineRecover("rls-violation-exporter", log)
 	const interval = time.Minute
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -949,6 +1002,7 @@ func runRLSViolationExporter(ctx context.Context, sweeper *pgadapter.Maintenance
 // Consumer or Keycloak webhook loop). Threshold: 15 minutes old, matching the
 // PrometheusRule window.
 func runProvisionalStaleExporter(ctx context.Context, sweeper *pgadapter.MaintenanceSweeper, log port.Logger) {
+	defer goroutineRecover("provisional-stale-exporter", log)
 	const (
 		interval  = 5 * time.Minute
 		threshold = 15 * time.Minute
@@ -991,6 +1045,7 @@ func runProvisionalStaleExporter(ctx context.Context, sweeper *pgadapter.Mainten
 // stale threshold defaults to 15 min — anything pending longer than one
 // reconciler cycle should be considered stuck and paged on.
 func runSignatureErasurePendingExporter(ctx context.Context, users *pgadapter.UserRepository, log port.Logger) {
+	defer goroutineRecover("signature-erasure-pending-exporter", log)
 	const (
 		interval       = 5 * time.Minute
 		staleThreshold = 15 * time.Minute
@@ -1025,6 +1080,7 @@ func runSignatureErasurePendingExporter(ctx context.Context, users *pgadapter.Us
 }
 
 func runOOOSweep(ctx context.Context, availSvc *service.AvailabilityService, log port.Logger) {
+	defer goroutineRecover("ooo-sweep", log)
 	interval, _ := strconv.Atoi(envOr("OOO_SWEEP_INTERVAL_SECONDS", "60"))
 	if interval <= 0 {
 		interval = 60 // guard: time.NewTicker panics on non-positive duration
@@ -1041,26 +1097,44 @@ func runOOOSweep(ctx context.Context, availSvc *service.AvailabilityService, log
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			// Activation runs before expiry each tick: a row whose ooo_from
-			// and ooo_until both already elapsed (e.g. after a long outage)
-			// is handled by ActivatePendingOOO's own missed-window branch,
-			// not SweepExpiredOOO — which only ever sees status='ooo' rows,
-			// so ordering here doesn't cause a row to be double-handled.
-			activated, activateErr := availSvc.ActivatePendingOOO(ctx)
+			// Wrap tick body in a closure with its own panic recovery: a nil
+			// dereference or unexpected DB error in one tick must not kill the
+			// goroutine — only the outer defer goroutineRecover handles that
+			// case (exits cleanly), but here we want the loop to survive and
+			// apply backoff instead of stopping OOO processing until pod restart.
+			var activated, n int64
+			var activateErr, sweepErr error
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Error("OOO sweep tick panic — loop continuing", map[string]any{
+							"goroutine": "ooo-sweep-tick",
+							"panic":     fmt.Sprintf("%v", r),
+						})
+						if activateErr == nil {
+							activateErr = fmt.Errorf("tick panic: %v", r)
+						}
+					}
+				}()
+				// Activation runs before expiry each tick: a row whose ooo_from
+				// and ooo_until both already elapsed (e.g. after a long outage)
+				// is handled by ActivatePendingOOO's own missed-window branch,
+				// not SweepExpiredOOO — which only ever sees status='ooo' rows,
+				// so ordering here doesn't cause a row to be double-handled.
+				activated, activateErr = availSvc.ActivatePendingOOO(ctx)
+				n, sweepErr = availSvc.SweepExpiredOOO(ctx)
+			}()
 			if activateErr != nil {
 				log.Error("OOO activation sweep error", map[string]any{"error": activateErr.Error()})
 			} else {
 				log.Info("OOO activation sweep completed", map[string]any{"activated_count": activated})
 			}
-
-			n, err := availSvc.SweepExpiredOOO(ctx)
-			if err != nil {
-				log.Error("OOO sweep error", map[string]any{"error": err.Error(), "next_retry": backoff.String()})
+			if sweepErr != nil {
+				log.Error("OOO sweep error", map[string]any{"error": sweepErr.Error(), "next_retry": backoff.String()})
 			} else {
 				log.Info("OOO sweep completed", map[string]any{"reset_count": n})
 			}
-
-			if err != nil || activateErr != nil {
+			if sweepErr != nil || activateErr != nil {
 				if backoff < maxBackoff {
 					backoff = min(backoff*2, maxBackoff)
 					ticker.Reset(backoff)

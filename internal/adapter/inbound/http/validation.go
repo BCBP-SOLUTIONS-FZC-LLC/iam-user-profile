@@ -12,6 +12,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 	"github.com/go-playground/validator/v10"
@@ -119,10 +120,14 @@ func respondValidationErrors(c *gin.Context, log HandlerLogger, errs []service.F
 		return false
 	}
 
-	span := trace.SpanFromContext(c.Request.Context())
-	traceID := ""
-	if span.SpanContext().IsValid() {
-		traceID = span.SpanContext().TraceID().String()
+	// Prefer gincommon's cached trace ID (set by TracingMiddleware) over a
+	// direct span lookup; fall back for callers outside the full middleware
+	// chain (e.g. unit tests that attach a span without TracingMiddleware).
+	traceID := gincommon.TraceIDFromContext(c)
+	if traceID == "" {
+		if span := trace.SpanFromContext(c.Request.Context()); span.SpanContext().IsValid() {
+			traceID = span.SpanContext().TraceID().String()
+		}
 	}
 
 	method := c.Request.Method

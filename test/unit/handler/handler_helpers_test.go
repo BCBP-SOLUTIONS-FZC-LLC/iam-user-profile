@@ -939,9 +939,12 @@ func fireProvision(
 		contentType = "application/json"
 	}
 	req.Header.Set("Content-Type", contentType)
-	if idempotencyKey != "" {
-		req.Header.Set("Idempotency-Key", idempotencyKey)
+	// Idempotency-Key is required since M-2 fix; generate a UUID when the caller
+	// doesn't care about the specific key so the handler proceeds normally.
+	if idempotencyKey == "" {
+		idempotencyKey = uuid.New().String()
 	}
+	req.Header.Set("Idempotency-Key", idempotencyKey)
 	r.ServeHTTP(w, req)
 	return w
 }
@@ -978,6 +981,7 @@ func postProvisionUser(t *testing.T, tenantID uuid.UUID, bodyJSON string) *httpt
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "/internal/users",
 		bytes.NewBufferString(bodyJSON))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.New().String()) // required since M-2 fix
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	return w
@@ -1031,6 +1035,7 @@ func serveHTTP(
 	handlerFn gin.HandlerFunc,
 	body []byte,
 	contentType string,
+	extraHeaders ...map[string]string,
 ) *httptest.ResponseRecorder {
 	r := gin.New()
 	for _, m := range middleware {
@@ -1057,6 +1062,11 @@ func serveHTTP(
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	for _, hdrs := range extraHeaders {
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
 	}
 	r.ServeHTTP(w, req)
 	return w

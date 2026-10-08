@@ -366,7 +366,9 @@ func (s *UserService) GetSignatureRef(ctx context.Context, tenantID, userID uuid
 		}
 		// Corrupt cache entry — evict and fall through to DB.
 		logCtx(ctx, s.log).Warn("signature cache decode failed, evicting", "op", "get_signature_ref")
-		_ = s.cache.Delete(ctx, sigKey)
+		if err := s.cache.Delete(ctx, sigKey); err != nil {
+			logCtx(ctx, s.log).Warn("signature cache eviction failed", "op", "get_signature_ref", "error", err.Error())
+		}
 	}
 
 	user, err := s.users.FindByID(ctx, tenantID, userID)

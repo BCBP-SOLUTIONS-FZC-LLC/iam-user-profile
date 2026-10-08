@@ -195,16 +195,17 @@ func (h *PreferencesHandler) GetNotifPrefs(c *gin.Context) {
 // PutNotifPrefs replaces all notification preferences for a user.
 //
 // @Summary      Replace notification preferences
-// @Description  Replaces all notification preferences for the user. Users may only update their own preferences unless they hold the admin role.
+// @Description  Replaces all notification preferences for the user. Users may only update their own preferences unless they hold the admin role. An empty preferences array (preferences: []) clears all custom preferences and reverts to system defaults for every event type.
 // @Tags         Notification Preferences
 // @Accept       json
 // @Produce      json
 // @Param        id       path      string               true  "User UUID"  format(uuid)
-// @Param        request  body      PutNotifPrefsRequest  true  "Notification preferences payload"
+// @Param        request  body      PutNotifPrefsRequest  true  "Notification preferences payload. Pass an empty array to clear all preferences."
 // @Success      200      {object}  NotifPrefsListResponse
 // @Failure      400      {object}  ErrorResponse
 // @Failure      403      {object}  ErrorResponse
-// @Failure      422      {object}  ErrorResponse
+// @Failure      415      {object}  ErrorResponse  "Content-Type must be application/json"
+// @Failure      422      {object}  ErrorResponse  "validation_failed (duplicate event_type, invalid channel or urgency threshold)"
 // @Failure      500      {object}  ErrorResponse
 // @Security     UserID
 // @Security     TenantID

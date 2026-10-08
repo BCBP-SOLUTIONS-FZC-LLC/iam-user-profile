@@ -303,7 +303,7 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 	// are handled gracefully, but a plain pool avoids any interaction between
 	// the GUC session state and the runner's background polling.
 	runnerPool, runnerPoolErr := pgcommon.NewPool(ctx, pgcommon.Config{
-		DSN: rawPool.Config().ConnString(),
+		DSN: rawPool.DSN(),
 	})
 	require.NoError(t, runnerPoolErr, "must create runner pool")
 	defer runnerPool.Close()
@@ -450,7 +450,7 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 
 	// Separate runner pool without GUC injection for outbox runner.
 	snsFitlerRunnerPool, snsFitlerRunnerPoolErr := pgcommon.NewPool(ctx, pgcommon.Config{
-		DSN: rawPool2.Config().ConnString(),
+		DSN: rawPool2.DSN(),
 	})
 	require.NoError(t, snsFitlerRunnerPoolErr, "must create runner pool")
 	defer snsFitlerRunnerPool.Close()

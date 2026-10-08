@@ -108,7 +108,12 @@ env:
   OUTBOX_STARTUP_JITTER: "2s"
   OUTBOX_CLAIM_LEASE_DURATION: "10m"
   OUTBOX_RETENTION_DAYS: "8"       # published outbox_events retention (PrunePublished)
-  PROCESSED_EVENTS_TTL_DAYS: "8"   # PE-1: strictly > 7-day SQS main-queue lifetime
+  # IMPORTANT: PROCESSED_EVENTS_TTL_DAYS must be >= the SQS queue's
+  # MessageRetentionPeriod. If the queue retains messages longer than this TTL,
+  # a message replayed after its event_id expires from processed_events will
+  # bypass dedup and re-execute the handler (double scrub / double clear).
+  # asyncapi.yaml defaults both queues to 4 days; the 8-day TTL here covers that.
+  PROCESSED_EVENTS_TTL_DAYS: "8"   # PE-1: strictly >= SQS MessageRetentionPeriod (default 4 days)
   OOO_SWEEP_INTERVAL_SECONDS: "60"
   SQS_QUEUE_URL: ""           # Inbound SQS consumer queue; leave blank for idle consumer (MVP)
   SQS_CONCURRENCY: "2"
@@ -130,6 +135,8 @@ env:
   SQS_RETRY_BACKOFF: "60s"
   SQS_MAX_RETRY_BACKOFF: "15m"
   # platform_queue_depth / platform_dlq_depth sampling (Proposed metrics).
+  # REQUIRED for IAMUserProfileQueueDepthHigh alert: if unset, the alert
+  # never fires because platform-events never samples the depth gauge.
   SQS_QUEUE_DEPTH_INTERVAL: "60s"
   # How long consumer Stop() waits for in-flight handlers on shutdown
   # (default 30s). Shutdown is sequential — HTTP drain (≤30s), outbox drain
@@ -149,6 +156,13 @@ env:
   AWS_REGION: "ap-south-1"
   GLUE_REGISTRY_NAME: ""  # Set to Glue Schema Registry name; empty → NoopCodec (dev/test only)
   S3_PRESIGN_EXPIRY_SECONDS: "300"
+  # Cache TTL for user/availability/llm-context/signature keys (±30s jitter applied).
+  CACHE_TTL_SECONDS: "300"
+  # Fallback LLM model allow-list when the RAG service is unreachable at startup.
+  # Comma-separated; update when new models are promoted to default.
+  FALLBACK_LLM_MODELS: "claude-sonnet-4-6,claude-opus-4-7"
+  # How long startModelFetcher caches the RAG model list before re-fetching.
+  RAG_MODELS_CACHE_TTL: "5m"
   OTEL_EXPORTER_OTLP_ENDPOINT: ""     # gRPC OTel collector endpoint (e.g. otelcollector:4317)
   OTEL_EXPORTER_OTLP_INSECURE: "false"
   # platform-gincommon tracing/logging (same values as iam-org-membership).
@@ -321,9 +335,19 @@ networkPolicy:
   #
   # The defaults are the callers whose code lives in the IAM repos. Two more
   # call /api/v1/internal (LLD §10.2) and MUST be added per environment with
-  # their real labels/namespaces, or their calls are dropped:
+  # their real labels/namespaces, or their calls are dropped silently by the
+  # NetworkPolicy before they reach the service.
+  #
+  # Required additional entries per deployment (replace placeholder labels):
   #   - RAG & Generation Service — GET /internal/users/:id/llm-context
+  #     podSelector: { app.kubernetes.io/name: rag-generation }
+  #     namespaceSelector: { kubernetes.io/metadata.name: ai }  # adjust to actual ns
+  #
   #   - Tender / Approver workflow — GET /internal/users/:id/signature
+  #     podSelector: { app.kubernetes.io/name: tender-approver }
+  #     namespaceSelector: { kubernetes.io/metadata.name: workflow }  # adjust to actual ns
+  #
+  # Add via --set-json or by extending this list with the real selectors:
   # e.g. --set-json 'networkPolicy.internalCallers[3]={"podSelector":{"app.kubernetes.io/name":"rag-generation"},"namespaceSelector":{"kubernetes.io/metadata.name":"ai"}}'
   internalCallers:
     - podSelector:
@@ -332,6 +356,16 @@ networkPolicy:
         app.kubernetes.io/name: iam-delegation       # OOO availability + delegate pointer
     - podSelector:
         app.kubernetes.io/name: iam-org-membership   # internal user lookups
+  # ── REQUIRED: add RAG service and Tender workflow per environment ──────────
+  # Uncomment and set real labels/namespaces for each deployment target:
+  # - podSelector:
+  #     app.kubernetes.io/name: rag-generation       # GET /internal/users/:id/llm-context
+  #   namespaceSelector:
+  #     kubernetes.io/metadata.name: ai
+  # - podSelector:
+  #     app.kubernetes.io/name: tender-approver      # GET /internal/users/:id/signature
+  #   namespaceSelector:
+  #     kubernetes.io/metadata.name: workflow
   # Extra ingress rules (raw NetworkPolicy ingress spec entries).
   additionalIngressRules: []
   # Extra egress rules (raw NetworkPolicy egress spec entries).

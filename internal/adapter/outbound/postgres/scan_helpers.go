@@ -195,6 +195,22 @@ func resetOneExpiredRow(
 	return updated, err
 }
 
+// scanExpiredOOORows drains a ResetExpiredOOO RETURNING query into Availability
+// values reset to 'available'. Mirrors the shape of scanClearedDelegateRows but
+// uses the package-level scanRows interface rather than taking pgx.Rows directly.
+func scanExpiredOOORows(rows scanRows) ([]*domain.Availability, error) {
+	defer rows.Close()
+	var out []*domain.Availability
+	for rows.Next() {
+		a := &domain.Availability{Status: domain.AvailabilityAvailable}
+		if err := rows.Scan(&a.UserID, &a.TenantID); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 // scanCandidatePairs drains the ResetExpiredOOOAtomic candidate SELECT.
 func scanCandidatePairs(rows scanRows) ([]candidatePair, error) {
 	defer rows.Close()

@@ -226,7 +226,12 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 	if err := s.cache.Invalidate(ctx, s.cache.UserKey(input.TenantID, input.UserID)); err != nil {
 		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "provision", "error", err.Error())
 	}
-	return s.users.FindByID(ctx, input.TenantID, input.UserID)
+	u, err := s.users.FindByID(ctx, input.TenantID, input.UserID)
+	if err == nil {
+		logCtx(ctx, s.log).Info("user provisioned",
+			"user_id", input.UserID.String(), "tenant_id", input.TenantID.String(), "source", input.Source)
+	}
+	return u, err
 }
 
 // provisionEnrichedFields lists the identity fields a provision changed on a
@@ -599,6 +604,8 @@ func (s *ProvisioningService) SoftDelete(ctx context.Context, tenantID, userID u
 	if err := s.cache.Invalidate(ctx, keys...); err != nil {
 		logCtx(ctx, s.log).Warn("cache invalidation failed", "op", "soft_delete", "error", err.Error())
 	}
+	logCtx(ctx, s.log).Info("user soft-deleted (gdpr erasure)",
+		"user_id", userID.String(), "tenant_id", tenantID.String())
 	return nil
 }
 
@@ -648,6 +655,13 @@ func (s *ProvisioningService) ScrubTenant(ctx context.Context, tenantID uuid.UUI
 			continue
 		}
 		res.Scrubbed++
+	}
+	failed := res.Attempted - res.Scrubbed
+	kv := []any{"tenant_id", tenantID.String(), "attempted", res.Attempted, "scrubbed", res.Scrubbed, "failed", failed}
+	if failed > 0 {
+		logCtx(ctx, s.log).Warn("tenant scrub partially failed", kv...)
+	} else {
+		logCtx(ctx, s.log).Info("tenant scrub complete", kv...)
 	}
 	return res, firstErr
 }

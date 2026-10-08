@@ -209,9 +209,10 @@ const docTemplate = `{
                     {
                         "type": "string",
                         "format": "uuid",
-                        "description": "Client-generated idempotency key (UUID recommended, max 128 chars). Successful responses are cached for 24h; retries with the same key return the original 200 without re-executing.",
+                        "description": "Required. Client-generated idempotency key (UUID recommended, max 128 chars). Blank or missing → 400 invalid_idempotency_key. Successful responses are cached for 24h; retries with the same key return the original 200 without re-executing.",
                         "name": "Idempotency-Key",
-                        "in": "header"
+                        "in": "header",
+                        "required": true
                     },
                     {
                         "description": "User provisioning payload",
@@ -231,7 +232,7 @@ const docTemplate = `{
                         }
                     },
                     "400": {
-                        "description": "Bad Request",
+                        "description": "invalid_idempotency_key (blank/missing header or \u003e 128 chars), invalid_request, tenant_mismatch, bad_request",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -243,7 +244,13 @@ const docTemplate = `{
                         }
                     },
                     "409": {
-                        "description": "Conflict",
+                        "description": "user_already_exists, duplicate_request (concurrent same-key), version_conflict",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "415": {
+                        "description": "Content-Type must be application/json",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -798,6 +805,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "415": {
+                        "description": "Content-Type must be application/json",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "422": {
                         "description": "input validation failed",
                         "schema": {
@@ -928,6 +941,12 @@ const docTemplate = `{
                     },
                     "409": {
                         "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "415": {
+                        "description": "Content-Type must be application/json",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -1157,7 +1176,7 @@ const docTemplate = `{
                 ]
             },
             "put": {
-                "description": "Replaces all notification preferences for the user. Users may only update their own preferences unless they hold the admin role.",
+                "description": "Replaces all notification preferences for the user. Users may only update their own preferences unless they hold the admin role. An empty preferences array (preferences: []) clears all custom preferences and reverts to system defaults for every event type.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1178,7 +1197,7 @@ const docTemplate = `{
                         "required": true
                     },
                     {
-                        "description": "Notification preferences payload",
+                        "description": "Notification preferences payload. Pass an empty array to clear all preferences.",
                         "name": "request",
                         "in": "body",
                         "required": true,
@@ -1206,8 +1225,14 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "415": {
+                        "description": "Content-Type must be application/json",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "422": {
-                        "description": "Unprocessable Entity",
+                        "description": "validation_failed (duplicate event_type, invalid channel or urgency threshold)",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -1300,6 +1325,12 @@ const docTemplate = `{
                     },
                     "413": {
                         "description": "uploaded object exceeds 1 MB limit",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "415": {
+                        "description": "Content-Type must be application/json",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -1398,6 +1429,12 @@ const docTemplate = `{
                     },
                     "409": {
                         "description": "signature_erasure_pending — the previous signature is still being erased",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "415": {
+                        "description": "Content-Type must be application/json",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -1549,6 +1586,12 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "415": {
+                        "description": "Content-Type must be application/json",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -2281,9 +2324,10 @@ const docTemplate = `{
             ],
             "properties": {
                 "preferences": {
+                    "description": "min=0 intentional: an empty array clears all preferences (user opts into\nsystem defaults for every event type). min=1 would prevent that.",
                     "type": "array",
                     "maxItems": 50,
-                    "minItems": 1,
+                    "minItems": 0,
                     "items": {
                         "$ref": "#/definitions/http.NotifPrefItem"
                     }

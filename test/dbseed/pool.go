@@ -122,15 +122,12 @@ func (p *Pool) WithConn(ctx context.Context, fn func(ctx context.Context, conn *
 	return p.inner.WithConn(ctx, fn)
 }
 
-// Config matches pgxpool.Pool.Config() for tests that extract the DSN
-// (migrations round-trip).
-func (p *Pool) Config() *pgxpool.Config {
-	cfg, err := pgxpool.ParseConfig(p.dsn)
-	if err != nil {
-		return &pgxpool.Config{}
-	}
-	return cfg
-}
+// DSN returns the raw connection string used to open this pool. Tests use it to
+// derive alternate DSNs (sysPool, read-only roles, migration runner) without
+// going through pgxpool.ParseConfig — the DSN is already a URL-format string
+// from testcontainers and is accepted directly by pgcommon.Config and
+// pgmigrate.Runner.
+func (p *Pool) DSN() string { return p.dsn }
 
 type bufferedRows struct {
 	fields []pgconn.FieldDescription
