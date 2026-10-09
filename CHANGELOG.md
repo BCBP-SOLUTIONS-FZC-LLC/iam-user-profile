@@ -29,6 +29,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   to turn the jobs on. The runbook also no longer offers the read-only
   `admin_readonly` as a `SYSTEM_DATABASE_URL` role.
 
+### Security — Go 1.26.9 and golang.org/x/net v0.60.0
+
+- `govulncheck` (CI `vuln-check`) reports 9 standard-library vulnerabilities
+  reachable from this service's code:
+  - GO-2026-6607 to GO-2026-6617, in `net/http`, `net/textproto` and
+    `crypto/tls`;
+  - fixed in Go 1.26.9, and for the HTTP/2 ones also in `golang.org/x/net`
+    v0.60.0.
+- **Changes:**
+  - `go.mod` now requires `go 1.26.9`, which CI's `setup-go` reads via
+    `go-version-file`.
+  - `golang.org/x/net` v0.59.0 → v0.60.0.
+  - The Dockerfile builder image is `golang:1.26.9-alpine`, pinned by digest
+    and matched in `.docker-digests`.
+  - The `pin-base-images` target is updated.
+  - Version mentions in the docs and the VERSIONING compatibility matrix are
+    updated; the matrix also listed outdated library versions.
+
 ### Fixed — AsyncAPI spec: delegation-cascade-q filter target state (DLG-UP-GAP-003, 2026-10-08)
 
 - **delegation-cascade-q SNS filter aligned to target state** — `api/asyncapi.yaml`

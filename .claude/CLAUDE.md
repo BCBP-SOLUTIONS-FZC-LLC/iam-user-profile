@@ -4,7 +4,7 @@ This file provides guidance to Claude Code when working with the **User Profile 
 
 ## What This Repo Is
 
-`iam-user-profile` is a **private Go service** (module: `github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`, Go 1.26.6+) that owns the application-side user record — everything about a user that Keycloak does not own. It is designed to run as a containerized microservice (3–10 replicas, HPA on CPU/memory utilization with RPS as an optional third metric) but has not yet been deployed to any live environment (`v0.1.0` is the only Git tag pushed so far — see `VERSIONING.md`).
+`iam-user-profile` is a **private Go service** (module: `github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`, Go 1.26.9+) that owns the application-side user record — everything about a user that Keycloak does not own. It is designed to run as a containerized microservice (3–10 replicas, HPA on CPU/memory utilization with RPS as an optional third metric) but has not yet been deployed to any live environment (`v0.1.0` is the only Git tag pushed so far — see `VERSIONING.md`).
 
 **Key responsibilities:**
 - Display identity (name, job title, credentials, timezone, locale)
