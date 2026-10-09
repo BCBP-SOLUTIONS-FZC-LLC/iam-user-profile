@@ -8,6 +8,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Glue schema jobs failing with "aws-region not supplied" before AWS is wired
+
+- With the freeze-check fix (#60), "Register schemas → staging" got past the
+  freeze check and failed at `configure-aws-credentials` with
+  `Input required and not supplied: aws-region`. No `AWS_REGION` variable or
+  AWS secrets exist for this repo yet, since nothing is deployed.
+- As in iam-org-membership (`644957b`), these jobs are now gated on
+  `vars.AWS_REGION != ''`:
+  - registration (staging, production);
+  - prune (staging, production);
+  - the quarterly health review.
+
+  They show as skipped until AWS is configured. Schema validation and the PR
+  diff check still run on every PR.
+- `AWS_REGION` must be a repository or organization variable, because a
+  job-level `if` cannot see environment variables. The workflow header, the
+  new "CI registration: turning it on" section in
+  `docs/runbook-schema-registry.md`, and `.claude/operations.md` describe how
+  to turn the jobs on. The runbook also no longer offers the read-only
+  `admin_readonly` as a `SYSTEM_DATABASE_URL` role.
+
 ### Security — Go 1.26.9 and golang.org/x/net v0.60.0
 
 - `govulncheck` (CI `vuln-check`) reports 9 standard-library vulnerabilities

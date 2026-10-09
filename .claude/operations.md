@@ -259,6 +259,8 @@ GitHub Actions (`.github/workflows/`):
 
 # Schema Governance (`platform-schemagov`)
 
+**AWS gate.** The Glue jobs in `schema-registry.yml` (staging, production), `schema-prune.yml` and `schema-health-quarterly.yml` are gated on `vars.AWS_REGION != ''` and show as *skipped* until AWS is wired (as in iam-org-membership). `AWS_REGION` must be a repository/organization variable — job-level `if` cannot see environment variables; `GLUE_REGISTRY_NAME` and the `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` secrets are per environment. `pr-check` guards its own AWS steps and always runs validation.
+
 Read this before touching anything in `scripts/`, `.github/workflows/schema-registry.yml`, or any
 file related to Glue, CloudWatch, or event schema validation.
 
