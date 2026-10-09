@@ -8,6 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — AsyncAPI spec: delegation-cascade-q filter target state (DLG-UP-GAP-003, 2026-10-08)
+
+- **delegation-cascade-q SNS filter aligned to target state** — `api/asyncapi.yaml`
+  was describing the `delegation-cascade-q` SNS subscription filter in a
+  cutover/transition state (`EventType IN [UserUpdated, UserStatusChanged]`).
+  DLG-AL-GAP-003 (Completed) already updated iam-delegation's Terraform to
+  `EventType=["UserStatusChanged"]` only. Updated four places in the spec to
+  reflect the deployed target state: `sqsDelegationCascade` server description,
+  subscription summary table, `delegationCascadeQueue` channel description, and
+  `delegationCascadeQueue` messages block (removed `UserUpdated` reference).
+
 ### Fixed — production-readiness hardening (2026-10-07)
 
 - **Panic recovery** — Every background goroutine (`runOOOSweep`,

@@ -326,10 +326,7 @@ servers:
       SQS queue for the Delegation Service delegate-disabled cascade consumer.
       Queue: delegation-cascade-q  |  DLQ: delegation-cascade-q-dlq  (maxReceiveCount=5)
       Owned and managed by: Delegation Service (iam-delegation)
-      SNS subscription filter: EventType IN [UserUpdated, UserStatusChanged] during the
-        cutover to UserStatusChanged (iam-delegation main reacts to UserUpdated{status},
-        its UserStatusChanged consumer is not yet deployed everywhere); target state is
-        EventType = UserStatusChanged.
+      SNS subscription filter: EventType = UserStatusChanged
         (Delegation ends any active delegation where the disabled user is the delegate,
          emitting DelegationEnded with ended_reason=delegate_disabled — LLD §8.8.16,
          Bug 2/DLG-D26, rev 0.44)
@@ -479,7 +476,7 @@ channels:
       Audit Log         user-audit-q         user-audit-q-dlq         (all event types)
       AuthZ Enrichment  user-authz-q         user-authz-q-dlq         UserUpdated, UserAvailabilityChanged, UserDeleted
       Workflow Service  user-wf-q            user-wf-q-dlq            UserAvailabilityChanged, UserDeleted
-      Delegation Svc    delegation-cascade-q delegation-cascade-q-dlq UserStatusChanged (+ UserUpdated during the cutover)
+      Delegation Svc    delegation-cascade-q delegation-cascade-q-dlq UserStatusChanged
 
       All queues: maxReceiveCount=5, standard (non-FIFO).
       See servers.sqsAuditLog / sqsAuthZEnrichment / sqsWorkflowService and the
@@ -624,7 +621,7 @@ channels:
     servers:
       - $ref: '#/servers/sqsDelegationCascade'
     description: |
-      SQS queue subscribed to UserStatusChanged — and, during the cutover, UserUpdated.
+      SQS queue subscribed to UserStatusChanged.
       Owned and managed by the Delegation Service (iam-delegation).
       When a user's status transitions to "disabled", the Delegation Service ends
       any active delegation where that user is the delegate, emitting DelegationEnded
@@ -633,14 +630,8 @@ channels:
       workflow tasks. The UserStatusChanged payload carries previous_status and new_status
       so iam-delegation can react specifically to disable transitions without needing
       a consumer-side guard on changed_fields.
-      SNS subscription filter policy — cutover, then target:
-        { "EventType": ["UserUpdated", "UserStatusChanged"] }
+      SNS subscription filter policy:
         { "EventType": ["UserStatusChanged"] }
-      Either single filter loses the disabled-delegate cascade for one
-      iam-delegation build (each acks the other's event type as unknown);
-      EndForDisabledDelegate is idempotent, so receiving both is safe. Narrow
-      the filter only once every iam-delegation deployment consumes
-      UserStatusChanged.
       UserStatusChanged is emitted in the same transaction as every status
       transition — with UserUpdated for active <-> disabled, with UserDeleted
       for -> deleted. iam-delegation acts on new_status=disabled only. Because it is a distinct event type, the SNS filter is
@@ -648,8 +639,6 @@ channels:
       produce UserStatusChanged, so they are dropped at the SNS level before
       reaching this queue. No consumer-side guard is needed in iam-delegation.
     messages:
-      UserUpdated:
-        $ref: '#/components/messages/UserUpdated'
       UserStatusChanged:
         $ref: '#/components/messages/UserStatusChanged'
     bindings:
