@@ -46,6 +46,12 @@ jobs:
   health-review:
     name: Quarterly schema health review
     runs-on: ubuntu-latest
+    # Skipped (not failed) until AWS is wired for this repo: AWS_REGION is the
+    # switch. Nothing is deployed yet; schema validation and the PR diff check
+    # still run on every PR. Set AWS_REGION as a repository (or organization)
+    # variable — a job-level `if` is evaluated before the environment is
+    # attached, so an environment-only variable would keep this job skipped.
+    if: vars.AWS_REGION != ''
     environment: staging
     steps:
       - name: Checkout

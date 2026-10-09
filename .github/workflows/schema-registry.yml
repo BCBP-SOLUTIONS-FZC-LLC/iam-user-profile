@@ -36,8 +36,13 @@
 # Optional secrets:
 #   PUSHGATEWAY_URL, ALARM_SNS_ARN
 #
-# Required GitHub environment variables:
-#   AWS_REGION, GLUE_REGISTRY_NAME
+# Required GitHub variables:
+#   AWS_REGION         — REPOSITORY (or organization) variable. It is also the
+#                        switch: until it is set, the staging/production jobs
+#                        (and schema-prune / schema-health-quarterly) are skipped
+#                        instead of failing at configure-aws-credentials. A
+#                        job-level `if` cannot see environment variables.
+#   GLUE_REGISTRY_NAME — per environment (staging / production)
 #
 # Optional variables:
 #   SCHEMA_FREEZE, ORPHAN_ALERT_THRESHOLD, REGISTRATIONS_SPIKE_THRESHOLD,
@@ -87,9 +92,15 @@ jobs:
   staging:
     name: Register schemas → staging
     runs-on: ubuntu-latest
+    # Skipped (not failed) until AWS is wired for this repo: AWS_REGION is the
+    # switch. Nothing is deployed yet; schema validation and the PR diff check
+    # still run on every PR. Set AWS_REGION as a repository (or organization)
+    # variable — a job-level `if` is evaluated before the environment is
+    # attached, so an environment-only variable would keep this job skipped.
     if: |
-      github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && inputs.environment == 'staging')
+      vars.AWS_REGION != '' && (
+        github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && inputs.environment == 'staging'))
     environment: staging
     permissions:
       contents: write
@@ -335,9 +346,15 @@ jobs:
   production:
     name: Register schemas → production
     runs-on: ubuntu-latest
+    # Skipped (not failed) until AWS is wired for this repo: AWS_REGION is the
+    # switch. Nothing is deployed yet; schema validation and the PR diff check
+    # still run on every PR. Set AWS_REGION as a repository (or organization)
+    # variable — a job-level `if` is evaluated before the environment is
+    # attached, so an environment-only variable would keep this job skipped.
     if: |
-      github.event_name == 'release' ||
-      (github.event_name == 'workflow_dispatch' && inputs.environment == 'production')
+      vars.AWS_REGION != '' && (
+        github.event_name == 'release' ||
+        (github.event_name == 'workflow_dispatch' && inputs.environment == 'production'))
     environment: production
     permissions:
       contents: write

@@ -171,6 +171,22 @@ the CronJob's own ServiceAccount — LLD §8.7 K2):
   with `Condition: StringLike { aws:ResourceTag/GDPRErasureReplica: "true" }`.
 - `CloudWatchLogs`. Nothing else: no KMS, SNS, SQS or Glue.
 
+## CI registration: turning it on
+
+Until AWS is wired for this repo, the Glue jobs (registration in
+`schema-registry.yml`, `schema-prune.yml`, `schema-health-quarterly.yml`) are
+**skipped**, not failed: they are gated on `vars.AWS_REGION != ''`, as in
+iam-org-membership. To enable them:
+
+1. Set `AWS_REGION` as a **repository** (or organization) variable — a
+   job-level `if` is evaluated before the GitHub environment is attached, so an
+   environment-only variable leaves the jobs skipped.
+2. Per environment (`staging`, `production`): the `GLUE_REGISTRY_NAME`
+   variable (`iam-events`) and the `AWS_ACCESS_KEY_ID` /
+   `AWS_SECRET_ACCESS_KEY` secrets.
+
+The PR diff check (`pr-check`) and schema validation run regardless.
+
 ## Required env vars
 
 Set in `deploy/helm/values.yaml` (per environment) or `.env-example` (dev):
@@ -178,7 +194,7 @@ Set in `deploy/helm/values.yaml` (per environment) or `.env-example` (dev):
 | Variable | Purpose | Notes |
 |---|---|---|
 | `DATABASE_URL` | App pool DSN, RLS-enforced | Points at PgBouncer (port 5433 in dev) |
-| `SYSTEM_DATABASE_URL` | **BYPASSRLS** pool DSN | Used by the erasure reconciler, OOO sweep, and compliance-metric exporters. Must target a role with `BYPASSRLS` (`user_profile_migrator` or `admin_readonly`). Required outside dev (both binaries refuse to start without it); falls back to `DATABASE_URL` in dev with a startup warning |
+| `SYSTEM_DATABASE_URL` | **BYPASSRLS** pool DSN | Used by the erasure reconciler, OOO sweep, and compliance-metric exporters. Must target a `BYPASSRLS` role that can write (`user_profile_migrator`) — never the read-only `admin_readonly`, which both binaries reject at startup. Required outside dev (both binaries refuse to start without it); falls back to `DATABASE_URL` in dev with a startup warning |
 | `MIGRATION_DATABASE_URL` | Direct-Postgres DSN | Migrations require `pg_advisory_lock` (session-scoped) so must bypass PgBouncer |
 | `GLUE_REGISTRY_NAME` | Glue registry name | Set to `iam-events` in production. Leave empty in dev (NoopCodec). Safe to combine with `PG_BOUNCER_MODE=true` — Glue encoding happens at SNS-publish time, not in the JSONB outbox |
 | `S3_BUCKET` | Signature bucket name | Required for signature endpoints |

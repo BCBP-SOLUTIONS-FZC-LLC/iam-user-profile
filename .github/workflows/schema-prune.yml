@@ -73,9 +73,15 @@ jobs:
   prune-staging:
     name: Prune schemas → staging
     runs-on: ubuntu-latest
+    # Skipped (not failed) until AWS is wired for this repo: AWS_REGION is the
+    # switch. Nothing is deployed yet; schema validation and the PR diff check
+    # still run on every PR. Set AWS_REGION as a repository (or organization)
+    # variable — a job-level `if` is evaluated before the environment is
+    # attached, so an environment-only variable would keep this job skipped.
     if: |
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && inputs.environment == 'staging')
+      vars.AWS_REGION != '' && (
+        github.event_name == 'schedule' ||
+        (github.event_name == 'workflow_dispatch' && inputs.environment == 'staging'))
     environment: staging
     permissions:
       contents: write    # required by "Commit archived schemas" step (execute mode only)
@@ -178,7 +184,12 @@ jobs:
   prune-production:
     name: Prune schemas → production
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && inputs.environment == 'production'
+    # Skipped (not failed) until AWS is wired for this repo: AWS_REGION is the
+    # switch. Nothing is deployed yet; schema validation and the PR diff check
+    # still run on every PR. Set AWS_REGION as a repository (or organization)
+    # variable — a job-level `if` is evaluated before the environment is
+    # attached, so an environment-only variable would keep this job skipped.
+    if: vars.AWS_REGION != '' && github.event_name == 'workflow_dispatch' && inputs.environment == 'production'
     environment: production
     permissions:
       contents: write
