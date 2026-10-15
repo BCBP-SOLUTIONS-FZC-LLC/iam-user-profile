@@ -161,7 +161,7 @@ iam-user-profile/
 │           └── metrics/               # Registry-shared Tier 1/2 + Tier 3 iam_user_profile_* collectors, all built by platform-gincommon (Enterprise Platform Observability Standard); standard_test.go pins the registration order and writes the scrape metricslint checks
 ├── pkg/requestctx/                    # Typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}
 ├── api/
-│   ├── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam-user-events SNS channel + Glue schemas, plus the two consumed messages, TenantOffboarded and DelegationEnded (tagged `published`/`consumed`)
+│   ├── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam.user.events SNS channel + Glue schemas, plus the two consumed messages, TenantOffboarded and DelegationEnded (tagged `published`/`consumed`)
 │   └── embed.go                       # `//go:embed asyncapi.yaml` → AsyncAPISpec []byte, so GET /asyncapi(.yaml) work from the compiled binary alone — the Dockerfile's distroless stage never copies the source tree in
 ├── docs/
 │   ├── swagger/                       # Auto-generated Swaggo output (checked in)
@@ -210,7 +210,7 @@ Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, 
 | Library | Version | Purpose |
 |---------|---------|---------|
 | `platform-gincommon` | v1.6.0 | HTTP middleware, Zap logging (`logger.NewLogger`), OTel tracing (`InitTracingWithConfig`, `NewSpanTracer` for pgx query spans), metrics (`NewSharedCounterVec` for registry Tier 1/2, `NewCounterVec`/`NewGauge` for Tier 3, `MetricsHandler` for `/metrics`) — all logs/metrics/traces route through this library only |
-| `platform-pgcommon/v2` | v2.0.0 | pgx/v5 pool (`NewPool`, `ConfigFromEnv` — incl. `PG_STATEMENT_TIMEOUT`/`PG_LOCK_TIMEOUT`, applied per transaction with `SET LOCAL`), `MigrationDSNFromEnv`, RLS GUC injection, migrations, pool/query metrics (`pgmetrics.InitWithIdentity`), error helpers (`IsUniqueViolation`, `ConstraintName`, `IsConnectionException`, `IsInsufficientResources`, `IsOperatorIntervention`, `IsQueryCanceled`, `IsLockNotAvailable`, `IsSystemError`, `IsPoolClosed`) — all DB connections/config/operations route through this library only |
+| `platform-pgcommon/v2` | v2.0.1 | pgx/v5 pool (`NewPool`, `ConfigFromEnv` — incl. `PG_STATEMENT_TIMEOUT`/`PG_LOCK_TIMEOUT`, applied per transaction with `SET LOCAL`), `MigrationDSNFromEnv`, RLS GUC injection, migrations, pool/query metrics (`pgmetrics.InitWithIdentity`), error helpers (`IsUniqueViolation`, `ConstraintName`, `IsConnectionException`, `IsInsufficientResources`, `IsOperatorIntervention`, `IsQueryCanceled`, `IsLockNotAvailable`, `IsSystemError`, `IsPoolClosed`) — all DB connections/config/operations route through this library only |
 | `platform-events/v2` | v2.1.0 | Transactional outbox (`outbox.Enqueue`, `outbox.Runner`), SNS publisher (`events.NewSNSPublisher`), SQS consumer (`events.NewSQSConsumerWithClient`, `events.GlueDecodeCodec`), consumer dedup (`inbox.Store`, `inbox.Handler`, `Store.Prune`), DLQ forwarding (`events.NewSQSDLQPublisherWithClient`, `events.WithDLQForwarding`, `ResolveDLQ` preflight), env config (`config.LoadSQS`/`LoadOutbox`/`LoadSNS`), metrics (`events.InitMetrics`), codec (`events.Codec`, `events.NoopCodec`) — all event/outbox/dedup operations route through this library only |
 
 ---
@@ -246,14 +246,14 @@ Read endpoints (`GET /users/:id`, `POST /users:batch`, `GET /users/:id/availabil
 | `tenant-lifecycle-user-profile-q` | Realm Provisioner | `TenantOffboarded` | Scrubs all user PII for the offboarded tenant (`ScrubTenant`) |
 | `delegation-ended-user-profile-q` | Delegation Service | `DelegationEnded` | Self-heals stale `delegate_id` pointer in `user_availability` (Gap 7 Option C) |
 
-**Events this service produces** (via `iam-user-events` SNS) and their downstream consumers:
+**Events this service produces** (via `iam.user.events` SNS) and their downstream consumers:
 
 | Consumer | Queue | Events consumed | Purpose |
 |---|---|---|---|
 | **Audit Log Service** | `user-audit-q` | All 5 event types (no filter) | Immutable audit trail |
 | **AuthZ Enrichment** | `user-authz-q` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` | Cache invalidation for authorization context |
 | **Workflow Service** | `user-wf-q` | `UserAvailabilityChanged`, `UserDeleted` | Task rerouting on OOO; safety-net on user deletion |
-| **Delegation Service** | `delegation-cascade-q` | `UserUpdated`, `UserStatusChanged` — both during the cutover; narrows to `UserStatusChanged` once iam-delegation reacts to it (`scripts/init-floci.sh`) | Ends active delegations where the disabled user is the delegate (`new_status=disabled`) |
+| **Delegation Service** | `delegation-cascade-q` | `UserStatusChanged` | Ends active delegations where the disabled user is the delegate (`new_status=disabled`) |
 
 ### 4. Infrastructure dependencies
 
@@ -261,7 +261,7 @@ Read endpoints (`GET /users/:id`, `POST /users:batch`, `GET /users/:id/availabil
 |---|---|
 | **PostgreSQL** (`iam_user_profile` DB, PgBouncer transaction pooling) | Primary store — `users`, `user_availability`, `llm_preferences`, `notification_preferences`, `outbox_events`, `processed_events`; `FORCE ROW LEVEL SECURITY` on all tenant-scoped tables |
 | **Valkey** (Redis-compatible) | Profile cache (`up:user:{tenant}:{user}`, 300 s ± jitter, 60 s tombstones on invalidation); LLM context cache; notification prefs cache; presign rate-limit counters (per-replica fallback when Valkey is down); provisioning `Idempotency-Key` replay cache |
-| **AWS SNS** | `iam-user-events` topic — 5 event types published via transactional outbox + `platform-events/v2` v2.1.0 |
+| **AWS SNS** | `iam.user.events` topic — 5 event types published via transactional outbox + `platform-events/v2` v2.1.0 |
 | **AWS SQS** | `tenant-lifecycle-user-profile-q` + DLQ (inbound, TenantOffboarded); `delegation-ended-user-profile-q` + DLQ (inbound, DelegationEnded) |
 | **AWS S3** | Signature object store — presigned PUT/GET, versioned deletion for GDPR reconciler; optional CRR replica bucket |
 | **AWS Glue Schema Registry** | `iam-events` registry — 5 schemas (`UserProvisioned`, `UserUpdated`, `UserStatusChanged`, `UserAvailabilityChanged`, `UserDeleted`); wire-format validation at publish time |
@@ -492,7 +492,7 @@ req.Header.Set("x-tenant-roles","iam-system")
 
 ### 9. Subscribing to SNS events
 
-User Profile publishes to **`iam-user-events`** via a transactional outbox. Subscribe via SQS filter policy on `EventType` MessageAttribute.
+User Profile publishes to **`iam.user.events`** via a transactional outbox. Subscribe via SQS filter policy on `EventType` MessageAttribute.
 
 `tenant_id` is in the **envelope**, not the data. Read it from `envelope.tenant_id` — it is never duplicated inside the `data` object.
 
@@ -769,7 +769,7 @@ service layer  ──(same tx)──▶  outbox_events (Postgres)
                                outbox runner (500 ms poll)
                                       │
                                       ▼
-                               SNS topic: iam-user-events        (floci)
+                               SNS topic: iam.user.events        (floci)
                                       │
                                SNS fan-out to: user-audit-q, user-authz-q, user-wf-q, delegation-cascade-q   (floci)
                                       │
@@ -788,11 +788,11 @@ make docker-up
 
 | Resource | Type | ARN / URL |
 |----------|------|-----------|
-| `iam-user-events` | SNS topic | `arn:aws:sns:ap-south-1:000000000000:iam-user-events` |
+| `iam.user.events` | SNS topic | `arn:aws:sns:ap-south-1:000000000000:iam.user.events` |
 | `user-audit-q` | SQS queue (all events) | `http://localhost:4566/000000000000/user-audit-q` |
 | `user-authz-q` | SQS queue (UserUpdated, UserAvailabilityChanged, UserDeleted) | `http://localhost:4566/000000000000/user-authz-q` |
 | `user-wf-q` | SQS queue (UserAvailabilityChanged, UserDeleted) | `http://localhost:4566/000000000000/user-wf-q` |
-| `delegation-cascade-q` | SQS queue (`UserUpdated`, `UserStatusChanged` — both during the cutover) — iam-delegation's cascade queue | `http://localhost:4566/000000000000/delegation-cascade-q` |
+| `delegation-cascade-q` | SQS queue (`UserStatusChanged`) — iam-delegation's cascade queue | `http://localhost:4566/000000000000/delegation-cascade-q` |
 | `tenant-lifecycle-user-profile-q` | SQS queue — **inbound**, this service's own consumer (`SQS_QUEUE_URL`) | `http://localhost:4566/000000000000/tenant-lifecycle-user-profile-q` |
 | `delegation-ended-user-profile-q` | SQS queue — **inbound**, the DelegationEnded consumer (`DELEGATION_EVENTS_QUEUE_URL`) | `http://localhost:4566/000000000000/delegation-ended-user-profile-q` |
 
@@ -800,7 +800,7 @@ Every queue gets a `<name>-dlq` with a RedrivePolicy (`maxReceiveCount` 5). The 
 
 Fan-out queues are subscribed to the topic with `RawMessageDelivery=true` — SQS bodies are plain JSON envelopes, not wrapped in an SNS notification object.
 
-The two inbound queues are different from the four fan-out queues: they're not subscribers to `iam-user-events` — they're the queues *this service* consumes from (`TenantOffboarded`, produced in real environments by the Realm Provisioner on `iam.tenant.events`; `DelegationEnded`, produced by iam-delegation on `iam.delegation.events`). There's no local SNS topic or subscription for them, since there's no local producer; see Step 4a below to exercise them directly.
+The two inbound queues are different from the four fan-out queues: they're not subscribers to `iam.user.events` — they're the queues *this service* consumes from (`TenantOffboarded`, produced in real environments by the Realm Provisioner on `iam.tenant.events`; `DelegationEnded`, produced by iam-delegation on `iam.delegation.events`). There's no local SNS topic or subscription for them, since there's no local producer; see Step 4a below to exercise them directly.
 
 `init-floci.sh` runs as a floci ready hook. floci kills a hook that outlives `FLOCI_INIT_HOOKS_TIMEOUT_SECONDS` (default 30 s), and the script makes ~40 sequential AWS CLI calls, so `docker-compose.yml` sets it to `180`.
 
@@ -829,9 +829,9 @@ If the init script failed (check with `docker compose logs floci | grep -i error
 ```bash
 # Create SNS topic
 docker compose exec floci \
-  aws --region ap-south-1 sns create-topic --name iam-user-events
+  aws --region ap-south-1 sns create-topic --name iam.user.events
 
-TOPIC_ARN=arn:aws:sns:ap-south-1:000000000000:iam-user-events
+TOPIC_ARN=arn:aws:sns:ap-south-1:000000000000:iam.user.events
 
 # Create user-audit-q (all events) and subscribe it
 QUEUE_URL=$(docker compose exec floci \
@@ -1067,7 +1067,7 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | `PG_STATEMENT_TIMEOUT` | `5s` | `5s` | platform-pgcommon `Config.StatementTimeout`, applied per transaction with `SET LOCAL` (holds behind PgBouncer); not applied to migrations |
 | `PG_LOCK_TIMEOUT` | `2s` | `2s` | platform-pgcommon `Config.LockTimeout` (`SET LOCAL lock_timeout`); an expired lock wait (SQLSTATE 55P03) is a 503 `dependency_unavailable` |
 | `VALKEY_URL` | `rediss://localhost:6379` | — | Valkey / Redis connection string. **Must use `rediss://` scheme in `prod` and `staging` (`APP_ENV`)** — plaintext URL causes startup failure in those environments. |
-| `SNS_TOPIC_ARN` | `arn:aws:sns:...` | — | SNS topic for `iam-user-events`. Required outside dev; empty in dev → a no-op publisher marks outbox rows published without sending them |
+| `SNS_TOPIC_ARN` | `arn:aws:sns:...` | — | SNS topic for `iam.user.events`. Required outside dev; empty in dev → a no-op publisher marks outbox rows published without sending them |
 | `SQS_QUEUE_URL` | `https://sqs...` | — | `TenantOffboarded` consumer queue (`tenant-lifecycle-user-profile-q`; empty = consumer idle). **Required outside dev** (`validateRequiredEnv`; dev may leave it empty), and the Helm prod render guard requires it. |
 | `SQS_CONCURRENCY` | `2` | `2` | Concurrent message handler goroutines |
 | `SQS_MAX_MESSAGES` | `10` | `10` | Messages per `ReceiveMessage` poll |
@@ -1256,7 +1256,7 @@ make docker-down
 make docker-reset     # docker compose down -v
 ```
 
-The floci init script (`scripts/init-floci.sh`) automatically creates the `user-profile-signatures` S3 bucket, the `iam-user-events` SNS topic, four fan-out SQS queues (`user-audit-q`, `user-authz-q`, `user-wf-q`, `delegation-cascade-q`) with SNS filter subscriptions, the two inbound queues (`tenant-lifecycle-user-profile-q`, `delegation-ended-user-profile-q`) — every queue with a `-dlq` RedrivePolicy — and the `iam-events` Glue registry + all 5 published schemas on first start.
+The floci init script (`scripts/init-floci.sh`) automatically creates the `user-profile-signatures` S3 bucket, the `iam.user.events` SNS topic, four fan-out SQS queues (`user-audit-q`, `user-authz-q`, `user-wf-q`, `delegation-cascade-q`) with SNS filter subscriptions, the two inbound queues (`tenant-lifecycle-user-profile-q`, `delegation-ended-user-profile-q`) — every queue with a `-dlq` RedrivePolicy — and the `iam-events` Glue registry + all 5 published schemas on first start.
 
 ---
 
@@ -1351,7 +1351,7 @@ services:
       AWS_SECRET_ACCESS_KEY: test
       AWS_ENDPOINT_URL: http://iam-floci:4566
       S3_BUCKET:        user-profile-signatures
-      SNS_TOPIC_ARN:    arn:aws:sns:ap-south-1:000000000000:iam-user-events
+      SNS_TOPIC_ARN:    arn:aws:sns:ap-south-1:000000000000:iam.user.events
       OTEL_EXPORTER_OTLP_ENDPOINT: none   # no collector; keeps trace IDs, exports nothing
     depends_on:
       iam-postgres:
@@ -1525,7 +1525,7 @@ S3_BUCKET=user-profile-signatures
 
 Optional but required for event publishing:
 ```bash
-SNS_TOPIC_ARN=arn:aws:sns:ap-south-1:000000000000:iam-user-events
+SNS_TOPIC_ARN=arn:aws:sns:ap-south-1:000000000000:iam.user.events
 ```
 
 If `SNS_TOPIC_ARN` is empty (dev only), a no-op publisher is wired — outbox rows are marked published without being sent anywhere. This is intentional for local development when you don't need downstream consumers.

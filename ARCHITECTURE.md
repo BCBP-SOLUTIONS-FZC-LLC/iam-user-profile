@@ -752,7 +752,7 @@ sequenceDiagram
     participant Validator as eventbus.ValidatingCodec (aka SchemaValidator)
     participant Runner as OutboxRunner (goroutine)
     participant Codec as GlueCodec (prod) · NoopCodec (dev) — events.Codec via events.WithCodec
-    participant SNS as AWS SNS  iam-user-events
+    participant SNS as AWS SNS  iam.user.events
     participant SQS as AWS SQS (subscriber)
     participant Consumer as Downstream Consumer
     participant InQ as SQS inbound queue (tenant-lifecycle / delegation-ended)
@@ -796,7 +796,7 @@ sequenceDiagram
                 Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher, via events.WithCodec
                 Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID resolved ONCE at startup by definition<br/>(glue:GetSchemaByDefinition with the embedded schema — never "latest",<br/>no refresher, no per-event Glue call).<br/>Schema names are PascalCase (UserProvisioned, UserUpdated,<br/>UserStatusChanged, UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
                 Codec -->> Runner: (encoded bytes, schemaID)
-                Runner ->>+ SNS: Publish(<br/>  TopicArn: iam-user-events,<br/>  Message: JSON envelope,<br/>  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}<br/>)
+                Runner ->>+ SNS: Publish(<br/>  TopicArn: iam.user.events,<br/>  Message: JSON envelope,<br/>  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}<br/>)
                 SNS -->>- Runner: MessageID
 
                 Runner ->>+ OB: UPDATE outbox_events<br/>SET published_at = now()<br/>WHERE id = $1
@@ -810,7 +810,7 @@ sequenceDiagram
         end
     end
 
-    SNS ->>+ SQS: fan-out to four queues (filtered by EventType MessageAttribute)<br/>user-audit-q: all events<br/>user-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted<br/>user-wf-q: UserAvailabilityChanged · UserDeleted<br/>delegation-cascade-q: UserUpdated · UserStatusChanged<br/>(both during the iam-delegation cutover — narrow to UserStatusChanged after it)
+    SNS ->>+ SQS: fan-out to four queues (filtered by EventType MessageAttribute)<br/>user-audit-q: all events<br/>user-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted<br/>user-wf-q: UserAvailabilityChanged · UserDeleted<br/>delegation-cascade-q: UserStatusChanged
     SQS -->>- Consumer: SQS message
 
     Consumer ->>+ DB: INSERT processed_events(id, consumer, processed_at)<br/>ON CONFLICT DO NOTHING
@@ -855,7 +855,7 @@ sequenceDiagram
 | `UserAvailabilityChanged` | `user_id, status, delegate_user_id?` | Workflow Service, AuthZ |
 | `UserDeleted` | `user_id` | Audit, AuthZ, Workflow safety-net |
 
-`UserStatusChanged` is never emitted alone: every status transition writes it in the same transaction as the event that carries the change — next to `UserUpdated` when `PATCH /internal/users/:id` changes `status`, and next to `UserDeleted` on soft delete (`new_status=deleted`). Enrichment of a lazy-provisioned stub emits `UserUpdated`, never a second `UserProvisioned`. The Delegation Service's `delegation-cascade-q` subscription filters on `["UserUpdated","UserStatusChanged"]` during the iam-delegation cutover (its `main` reacts to `UserUpdated{status}`, its new build to `UserStatusChanged`; the cascade is idempotent) — narrow it to `["UserStatusChanged"]` once the cutover is done (`scripts/init-floci.sh` mirrors this).
+`UserStatusChanged` is never emitted alone: every status transition writes it in the same transaction as the event that carries the change — next to `UserUpdated` when `PATCH /internal/users/:id` changes `status`, and next to `UserDeleted` on soft delete (`new_status=deleted`). Enrichment of a lazy-provisioned stub emits `UserUpdated`, never a second `UserProvisioned`. The Delegation Service's `delegation-cascade-q` subscription filters on `["UserStatusChanged"]` — cutover complete (DLG-AL-GAP-003); `scripts/init-floci.sh` mirrors this filter.
 
 **Schema name convention.** `event_type` is PascalCase on the wire, used verbatim as the Glue Schema Registry schema name — no translation layer, matching the HLD's Event Catalog (§9.4) and every sibling IAM service (`iam-delegation`'s `DelegationStarted`, `iam-realm-provisioner`'s `TenantOffboarded`, etc.). Migrated from dot-notation (`user.provisioned`, ...) while this service was still undeployed — the old `domain.GlueSchemaName(eventType)` mapping function was removed; see CHANGELOG.md and LLD rev 0.46. If a new event is added, its PascalCase constant in `internal/core/domain/events.go` is the only name to register — in `eventschema.ByEventType` (`internal/eventschema/schemas.go`) and `api/asyncapi.yaml`.
 
@@ -1282,7 +1282,7 @@ Coverage is measured over `./internal/...` and `./pkg/...` only (`-coverpkg`), m
 
 ## Consumer conformance checklist
 
-Before a downstream service subscribes to `iam-user-events`, verify the following. This checklist is referenced from `api/asyncapi.yaml § Consumer Conformance`.
+Before a downstream service subscribes to `iam.user.events`, verify the following. This checklist is referenced from `api/asyncapi.yaml § Consumer Conformance`.
 
 **Decoding**
 - [ ] Strip the 18-byte Glue header before deserialising the `EventEnvelope` JSON
@@ -1491,7 +1491,7 @@ graph LR
         arch["ARCHITECTURE.md\nembeds mermaid blocks + prose"]
         claude[".claude/CLAUDE.md\ncommands · architecture · API · tests"]
         readme["README.md\nquick start · integration guide · ops"]
-        asyncapi_yaml["api/asyncapi.yaml\nAsyncAPI 3.0 — iam-user-events SNS contract"]
+        asyncapi_yaml["api/asyncapi.yaml\nAsyncAPI 3.0 — iam.user.events SNS contract"]
         swagger_yaml["docs/swagger/swagger.yaml\nOpenAPI 3.0 — REST API contract (auto-generated by make swag)"]
     end
 

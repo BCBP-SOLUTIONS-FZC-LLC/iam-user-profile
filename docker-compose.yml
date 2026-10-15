@@ -29,7 +29,7 @@ services:
       PG_STATEMENT_TIMEOUT: 5s
       PG_LOCK_TIMEOUT: 2s
       VALKEY_URL: redis:6379
-      SNS_TOPIC_ARN: arn:aws:sns:ap-south-1:000000000000:iam-user-events
+      SNS_TOPIC_ARN: arn:aws:sns:ap-south-1:000000000000:iam.user.events
       # tenant-lifecycle-user-profile-q, created by init-floci.sh —
       # carries TenantOffboarded (GAP-02) -> ProvisioningService.ScrubTenant.
       SQS_QUEUE_URL: http://floci:4566/000000000000/tenant-lifecycle-user-profile-q
@@ -146,7 +146,7 @@ services:
     # Unlike LocalStack Community, Glue Schema Registry ships in floci's free
     # tier, so this single service covers S3 + SNS + SQS + Glue with no Pro
     # tier / auth token needed — scripts/init-floci.sh provisions the
-    # user-profile-signatures S3 bucket, the iam-user-events SNS topic, the
+    # user-profile-signatures S3 bucket, the iam.user.events SNS topic, the
     # two inbound queues, the four fan-out queues, and
     # the iam-events Glue registry + all 5 schemas.
     image: floci/floci:2.1.0-compat

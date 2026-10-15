@@ -109,7 +109,7 @@ Return hits + DB rows in request order
 # Events
 
 **Publishing:**
-- Single topic: `iam-user-events` (SNS).
+- Single topic: `iam.user.events` (SNS).
 - Transactional outbox — event written to `outbox_events` in **same transaction** as business row.
 - Outbox runner polls every `OUTBOX_POLL_INTERVAL` (default 500 ms), publishes with at-least-once delivery.
 - Event ID is UUID v7 (idempotency key for consumers).
@@ -132,7 +132,7 @@ Return hits + DB rows in request order
 | `user-audit-q` | `user-audit-q-dlq` | all event types (no filter) |
 | `user-authz-q` | `user-authz-q-dlq` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` |
 | `user-wf-q` | `user-wf-q-dlq` | `UserAvailabilityChanged`, `UserDeleted` |
-| `delegation-cascade-q` | `delegation-cascade-q-dlq` | `UserUpdated`, `UserStatusChanged` — **cutover filter** (iam-delegation's disabled-delegate cascade, DLG-D26): its main build reacts to `UserUpdated{status}`, its `feat/user-status-changed-cascade` build to `UserStatusChanged{new_status=disabled}`; `EndForDisabledDelegate` is idempotent. Narrow to `UserStatusChanged` after the cutover |
+| `delegation-cascade-q` | `delegation-cascade-q-dlq` | `UserStatusChanged` — cutover complete (DLG-AL-GAP-003); `EndForDisabledDelegate` acts on `new_status=disabled`, idempotent |
 
 In production each consuming service owns its queue; `init-floci.sh` creates them so the full publish → fan-out pipeline works in local dev without running the consuming services.
 

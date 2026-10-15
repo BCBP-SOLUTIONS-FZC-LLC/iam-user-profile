@@ -8,6 +8,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — Dependency updates (2026-10-15)
+
+- `platform-pgcommon/v2` v2.0.0 → **v2.0.1** — patch release; no API change.
+- `aws-sdk-go-v2` v1.47.1 → **v1.47.3** and all aws sub-packages updated in
+  lock-step: `config` v1.33.9, `credentials` v1.20.9, `service/glue` v1.171.0,
+  `service/s3` v1.114.3, `service/sns` v1.47.5, `service/sqs` v1.52.4,
+  `smithy-go` v1.28.5.
+- `prometheus/client_golang` v1.24.1 → **v1.25.0**.
+- `govulncheck` reports **0 vulnerabilities** in production packages after updates.
+
+### Fixed — delegation-cascade-q cutover complete (DLG-AL-GAP-003, 2026-10-15)
+
+- `scripts/init-floci.sh` and `test/fixtures/floci_snssqs.go` updated: SNS
+  filter on `delegation-cascade-q` is now `["UserStatusChanged"]` only,
+  removing `UserUpdated` from the dual cutover-mode filter. Matches the
+  already-updated `api/asyncapi.yaml` (DLG-UP-GAP-003) and iam-delegation's
+  `sns_subscriptions.tf.example`.
+
+### Fixed — SNS topic renamed iam-user-events → iam.user.events (UP-AL-GAP-006, 2026-10-15)
+
+- Topic name `iam-user-events` was the only hyphen-separated outlier among all
+  IAM services. Renamed to `iam.user.events` across all non-infra files:
+  `api/asyncapi.yaml` (channel address — the critical functional fix),
+  `.env-example`, `docker-compose.yml`, `scripts/init-floci.sh`,
+  `test/fixtures/floci_snssqs.go`, `internal/adapter/inbound/http/asyncapi.go`,
+  all Swagger artefacts, `scripts/patch-swagger-extensions.py`,
+  `docs/architecture/mermaid/event-outbox-flow.mmd`, and all docs.
+  Helm values and Terraform not changed (infra gap tracked separately).
+
+### Fixed — AsyncAPI receiveAuthZEnrichment description (UP-AE-GAP-005, 2026-10-15)
+
+- `api/asyncapi.yaml` `receiveAuthZEnrichment` `UserAvailabilityChanged`
+  description corrected: AE does not store OOO/delegate state — it evicts the
+  user's `ae:ctx` decision-cache entry; the next `Check()` rebuilds from I-8.
+
 ### Fixed — Glue schema jobs failing with "aws-region not supplied" before AWS is wired
 
 - With the freeze-check fix (#60), "Register schemas → staging" got past the

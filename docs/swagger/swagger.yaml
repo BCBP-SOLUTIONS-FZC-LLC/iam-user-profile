@@ -1702,7 +1702,7 @@ x-rateLimit:
     X-RateLimit-Reset: Unix timestamp when the limit fully resets
   notes: POST /users/batch enforces an additional 20 req/s token-bucket limit per process. Rate-limited requests return HTTP 429.
 x-events:
-  topic: iam-user-events
+  topic: iam.user.events
   transport: AWS SNS → SQS (fan-out via subscription filter on event_type MessageAttribute)
   wireFormat: 18-byte AWS Glue header + JSON payload (see api/asyncapi.yaml for full schema)
   filterAttribute: event_type
@@ -1730,7 +1730,7 @@ x-events:
       2_outbox_replay: Outbox-based replay (within 7-day retention window) — contact the IAM team with scope (id, subject, event_type + time range); they re-enqueue from the outbox with new ids so consumer idempotency keys are not bypassed
       3_rest_backfill: "State-based backfill (recommended for new consumers or full recovery) — bootstrap from GET /internal/users?tenant_id={id} or GET /users/{id} snapshots, then subscribe to future events; no synthetic events are published during backfill"
       4_no_event_store: No event store / time-travel — arbitrary historical replay is not supported; consumers requiring durable event history should archive received events in their own store (e.g. S3 + Athena)
-    seeAlso: api/asyncapi.yaml — full ordering, idempotency, DLQ, and replay guidance in the iam-user-events channel description
+    seeAlso: api/asyncapi.yaml — full ordering, idempotency, DLQ, and replay guidance in the iam.user.events channel description
   events:
     - type: UserProvisioned
       trigger: POST /internal/users — first-time user row creation

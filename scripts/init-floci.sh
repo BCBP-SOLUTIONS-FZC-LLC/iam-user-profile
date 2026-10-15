@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Floci ready-hook — provisions the user-profile-signatures S3 bucket, the
-# iam-user-events SNS topic, this service's one inbound SQS queue, the
+# iam.user.events SNS topic, this service's one inbound SQS queue, the
 # downstream fan-out queues owned by consuming services, and the Glue Schema
 # Registry + all 5 schemas. Runs automatically on container start via the
 # volume mount to /etc/floci/init/ready.d/.
@@ -9,7 +9,7 @@
 #   - user-profile-signatures — approver signature objects
 #
 #   OUTBOUND (this service publishes):
-#   - iam-user-events SNS topic — UserProvisioned, UserUpdated,
+#   - iam.user.events SNS topic — UserProvisioned, UserUpdated,
 #     UserAvailabilityChanged, UserDeleted via platform-events transactional
 #     outbox
 #
@@ -17,10 +17,7 @@
 #   - user-audit-q / -dlq         — Audit Log Service        (all event types)
 #   - user-authz-q / -dlq         — AuthZ Enrichment          filter: UserUpdated, UserAvailabilityChanged, UserDeleted
 #   - user-wf-q / -dlq            — Workflow Service          filter: UserAvailabilityChanged, UserDeleted
-#   - delegation-cascade-q / -dlq — Delegation Service        filter: UserUpdated + UserStatusChanged
-#       (transition: iam-delegation main consumes UserUpdated, its
-#       UserStatusChanged consumer is not merged yet — narrow to
-#       UserStatusChanged once every iam-delegation deployment has it)
+#   - delegation-cascade-q / -dlq — Delegation Service        filter: UserStatusChanged
 #
 #   INBOUND (this service consumes):
 #   - tenant-lifecycle-user-profile-q / -dlq — TenantOffboarded (GAP-02),
@@ -157,7 +154,7 @@ echo "Bucket user-profile-signatures created"
 
 # ── Outbound SNS topic ────────────────────────────────────────────────────────
 # Name matches api/asyncapi.yaml channels.iamUserEvents.address.
-TOPIC_ARN=$(aws sns create-topic --name iam-user-events --query TopicArn --output text)
+TOPIC_ARN=$(aws sns create-topic --name iam.user.events --query TopicArn --output text)
 echo "SNS topic: $TOPIC_ARN"
 
 # ── Inbound queues (this service consumes) ────────────────────────────────────
@@ -192,16 +189,12 @@ provision_subscriber "user-authz-q" \
 provision_subscriber "user-wf-q" \
   '{"EventType":["UserAvailabilityChanged","UserDeleted"]}'
 
-# Delegation Service — disabled-delegate cascade (INFRA-1 fix, DLG-D26 / Bug 2).
+# Delegation Service — disabled-delegate cascade (DLG-D26 / Bug 2).
 # UserStatusChanged is emitted co-transactionally with every status change.
-# The filter carries BOTH types during the cutover: iam-delegation main reacts
-# to UserUpdated{status} and acks UserStatusChanged as unknown, its
-# feat/user-status-changed-cascade build does the reverse, and
-# EndForDisabledDelegate is idempotent — so the disabled-delegate cascade
-# holds whichever build is running. Either single filter would drop it for
-# one of them. Narrow to ["UserStatusChanged"] after the cutover.
+# Cutover complete (DLG-AL-GAP-003): iam-delegation's feat/user-status-changed-cascade
+# consumer is deployed; filter narrowed to UserStatusChanged only.
 provision_subscriber "delegation-cascade-q" \
-  '{"EventType":["UserUpdated","UserStatusChanged"]}'
+  '{"EventType":["UserStatusChanged"]}'
 
 # ── Glue Schema Registry — registered LAST, deliberately ─────────────────────
 # The floci healthcheck (docker-compose.yml) polls for the last schema
@@ -232,4 +225,4 @@ echo "  Inbound  q   : delegation-ended-user-profile-q     (DelegationEnded  —
 echo "  Subscriber   : user-audit-q          (all events — no filter)"
 echo "  Subscriber   : user-authz-q          (UserUpdated, UserAvailabilityChanged, UserDeleted)"
 echo "  Subscriber   : user-wf-q             (UserAvailabilityChanged, UserDeleted)"
-echo "  Subscriber   : delegation-cascade-q  (UserUpdated + UserStatusChanged — cutover)"
+echo "  Subscriber   : delegation-cascade-q  (UserStatusChanged)"
