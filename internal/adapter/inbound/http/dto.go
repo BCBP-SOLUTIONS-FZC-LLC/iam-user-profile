@@ -203,40 +203,6 @@ type PatchIdentityRequest struct {
 	EventTime *time.Time `json:"event_time"          format:"date-time" example:"2026-06-01T12:00:00Z"`
 }
 
-// ── Error responses ───────────────────────────────────────────────────────────
-
-// ErrorResponse is the unified error body for all non-2xx responses.
-//
-// It combines two shapes:
-//   - LLD §17 fields (error, status, trace_id, request_id) — mandated for the
-//     platform-gincommon error envelope so all IAM services return the same
-//     shape and downstream tooling can correlate errors by trace/request ID.
-//   - Legacy fields (code, message, details) — kept for backwards compatibility
-//     with clients and tests written against the earlier shape. `error` mirrors
-//     `code` and `status` mirrors the HTTP status code.
-//
-// For 422 validation failures Details is populated with per-field errors; for
-// all other status codes it is omitted.
-type ErrorResponse struct {
-	// LLD §17 fields.
-	Error     string `json:"error"                example:"user_not_found"`
-	Status    int    `json:"status"               example:"404"`
-	TraceID   string `json:"trace_id,omitempty"   example:"a3f1b2c8d4e5f60718293a4b5c6d7e8f"`
-	RequestID string `json:"request_id,omitempty" example:"01H8XYZ..."`
-
-	// Legacy / backwards-compatible fields.
-	Code    string            `json:"code"              example:"user_not_found"`
-	Message string            `json:"message"           example:"user not found"`
-	Details []ValidationError `json:"details,omitempty"`
-}
-
-// ValidationError is a single field-level validation failure, embedded in ErrorResponse.Details.
-type ValidationError struct {
-	Field   string `json:"field"   example:"display_name"`
-	Code    string `json:"code"    example:"too_long"`
-	Message string `json:"message" example:"must be 200 characters or fewer"`
-}
-
 // ── Swagger-only response types ───────────────────────────────────────────────
 // These typed structs mirror the gin.H maps returned by several handlers and
 // are referenced solely in Swaggo @Success/@Failure annotations so that the

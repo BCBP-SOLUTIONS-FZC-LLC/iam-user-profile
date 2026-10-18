@@ -26,10 +26,10 @@ func NewLLMContextHandler(svc *service.LLMContextService, log HandlerLogger) *LL
 // @Produce      json
 // @Param        id   path      string              true  "User UUID"  format(uuid)
 // @Success      200  {object}  LLMContextResponse
-// @Failure      400  {object}  ErrorResponse
-// @Failure      403  {object}  ErrorResponse  "caller lacks the iam-system role"
-// @Failure      404  {object}  ErrorResponse
-// @Failure      500  {object}  ErrorResponse
+// @Failure      400  {object}  ProblemDetails
+// @Failure      403  {object}  ProblemDetails  "caller lacks the iam-system role"
+// @Failure      404  {object}  ProblemDetails
+// @Failure      500  {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Security     TenantRoles
@@ -41,13 +41,13 @@ func (h *LLMContextHandler) GetLLMContext(c *gin.Context) {
 		return
 	}
 	if !rc.HasRole("iam-system") {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "internal endpoint requires iam-system role", nil))
+		abortForbidden(c, "internal endpoint requires iam-system role")
 		return
 	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
@@ -61,7 +61,7 @@ func (h *LLMContextHandler) GetLLMContext(c *gin.Context) {
 			c.JSON(http.StatusOK, toLLMContextResponse(defaultLLMContext(rc.TenantID, userID)))
 			return
 		}
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 

@@ -12,7 +12,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon"
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 	"github.com/go-playground/validator/v10"
@@ -248,28 +248,20 @@ func TestPerUserLimiter_Get_TriggersSweepAtMaxSize(t *testing.T) {
 	assert.Greater(t, len(l.entries), 0)
 }
 
-// ── respondValidationErrors: covers endpoint="" fallback and nil rc ───────────
+// ── abortValidationErrors: domain field errors → 422 problem response ────────
 
-func TestRespondValidationErrors_NoRouteFullPath_UsesURLPath(t *testing.T) {
-	// newGinCtx creates a context WITHOUT a registered route → c.FullPath() = ""
-	// This triggers the `endpoint = c.Request.URL.Path` fallback branch.
+func TestAbortValidationErrors_ReturnsValidationFailedProblem(t *testing.T) {
 	c, w := newGinCtx()
 	errs := []service.FieldError{{Field: "email", Code: "required", Message: "email is required"}}
-	respondValidationErrors(c, noopLog{}, errs, nil) // nil rc → skips user_id/tenant_id
+	abortValidationErrors(c, errs)
 
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 }
 
-func TestRespondValidationErrors_WithRC_IncludesUserAndTenant(t *testing.T) {
-	c, w := newGinCtx()
-	rc := &requestctx.RequestContext{
-		UserID:   uuid.New(),
-		TenantID: uuid.New(),
-	}
-	errs := []service.FieldError{{Field: "phone", Code: "invalid_format", Message: "bad"}}
-	respondValidationErrors(c, noopLog{}, errs, rc) // non-nil rc → includes user_id/tenant_id
-
-	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
+func TestAbortValidationErrors_NoErrors_ReturnsFalse(t *testing.T) {
+	c, _ := newGinCtx()
+	result := abortValidationErrors(c, nil)
+	assert.False(t, result, "empty error list must return false")
 }
 
 // ── RegisterValidators: exercise username closure directly ────────────────────
@@ -397,10 +389,9 @@ func TestGUCBridgeMiddleware_InvalidTenantID_Returns401(t *testing.T) {
 
 // TestRespondValidationErrors_WithOtelSpan_CapturesTraceID covers the
 // `traceID = span.SpanContext().TraceID().String()` branch inside respondValidationErrors.
-// A real OTel SDK TracerProvider produces spans with valid span contexts so
-// span.SpanContext().IsValid() returns true — exercising the traceID assignment.
-func TestRespondValidationErrors_WithOtelSpan_CapturesTraceID(t *testing.T) {
-	// Create a real OTel SDK tracer provider so the span context is valid.
+// abortValidationErrors with a real OTel span — ensures gincommon's AbortWithProblem
+// picks up the trace context correctly.
+func TestAbortValidationErrors_WithOtelSpan_Returns422(t *testing.T) {
 	tp := otelsdk.NewTracerProvider()
 	tracer := tp.Tracer("test")
 	ctx, span := tracer.Start(context.Background(), "test-span")
@@ -410,9 +401,8 @@ func TestRespondValidationErrors_WithOtelSpan_CapturesTraceID(t *testing.T) {
 	c.Request = c.Request.WithContext(ctx)
 
 	errs := []service.FieldError{{Field: "name", Code: "required", Message: "name is required"}}
-	respondValidationErrors(c, noopLog{}, errs, nil)
+	abortValidationErrors(c, errs)
 
-	// The OTel span context is valid → traceID branch executes; response is still 422.
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 }
 

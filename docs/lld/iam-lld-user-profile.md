@@ -13,6 +13,7 @@
 | Status | Draft for review |
 | Audience | Platform engineering, security, SRE |
 | Owner database | RDS PostgreSQL `user_profile` |
+| Revision | 0.71 (2026-10-17): **platform-gincommon v1→v2 migration; RFC 9457 Problem Details adoption; indirect dep updates; LLD §16 B4 and §17 corrected.** (1) **platform-gincommon** v1.6.0 (`platform-gincommon`) → **v2.0.0** (`platform-gincommon/v2` — new module path); import paths updated across all 15 affected Go files. (2) **platform-pgcommon/v2** v2.0.1 → **v2.0.2** (patch; no API change). (3) **RFC 9457 Problem Details adoption:** all HTTP error responses now emit `Content-Type: application/problem+json`; removed `ErrorResponse`/`ValidationError` structs, `newErrorResponse()`, `domainErrorStatus()`, `errorLogFields()`, `NormalizeAuthErrors()`/`bufferedWriter`, `safeBindErrMessage()`, `respondValidationErrors()`; added `internal/adapter/inbound/http/problem_types.go` (34 domain `problem.Type` values via `MustType`, `domainErrorToProblem`), `swagger_problem.go` (Swaggo doc types `ProblemDetails`/`FieldValidationError`), package helpers `abortWithDomainError`, `abortForbidden`, `abortBindingError`, `abortValidationErrors`; `handleError(c, err)` simplified to 3-path function; all `errorCode` values are now UPPER_SNAKE_CASE. Swagger regenerated. (4) **Indirect dep updates** (`golang.org/x/crypto` v0.57→v0.58, `x/net` v0.60→v0.61, `x/sys` v0.48→v0.49, `x/text` v0.42→v0.43, `x/tools` v0.49→v0.52, `x/arch` v0.30→v0.32, `x/sync` v0.23→v0.24, `x/mod` v0.41→v0.42; OTel exporters v1.46→v1.47; `otelhttp` v0.71→v0.72; various linting tools). govulncheck: 0 reachable vulnerabilities. (5) **§16 B4 corrected:** the prior resolution wrongly stated that the RAG & Generation Service resolves `tenants.default_locale` via Org & Membership; there is no tenant-level language input — correspondence language comes from the Tender document. §5.4 (13) code comment and prose updated. (6) **§17 rewritten** to reflect RFC 9457 format and UPPER_SNAKE_CASE `errorCode` values; taxonomy table updated with all domain codes. (7) **§3.3.1 gincommon description updated** for v2.0.0 additions (`PropagateIdentityHeaders`, `AbortWithProblem`, `BindingError`, `pkg/problem`). (8) **Documentation aligned:** README.md §2, §10; ARCHITECTURE.md mermaid diagrams; CLAUDE.md library pins; CHANGELOG.md Unreleased entry. No API, event-schema, or database schema change. |
 | Revision | 0.70 (2026-10-07): **Production-readiness hardening — all gaps from four-pass audit resolved.** (1) **Panic recovery:** `goroutineRecover(name, log)` helper deferred in all 11 background goroutines (outbox runner, OOO sweep, maintenance sweep, RLS/provisional/signature-erasure exporters, both SQS consumers, model fetcher, HTTP server, metrics server). OOO sweep tick body additionally wrapped in per-tick closure recovery so one bad DB call does not kill the sweep loop. (2) **Idempotency-Key required on provision:** blank/absent header now returns `400 invalid_idempotency_key` instead of silently disabling the Valkey atomic lock; Swagger annotation updated to `required: true`; 400/415 responses added to all write-endpoint annotations; Swagger regenerated (`make swag`). (3) **Outbox runner health in /readyz:** `outboxRunnerHealthy atomic.Bool` tracks liveness; flips false on unexpected exit (non-context-cancelled); `/readyz` Outbox pinger fails if false. (4) **Cache observability:** `port.CacheObserver` interface added; `valkey.Cache.WithObserver()` + `keyOp()` added; `CacheHits{operation}` and `CacheMisses{operation}` Tier 3 counters registered in `metrics/business.go`; `cacheObs{}` in `cmd/server/main.go` implements the interface (compile-time assertion); `PoolSize=20` made explicit. (5) **S3 and Glue OTel spans:** PresignPut, PresignGet, ComputeHash, DeleteAllVersions each start a child span under `iam-user-profile/s3`; Glue `fetchVersionID` spans under `iam-user-profile/glue`. (6) **Structured success logs:** `contextLogger` gained `Info` method; provision/soft-delete/scrub-tenant log at Info on success; partial scrub logs at Warn. (7) **`delegation_ended.json` schema:** removed `delegate_id` from required array (backward-compatible with older producers; consumer already handles its absence). (8) **Notification preferences:** `PutNotifPrefsRequest.Preferences` binding changed from `min=1` to `min=0`; empty array now clears all preferences; test updated. (9) **Alert:** `IAMUserProfileQueueDepthHigh` added (`platform_queue_depth > 100` for 5m, requires `SQS_QUEUE_DEPTH_INTERVAL`; Helm default `60s`). Runbook entry added. (10) **AsyncAPI:** producer-side per-user ordering key `"user/<tenant_id>/<user_id>"` documented. (11) **Helm env vars:** added `CACHE_TTL_SECONDS`, `FALLBACK_LLM_MODELS`, `RAG_MODELS_CACHE_TTL`; documented `PROCESSED_EVENTS_TTL_DAYS ≥ SQS MessageRetentionPeriod` invariant; `SQS_QUEUE_DEPTH_INTERVAL` annotated as required for queue-depth alert. (12) **`OutboxPublisher` moved** from `internal/adapter/outbound/postgres/` to `test/fixtures/` — production code can no longer accidentally bypass `ValidatingCodec`. (13) **Dependencies:** 13 direct deps bumped to latest minor/patch; `govulncheck` clean (0 reachable vulnerabilities). (14) **Documentation:** CLAUDE.md, README.md, ARCHITECTURE.md updated; CHANGELOG.md Unreleased section added; Swagger, AsyncAPI, LLD aligned with current implementation. |
 | Revision | 0.70 (2026-10-15): **Dependency updates; delegation-cascade-q cutover complete; SNS topic renamed to iam.user.events; AsyncAPI receiveAuthZEnrichment description corrected.** (1) `platform-pgcommon/v2` v2.0.0 → v2.0.1; `aws-sdk-go-v2` v1.47.1 → v1.47.3 (all aws sub-packages updated in lock-step); `prometheus/client_golang` v1.24.1 → v1.25.0; `smithy-go` v1.28.4 → v1.28.5. govulncheck: 0 vulnerabilities in production packages. Build, vet, lint pass. (2) delegation-cascade-q SNS filter narrowed from `[UserUpdated, UserStatusChanged]` to `[UserStatusChanged]` only — cutover complete (DLG-AL-GAP-003). (3) SNS topic renamed `iam-user-events` → `iam.user.events` across all non-infra files (UP-AL-GAP-006). (4) `receiveAuthZEnrichment` UserAvailabilityChanged description corrected: AE does not store OOO/delegate state; it evicts ae:ctx and lets Check() rebuild from I-8 (UP-AE-GAP-005). No API, event-schema, or runtime behaviour change. |
 | Revision | 0.69 (2026-10-07): **`platform-events/v2` v2.0.0 → v2.1.0; consumer retry backoff enabled.** v2.1.0 adds `events.WithRetryBackoff(base, max)` (env `SQS_RETRY_BACKOFF` / `SQS_MAX_RETRY_BACKOFF`, wired by `config.SQSConsumerOptions`, which `newSQSConsumer` already uses — no code change). Before, a message that failed (a Postgres or downstream outage during a TenantOffboarded scrub or DelegationEnded clear) reappeared after the fixed 30 s visibility timeout and was dead-lettered on its 4th delivery about 2 minutes later, though it would have succeeded once the dependency recovered. Helm now sets 60s / 15m: retries at ~1m, 2m, 4m (+ ≤10% jitter) before the DLQ forward. Uses `sqs:ChangeMessageVisibility`, already granted on the source queues (IAM `ConsumeInboundQueues`); each call is timed in `platform_dependency_request_seconds{dependency="sqs",operation="change_message_visibility"}`. Not applied when the drain timeout cancelled the handler. Local dev: 5s / 1m. |
@@ -272,9 +273,9 @@ iam-user-profile/
 
 ```
 require (
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon           v1.6.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2         v2.0.0  // /v2 module path; RFC 9457 Problem Details in pkg/problem + pkg/gincommon
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2              v2.1.0
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2            v2.0.1
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2            v2.0.2
     github.com/aws/aws-sdk-go-v2/service/glue                      v1.157.0 // Glue Schema Registry client (GetSchemaByDefinition at startup)
     github.com/prometheus/client_golang                            v1.25.0  // only prometheus/push (reconciler Pushgateway); collectors come from gincommon
 )
@@ -330,13 +331,13 @@ Packages and symbols used:
 | Symbol | Where | Use in User Profile |
 |---|---|---|
 | `logger.NewLogger(env)` | `main.go` | Builds the Zap-backed `port.Logger` injected into the pool, middleware config, and outbox runner |
-| `gincommon.Config{Logger, ServiceName, BuildVersion, Domain, Environment}` | `main.go` | One config value feeding all middleware stacks; `ServiceName = "iam-user-profile"` (required — `ObservabilityMiddlewares` panics on empty). `Domain = "iam"` and `Environment = APP_ENV` fix the observability identity (`{domain, service, environment}` const labels; one identity per process). Verified against the current **v1.6.0** pin: the optional `Tracing *TracingOptions` field (`Endpoint`/`Insecure`/`SampleRatio`/`EnableBaggage`) overrides `OTEL_*` env — **not set here**; tracing is installed by `InitTracingWithConfig` with the same identity and configured via `OTEL_*` env (`OTEL_EXPORTER_OTLP_ENDPOINT=none` disables export, v1.6.0). |
+| `gincommon.Config{Logger, ServiceName, BuildVersion, Domain, Environment}` | `main.go` | One config value feeding all middleware stacks; `ServiceName = "iam-user-profile"` (required — `ObservabilityMiddlewares` panics on empty). `Domain = "iam"` and `Environment = APP_ENV` fix the observability identity (`{domain, service, environment}` const labels; one identity per process). Verified against the current **v2.0.0** pin: the optional `Tracing *TracingOptions` field (`Endpoint`/`Insecure`/`SampleRatio`/`EnableBaggage`) overrides `OTEL_*` env — **not set here**; tracing is installed by `InitTracingWithConfig` with the same identity and configured via `OTEL_*` env (`OTEL_EXPORTER_OTLP_ENDPOINT=none` disables export, v1.6.0). |
 | `gincommon.TimeoutMiddleware(30*time.Second)` | `router.go` | Per-request deadline on the engine; inserted **before** `ObservabilityMiddlewares` |
 | `gincommon.ObservabilityMiddlewares(cfg)` / `gincommon.ProtectedMiddlewares(cfg)` | `router.go` (engine / `/api` group); `main.go` and `cmd/reconciler` also call `ObservabilityMiddlewares` once to fix the metrics identity before `metrics.Register` | The two halves of gincommon's stack (see order below); public routes (`/healthz`, `/readyz`, docs) sit between them, so only `/api` gets auth |
 | `gincommon.HealthHandler()` | `/healthz` | Liveness; registered before auth |
 | `gincommon.RequestContext(c)` | every handler | Retrieves `*domain.RequestContext{TenantID, UserID, Roles, TraceID, ClientIP}` |
 | `gincommon.PropagateHeaders(c, req)` | outbound HTTP (none at MVP) | Forwards W3C `traceparent` + identity headers on any future outbound call |
-| `gincommon.ErrorResponse` | error mapper | Standard 4xx/5xx body shape (§17) |
+| `problem.MustType` / `gincommon.AbortWithProblem` | error mapper | RFC 9457 `application/problem+json` body shape (§17) — 34 domain types in `problem_types.go`; gincommon owns serialization, logging, and tracing enrichment |
 | `gincommon.InitTracingWithConfig(TracingConfig{ServiceName, BuildVersion, Domain, Environment, Logger})` / `gincommon.Shutdown(logger)` | `main.go`, `cmd/reconciler` | **rev 0.55** (was `InitTracingFromEnv`): same identity as metrics; `OTEL_EXPORTER_OTLP_ENDPOINT=none` disables export (v1.6.0). `gincommon.NewSpanTracer(service)` is `pgcommon.Config.Tracer` for both pools (the local `postgres/otel_tracer.go` was deleted). OTLP tracer init + graceful flush of OTel spans and Zap buffer on SIGTERM; `Shutdown` added in v1.2.0 — call after the HTTP server stops accepting connections, before `pool.Close()` |
 | `gincommon.NewSharedCounterVec` / `NewCounterVec` / `NewGauge` / `MetricsHandler()` | `metrics/business.go`, `main.go` | **rev 0.55.** Tier 1/2 collectors come from the Platform Observability Registry (name/help/labels are the registry's); Tier 3 constructors enforce the `iam_user_profile_` prefix, suffixes and prohibited labels. `MetricsHandler()` serves `/metrics` on the metrics port (`ContinueOnError`) — replaces `promhttp.HandlerFor`. |
 | `gincommon.MetricsRegisterer()` / `MetricsConstLabels()` / `MetricsGatherer()` | `main.go`, `cmd/reconciler`, `metrics/standard_test.go` | The registerer gincommon's own HTTP metrics use, and the `{domain, service, environment}` identity. `metrics.Register()` (no arguments) builds every collector through gincommon's constructors, which register on it; `events.InitMetrics` and `pgmetrics.InitWithIdentity` are given the same registerer and identity, so one scrape serves every collector. `metrics.Register` is a no-op until gincommon's identity is set, so both binaries call `ObservabilityMiddlewares` first. `MetricsGatherer()` feeds the reconciler's Pushgateway push and the registry-validation test. |
@@ -355,7 +356,7 @@ PanicRecovery → RequestID → Tracing → CorrelationHeaders → Metrics → L
 
 **v1.2.0 additions relevant to this service:** `metrics.RecordHTTPTimeout` / `platform_http_request_timeouts_total{method, route}` counter — incremented by `TimeoutMiddleware` when the 30 s deadline expires before the handler responds, so timeout-induced `503`s are distinguishable from other 5xx responses in the RED dashboard (§11.2). `gincommon.TraceIDFromContext(c)` and `RequestIDFromContext(c)` are available as type-safe helpers if handlers need to forward correlation IDs, but no outbound HTTP calls exist at MVP. Both are also used in the error mapper (`internal/adapter/inbound/http/middleware.go`/`errors.go`), preferred ahead of a raw OTel span read for the trace ID surfaced in `ErrorResponse`.
 
-**v1.2.1** closed a transitively-pulled grpc-go xDS RBAC/HTTP/2 CVE (GHSA-hrxh-6v49-42gf, `grpc-go` v1.81.1 → v1.82.1) and other `govulncheck` findings; no API or behavior change. **v1.3.0** added `gincommon.MetricsRegisterer()`. **v1.4.0** made the observability identity mandatory (`Config.Domain`/`Environment`, one identity per process) and emits only the standard's `platform_*` names. **v1.5.0** added the four IAM Tier 2 registry entries, including `iam_rls_violations_total` (built here with `NewSharedCounterVec`). **v1.6.0** — the current pin — added `OTEL_EXPORTER_OTLP_ENDPOINT=none` / `OTEL_TRACES_EXPORTER=none` to disable trace export while keeping the in-process TracerProvider (`.env-example` and docker-compose use `none`, since no collector runs locally). The middleware order, `ErrorResponse`, `NormalizeHeaderValue`/`ParseRoles`, and the v1.2.0 `Shutdown`/`TimeoutMiddleware`/`platform_http_request_timeouts_total` behavior above are unchanged through v1.6.0.
+**v1.2.1** closed a transitively-pulled grpc-go xDS RBAC/HTTP/2 CVE (GHSA-hrxh-6v49-42gf, `grpc-go` v1.81.1 → v1.82.1) and other `govulncheck` findings; no API or behavior change. **v1.3.0** added `gincommon.MetricsRegisterer()`. **v1.4.0** made the observability identity mandatory (`Config.Domain`/`Environment`, one identity per process) and emits only the standard's `platform_*` names. **v1.5.0** added the four IAM Tier 2 registry entries, including `iam_rls_violations_total` (built here with `NewSharedCounterVec`). **v1.6.0** added `OTEL_EXPORTER_OTLP_ENDPOINT=none` / `OTEL_TRACES_EXPORTER=none` to disable trace export while keeping the in-process TracerProvider. **v2.0.0** — the current `/v2` module pin — migrated to `github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2`, added RFC 9457 Problem Details (`pkg/problem`, `gincommon.AbortWithProblem`, `BindingError`, `ShouldBindJSON`, `PropagateIdentityHeaders`), removed `gincommon.ErrorResponse`, and changed `PropagateHeaders` to send only `traceparent`/`tracestate`/`x-request-id` (not identity headers — use `PropagateIdentityHeaders` for trusted internal calls). All error responses now emit `application/problem+json` with UPPER_SNAKE_CASE `errorCode` fields (§17).
 
 #### 3.3.2 `platform-pgcommon` — pool, RLS GUC injection, transactions, errors
 
@@ -1208,7 +1209,7 @@ CREATE TRIGGER user_emails_sync_primary_update
 - All routes sit behind `gincommon.DefaultMiddlewares`, whose exact order is `PanicRecovery → RequestID → Tracing → CorrelationHeaders → Metrics → Logging → RequireAuth → ContextMiddleware` (verified against the library — see §3.3.1), followed by the GUC-bridge middleware shown in HLD §15.3 main.go. `/healthz` and `/readyz` are registered before auth.
 - The service **trusts the gateway-injected headers** `x-user-id`, `x-tenant-id`, `x-tenant-roles` (mTLS guarantees they came from Envoy — HLD §4.3, §8.3). There is no JWT parsing in this service; `RequireAuth` only validates header presence/shape.
 - Identity is never taken from the request body or path for authorization. `tenant_id` for every query is the GUC, not a parameter.
-- Content type `application/json`. Timestamps are RFC 3339 UTC. Errors use `gincommon.ErrorResponse` (§17).
+- Success responses: `Content-Type: application/json`. Error responses: `Content-Type: application/problem+json` (RFC 9457, implemented by `platform-gincommon/v2 pkg/problem` + `pkg/gincommon.AbortWithProblem`). Timestamps are RFC 3339 UTC. See §17 for the error taxonomy.
 - **Input validation** is applied in the service layer before any write: `timezone` against the IANA tz database, `locale` against BCP-47, `preferred_model` against the model allow-list (§16), `channels` and `urgency_threshold` against their value sets, and `record_version`/`expected_version` for concurrency (§9.1). Free-text fields are length-capped — `display_name` ≤ 200, `job_title` ≤ 200, the OOO `note` ≤ 500; `credentials` is a `jsonb` key→value map merged on PATCH (≤ 32 keys; each key ≤ 64 chars, each value ≤ 64 chars; keys removed via `delete_credentials[]`); `context_documents` is an array of inline context snippets (≤ 10 entries, each ≤ 1000 chars) and `templates` an array of inline prompt strings (≤ 20 entries, each ≤ 500 chars). Validation failures return `422` with the specific code from §17.
 - **Single-resource and mutation responses include `record_version` and `updated_at`** so clients can round-trip the optimistic-concurrency token (§9.1). Example: `GET /api/v1/users/:id` and the `PATCH`/`PUT` responses return `{ ..., "record_version": 7, "updated_at": "…" }`. The `POST /users:batch` entries use the same `UserResponse` shape (so they carry `record_version` too) but never include `availability` — the batch path reads only `users` (§6.2).
 - Two route classes:
@@ -1332,12 +1333,12 @@ Returns exactly the shape the RAG & Generation Service expects (HLD §8.7 step 2
   "credentials": { "certifications": "P.Eng" },
   "display_name": "Asha Menon",
   "job_title": "Principal Engineer",
-"locale": "en-US",          // user locale only; RAG & Generation Service resolves tenant locale independently via Org & Membership (§16 B4)
+"locale": "en-US",          // user locale only; no tenant-level locale is injected — there is no tenant default language, correspondence language is determined by the Tender (§16 B4)
   "timezone": "Asia/Kolkata"
 }
 ```
 
-Composed from `users` + `user_llm_preferences` in a single tenant-scoped read, cached in Valkey under `up:llmctx:{tenant}:{user}` (§6). If the user has no `user_llm_preferences` row, empty values are returned (empty `preferred_model`/`writing_tone` sentinels and empty `templates`/`context_documents` arrays); the RAG & Generation Service applies its own model/tone fallback at inference time. The endpoint never 404s for an existing user. Tenant-level locale is intentionally *not* injected here; the RAG & Generation Service is tenant-scoped via `x-tenant-id` and resolves tenant locale itself, so this service returns only the user's own locale to avoid duplicating Org & Membership's source of truth.
+Composed from `users` + `user_llm_preferences` in a single tenant-scoped read, cached in Valkey under `up:llmctx:{tenant}:{user}` (§6). If the user has no `user_llm_preferences` row, empty values are returned (empty `preferred_model`/`writing_tone` sentinels and empty `templates`/`context_documents` arrays); the RAG & Generation Service applies its own model/tone fallback at inference time. The endpoint never 404s for an existing user. Tenant-level locale is intentionally *not* injected here. There is no `tenants.default_locale` for the RAG & Generation Service to resolve — the locked design has no tenant-level language input; correspondence language is determined by the Tender document. This service returns only the user's own `users.locale`.
 
 **`templates` and `context_documents`:** both are returned as arrays of **inline free text** — `templates` are prompt-template strings, `context_documents` are context snippets the user always wants included. They are not UUID references, so the RAG & Generation Service injects the strings directly into the system prompt (generation-flow step 5) with nothing to resolve or look up. User Profile stores and returns the text verbatim and does not interpret it; there is no cross-service ownership split and no dangling-reference risk.
 
@@ -2640,7 +2641,7 @@ OTel tracing is initialised by `gincommon.InitTracingWithConfig` in both binarie
 
 | Var | Helm | Local | Read by / notes |
 |---|---|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `` → `localhost:4317` (set your collector) | `none` | `none` disables export but keeps trace/request IDs (gincommon v1.6.0); local default because no collector runs |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `` → `localhost:4317` (set your collector) | `none` | `none` disables export but keeps trace/request IDs (gincommon v2.0.0); local default because no collector runs |
 | `OTEL_EXPORTER_OTLP_INSECURE` | `false` | `true` | |
 | `OTEL_TRACES_SAMPLER_RATIO` | `0.1` | `1.0` | Root-span head sampling |
 | `OTEL_PROPAGATOR_BAGGAGE` / `OTEL_TRACES_IGNORE_REMOTE_PARENT_SAMPLED` | `false` / `false` | same | |
@@ -2790,7 +2791,7 @@ B2. ~~**`user_emails` semantics (§4.2).**~~ **RESOLVED (HLD v1.39 §7.4; see A5
 
 B3. ~~**`preferred_model` allow-list ownership (§4.2).**~~ **RESOLVED.** Canonical list is owned by the RAG & Generation Service. User Profile fetches it via an outbound `GET {RAG_SERVICE_URL}/api/internal/models` call on startup and refreshes on a 5-minute TTL; validation at `PUT /users/:id/llm-preferences` uses this cached list. Fail-open on fetch failure (RAG & Generation Service re-validates at inference time). See §4.2 prose and §8.8.7 Mermaid.
 
-B4. ~~**Locale duplication (§5.4).**~~ **RESOLVED.** `llm-context` returns `users.locale` (the user's own locale) only. The RAG & Generation Service resolves `tenants.default_locale` independently via Org & Membership when building the system prompt. User Profile never reads or injects tenant locale — Org & Membership remains the sole source of truth for it.
+B4. ~~**Locale duplication (§5.4).**~~ **RESOLVED.** `llm-context` returns `users.locale` (the user's own locale) only. There is no tenant-level language input: the locked design has no `tenants.default_locale` field for the RAG & Generation Service to resolve — correspondence language is determined by the Tender document, not a tenant default. User Profile therefore returns only the user's own locale and does not inject or consult any tenant locale. Org & Membership is not in this loop. *(Correction from prior resolution text, which incorrectly stated that RAG & Generation Service resolves tenant locale via Org & Membership — that flow does not exist.)*
 
 B5. ~~**Federated display-field ownership (§8.2).**~~ **RESOLVED.** Per-field `display_name_overridden` and `job_title_overridden` boolean columns added to `users` (both `DEFAULT false`). When a user explicitly PATCHes `display_name` or `job_title` via endpoint #3, the service sets the corresponding flag to `true`; subsequent SSO attribute refreshes (endpoint #16) skip flagged fields. **Correction (rev 0.34): flags ARE returned in the public API body** (`UserResponse.DisplayNameOverridden`/`JobTitleOverridden`, `dto.go`) — not withheld as previously documented. A `tenant_admin`/`owner` can reset a flag to `false` to re-enable IdP sync. On first JIT provisioning, flags are `false`, so IdP values are always written initially. See §4.2 DDL, §4.2 notes, §8.2, §5.3 endpoint #3, §8.8.3 Mermaid (PATCH — sets flag), and §8.8.16 Mermaid (internal PATCH — respects flag).
 
@@ -2862,43 +2863,69 @@ C4. **Hot endpoint method — `POST /users:batch` vs HLD `GET /users:batch`.** H
 
 ## 17. Appendix — Error Taxonomy
 
-Platform middleware (`platform-gincommon`) emits the fixed `gincommon.ErrorResponse` body on the 4xx/5xx responses it generates (auth failures, panics, timeouts):
+**All error responses** use `Content-Type: application/problem+json` (RFC 9457), implemented by `platform-gincommon/v2 pkg/problem` + `pkg/gincommon.AbortWithProblem`. The body shape is the same whether the error came from middleware (auth failures, panics, timeouts) or a handler:
 
 ```jsonc
-// gincommon.ErrorResponse (library-defined shape)
-{ "error": "user_not_found", "status": 404, "trace_id": "00-...", "request_id": "req-..." }
+{
+  "type":      "https://errors.company.com/user-profile/user-not-found",
+  "title":     "User Not Found",
+  "status":    404,
+  "detail":    "user not found",          // omitted for 500s (never leaks internal text)
+  "instance":  "/api/v1/users/...",
+  "traceId":   "4bf92f3577b34da6a3ce929d0e0e4736",
+  "errorCode": "USER_NOT_FOUND",          // stable UPPER_SNAKE_CASE — branch on this
+  "tenantId":  "550e8400-...",
+  "timestamp": "2026-10-17T14:30:00Z"
+}
 ```
 
-The service maps its **domain errors** onto this same shape: the stable machine `code` from the table below is placed in the `error` field, and `status` carries the HTTP code. For constraint violations the service uses `pgcommon.ConstraintName(err)` (HLD §9.3) to choose the right `code`. Keeping one body shape means clients parse a single structure whether the error came from middleware or the handler.
+Validation-failed responses additionally carry a `validationErrors` extension:
 
-The implementation uses a **more granular code vocabulary** than earlier drafts of this table — the HTTP status is the stable contract; the `error` string is intentionally specific so clients can distinguish failure modes. Codes below reflect the as-built service (`internal/core/domain/errors.go` + handler responses).
+```jsonc
+{
+  "type":      "https://errors.company.com/user-profile/validation-failed",
+  "status":    422,
+  "errorCode": "VALIDATION_FAILED",
+  "validationErrors": [
+    { "field": "timezone", "message": "must be a valid IANA timezone identifier" }
+  ]
+}
+```
 
-| `code` | HTTP | Meaning |
+The implementation registers each domain error code as a `problem.Type` in `internal/adapter/inbound/http/problem_types.go` via `problem.MustType()`. For constraint violations the service uses `pgcommon.ConstraintName(err)` (HLD §9.3) to choose the right domain type. Clients **must branch on `errorCode` and `status`, never on `title` or `detail`** (human text, subject to change). `errorCode` values are stable, UPPER_SNAKE_CASE, and versioned with this taxonomy.
+
+| `errorCode` | HTTP | Meaning |
 |---|---|---|
-| `invalid_id` / `invalid_request` / `empty_batch` / `empty_patch` / `invalid_idempotency_key` / `required` | 400 | malformed body / invalid UUID / empty array / empty PATCH / bad idempotency key (replaces the generic `bad_request` — specific per failure mode) |
-| `too_many_ids` | 400 | `> MAX_BATCH_IDS` (200) ids requested (was `batch_too_large`) |
-| `duplicate_event_type` *(rev 0.30)* | 400 | `PUT` notification-preferences body lists the same event type more than once |
-| `missing_context` / `invalid_identity` | 401 | no `RequestContext` at all vs. malformed identity headers (replaces `unauthorized`) |
-| `insufficient_permissions` | 403 | role insufficient / not owner (replaces `forbidden`) |
-| `user_not_found` | 404 | no such user in tenant (RLS-scoped) |
-| `signature_not_found` | 404 | user has no signature |
-| `version_conflict` | 409 | optimistic `record_version` mismatch (§9.1) |
-| `duplicate_request` *(rev 0.30)* | 409 | internal provisioning request's `Idempotency-Key` (tenant-scoped, rev 0.59) matches a request already being processed |
-| `signature_erasure_pending` *(rev 0.59)* | 409 | presign/confirm while the previous signature is still being erased (`signature_erasure_pending=true`); retry after the reconciler run |
-| `hash_mismatch` | 422 | server-recomputed SHA-256 ≠ client-supplied value (§8.8.11); no DB write, S3 object orphaned — client must re-presign and re-upload |
-| `invalid_delegate` | 422 | delegate not active / not same tenant (a database failure during the lookup is `dependency_unavailable` 503, rev 0.59) |
-| `invalid_ooo_window` | 422 | `ooo_until < ooo_from`, or an incomplete future window |
-| `ooo_window_conflict` | 409 | a later, separate future OOO window while an absence is in progress (rev 0.66) |
-| `tenant_mismatch` | 400 | provisioning body `tenant_id` differs from `x-tenant-id` (rev 0.66) |
-| `idempotency_key_reuse` | 422 | Idempotency-Key replayed with a different body (rev 0.66) |
-| `unknown_model` | 422 | `preferred_model` not in allow-list |
-| `invalid_channel` | 422 | notification channel not in `{email,sms,in_app,push}` |
-| `invalid_urgency_threshold` | 422 | urgency threshold not in ENUM values (§4.1) |
-| `rate_limited` | 429 | signature-presign abuse; also `POST /users:batch` (§10) |
-| `unsupported_media_type` *(rev 0.30)* | 415 | `RequireJSONContentType` middleware — request to the `/api/v1` group did not send `Content-Type: application/json` |
-| `dependency_unavailable` | 503 | Postgres/S3 down |
+| `INVALID_ID` / `INVALID_REQUEST` / `EMPTY_BATCH` / `EMPTY_PATCH` / `INVALID_IDEMPOTENCY_KEY` / `VALIDATION_FAILED` (binding) | 400 | malformed body / invalid UUID / empty array / empty PATCH / bad idempotency key / binding-level field errors with `validationErrors[]` |
+| `TOO_MANY_IDS` | 400 | `> MAX_BATCH_IDS` (200) ids requested |
+| `DUPLICATE_EVENT_TYPE` *(rev 0.30)* | 400 | `PUT` notification-preferences body lists the same event type more than once |
+| `TENANT_MISMATCH` | 400 | provisioning body `tenant_id` differs from `x-tenant-id` (rev 0.66) |
+| `UNAUTHORIZED` | 401 | no `RequestContext` at all, or malformed identity headers |
+| `FORBIDDEN` | 403 | role insufficient / not owner |
+| `USER_NOT_FOUND` | 404 | no such user in tenant (RLS-scoped) |
+| `SIGNATURE_NOT_FOUND` | 404 | user has no signature |
+| `VERSION_CONFLICT` | 409 | optimistic `record_version` mismatch (§9.1) |
+| `USER_ALREADY_EXISTS` | 409 | email/username collision on provision or PATCH identity (rev 0.59) |
+| `DUPLICATE_REQUEST` *(rev 0.30)* | 409 | internal provisioning request's `Idempotency-Key` matches a request already being processed |
+| `SIGNATURE_ERASURE_PENDING` *(rev 0.59)* | 409 | presign/confirm while the previous signature is still being erased; retry after the reconciler run |
+| `OOO_WINDOW_CONFLICT` | 409 | a later, separate future OOO window while an absence is in progress (rev 0.66) |
+| `INVALID_SIZE` | 413 | oversized signature upload (payload-size rejection, not semantic validation) |
+| `UNSUPPORTED_MEDIA_TYPE` *(rev 0.30)* | 415 | `RequireJSONContentType` middleware — request to the `/api/v1` group did not send `Content-Type: application/json` |
+| `VALIDATION_FAILED` (service layer) | 422 | `validationErrors[]` lists each failing field/message from service-layer validation |
+| `HASH_MISMATCH` | 422 | server-recomputed SHA-256 ≠ client-supplied value (§8.8.11); client must re-presign and re-upload |
+| `INVALID_DELEGATE` | 422 | delegate not active / not same tenant |
+| `INVALID_OOO_WINDOW` | 422 | `ooo_until < ooo_from`, or an incomplete future window |
+| `IDEMPOTENCY_KEY_REUSE` | 422 | Idempotency-Key replayed with a different body (rev 0.66) |
+| `UNKNOWN_MODEL` | 422 | `preferred_model` not in allow-list |
+| `INVALID_CHANNEL` | 422 | notification channel not in `{email,sms,in_app,push}` |
+| `INVALID_URGENCY_THRESHOLD` | 422 | urgency threshold not in ENUM values (§4.1) |
+| `INVALID_CONTENT_TYPE` | 422 | signature upload with unsupported MIME type |
+| `INVALID_TIMEZONE` / `INVALID_LOCALE` / `INVALID_VERSION` | 422 | field validation failures |
+| `RATE_LIMITED` | 429 | signature-presign abuse; also `POST /users:batch` (§10) |
+| `DEPENDENCY_UNAVAILABLE` | 503 | Postgres/S3/Valkey down |
+| `INTERNAL_ERROR` | 500 | unclassified error — no `detail` disclosed to client |
 
-Additional as-built codes not in the original table: `invalid_content_type` (422, signature upload), `invalid_timezone` / `invalid_locale` / `invalid_version` (422, field validation), `user_already_exists` (409, provisioning conflict; also an email/username collision on PATCH/identity update, rev 0.59), `validation_failed` (422 envelope wrapping per-field errors), `internal_error` (500 fallback). `signature_not_found` (404) and `invalid_ooo_window` (422) match the table and the domain sentinels. **Correction (rev 0.30): `invalid_size` maps to `413` (`http.StatusRequestEntityTooLarge`), not `422`** as this line previously grouped it — oversized signature uploads are a payload-size rejection, not a semantic-validation failure; see `domainErrorStatus` in `internal/adapter/inbound/http/middleware.go`. `duplicate_request`, `unsupported_media_type`, and `duplicate_event_type` (rev 0.30, table above) were also missing from this taxonomy despite being live, produced codes.
+**Migration note (rev 0.71):** error codes were previously lowercase snake_case strings (e.g. `user_not_found`). They are now UPPER_SNAKE_CASE `errorCode` fields in an RFC 9457 `application/problem+json` body. Consumers that branched on old string values must be updated. The platform type URI base is `https://errors.company.com/user-profile/{name}`.
 
 ---
 

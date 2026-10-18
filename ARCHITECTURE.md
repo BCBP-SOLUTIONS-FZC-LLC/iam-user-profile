@@ -24,7 +24,10 @@ graph TD
     end
 
     subgraph adapters_in["Inbound Adapters  —  internal/adapter/inbound/"]
-        http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — respondValidationErrors · checkRateLimit · checkPresignRateLimit\nerrors.go — mustRC · unwrapDomainError\ndto.go — ErrorResponse · ValidationError · request/response DTOs"]
+        http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — abortValidationErrors · checkRateLimit · checkPresignRateLimit
+errors.go — mustRC · handleError · abortWithDomainError
+swagger_problem.go — ProblemDetails (swaggo doc type)
+dto.go — request/response DTOs"]
         consumer["consumer/\nUserEventConsumer{Handle} (TenantOffboarded -> ScrubTenant)\nDelegationEventConsumer{Handle} (DelegationEnded -> ClearDelegatePointer)\ndedup.go — withDedup (platform-events inbox.Handler + countingLedger) · ackUnknown\nnewSQSConsumer (events.GlueDecodeCodec · events.WithDLQForwarding)\nRequireDLQ — startup DLQ preflight per configured queue"]
     end
 
@@ -247,7 +250,7 @@ sequenceDiagram
 
     alt validation errors present
         VAL -->> H: []FieldError
-        H -->> Client: 422 ErrorResponse{error, status, trace_id, request_id, code:validation_failed, message, details:[{field,code,message}]}
+        H -->> Client: 422 application/problem+json {type, title, status:422, errorCode:VALIDATION_FAILED, validationErrors:[{field,message}]}
         Note over H: WARN log — field + code only, no PII
     else validation passes
         VAL -->> H: nil
@@ -391,7 +394,7 @@ sequenceDiagram
 
     alt validation fails
         VAL -->> API: []FieldError
-        API -->> EC: 422 ErrorResponse{error, status, trace_id, request_id, code, message, details:[{field,code,message}]}
+        API -->> EC: 422 application/problem+json {type, title, status:422, errorCode:VALIDATION_FAILED, validationErrors:[{field,message}]}
         EC -->> KC: NACK / retry
     else validation passes
         VAL -->>- API: nil
@@ -593,7 +596,7 @@ sequenceDiagram
     VAL -->>- Confirm: nil or []FieldError
 
     alt validation fails
-        Confirm -->> Client: 422 ErrorResponse{error, status, trace_id, request_id, code:validation_failed, message, details:[{field,code,message}]}
+        Confirm -->> Client: 422 application/problem+json {type, title, status:422, errorCode:VALIDATION_FAILED, validationErrors:[{field,message}]}
     else validation passes
 
         Confirm ->>+ S3Store: ComputeHash(ctx, object_key)
@@ -1181,7 +1184,7 @@ The `outbox_events` table is the durability backstop for all three options — e
 | No cross-tenant data access | PostgreSQL RLS policy on every table; GUCBridgeMiddleware on every request |
 | Event atomicity (no dual-write) | Business row + outbox row committed in the same `pgcommon.RunInTx` |
 | Cache never serves stale data across tenants | Tenant UUID is part of every cache key |
-| Validation errors never log PII | `respondValidationErrors` logs `field` and `code` only — message field excluded from log |
+| Validation errors never log PII | `abortValidationErrors` passes field+message to platform-gincommon — no PII in the error detail sent to the client |
 | Signature tenant scope | `ValidateSignatureKey` requires exactly `domain.SignatureObjectKey` (`{tenantID}/{userID}/signature`) — the key presign issued — before any S3 call |
 | Username always lowercase | Handler normalises with `strings.ToLower` before `ValidateUsername` runs |
 | Idempotent provisioning | `UserRepository.Insert` (`ON CONFLICT DO NOTHING`) for a new user — only the inserter seeds defaults and emits `UserProvisioned`; enrichment of a stub runs under `LockLive` with an in-tx re-read and emits `UserUpdated`; a live, non-provisional row is returned unchanged — safe to replay Keycloak webhooks |
@@ -1439,7 +1442,7 @@ STRIDE analysis of `iam-user-profile`. Threats marked **External** are dependenc
 | **Tampering** | Corrupt or type-confused Valkey entry causes wrong data to be served | Valkey cache | Defensive decode: corrupt entries are evicted on unmarshal failure and re-read from DB; a `Warn` is emitted through the injected `port.Logger` (gincommon-backed) |
 | **Repudiation** | Write mutation with no auditable actor | All write paths | `actor` field (caller UUID or `"iam-system"` for background workers) in every `DomainEvent` via platform-events/v2 `events.WithActor`; outbox provides an immutable per-tenant event log |
 | **Information Disclosure** | Cross-tenant row read | PostgreSQL | RLS `tenant_isolation` policy on every table; GUC injection on every pool connection |
-| **Information Disclosure** | PII leaked through validation error logs | HTTP handlers | `respondValidationErrors` logs `field` + `code` only; the submitted value is never logged |
+| **Information Disclosure** | PII leaked through validation error logs | HTTP handlers | `abortValidationErrors` field detail passed to gincommon RFC 9457 renderer; submitted values are never echoed in the error response |
 | **Information Disclosure** | Presigned S3 URL intercepted | Signature workflow | URL lifetime `S3_PRESIGN_EXPIRY_SECONDS` (30–900, default 300); GET pinned to the confirmed version; URL not persisted in DB or cache; HTTPS enforced at the S3 bucket level |
 | **Elevation of Privilege** | In-cluster pod calls the API directly with forged identity headers | HTTP inbound | NetworkPolicy admits only the gateway and the `networkPolicy.internalCallers` allow-list (default `iam-event-consumer`, `iam-delegation`, `iam-org-membership`) on the API port — never `podSelector: {}` |
 | **Denial of Service** | Outbox runner goroutine starves API handlers under CPU spike | In-process runner | `OUTBOX_BATCH_SIZE` caps per-cycle work; HPA scales replicas on RPS; escalation: extract runner to a separate worker deployment |

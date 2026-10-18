@@ -42,17 +42,17 @@ func NewSignatureHandler(users *service.UserService, store port.ObjectStore, cac
 // @Header       200      {integer} X-RateLimit-Limit     "Maximum requests per burst window"
 // @Header       200      {integer} X-RateLimit-Remaining "Remaining requests in current window"
 // @Header       200      {integer} X-RateLimit-Reset     "Unix timestamp when the limit fully resets"
-// @Failure      400      {object}  ErrorResponse
-// @Failure      403      {object}  ErrorResponse
-// @Failure      404      {object}  ErrorResponse  "user not found"
-// @Failure      409      {object}  ErrorResponse  "signature_erasure_pending — the previous signature is still being erased"
-// @Failure      415      {object}  ErrorResponse  "Content-Type must be application/json"
-// @Failure      422      {object}  ErrorResponse
-// @Failure      429      {object}  ErrorResponse
+// @Failure      400      {object}  ProblemDetails
+// @Failure      403      {object}  ProblemDetails
+// @Failure      404      {object}  ProblemDetails  "user not found"
+// @Failure      409      {object}  ProblemDetails  "signature_erasure_pending — the previous signature is still being erased"
+// @Failure      415      {object}  ProblemDetails  "Content-Type must be application/json"
+// @Failure      422      {object}  ProblemDetails
+// @Failure      429      {object}  ProblemDetails
 // @Header       429      {integer} X-RateLimit-Limit     "Maximum requests per burst window"
 // @Header       429      {integer} X-RateLimit-Remaining "Remaining requests (0 when rate-limited)"
 // @Header       429      {integer} X-RateLimit-Reset     "Unix timestamp when the limit resets"
-// @Failure      500      {object}  ErrorResponse
+// @Failure      500      {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Router       /users/{id}/signature [post]
@@ -65,12 +65,12 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
 	if userID != rc.UserID {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "signature upload is owner-only", nil))
+		abortForbidden(c, "signature upload is owner-only")
 		return
 	}
 
@@ -83,11 +83,11 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 
 	var req PresignRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
+		abortBindingError(c, err)
 		return
 	}
 
-	if respondValidationErrors(c, h.log, service.ValidateSignatureContentType("content_type", string(req.ContentType)), rc) {
+	if abortValidationErrors(c, service.ValidateSignatureContentType("content_type", string(req.ContentType))) {
 		return
 	}
 
@@ -95,13 +95,13 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 	// (409 signature_erasure_pending): the key is per user, so the reconciler
 	// would erase the new object with the old one. Confirm re-checks.
 	if err := h.users.CheckSignatureWritable(ctx, rc.TenantID, userID); err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 
 	result, err := h.store.PresignPut(ctx, rc.TenantID, userID, string(req.ContentType), req.ByteSize)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 
@@ -123,14 +123,14 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 // @Param        request  body      ConfirmSignatureRequest   true  "Object key, expected hash, and optional expected_version for optimistic concurrency"
 // @Success      201      {object}  SignatureConfirmResponse  "signature created (first upload)"
 // @Success      200      {object}  SignatureConfirmResponse  "signature replaced"
-// @Failure      400      {object}  ErrorResponse
-// @Failure      403      {object}  ErrorResponse
-// @Failure      404      {object}  ErrorResponse  "user not found"
-// @Failure      409      {object}  ErrorResponse  "version_conflict, or signature_erasure_pending — the previous signature is still being erased"
-// @Failure      413      {object}  ErrorResponse  "uploaded object exceeds 1 MB limit"
-// @Failure      415      {object}  ErrorResponse  "Content-Type must be application/json"
-// @Failure      422      {object}  ErrorResponse  "input validation failed (hash format, or object_key is not the key issued by presign for this user)"
-// @Failure      500      {object}  ErrorResponse
+// @Failure      400      {object}  ProblemDetails
+// @Failure      403      {object}  ProblemDetails
+// @Failure      404      {object}  ProblemDetails  "user not found"
+// @Failure      409      {object}  ProblemDetails  "version_conflict, or signature_erasure_pending — the previous signature is still being erased"
+// @Failure      413      {object}  ProblemDetails  "uploaded object exceeds 1 MB limit"
+// @Failure      415      {object}  ProblemDetails  "Content-Type must be application/json"
+// @Failure      422      {object}  ProblemDetails  "input validation failed (hash format, or object_key is not the key issued by presign for this user)"
+// @Failure      500      {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Router       /users/{id}/signature [put]
@@ -143,25 +143,25 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
 	if userID != rc.UserID {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "signature upload is owner-only", nil))
+		abortForbidden(c, "signature upload is owner-only")
 		return
 	}
 
 	var req ConfirmSignatureRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
+		abortBindingError(c, err)
 		return
 	}
 
 	var errs []service.FieldError
 	errs = append(errs, service.ValidateSignatureHash("sha256", req.SHA256)...)
 	errs = append(errs, service.ValidateSignatureKey("object_key", req.ObjectKey, rc.TenantID, userID)...)
-	if respondValidationErrors(c, h.log, errs, rc) {
+	if abortValidationErrors(c, errs) {
 		return
 	}
 
@@ -173,17 +173,17 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 	defer hashCancel()
 	serverHash, versionID, err := h.store.ComputeHash(hashCtx, req.ObjectKey)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 	if serverHash != req.SHA256 {
-		c.JSON(http.StatusUnprocessableEntity, newErrorResponse(c, "hash_mismatch", "SHA-256 hash does not match uploaded object", nil))
+		abortWithDomainError(c, typeHashMismatch, "SHA-256 hash does not match uploaded object")
 		return
 	}
 
 	user, isNew, err := h.users.GetUserForSignatureUpdate(ctx, rc.TenantID, userID, req.ObjectKey, serverHash, versionID, req.ExpectedVersion)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 
@@ -211,10 +211,10 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 // @Produce      json
 // @Param        id   path      string  true  "User UUID"  format(uuid)
 // @Success      204  "No Content"
-// @Failure      400  {object}  ErrorResponse
-// @Failure      403  {object}  ErrorResponse
-// @Failure      404  {object}  ErrorResponse
-// @Failure      500  {object}  ErrorResponse
+// @Failure      400  {object}  ProblemDetails
+// @Failure      403  {object}  ProblemDetails
+// @Failure      404  {object}  ProblemDetails
+// @Failure      500  {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Router       /users/{id}/signature [delete]
@@ -227,12 +227,12 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
 	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "write requires admin role", nil))
+		abortForbidden(c, "write requires admin role")
 		return
 	}
 
@@ -245,7 +245,7 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 	// versioned bucket — the actual signature bytes would linger, breaking
 	// GDPR erasure. The reconciler uses DeleteAllVersions for durable erasure.
 	if err := h.users.ClearSignature(ctx, rc.TenantID, userID); err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 
@@ -264,10 +264,10 @@ func (h *SignatureHandler) DeleteSignature(c *gin.Context) {
 // @Produce      json
 // @Param        id   path      string               true  "User UUID"  format(uuid)
 // @Success      200  {object}  SignatureURLResponse
-// @Failure      400  {object}  ErrorResponse
-// @Failure      403  {object}  ErrorResponse  "caller lacks the iam-system role"
-// @Failure      404  {object}  ErrorResponse
-// @Failure      500  {object}  ErrorResponse
+// @Failure      400  {object}  ProblemDetails
+// @Failure      403  {object}  ProblemDetails  "caller lacks the iam-system role"
+// @Failure      404  {object}  ProblemDetails
+// @Failure      500  {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Security     TenantRoles
@@ -279,13 +279,13 @@ func (h *SignatureHandler) GetSignatureURL(c *gin.Context) {
 		return
 	}
 	if !rc.HasRole("iam-system") {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "internal endpoint requires iam-system role", nil))
+		abortForbidden(c, "internal endpoint requires iam-system role")
 		return
 	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
@@ -293,12 +293,12 @@ func (h *SignatureHandler) GetSignatureURL(c *gin.Context) {
 	// projection; falls back to DB on miss and back-fills for subsequent calls.
 	ref, err := h.users.GetSignatureRef(ctx, rc.TenantID, userID)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 
 	if ref.ObjectKey == "" {
-		c.JSON(http.StatusNotFound, newErrorResponse(c, "signature_not_found", "user has no signature", nil))
+		abortWithDomainError(c, typeSignatureNotFound, "user has no signature")
 		return
 	}
 
@@ -307,7 +307,7 @@ func (h *SignatureHandler) GetSignatureURL(c *gin.Context) {
 	// S3 currently considers the object's latest version).
 	url, err := h.store.PresignGet(ctx, ref.ObjectKey, ref.VersionID)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 

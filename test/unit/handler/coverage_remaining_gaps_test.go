@@ -1,9 +1,7 @@
 // Package handler_test — tests for the remaining coverage gaps.
 //
 // Covers:
-//   - errors.go:54,56   — newErrorResponse: OTel span fallback for trace_id
-//   - middleware.go:192 — handleError: 503 path via dependency unavailable
-//   - middleware.go:233 — errorLogFields: OTel span fallback for trace_id
+//   - errors.go — handleError: 503 path via dependency unavailable
 //   - router.go:209-230 — production docs with AuthToken: bearer check, 401, 200, warn paths
 package handler_test
 
@@ -17,92 +15,15 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	inboundhttp "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/http"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon"
 )
 
-// ── OTel span fallback for trace_id (errors.go:54-58, middleware.go:233-235) ───
-//
-// These branches fire when:
-//   - trace.SpanFromContext(req.Context()).SpanContext().IsValid() is true, AND
-//   - gincommon.TraceIDFromContext(c) returns "" (middleware hasn't cached it).
-//
-// We attach a real OTel SDK span to the request context WITHOUT going through
-// gincommon.TracingMiddleware, so IsValid() is true but the gincommon cache is empty.
-
-// makeSpanCtx creates a context carrying a valid OTel span, without the
-// gincommon trace-ID cache populated.
-func makeSpanCtx(tb testing.TB) context.Context {
-	tb.Helper()
-	tp := sdktrace.NewTracerProvider()
-	tracer := tp.Tracer("test-coverage")
-	ctx, span := tracer.Start(context.Background(), "coverage-span")
-	tb.Cleanup(func() { span.End() })
-	return ctx
-}
-
-// TestErrorLogFields_OtelSpanFallback_TriggersTraceBranch covers middleware.go:233-235.
-// GetAvailability → handleError → errorLogFields checks gincommon cache first;
-// when empty, it falls through to the OTel span lookup. We route a 404 (user
-// not found) through a handler with a span-enriched context but no gincommon
-// TracingMiddleware caching.
-func TestErrorLogFields_OtelSpanFallback_TriggersTraceBranch(t *testing.T) {
-	t.Parallel()
-
-	tenantID, userID := uuid.New(), uuid.New()
-	// Empty user repo → GetAvailability → user not found → handleError
-	h := inboundhttp.NewAvailabilityHandler(newTestAvailSvc(newFakeUserRepo()), nopLogger{})
-
-	r := gin.New()
-	r.Use(withRC(userID, tenantID, "tenant_user"))
-	r.GET("/availability/:id", h.GetAvailability)
-
-	// Attach a real OTel span to the request context (no gincommon caching).
-	spanCtx := makeSpanCtx(t)
-	req := httptest.NewRequestWithContext(spanCtx, http.MethodGet,
-		"/availability/"+uuid.New().String(), nil)
-
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	// The handler returns 404 (ErrUserNotFound) — the important thing is that
-	// the span-fallback branch in errorLogFields was reached without panicking.
-	assert.Equal(t, http.StatusNotFound, w.Code)
-}
-
-// TestNewErrorResponse_OtelSpanFallback_PopulatesTraceID covers errors.go:56-58.
-// mustRC → newErrorResponse when request context is absent (401), with an OTel
-// span attached but no gincommon trace-ID cache. This reaches the span-fallback
-// branch inside newErrorResponse.
-func TestNewErrorResponse_OtelSpanFallback_PopulatesTraceID(t *testing.T) {
-	t.Parallel()
-
-	// Build a handler that calls mustRC (which calls newErrorResponse on failure).
-	// We register the route WITHOUT the withRC middleware, so RequestContext is
-	// absent → mustRC returns (nil, false) → newErrorResponse is called.
-	h := inboundhttp.NewAvailabilityHandler(newTestAvailSvc(newFakeUserRepo()), nopLogger{})
-	r := gin.New()
-	// No withRC middleware → RequestContext absent
-	r.GET("/availability/:id", h.GetAvailability)
-
-	spanCtx := makeSpanCtx(t)
-	req := httptest.NewRequestWithContext(spanCtx, http.MethodGet,
-		"/availability/"+uuid.New().String(), nil)
-
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	// mustRC returns 401 when context is absent → newErrorResponse is called.
-	// The OTel span fallback branch in newErrorResponse (errors.go:56) fires.
-	assert.Equal(t, http.StatusUnauthorized, w.Code)
-}
-
-// ── handleError: dependency unavailable → 503 (middleware.go:192-196) ─────────
+// ── handleError: dependency unavailable → 503 ────────────────────────────────
 
 // TestHandleError_DependencyUnavailable_Returns503 covers middleware.go:192-196.
 // When handleError receives a domain.ErrDependencyUnavailable error, domainErrorStatus

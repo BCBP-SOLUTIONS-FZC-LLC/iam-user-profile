@@ -234,37 +234,37 @@ const docTemplate = `{
                     "400": {
                         "description": "invalid_idempotency_key (blank/missing header or \u003e 128 chars), invalid_request, tenant_mismatch, bad_request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "caller lacks the iam-system role",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "409": {
                         "description": "user_already_exists, duplicate_request (concurrent same-key), version_conflict",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "415": {
                         "description": "Content-Type must be application/json",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "422": {
                         "description": "input validation failed (email format or display_name), or idempotency_key_reuse",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -308,19 +308,19 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "caller lacks the iam-system role",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -377,31 +377,31 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "caller lacks the iam-system role",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "404": {
                         "description": "Not Found",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "422": {
                         "description": "input validation failed (email or display_name)",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -460,31 +460,31 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "caller lacks the iam-system role",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "409": {
                         "description": "Conflict",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "422": {
                         "description": "input validation failed (ooo_window)",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -532,25 +532,25 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "caller lacks the iam-system role",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "404": {
                         "description": "Not Found",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -594,25 +594,25 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "caller lacks the iam-system role",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "404": {
                         "description": "Not Found",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -659,25 +659,25 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "caller lacks the iam-system role",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "404": {
                         "description": "Not Found",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -724,19 +724,19 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "404": {
                         "description": "Not Found",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -790,37 +790,37 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "Forbidden",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "409": {
                         "description": "Conflict",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "415": {
                         "description": "Content-Type must be application/json",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "422": {
                         "description": "input validation failed",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -864,19 +864,19 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "404": {
                         "description": "Not Found",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -930,37 +930,37 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "Forbidden",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "409": {
                         "description": "Conflict",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "415": {
                         "description": "Content-Type must be application/json",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "422": {
                         "description": "input validation failed (ooo_window)",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -1004,25 +1004,25 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "non-admin caller attempting to read another user's preferences",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "404": {
                         "description": "Not Found",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -1076,31 +1076,31 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "Forbidden",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "409": {
                         "description": "Conflict",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "422": {
                         "description": "input validation failed (writing_tone)",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -1144,25 +1144,25 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "non-admin caller attempting to read another user's preferences",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "404": {
                         "description": "Not Found",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -1216,31 +1216,31 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "Forbidden",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "415": {
                         "description": "Content-Type must be application/json",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "422": {
                         "description": "validation_failed (duplicate event_type, invalid channel or urgency threshold)",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -1302,49 +1302,49 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "Forbidden",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "404": {
                         "description": "user not found",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "409": {
                         "description": "version_conflict, or signature_erasure_pending — the previous signature is still being erased",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "413": {
                         "description": "uploaded object exceeds 1 MB limit",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "415": {
                         "description": "Content-Type must be application/json",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "422": {
                         "description": "input validation failed (hash format, or object_key is not the key issued by presign for this user)",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -1412,43 +1412,43 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "Forbidden",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "404": {
                         "description": "user not found",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "409": {
                         "description": "signature_erasure_pending — the previous signature is still being erased",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "415": {
                         "description": "Content-Type must be application/json",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "422": {
                         "description": "Unprocessable Entity",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "429": {
                         "description": "Too Many Requests",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         },
                         "headers": {
                             "X-RateLimit-Limit": {
@@ -1468,7 +1468,7 @@ const docTemplate = `{
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -1507,25 +1507,25 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "403": {
                         "description": "Forbidden",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "404": {
                         "description": "Not Found",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -1587,25 +1587,25 @@ const docTemplate = `{
                     "400": {
                         "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "415": {
                         "description": "Content-Type must be application/json",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "422": {
                         "description": "Unprocessable Entity",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     },
                     "429": {
                         "description": "rate limited",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         },
                         "headers": {
                             "X-RateLimit-Limit": {
@@ -1625,7 +1625,7 @@ const docTemplate = `{
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
+                            "$ref": "#/definitions/http.ProblemDetails"
                         }
                     }
                 },
@@ -1794,40 +1794,16 @@ const docTemplate = `{
                 }
             }
         },
-        "http.ErrorResponse": {
+        "http.FieldValidationError": {
             "type": "object",
             "properties": {
-                "code": {
-                    "description": "Legacy / backwards-compatible fields.",
-                    "type": "string",
-                    "example": "user_not_found"
-                },
-                "details": {
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/http.ValidationError"
-                    }
-                },
-                "error": {
-                    "description": "LLD §17 fields.",
-                    "type": "string",
-                    "example": "user_not_found"
+                "field": {
+                    "description": "Field is the JSON path of the invalid field.\nexample: display_name",
+                    "type": "string"
                 },
                 "message": {
-                    "type": "string",
-                    "example": "user not found"
-                },
-                "request_id": {
-                    "type": "string",
-                    "example": "01H8XYZ..."
-                },
-                "status": {
-                    "type": "integer",
-                    "example": 404
-                },
-                "trace_id": {
-                    "type": "string",
-                    "example": "a3f1b2c8d4e5f60718293a4b5c6d7e8f"
+                    "description": "Message is a fixed phrase describing the failure (never echoes the value).\nexample: must be 200 characters or fewer",
+                    "type": "string"
                 }
             }
         },
@@ -2169,6 +2145,54 @@ const docTemplate = `{
                 }
             }
         },
+        "http.ProblemDetails": {
+            "type": "object",
+            "properties": {
+                "detail": {
+                    "description": "Detail is an occurrence-specific sentence. Never contains internal error text.\nexample: user not found",
+                    "type": "string"
+                },
+                "errorCode": {
+                    "description": "ErrorCode is the stable, machine-readable UPPER_SNAKE_CASE code.\nexample: USER_NOT_FOUND",
+                    "type": "string"
+                },
+                "instance": {
+                    "description": "Instance is the request path.\nexample: /api/v1/users/a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+                    "type": "string"
+                },
+                "status": {
+                    "description": "Status mirrors the HTTP response status code.\nexample: 404",
+                    "type": "integer"
+                },
+                "tenantId": {
+                    "description": "TenantID is set only for requests with a verified tenant context.\nexample: 550e8400-e29b-41d4-a716-446655440000",
+                    "type": "string"
+                },
+                "timestamp": {
+                    "description": "Timestamp is when the problem was created (RFC 3339 UTC, second precision).\nexample: 2026-10-17T14:30:00Z",
+                    "type": "string"
+                },
+                "title": {
+                    "description": "Title is the short, fixed summary of the problem type.\nexample: User Not Found",
+                    "type": "string"
+                },
+                "traceId": {
+                    "description": "TraceID correlates the response with server logs and traces.\nexample: 4bf92f3577b34da6a3ce929d0e0e4736",
+                    "type": "string"
+                },
+                "type": {
+                    "description": "Type is the absolute type URI identifying the error class.\nexample: https://errors.company.com/user-profile/user-not-found",
+                    "type": "string"
+                },
+                "validationErrors": {
+                    "description": "ValidationErrors lists the invalid fields for validation-failed problems.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/http.FieldValidationError"
+                    }
+                }
+            }
+        },
         "http.ProvisionRequest": {
             "type": "object",
             "required": [
@@ -2494,23 +2518,6 @@ const docTemplate = `{
                 "username": {
                     "type": "string",
                     "example": "Alice Smith"
-                }
-            }
-        },
-        "http.ValidationError": {
-            "type": "object",
-            "properties": {
-                "code": {
-                    "type": "string",
-                    "example": "too_long"
-                },
-                "field": {
-                    "type": "string",
-                    "example": "display_name"
-                },
-                "message": {
-                    "type": "string",
-                    "example": "must be 200 characters or fewer"
                 }
             }
         },

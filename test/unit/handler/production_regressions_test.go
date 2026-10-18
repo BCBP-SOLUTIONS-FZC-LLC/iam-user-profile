@@ -117,7 +117,7 @@ func TestPresignSignature_ErasurePending_Returns409(t *testing.T) {
 	r.POST("/users/:id/signature/presign", h.PresignSignature)
 	w := serveWith(r, http.MethodPost, "/users/"+userID.String()+"/signature/presign", `{"content_type":"image/png","byte_size":1024}`)
 	assert.Equal(t, http.StatusConflict, w.Code)
-	assert.Contains(t, w.Body.String(), "signature_erasure_pending")
+	assert.Contains(t, w.Body.String(), "SIGNATURE_ERASURE_PENDING")
 }
 
 // DELETE /internal/users/:id/availability/delegate (DEL-6) clears the pointer

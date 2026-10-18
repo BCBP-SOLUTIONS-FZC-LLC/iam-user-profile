@@ -62,7 +62,7 @@ func TestGetUser_InvalidUUID_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "invalid_id", body["code"])
+	assert.Equal(t, "INVALID_ID", body["errorCode"])
 }
 
 // HDL-UA-03: GetUser — user not found returns 404.
@@ -83,7 +83,7 @@ func TestGetUser_NotFound_Returns404(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "user_not_found", body["code"])
+	assert.Equal(t, "USER_NOT_FOUND", body["errorCode"])
 }
 
 // HDL-UA-04: GetUser — self-provision path.
@@ -146,7 +146,7 @@ func TestGetUser_NoRC_Returns401(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "missing_context", body["code"])
+	assert.Equal(t, "UNAUTHORIZED", body["errorCode"])
 }
 
 // HDL-UA-46: GetUser — soft-deleted user is RETURNED with status:deleted per LLD §5.4.
@@ -414,7 +414,7 @@ func TestBatchGetUsers_InvalidBody_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "invalid_request", body["code"])
+	assert.Equal(t, "VALIDATION_FAILED", body["errorCode"])
 }
 
 // HDL-UA-10: BatchGetUsers — empty IDs array returns 400.
@@ -436,7 +436,7 @@ func TestBatchGetUsers_EmptyIDs_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "invalid_request", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 // HDL-UA-11: BatchGetUsers — more than 200 IDs returns 400.
@@ -462,7 +462,7 @@ func TestBatchGetUsers_TooManyIDs_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "invalid_request", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 // HDL-UA-12: BatchGetUsers — rate-limit headers are present on a successful response.
@@ -508,7 +508,7 @@ func TestBatchGetUsers_UnknownField_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "invalid_request", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 // HDL-UA-41: Repeated batch requests from the same user exhaust the burst bucket.
@@ -544,7 +544,7 @@ func TestBatchGetUsers_BurstExhausted_Returns429(t *testing.T) {
 			got429 = true
 			var resp map[string]any
 			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-			assert.Equal(t, "rate_limited", resp["code"])
+			assert.Equal(t, "RATE_LIMITED", resp["errorCode"])
 			break
 		}
 	}
@@ -747,7 +747,7 @@ func TestPatchUser_InvalidUUID_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "invalid_id", resp["code"])
+	assert.Equal(t, "INVALID_ID", resp["errorCode"])
 }
 
 // HDL-UA-16: PatchUser — display_name with control characters returns 422.
@@ -771,7 +771,7 @@ func TestPatchUser_InvalidDisplayName_Returns422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "validation_failed", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 // HDL-UA-17: PatchUser — updating another user's profile without admin role returns 403.
@@ -794,7 +794,7 @@ func TestPatchUser_OtherUserWithoutAdmin_Returns403(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "insufficient_permissions", resp["code"])
+	assert.Equal(t, "FORBIDDEN", resp["errorCode"])
 }
 
 // HDL-UA-18: PatchUser — updating another user's profile WITH admin role succeeds.
@@ -840,7 +840,7 @@ func TestPatchUser_EmptyBody_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "empty_patch", resp["code"])
+	assert.Equal(t, "EMPTY_PATCH", resp["errorCode"])
 }
 
 // HDL-UA-19b: PatchUser — body containing only expected_version returns 400
@@ -866,7 +866,7 @@ func TestPatchUser_OnlyExpectedVersion_Returns400EmptyPatch(t *testing.T) {
 		"expected_version alone is not a mutating field — must be rejected as empty_patch")
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "empty_patch", resp["code"])
+	assert.Equal(t, "EMPTY_PATCH", resp["errorCode"])
 }
 
 // HDL-UA-20: PatchUser — invalid timezone returns 422.
@@ -889,8 +889,8 @@ func TestPatchUser_InvalidTimezone_Returns422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "validation_failed", resp["code"])
-	details, ok := resp["details"].([]any)
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
+	details, ok := resp["validationErrors"].([]any)
 	require.True(t, ok, "expected details array")
 	assert.NotEmpty(t, details)
 }
@@ -915,7 +915,7 @@ func TestPatchUser_InvalidLocale_Returns422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "validation_failed", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 // TC UF-02: PATCH with unknown fields returns 400.
@@ -1241,7 +1241,7 @@ func TestHandleError_NonDomainError_Returns500(t *testing.T) {
 		"plain non-domain errors must return 500 internal_error")
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "internal_error", body["code"])
+	assert.Equal(t, "INTERNAL_ERROR", body["errorCode"])
 }
 
 func TestDomainErrorStatus_DependencyUnavailable_Returns503(t *testing.T) {
@@ -1251,7 +1251,7 @@ func TestDomainErrorStatus_DependencyUnavailable_Returns503(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "dependency_unavailable", body["code"])
+	assert.Equal(t, "DEPENDENCY_UNAVAILABLE", body["errorCode"])
 }
 
 func TestDomainErrorStatus_VersionConflict_Returns409ViaPatch(t *testing.T) {

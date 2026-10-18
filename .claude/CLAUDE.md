@@ -81,15 +81,15 @@ See [File Map](file-map.md) for the full annotated directory tree.
 
 ```go
 require (
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon  v1.6.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2  v2.0.0
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2     v2.1.0
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2   v2.0.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2   v2.0.2
 )
 ```
 
-- `platform-gincommon` — HTTP middleware, logging (Zap), tracing (`InitTracingWithConfig`, `NewSpanTracer`), metrics (registry-shared `NewShared*Vec`, Tier 3 `NewCounterVec`/`NewGauge`, `MetricsHandler`)
-- `platform-pgcommon` — PostgreSQL pool (`pgx/v5`), RLS GUC injection, migrations, error helpers
-- `platform-events` — transactional outbox, SNS publisher, SQS consumers (TenantOffboarded → ScrubTenant, DelegationEnded → ClearDelegatePointer; other event types acked via `ackUnknown`), DLQ forwarding, `inbox` consumer dedup, `GlueDecodeCodec`
+- `platform-gincommon/v2` — HTTP middleware, logging (Zap), tracing (`InitTracingWithConfig`, `NewSpanTracer`), metrics (registry-shared `NewShared*Vec`, Tier 3 `NewCounterVec`/`NewGauge`, `MetricsHandler`), **RFC 9457 Problem Details** (`pkg/problem` — `MustType`, `NewError`, `New*Error`, `FromResponse`, `FieldError`; `pkg/gincommon` — `AbortWithProblem`, `BindingError`, `ShouldBindJSON`, `PropagateIdentityHeaders`). Import path is `/v2`: `github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon` and `.../pkg/problem`.
+- `platform-pgcommon/v2` — PostgreSQL pool (`pgx/v5`), RLS GUC injection, migrations, error helpers
+- `platform-events/v2` — transactional outbox, SNS publisher, SQS consumers (TenantOffboarded → ScrubTenant, DelegationEnded → ClearDelegatePointer; other event types acked via `ackUnknown`), DLQ forwarding, `inbox` consumer dedup, `GlueDecodeCodec`
 
 **Not a dependency:** `iam-keycloakclient` (User Profile never calls Keycloak Admin API).
 

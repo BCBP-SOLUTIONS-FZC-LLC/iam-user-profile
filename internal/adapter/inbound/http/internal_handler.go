@@ -42,12 +42,12 @@ func NewInternalHandler(prov *service.ProvisioningService, cache port.Cache, log
 // @Param        Idempotency-Key  header    string            true   "Required. Client-generated idempotency key (UUID recommended, max 128 chars). Blank or missing → 400 invalid_idempotency_key. Successful responses are cached for 24h; retries with the same key return the original 200 without re-executing."  format(uuid)
 // @Param        request          body      ProvisionRequest  true   "User provisioning payload"
 // @Success      200              {object}  UserResponse
-// @Failure      400              {object}  ErrorResponse  "invalid_idempotency_key (blank/missing header or > 128 chars), invalid_request, tenant_mismatch, bad_request"
-// @Failure      403              {object}  ErrorResponse  "caller lacks the iam-system role"
-// @Failure      409              {object}  ErrorResponse  "user_already_exists, duplicate_request (concurrent same-key), version_conflict"
-// @Failure      415              {object}  ErrorResponse  "Content-Type must be application/json"
-// @Failure      422              {object}  ErrorResponse  "input validation failed (email format or display_name), or idempotency_key_reuse"
-// @Failure      500              {object}  ErrorResponse
+// @Failure      400              {object}  ProblemDetails  "invalid_idempotency_key (blank/missing header or > 128 chars), invalid_request, tenant_mismatch, bad_request"
+// @Failure      403              {object}  ProblemDetails  "caller lacks the iam-system role"
+// @Failure      409              {object}  ProblemDetails  "user_already_exists, duplicate_request (concurrent same-key), version_conflict"
+// @Failure      415              {object}  ProblemDetails  "Content-Type must be application/json"
+// @Failure      422              {object}  ProblemDetails  "input validation failed (email format or display_name), or idempotency_key_reuse"
+// @Failure      500              {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Security     TenantRoles
@@ -61,7 +61,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		return
 	}
 	if !callerRC.HasRole("iam-system") {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "internal endpoint requires iam-system role", nil))
+		abortForbidden(c, "internal endpoint requires iam-system role")
 		return
 	}
 
@@ -78,11 +78,11 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	// with no key would race the DB unique constraint without the atomic Valkey lock.
 	// Require the header so callers always opt in explicitly.
 	if len(idempotencyKey) == 0 {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_idempotency_key", "Idempotency-Key header is required for provisioning", nil))
+		abortWithDomainError(c, typeInvalidIdempotencyKey, "Idempotency-Key header is required for provisioning")
 		return
 	}
 	if len(idempotencyKey) > 128 {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_idempotency_key", "Idempotency-Key must be 128 characters or fewer", nil))
+		abortWithDomainError(c, typeInvalidIdempotencyKey, "Idempotency-Key must be 128 characters or fewer")
 		return
 	}
 	// The replay cache answers a key with the response of the FIRST request
@@ -91,7 +91,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	// silently answered with someone else's record.
 	rawBody, err := io.ReadAll(c.Request.Body)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", "could not read request body", nil))
+		abortWithDomainError(c, typeInvalidRequest, "could not read request body")
 		return
 	}
 	c.Request.Body = io.NopCloser(bytes.NewReader(rawBody))
@@ -122,7 +122,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		fpKey = "provision:idpfp:" + callerRC.TenantID.String() + ":" + idempotencyKey
 		if cached, err := h.cache.Get(ctx, cacheKey); err == nil && len(cached) > 0 {
 			if !h.sameIdempotentBody(ctx, fpKey, bodyFingerprint) {
-				c.JSON(http.StatusUnprocessableEntity, newErrorResponse(c, "idempotency_key_reuse", "this Idempotency-Key was already used with a different request body", nil))
+				abortWithDomainError(c, typeIdempotencyKeyReuse, "this Idempotency-Key was already used with a different request body")
 				return
 			}
 			c.Header("Idempotency-Key", idempotencyKey)
@@ -138,28 +138,28 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		if err == nil && !acquired {
 			if cached, err2 := h.cache.Get(ctx, cacheKey); err2 == nil && len(cached) > 0 {
 				if !h.sameIdempotentBody(ctx, fpKey, bodyFingerprint) {
-					c.JSON(http.StatusUnprocessableEntity, newErrorResponse(c, "idempotency_key_reuse", "this Idempotency-Key was already used with a different request body", nil))
+					abortWithDomainError(c, typeIdempotencyKeyReuse, "this Idempotency-Key was already used with a different request body")
 					return
 				}
 				c.Header("Idempotency-Key", idempotencyKey)
 				c.Data(http.StatusOK, "application/json; charset=utf-8", cached)
 				return
 			}
-			c.JSON(http.StatusConflict, newErrorResponse(c, "duplicate_request", "a request with this Idempotency-Key is already being processed", nil))
+			abortWithDomainError(c, typeDuplicateRequest, "a request with this Idempotency-Key is already being processed")
 			return
 		}
 	}
 
 	var req ProvisionRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
+		abortBindingError(c, err)
 		return
 	}
 
 	// The tenant comes from the verified x-tenant-id header; a body tenant
 	// that differs is a caller bug, not something to silently override.
 	if req.TenantID != callerRC.TenantID {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "tenant_mismatch", "tenant_id in the body does not match the x-tenant-id header", nil))
+		abortWithDomainError(c, typeTenantMismatch, "tenant_id in the body does not match the x-tenant-id header")
 		return
 	}
 
@@ -185,9 +185,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	if len(req.Credentials) > 0 {
 		errs = append(errs, service.ValidateCredentials("credentials", req.Credentials)...)
 	}
-	// Provision runs as system; use header-verified tenant, not the body-supplied value.
-	rc := &requestctx.RequestContext{UserID: req.UserID, TenantID: callerRC.TenantID}
-	if respondValidationErrors(c, h.log, errs, rc) {
+	if abortValidationErrors(c, errs) {
 		return
 	}
 
@@ -215,7 +213,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 	if err != nil {
 		// The deferred release frees the lock so the caller can retry with the
 		// same Idempotency-Key after fixing the underlying error.
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 
@@ -249,11 +247,11 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 // @Param        id       path      string               true  "User UUID"  format(uuid)
 // @Param        request  body      PatchIdentityRequest  true  "Identity fields to update"
 // @Success      200      {object}  UserResponse
-// @Failure      400      {object}  ErrorResponse
-// @Failure      403      {object}  ErrorResponse  "caller lacks the iam-system role"
-// @Failure      404      {object}  ErrorResponse
-// @Failure      422      {object}  ErrorResponse  "input validation failed (email or display_name)"
-// @Failure      500      {object}  ErrorResponse
+// @Failure      400      {object}  ProblemDetails
+// @Failure      403      {object}  ProblemDetails  "caller lacks the iam-system role"
+// @Failure      404      {object}  ProblemDetails
+// @Failure      422      {object}  ProblemDetails  "input validation failed (email or display_name)"
+// @Failure      500      {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Security     TenantRoles
@@ -265,26 +263,26 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 		return
 	}
 	if !rc.HasRole("iam-system") {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "internal endpoint requires iam-system role", nil))
+		abortForbidden(c, "internal endpoint requires iam-system role")
 		return
 	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
 	var req PatchIdentityRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
+		abortBindingError(c, err)
 		return
 	}
 
 	if req.Email == nil && req.Username == nil && req.DisplayName == nil &&
 		req.JobTitle == nil && req.Status == nil &&
 		req.Credentials == nil && len(req.DeleteCredentials) == 0 {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "empty_patch", "request body must contain at least one field to update", nil))
+		abortWithDomainError(c, typeEmptyPatch, "request body must contain at least one field to update")
 		return
 	}
 
@@ -321,7 +319,7 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 			})
 		}
 	}
-	if respondValidationErrors(c, h.log, errs, rc) {
+	if abortValidationErrors(c, errs) {
 		return
 	}
 
@@ -340,7 +338,7 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 
 	result, err := h.prov.PatchIdentity(ctx, input)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 	// Recency-guard skip: emit the counter so operators can see webhook
@@ -365,9 +363,9 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 // @Produce      json
 // @Param        id   path      string  true  "User UUID"  format(uuid)
 // @Success      200  "OK — deleted, or already deleted/non-existent (idempotent)"
-// @Failure      400  {object}  ErrorResponse
-// @Failure      403  {object}  ErrorResponse  "caller lacks the iam-system role"
-// @Failure      500  {object}  ErrorResponse
+// @Failure      400  {object}  ProblemDetails
+// @Failure      403  {object}  ProblemDetails  "caller lacks the iam-system role"
+// @Failure      500  {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Security     TenantRoles
@@ -379,13 +377,13 @@ func (h *InternalHandler) DeleteUser(c *gin.Context) {
 		return
 	}
 	if !rc.HasRole("iam-system") {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "internal endpoint requires iam-system role", nil))
+		abortForbidden(c, "internal endpoint requires iam-system role")
 		return
 	}
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
@@ -399,7 +397,7 @@ func (h *InternalHandler) DeleteUser(c *gin.Context) {
 			c.Status(http.StatusOK)
 			return
 		}
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 	if metrics.UsersDeleted != nil {

@@ -451,7 +451,7 @@ func TestPutNotifPrefs_DuplicateEventType_422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "validation_failed", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 func TestPutNotifPrefs_InvalidChannel_422(t *testing.T) {

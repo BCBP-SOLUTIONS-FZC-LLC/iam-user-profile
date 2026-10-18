@@ -61,7 +61,7 @@ func TestGetAvailability_InvalidUUID_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "invalid_id", body["code"])
+	assert.Equal(t, "INVALID_ID", body["errorCode"])
 }
 
 // HDL-UA-24: GetAvailability — missing RequestContext returns 401.
@@ -426,7 +426,7 @@ func TestPutAvailability_InvalidUUID_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "invalid_id", resp["code"])
+	assert.Equal(t, "INVALID_ID", resp["errorCode"])
 }
 
 // HDL-UA-28: PutAvailability — invalid status value returns 422.
@@ -449,7 +449,7 @@ func TestPutAvailability_InvalidStatus_Returns422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "validation_failed", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 // HDL-UA-29: PutAvailability — ooo without ooo_from/ooo_until returns 422.
@@ -472,7 +472,7 @@ func TestPutAvailability_OOOMissingWindow_Returns422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "validation_failed", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 // HDL-UA-30: PutAvailability — ooo_until before ooo_from returns 422.
@@ -501,7 +501,7 @@ func TestPutAvailability_OOOUntilBeforeFrom_Returns422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "validation_failed", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 // HDL-UA-31: PutAvailability — non-owner without admin role returns 403.
@@ -524,7 +524,7 @@ func TestPutAvailability_NonOwnerWithoutAdmin_Returns403(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "insufficient_permissions", resp["code"])
+	assert.Equal(t, "FORBIDDEN", resp["errorCode"])
 }
 
 // HDL-UA-45: PutAvailability — iam-system caller can update another user's availability.
@@ -578,7 +578,7 @@ func TestPutAvailability_UF03_UnknownFields_Returns400(t *testing.T) {
 		"UF-03: unknown fields location/floor must be rejected by DisallowUnknownFields → 400")
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "invalid_request", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 // AV-21: Note exceeds 500 characters → 400.
@@ -610,7 +610,7 @@ func TestPutAvailability_AV21_NoteTooLong_Returns400(t *testing.T) {
 		"AV-21: note 501 chars must be rejected by binding max=500 → 400")
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "invalid_request", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 func TestPutAvailability_NoRC_Returns401(t *testing.T) {

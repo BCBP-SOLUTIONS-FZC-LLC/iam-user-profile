@@ -28,10 +28,10 @@ func NewPreferencesHandler(svc *service.PreferencesService, users *service.UserS
 // @Produce      json
 // @Param        id   path      string            true  "User UUID"  format(uuid)
 // @Success      200  {object}  LLMPrefsResponse
-// @Failure      400  {object}  ErrorResponse
-// @Failure      403  {object}  ErrorResponse  "non-admin caller attempting to read another user's preferences"
-// @Failure      404  {object}  ErrorResponse
-// @Failure      500  {object}  ErrorResponse
+// @Failure      400  {object}  ProblemDetails
+// @Failure      403  {object}  ProblemDetails  "non-admin caller attempting to read another user's preferences"
+// @Failure      404  {object}  ProblemDetails
+// @Failure      500  {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Router       /users/{id}/llm-preferences [get]
@@ -44,23 +44,23 @@ func (h *PreferencesHandler) GetLLMPrefs(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
 	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "cannot read another user's LLM preferences", nil))
+		abortForbidden(c, "cannot read another user's LLM preferences")
 		return
 	}
 
 	if _, _, err := h.users.GetUser(ctx, rc.TenantID, userID); err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 
 	prefs, err := h.svc.GetLLMPrefs(ctx, rc.TenantID, userID)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, toLLMPrefsResponse(prefs))
@@ -76,11 +76,11 @@ func (h *PreferencesHandler) GetLLMPrefs(c *gin.Context) {
 // @Param        id       path      string             true  "User UUID"  format(uuid)
 // @Param        request  body      PutLLMPrefsRequest  true  "LLM preferences payload"
 // @Success      200      {object}  LLMPrefsResponse
-// @Failure      400      {object}  ErrorResponse
-// @Failure      403      {object}  ErrorResponse
-// @Failure      409      {object}  ErrorResponse
-// @Failure      422      {object}  ErrorResponse  "input validation failed (writing_tone)"
-// @Failure      500      {object}  ErrorResponse
+// @Failure      400      {object}  ProblemDetails
+// @Failure      403      {object}  ProblemDetails
+// @Failure      409      {object}  ProblemDetails
+// @Failure      422      {object}  ProblemDetails  "input validation failed (writing_tone)"
+// @Failure      500      {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Router       /users/{id}/llm-preferences [put]
@@ -93,23 +93,23 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
 	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "write requires admin role", nil))
+		abortForbidden(c, "write requires admin role")
 		return
 	}
 
 	if _, _, err := h.users.GetUser(ctx, rc.TenantID, userID); err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 
 	var req PutLLMPrefsRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
+		abortBindingError(c, err)
 		return
 	}
 
@@ -126,7 +126,7 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 	if len(req.Templates) > 0 {
 		errs = append(errs, service.ValidateTemplates("templates", req.Templates)...)
 	}
-	if respondValidationErrors(c, h.log, errs, rc) {
+	if abortValidationErrors(c, errs) {
 		return
 	}
 
@@ -140,7 +140,7 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 
 	prefs, err := h.svc.UpdateLLMPrefs(ctx, rc.TenantID, userID, input)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, toLLMPrefsResponse(prefs))
@@ -154,10 +154,10 @@ func (h *PreferencesHandler) PutLLMPrefs(c *gin.Context) {
 // @Produce      json
 // @Param        id   path      string                  true  "User UUID"  format(uuid)
 // @Success      200  {object}  NotifPrefsListResponse
-// @Failure      400  {object}  ErrorResponse
-// @Failure      403  {object}  ErrorResponse  "non-admin caller attempting to read another user's preferences"
-// @Failure      404  {object}  ErrorResponse
-// @Failure      500  {object}  ErrorResponse
+// @Failure      400  {object}  ProblemDetails
+// @Failure      403  {object}  ProblemDetails  "non-admin caller attempting to read another user's preferences"
+// @Failure      404  {object}  ProblemDetails
+// @Failure      500  {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Router       /users/{id}/notification-preferences [get]
@@ -170,23 +170,23 @@ func (h *PreferencesHandler) GetNotifPrefs(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
 	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "cannot read another user's notification preferences", nil))
+		abortForbidden(c, "cannot read another user's notification preferences")
 		return
 	}
 
 	if _, _, err := h.users.GetUser(ctx, rc.TenantID, userID); err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 
 	prefs, err := h.svc.GetNotifPrefs(ctx, rc.TenantID, userID)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, NotifPrefsListResponse{Preferences: toNotifPrefsResponse(prefs)})
@@ -202,11 +202,11 @@ func (h *PreferencesHandler) GetNotifPrefs(c *gin.Context) {
 // @Param        id       path      string               true  "User UUID"  format(uuid)
 // @Param        request  body      PutNotifPrefsRequest  true  "Notification preferences payload. Pass an empty array to clear all preferences."
 // @Success      200      {object}  NotifPrefsListResponse
-// @Failure      400      {object}  ErrorResponse
-// @Failure      403      {object}  ErrorResponse
-// @Failure      415      {object}  ErrorResponse  "Content-Type must be application/json"
-// @Failure      422      {object}  ErrorResponse  "validation_failed (duplicate event_type, invalid channel or urgency threshold)"
-// @Failure      500      {object}  ErrorResponse
+// @Failure      400      {object}  ProblemDetails
+// @Failure      403      {object}  ProblemDetails
+// @Failure      415      {object}  ProblemDetails  "Content-Type must be application/json"
+// @Failure      422      {object}  ProblemDetails  "validation_failed (duplicate event_type, invalid channel or urgency threshold)"
+// @Failure      500      {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Router       /users/{id}/notification-preferences [put]
@@ -219,23 +219,23 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
 	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "write requires admin role", nil))
+		abortForbidden(c, "write requires admin role")
 		return
 	}
 
 	if _, _, err := h.users.GetUser(ctx, rc.TenantID, userID); err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 
 	var req PutNotifPrefsRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
+		abortBindingError(c, err)
 		return
 	}
 
@@ -251,7 +251,7 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 		}
 		seen[p.EventType] = true
 	}
-	if respondValidationErrors(c, h.log, errs, rc) {
+	if abortValidationErrors(c, errs) {
 		return
 	}
 
@@ -272,7 +272,7 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 		errs = append(errs, service.ValidateUrgencyThreshold(
 			fmt.Sprintf("preferences[%d].urgency_threshold", i), string(p.UrgencyThreshold))...)
 	}
-	if respondValidationErrors(c, h.log, errs, rc) {
+	if abortValidationErrors(c, errs) {
 		return
 	}
 
@@ -291,7 +291,7 @@ func (h *PreferencesHandler) PutNotifPrefs(c *gin.Context) {
 
 	result, err := h.svc.ReplaceNotifPrefs(ctx, rc.TenantID, userID, prefs)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, NotifPrefsListResponse{Preferences: toNotifPrefsResponse(result)})

@@ -142,7 +142,7 @@ func AsyncAPIHandler(c *gin.Context) {
 	if err != nil {
 		// Do not leak the raw filesystem/YAML error to the caller — log the
 		// full detail and return a generic 500.
-		c.JSON(http.StatusInternalServerError, newErrorResponse(c, "internal_error", "AsyncAPI spec unavailable", nil))
+		handleError(c, err)
 		return
 	}
 

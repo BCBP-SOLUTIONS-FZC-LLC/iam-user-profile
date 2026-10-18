@@ -8,6 +8,75 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — platform-gincommon v1 → v2 migration and RFC 9457 Problem Details adoption (2026-10-17)
+
+**Platform library upgrade:**
+
+- `platform-gincommon` v1.6.0 (`github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon`) →
+  **`platform-gincommon/v2` v2.0.0** (`github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2`)
+  — major version bump with new `/v2` module path. Import paths updated across all
+  15 Go files that referenced the library.
+- `platform-pgcommon/v2` v2.0.1 → **v2.0.2** — patch release; no API change.
+- Indirect deps updated (no direct dep version changes): `golang.org/x/crypto`
+  v0.57.0→v0.58.0, `x/net` v0.60.0→v0.61.0, `x/sys` v0.48.0→v0.49.0, `x/text`
+  v0.42.0→v0.43.0, `x/tools` v0.49.0→v0.52.0, `x/arch` v0.30.0→v0.32.0, `x/mod`
+  v0.41.0→v0.42.0, `x/sync` v0.23.0→v0.24.0; `go.opentelemetry.io/otel`
+  exporters v1.46.0→v1.47.0; `otelhttp` v0.71.0→v0.72.0; `prometheus/common`
+  v0.72.0→v0.72.1; `honnef.co/go/tools` v0.8.1→v0.8.2; other linting deps.
+- `govulncheck` reports **0 vulnerabilities** in production packages
+  (`./internal/... ./pkg/...`); 1 vulnerability exists in a required module that
+  is not reachable from service code.
+
+**RFC 9457 Problem Details adoption (`application/problem+json`):**
+
+- **Removed** service-specific error types:
+  - `ErrorResponse` and `ValidationError` structs (`dto.go`)
+  - `newErrorResponse()`, `domainErrorStatus()`, `errorLogFields()` (`middleware.go`)
+  - `NormalizeAuthErrors()` middleware and `bufferedWriter` (no longer needed — gincommon
+    v2 always emits `errorCode` in its problem responses)
+  - `safeBindErrMessage()`, `respondValidationErrors()` (`validation.go`)
+- **Added** `internal/adapter/inbound/http/problem_types.go` — 34 domain-specific
+  `problem.Type` values via `problem.MustType()`, a `domainErrorTypes` registry map,
+  and `domainErrorToProblem()`. All domain errors now have a stable type URI and
+  UPPER_SNAKE_CASE `errorCode`.
+- **Added** `internal/adapter/inbound/http/swagger_problem.go` — `ProblemDetails`
+  and `FieldValidationError` Swaggo documentation types (doc metadata only; all
+  serialization owned by platform-gincommon).
+- **Rewritten** `handleError(c, err)` — 3-path function: domain error → typed
+  `problem.Error` via `domainErrorToProblem`, DB-availability error → 503
+  `DEPENDENCY_UNAVAILABLE`, unhandled → 500 `INTERNAL_ERROR` (cause never
+  disclosed to client). Logging delegated to `gincommon.AbortWithProblem`.
+- **Added** package-level error helpers in `errors.go`:
+  `abortWithDomainError(c, type, detail)`, `abortForbidden(c, detail)`,
+  `abortBindingError(c, err)` — thin wrappers over `gincommon.AbortWithProblem`
+  so handlers need no extra imports.
+- **Added** `abortValidationErrors(c, errs)` in `validation.go` — converts
+  `[]service.FieldError` to `problem.NewError(typeValidationFailed,…).WithFields(…)`
+  (status 422, `errorCode: VALIDATION_FAILED`, `validationErrors[]` extension).
+- Binding errors now classified by `gincommon.BindingError()` — field validation
+  errors → 400 `VALIDATION_FAILED` with `validationErrors[]`; JSON parse errors →
+  400 `BAD_REQUEST`; oversized body → 413 `PAYLOAD_TOO_LARGE`.
+- `PropagateHeaders` call in README updated to `PropagateIdentityHeaders` (gincommon
+  v2 changed `PropagateHeaders` to omit identity headers; use
+  `PropagateIdentityHeaders` for trusted internal mesh calls).
+- All `@Failure {object} ErrorResponse` Swaggo annotations replaced with
+  `{object} ProblemDetails`; `make swag` regenerated all three Swagger artefacts
+  (`docs/swagger/docs.go`, `.json`, `.yaml`).
+- All error `errorCode` values are now UPPER_SNAKE_CASE (e.g. `USER_NOT_FOUND`,
+  `VERSION_CONFLICT`). Consumers must update any switch/if statements that branched
+  on the old lowercase codes (`user_not_found`, `version_conflict`, etc.).
+- `NormalizeAuthErrors` middleware and `bufferedWriter` removed from router; the
+  middleware chain is simplified to `ObservabilityMiddlewares` → `GUCBridgeMiddleware`
+  → `RequireJSONContentType` → handlers.
+
+**LLD update:**
+
+- §16 B4 corrected: the earlier resolution wrongly stated that the RAG & Generation
+  Service resolves `tenants.default_locale` via Org & Membership when building
+  the system prompt. There is no tenant-level language input; correspondence language
+  comes from the Tender document. `llm-context` returns only `users.locale` (the
+  user's own locale). The §5.4 (13) code comment and prose were updated to match.
+
 ### Changed — Dependency updates (2026-10-15)
 
 - `platform-pgcommon/v2` v2.0.0 → **v2.0.1** — patch release; no API change.

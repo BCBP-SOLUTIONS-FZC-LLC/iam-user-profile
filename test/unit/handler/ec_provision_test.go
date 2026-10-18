@@ -123,7 +123,7 @@ func TestProvisionUser_TC_EC_04_MissingTenantRoles_Forbidden403(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, w.Code, "caller lacking iam-system role must receive 403 Forbidden")
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "insufficient_permissions", resp["code"])
+	assert.Equal(t, "FORBIDDEN", resp["errorCode"])
 }
 
 // TC-EC-05: user_id field name correct (not 'id')
@@ -151,7 +151,7 @@ func TestProvisionUser_TC_EC_05_UserIDFieldNameCorrect(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, wInvalid.Code, "missing user_id must fail binding with 400")
 	var errResp map[string]any
 	require.NoError(t, json.NewDecoder(wInvalid.Body).Decode(&errResp))
-	assert.Equal(t, "invalid_request", errResp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", errResp["errorCode"])
 }
 
 // TC-EC-06: event_time as RFC 3339 string

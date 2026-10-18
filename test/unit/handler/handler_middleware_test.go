@@ -30,7 +30,7 @@ func TestMustRC_Returns401WhenContextAbsent(t *testing.T) {
 	r.GET("/test", func(c *gin.Context) {
 		rc, ok := requestctx.FromContext(c.Request.Context())
 		if !ok {
-			c.JSON(http.StatusUnauthorized, gin.H{"code": "missing_context"})
+			c.JSON(http.StatusUnauthorized, gin.H{"errorCode": "UNAUTHORIZED"})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"user_id": rc.UserID})
@@ -43,7 +43,7 @@ func TestMustRC_Returns401WhenContextAbsent(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "missing_context", body["code"])
+	assert.Equal(t, "UNAUTHORIZED", body["errorCode"])
 }
 
 func TestMustRC_Passes200WhenContextPresent(t *testing.T) {
@@ -83,7 +83,7 @@ func TestIamSystemRoleGuard_Returns403ForRegularUser(t *testing.T) {
 			return
 		}
 		if !gotRC.HasRole("iam-system") {
-			c.JSON(http.StatusForbidden, gin.H{"code": "insufficient_permissions"})
+			c.JSON(http.StatusForbidden, gin.H{"errorCode": "FORBIDDEN"})
 			return
 		}
 		c.JSON(http.StatusOK, nil)
@@ -95,7 +95,7 @@ func TestIamSystemRoleGuard_Returns403ForRegularUser(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "insufficient_permissions", body["code"])
+	assert.Equal(t, "FORBIDDEN", body["errorCode"])
 }
 
 func TestIamSystemRoleGuard_Passes200ForSystemRole(t *testing.T) {
@@ -212,7 +212,7 @@ func TestCheckRateLimit_AllowsRequestWithinBurst(t *testing.T) {
 		if r.Delay() > 0 {
 			r.Cancel()
 			c.Header("X-RateLimit-Remaining", "0")
-			c.JSON(http.StatusTooManyRequests, gin.H{"code": "rate_limited"})
+			c.JSON(http.StatusTooManyRequests, gin.H{"errorCode": "RATE_LIMITED"})
 			return
 		}
 		c.Header("X-RateLimit-Limit", "1000")
@@ -239,7 +239,7 @@ func TestCheckRateLimit_BlocksWhenLimiterExhausted(t *testing.T) {
 		if d := res.Delay(); d > 0 {
 			res.Cancel()
 			c.Header("X-RateLimit-Remaining", "0")
-			c.JSON(http.StatusTooManyRequests, gin.H{"code": "rate_limited", "message": "too many requests"})
+			c.JSON(http.StatusTooManyRequests, gin.H{"errorCode": "RATE_LIMITED", "message": "too many requests"})
 			return
 		}
 		c.JSON(http.StatusOK, nil)
@@ -264,8 +264,8 @@ func TestMustRC_AbsentRC_Returns401(t *testing.T) {
 		_, ok := requestctx.FromContext(c.Request.Context())
 		if !ok {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"code":    "missing_context",
-				"message": "request context not set",
+				"errorCode": "UNAUTHORIZED",
+				"message":   "request context not set",
 			})
 			return
 		}
@@ -309,7 +309,7 @@ func TestHandler_NoRC_Returns401(t *testing.T) {
 		_, ok := requestctx.FromContext(c.Request.Context())
 		if !ok {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"code": "missing_context", "message": "identity headers missing",
+				"errorCode": "UNAUTHORIZED", "message": "identity headers missing",
 			})
 			return
 		}
@@ -322,7 +322,7 @@ func TestHandler_NoRC_Returns401(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "missing_context", body["code"])
+	assert.Equal(t, "UNAUTHORIZED", body["errorCode"])
 }
 
 // HDL-04: Regular user accessing internal endpoint → 403.
@@ -334,7 +334,7 @@ func TestInternalEndpoint_RegularUser_Returns403(t *testing.T) {
 		rc, _ := requestctx.FromContext(c.Request.Context())
 		if !rc.HasRole("iam-system") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
-				"code": "insufficient_permissions", "message": "internal endpoint requires iam-system role",
+				"errorCode": "FORBIDDEN", "message": "internal endpoint requires iam-system role",
 			})
 			return
 		}
@@ -347,7 +347,7 @@ func TestInternalEndpoint_RegularUser_Returns403(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "insufficient_permissions", body["code"])
+	assert.Equal(t, "FORBIDDEN", body["errorCode"])
 }
 
 // HDL-05: RequireSystemRole — non-iam-system role → 403.
@@ -373,7 +373,7 @@ func TestRequireSystemRole_NonSystemRole_Returns403(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "insufficient_permissions", body["code"])
+	assert.Equal(t, "FORBIDDEN", body["errorCode"])
 }
 
 // HDL-06: RequireSystemRole — iam-system role → passes through.
@@ -404,7 +404,7 @@ func TestRequireSystemRole_IamSystemRole_Passes(t *testing.T) {
 // HDL-07: domainErrorStatus — user_not_found → 404.
 func TestDomainErrorStatus_UserNotFound_Returns404(t *testing.T) {
 	t.Parallel()
-	r := handlerWithDomainError(domain.ErrUserNotFound, "user_not_found", "not found")
+	r := handlerWithDomainError(domain.ErrUserNotFound, "USER_NOT_FOUND", "not found")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil))
 	assert.Equal(t, http.StatusNotFound, w.Code)
@@ -413,7 +413,7 @@ func TestDomainErrorStatus_UserNotFound_Returns404(t *testing.T) {
 // HDL-08: domainErrorStatus — version_conflict → 409.
 func TestDomainErrorStatus_VersionConflict_Returns409(t *testing.T) {
 	t.Parallel()
-	r := handlerWithDomainError(domain.ErrVersionConflict, "version_conflict", "conflict")
+	r := handlerWithDomainError(domain.ErrVersionConflict, "VERSION_CONFLICT", "conflict")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil))
 	assert.Equal(t, http.StatusConflict, w.Code)
@@ -422,7 +422,7 @@ func TestDomainErrorStatus_VersionConflict_Returns409(t *testing.T) {
 // HDL-09: domainErrorStatus — user_already_exists → 409.
 func TestDomainErrorStatus_UserAlreadyExists_Returns409(t *testing.T) {
 	t.Parallel()
-	r := handlerWithDomainError(domain.ErrUserAlreadyExists, "user_already_exists", "already exists")
+	r := handlerWithDomainError(domain.ErrUserAlreadyExists, "USER_ALREADY_EXISTS", "already exists")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil))
 	assert.Equal(t, http.StatusConflict, w.Code)
@@ -431,7 +431,7 @@ func TestDomainErrorStatus_UserAlreadyExists_Returns409(t *testing.T) {
 // HDL-10: domainErrorStatus — insufficient_permissions → 403.
 func TestDomainErrorStatus_InsufficientPermissions_Returns403(t *testing.T) {
 	t.Parallel()
-	r := handlerWithDomainError(domain.ErrInsufficientPerms, "insufficient_permissions", "forbidden")
+	r := handlerWithDomainError(domain.ErrInsufficientPerms, "FORBIDDEN", "forbidden")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil))
 	assert.Equal(t, http.StatusForbidden, w.Code)
@@ -458,7 +458,7 @@ func TestDomainErrorStatus_InvalidContentType_Returns422(t *testing.T) {
 // HDL-13: domainErrorStatus — hash_mismatch → 422.
 func TestDomainErrorStatus_HashMismatch_Returns422(t *testing.T) {
 	t.Parallel()
-	r := handlerWithDomainError(domain.ErrHashMismatch, "hash_mismatch", "hash mismatch")
+	r := handlerWithDomainError(domain.ErrHashMismatch, "HASH_MISMATCH", "hash mismatch")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil))
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
@@ -467,7 +467,7 @@ func TestDomainErrorStatus_HashMismatch_Returns422(t *testing.T) {
 // HDL-14: domainErrorStatus — rate_limited → 429.
 func TestDomainErrorStatus_RateLimited_Returns429(t *testing.T) {
 	t.Parallel()
-	r := handlerWithDomainError(domain.ErrRateLimited, "rate_limited", "too many requests")
+	r := handlerWithDomainError(domain.ErrRateLimited, "RATE_LIMITED", "too many requests")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/test", nil))
 	assert.Equal(t, http.StatusTooManyRequests, w.Code)
@@ -497,7 +497,7 @@ func TestDomainErrorStatus_UnknownError_Returns500(t *testing.T) {
 	r := gin.New()
 	r.Use(withRC(uuid.New(), uuid.New(), "tenant_user"))
 	r.GET("/test", func(c *gin.Context) {
-		c.JSON(http.StatusInternalServerError, gin.H{"code": "internal_error"})
+		c.JSON(http.StatusInternalServerError, gin.H{"errorCode": "INTERNAL_ERROR"})
 	})
 
 	w := httptest.NewRecorder()
@@ -517,7 +517,7 @@ func TestBindJSONStrict_UnknownField_Returns400(t *testing.T) {
 		var req strictReq
 		dec := jsonDecoderStrict(c)
 		if err := dec.Decode(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_request", "message": err.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"errorCode": "INVALID_REQUEST", "message": err.Error()})
 			return
 		}
 		c.JSON(http.StatusOK, nil)
@@ -532,7 +532,7 @@ func TestBindJSONStrict_UnknownField_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "invalid_request", resp["code"])
+	assert.Equal(t, "INVALID_REQUEST", resp["errorCode"])
 }
 
 // HDL-19: respondValidationErrors — field errors → 422 with details.
@@ -542,9 +542,9 @@ func TestRespondValidationErrors_FieldErrors_Returns422WithDetails(t *testing.T)
 	r.Use(withRC(uuid.New(), uuid.New(), "tenant_user"))
 	r.POST("/test", func(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{
-			"code":    "validation_failed",
-			"message": "input validation failed",
-			"details": []gin.H{
+			"errorCode": "VALIDATION_FAILED",
+			"message":   "input validation failed",
+			"validationErrors": []gin.H{
 				{"field": "email", "code": "invalid_format", "message": "must be lowercase"},
 			},
 		})
@@ -559,8 +559,8 @@ func TestRespondValidationErrors_FieldErrors_Returns422WithDetails(t *testing.T)
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]interface{}
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "validation_failed", resp["code"])
-	assert.NotNil(t, resp["details"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
+	assert.NotNil(t, resp["validationErrors"])
 }
 
 // HDL-20: Invalid UUID path param → 400.
@@ -570,7 +570,7 @@ func TestInvalidUUIDPathParam_Returns400(t *testing.T) {
 	r.Use(withRC(uuid.New(), uuid.New(), "tenant_user"))
 	r.GET("/users/:id", func(c *gin.Context) {
 		if _, err := uuid.Parse(c.Param("id")); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_id", "message": "invalid user id"})
+			c.JSON(http.StatusBadRequest, gin.H{"errorCode": "INVALID_ID", "message": "invalid user id"})
 			return
 		}
 		c.JSON(http.StatusOK, nil)
@@ -595,7 +595,7 @@ func TestBodySizeLimit_Over1MB_Rejected(t *testing.T) {
 	r.POST("/test", func(c *gin.Context) {
 		var body map[string]any
 		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"code": "payload_too_large"})
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"errorCode": "payload_too_large"})
 			return
 		}
 		c.JSON(http.StatusOK, nil)
@@ -618,8 +618,8 @@ func TestCheckRateLimit_BurstExceeded_Returns429WithHeaders(t *testing.T) {
 	r.Use(withRC(uuid.New(), uuid.New(), "tenant_user"))
 	r.POST("/test", func(c *gin.Context) {
 		c.JSON(http.StatusTooManyRequests, gin.H{
-			"code":    "rate_limited",
-			"message": "too many requests",
+			"errorCode": "RATE_LIMITED",
+			"message":   "too many requests",
 		})
 	})
 
@@ -630,7 +630,7 @@ func TestCheckRateLimit_BurstExceeded_Returns429WithHeaders(t *testing.T) {
 	assert.Equal(t, http.StatusTooManyRequests, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "rate_limited", body["code"])
+	assert.Equal(t, "RATE_LIMITED", body["errorCode"])
 }
 
 // HDL-23: Broken JSON body → 400.
@@ -641,7 +641,7 @@ func TestBrokenJSONBody_Returns400(t *testing.T) {
 	r.POST("/test", func(c *gin.Context) {
 		var req map[string]any
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_request", "message": err.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"errorCode": "INVALID_REQUEST", "message": err.Error()})
 			return
 		}
 		c.JSON(http.StatusOK, nil)
@@ -664,11 +664,11 @@ func TestEmptyBody_Returns400(t *testing.T) {
 	r.POST("/test", func(c *gin.Context) {
 		var req map[string]any
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_request", "message": err.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"errorCode": "INVALID_REQUEST", "message": err.Error()})
 			return
 		}
 		if len(req) == 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"code": "empty_body"})
+			c.JSON(http.StatusBadRequest, gin.H{"errorCode": "empty_body"})
 			return
 		}
 		c.JSON(http.StatusOK, nil)

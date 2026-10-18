@@ -209,8 +209,8 @@ Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, 
 
 | Library | Version | Purpose |
 |---------|---------|---------|
-| `platform-gincommon` | v1.6.0 | HTTP middleware, Zap logging (`logger.NewLogger`), OTel tracing (`InitTracingWithConfig`, `NewSpanTracer` for pgx query spans), metrics (`NewSharedCounterVec` for registry Tier 1/2, `NewCounterVec`/`NewGauge` for Tier 3, `MetricsHandler` for `/metrics`) — all logs/metrics/traces route through this library only |
-| `platform-pgcommon/v2` | v2.0.1 | pgx/v5 pool (`NewPool`, `ConfigFromEnv` — incl. `PG_STATEMENT_TIMEOUT`/`PG_LOCK_TIMEOUT`, applied per transaction with `SET LOCAL`), `MigrationDSNFromEnv`, RLS GUC injection, migrations, pool/query metrics (`pgmetrics.InitWithIdentity`), error helpers (`IsUniqueViolation`, `ConstraintName`, `IsConnectionException`, `IsInsufficientResources`, `IsOperatorIntervention`, `IsQueryCanceled`, `IsLockNotAvailable`, `IsSystemError`, `IsPoolClosed`) — all DB connections/config/operations route through this library only |
+| `platform-gincommon/v2` | v2.0.0 | HTTP middleware, Zap logging (`logger.NewLogger`), OTel tracing (`InitTracingWithConfig`, `NewSpanTracer` for pgx query spans), metrics (`NewSharedCounterVec` for registry Tier 1/2, `NewCounterVec`/`NewGauge` for Tier 3, `MetricsHandler` for `/metrics`), **RFC 9457 Problem Details** (`gincommon.AbortWithProblem`, `gincommon.BindingError`, `pkg/problem.New*Error`, `pkg/problem.FromResponse`) — all logs/metrics/traces/errors route through this library only |
+| `platform-pgcommon/v2` | v2.0.2 | pgx/v5 pool (`NewPool`, `ConfigFromEnv` — incl. `PG_STATEMENT_TIMEOUT`/`PG_LOCK_TIMEOUT`, applied per transaction with `SET LOCAL`), `MigrationDSNFromEnv`, RLS GUC injection, migrations, pool/query metrics (`pgmetrics.InitWithIdentity`), error helpers (`IsUniqueViolation`, `ConstraintName`, `IsConnectionException`, `IsInsufficientResources`, `IsOperatorIntervention`, `IsQueryCanceled`, `IsLockNotAvailable`, `IsSystemError`, `IsPoolClosed`) — all DB connections/config/operations route through this library only |
 | `platform-events/v2` | v2.1.0 | Transactional outbox (`outbox.Enqueue`, `outbox.Runner`), SNS publisher (`events.NewSNSPublisher`), SQS consumer (`events.NewSQSConsumerWithClient`, `events.GlueDecodeCodec`), consumer dedup (`inbox.Store`, `inbox.Handler`, `Store.Prune`), DLQ forwarding (`events.NewSQSDLQPublisherWithClient`, `events.WithDLQForwarding`, `ResolveDLQ` preflight), env config (`config.LoadSQS`/`LoadOutbox`/`LoadSNS`), metrics (`events.InitMetrics`), codec (`events.Codec`, `events.NoopCodec`) — all event/outbox/dedup operations route through this library only |
 
 ---
@@ -283,15 +283,15 @@ Every caller must:
 
 ### 2. HTTP client setup
 
-Use `platform-gincommon`'s `PropagateHeaders` to forward trace context and identity headers on every outbound call. Without this, distributed traces break and the receiving service cannot enforce tenant isolation.
+Use `platform-gincommon/v2`'s `PropagateIdentityHeaders` to forward trace context and identity headers on every outbound call to a trusted internal service. Without this, distributed traces break and the receiving service cannot enforce tenant isolation. (`PropagateHeaders` sends only `traceparent`/`tracestate`/`x-request-id` and is safe for external destinations; use `PropagateIdentityHeaders` for internal mesh calls that need `x-user-id`, `x-tenant-id`, and `x-tenant-roles`.)
 
 ```go
 import (
-    "encoding/json"
     "fmt"
     "net/http"
 
-    "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
+    "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon"
+    "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/problem"
     "github.com/gin-gonic/gin"
 )
 
@@ -307,7 +307,7 @@ func callUserProfile(c *gin.Context, baseURL, userID string) (*UserResponse, err
     }
 
     // Injects: traceparent, x-request-id, x-user-id, x-tenant-id, x-tenant-roles
-    gincommon.PropagateHeaders(c, req)
+    gincommon.PropagateIdentityHeaders(c, req)
 
     resp, err := http.DefaultClient.Do(req)
     if err != nil {
@@ -316,9 +316,11 @@ func callUserProfile(c *gin.Context, baseURL, userID string) (*UserResponse, err
     defer resp.Body.Close()
 
     if resp.StatusCode != http.StatusOK {
-        var errResp gincommon.ErrorResponse
-        _ = json.NewDecoder(resp.Body).Decode(&errResp)
-        return nil, fmt.Errorf("user-profile: %s (trace_id=%s)", errResp.Error, errResp.TraceID)
+        // All errors are application/problem+json; branch on ErrorCode, not Title or Detail.
+        if p, err := problem.FromResponse(resp); err == nil {
+            return nil, fmt.Errorf("user-profile: %s (traceId=%s)", p.ErrorCode, p.TraceID)
+        }
+        return nil, fmt.Errorf("user-profile: HTTP %d", resp.StatusCode)
     }
 
     var profile UserResponse
@@ -534,59 +536,70 @@ User Profile publishes to **`iam.user.events`** via a transactional outbox. Subs
 
 ### 10. Handling errors
 
-**Validation errors (422)** — field-level array, returned for input problems:
+All error responses return `Content-Type: application/problem+json` — the [RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc9457) standard, implemented by `platform-gincommon/v2`. Branch on `errorCode` (stable, `UPPER_SNAKE_CASE`) never on `title` or `detail` (human text, may change).
+
+**Standard error body:**
 
 ```json
 {
-  "errors": [
-    { "field": "phone",    "code": "invalid_format", "message": "must be in E.164 format..." },
-    { "field": "timezone", "code": "invalid_timezone", "message": "must be a valid IANA timezone..." }
+  "type":      "https://errors.company.com/user-profile/version-conflict",
+  "title":     "Version Conflict",
+  "status":    409,
+  "detail":    "record was modified by another writer",
+  "instance":  "/api/v1/users/a1b2c3d4-...",
+  "traceId":   "4bf92f3577b34da6a3ce929d0e0e4736",
+  "errorCode": "VERSION_CONFLICT",
+  "tenantId":  "550e8400-e29b-41d4-a716-446655440000",
+  "timestamp": "2026-10-17T14:30:00Z"
+}
+```
+
+**Validation errors (400 / 422)** also include a `validationErrors` extension:
+
+```json
+{
+  "type":      "https://errors.company.com/user-profile/validation-failed",
+  "title":     "Validation Failed",
+  "status":    422,
+  "errorCode": "VALIDATION_FAILED",
+  "validationErrors": [
+    { "field": "timezone", "message": "must be a valid IANA timezone identifier" },
+    { "field": "locale",   "message": "must be a valid BCP-47 language tag" }
   ]
 }
 ```
 
-**All other errors (400 / 401 / 403 / 404 / 409 / 413 / 415 / 422 / 429 / 500 / 503)** — hybrid `ErrorResponse` shape carrying both the LLD §17 fields (`error`, `status`, `trace_id`, `request_id`) required by `gincommon.ErrorResponse` AND the legacy fields (`code`, `message`, `details`) for backwards compatibility. `error` and `code` carry the same value:
-
-```json
-{
-  "error":      "version_conflict",
-  "status":     409,
-  "trace_id":   "a3f1b2c8d4e5f60718293a4b5c6d7e8f",
-  "request_id": "01H8XYZ...",
-  "code":       "version_conflict",
-  "message":    "record was modified by another writer"
-}
-```
-
-| Status | `error` codes |
-|--------|---------------|
-| 400 | `invalid_request`, `invalid_id`, `empty_patch`, `empty_batch`, `too_many_ids`, `invalid_idempotency_key`, `duplicate_event_type`, `tenant_mismatch` (body `tenant_id` ≠ `x-tenant-id` on provision) |
-| 401 / 403 | `missing_context`, `invalid_identity` / `insufficient_permissions` |
-| 404 | `user_not_found`, `signature_not_found` |
-| 409 | `version_conflict`, `user_already_exists`, `duplicate_request`, `signature_erasure_pending`, `ooo_window_conflict` |
-| 413 / 415 | `invalid_size` / `unsupported_media_type` |
-| 422 | the field-level `errors[]` array above, or `invalid_version`, `invalid_delegate`, `invalid_timezone`, `invalid_locale`, `unknown_model`, `invalid_channel`, `invalid_urgency_threshold`, `invalid_content_type`, `hash_mismatch`, `invalid_ooo_window`, `idempotency_key_reuse` |
-| 429 / 503 | `rate_limited` / `dependency_unavailable` (database or S3 unavailable, including statement/lock timeouts) |
+| Status | `errorCode` values |
+|--------|-------------------|
+| 400 | `INVALID_REQUEST`, `INVALID_ID`, `EMPTY_PATCH`, `EMPTY_BATCH`, `TOO_MANY_IDS`, `INVALID_IDEMPOTENCY_KEY`, `DUPLICATE_EVENT_TYPE`, `TENANT_MISMATCH`, `VALIDATION_FAILED` (binding-level field errors with `validationErrors[]`) |
+| 401 / 403 | `UNAUTHORIZED` / `FORBIDDEN` |
+| 404 | `USER_NOT_FOUND`, `SIGNATURE_NOT_FOUND` |
+| 409 | `VERSION_CONFLICT`, `USER_ALREADY_EXISTS`, `DUPLICATE_REQUEST`, `SIGNATURE_ERASURE_PENDING`, `OOO_WINDOW_CONFLICT` |
+| 413 / 415 | `INVALID_SIZE` / `UNSUPPORTED_MEDIA_TYPE` |
+| 422 | `VALIDATION_FAILED` (service-layer field errors with `validationErrors[]`), `INVALID_VERSION`, `INVALID_DELEGATE`, `INVALID_TIMEZONE`, `INVALID_LOCALE`, `UNKNOWN_MODEL`, `INVALID_CHANNEL`, `INVALID_URGENCY_THRESHOLD`, `INVALID_CONTENT_TYPE`, `HASH_MISMATCH`, `INVALID_OOO_WINDOW`, `IDEMPOTENCY_KEY_REUSE` |
+| 429 / 503 | `RATE_LIMITED` / `DEPENDENCY_UNAVAILABLE` (database or S3 unavailable, including statement/lock timeouts) |
+| 500 | `INTERNAL_ERROR` (no internal detail disclosed to client) |
 
 ```go
-// Parsing errors in a Go consumer
-if resp.StatusCode == http.StatusUnprocessableEntity {
-    var body struct {
-        Errors []struct {
-            Field   string `json:"field"`
-            Code    string `json:"code"`
-            Message string `json:"message"`
-        } `json:"errors"`
+// Parsing errors in a Go consumer — use problem.FromResponse from platform-gincommon/v2
+import "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/problem"
+
+if resp.StatusCode >= 400 {
+    p, err := problem.FromResponse(resp)
+    if err != nil {
+        return fmt.Errorf("HTTP %d (non-problem body)", resp.StatusCode)
     }
-    _ = json.NewDecoder(resp.Body).Decode(&body)
-    for _, e := range body.Errors {
-        log.Warn("user-profile validation error",
-            map[string]any{"field": e.Field, "code": e.Code})
+    // Branch on ErrorCode and Status — never on Title or Detail.
+    switch p.ErrorCode {
+    case "VERSION_CONFLICT":
+        // retry with the current record_version from a fresh GET
+    case "VALIDATION_FAILED":
+        for _, fe := range p.ValidationErrors {
+            log.Warn("field error", map[string]any{"field": fe.Field, "message": fe.Message})
+        }
     }
-} else if resp.StatusCode >= 400 {
-    var errResp gincommon.ErrorResponse
-    _ = json.NewDecoder(resp.Body).Decode(&errResp)
-    // errResp.TraceID links to the distributed trace in Tempo
+    // p.TraceID links to the distributed trace in Tempo
+    return fmt.Errorf("user-profile %s (traceId=%s)", p.ErrorCode, p.TraceID)
 }
 ```
 
