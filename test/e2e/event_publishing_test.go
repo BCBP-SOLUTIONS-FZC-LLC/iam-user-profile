@@ -576,23 +576,20 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 	assert.False(t, wfTypes[domain.EventUserUpdated], "workflow queue: UserUpdated must be filtered out")
 	assert.False(t, wfTypes[domain.EventUserStatusChanged], "workflow queue: UserStatusChanged must be filtered out")
 
-	// ── delegation-cascade-q (cutover filter: UserUpdated + UserStatusChanged):
-	// both UserUpdated (display_name edit, disable) and exactly the two
-	// status transitions; never UserAvailabilityChanged / UserDeleted.
-	cascadeBodies := ls.PollQueue(ctx, t, ls.DelegationCascadeQueueURL, 4, 10*time.Second)
+	// ── delegation-cascade-q (cutover complete, DLG-AL-GAP-003): UserStatusChanged only.
+	// UserUpdated is no longer routed here — filter is [UserStatusChanged] per
+	// scripts/init-floci.sh and test/fixtures/floci_snssqs.go.
+	cascadeBodies := ls.PollQueue(ctx, t, ls.DelegationCascadeQueueURL, 2, 10*time.Second)
 	// The audit queue already holds all 7 events, so SNS has fanned out
 	// everything; anything else bound for this queue would have arrived.
 	cascadeBodies = append(cascadeBodies, ls.DrainQueue(ctx, t, ls.DelegationCascadeQueueURL)...)
-	require.Len(t, cascadeBodies, 4, "delegation-cascade-q: 2 UserUpdated + 2 UserStatusChanged")
+	require.Len(t, cascadeBodies, 2, "delegation-cascade-q: 2 UserStatusChanged only (cutover complete)")
 	var transitions []string
-	updated := 0
 	for _, b := range cascadeBodies {
 		var env events.Envelope[json.RawMessage]
 		require.NoError(t, json.Unmarshal([]byte(b), &env))
 		assert.Equal(t, tenantID.String(), env.TenantID)
 		switch env.Type {
-		case domain.EventUserUpdated:
-			updated++
 		case domain.EventUserStatusChanged:
 			var p domain.UserStatusChangedPayload
 			require.NoError(t, json.Unmarshal(env.Payload, &p))
@@ -602,7 +599,6 @@ func TestE2E_SNSFilterPolicies_QueueRouting(t *testing.T) {
 			t.Errorf("delegation-cascade-q received %s, which its filter excludes", env.Type)
 		}
 	}
-	assert.Equal(t, 2, updated)
 	assert.ElementsMatch(t, []string{"active->disabled", "disabled->deleted"}, transitions)
 }
 
