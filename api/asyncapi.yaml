@@ -4,7 +4,7 @@ info:
   title: IAM User Profile Events
   version: "1.0.0"
   description: |
-    Domain events published by iam-user-profile to the iam-user-events SNS topic.
+    Domain events published by iam-user-profile to the iam.user.events SNS topic.
 
     Wire format: each SNS message body is prefixed with an 18-byte AWS Glue Schema
     Registry header before the EventEnvelope JSON:
@@ -136,7 +136,7 @@ info:
       re-introduced via future schema regeneration or manual edits.
       Pass 6 scans Go source for DisallowUnknownFields / sonic.ConfigStrict and emits
       ::warning annotations when found so reviewers can confirm those sites do not decode
-      iam-user-events payloads.
+      iam.user.events payloads.
 
   x-semantic-contract:
     summary: >-
@@ -175,7 +175,7 @@ info:
     in-repo-enforcement: >-
       CI Pass 6 (consumer strict-mode scan) greps this repository's Go source for
       DisallowUnknownFields and sonic.ConfigStrict. Matches emit ::warning annotations
-      so reviewers can verify each site does not decode iam-user-events payloads.
+      so reviewers can verify each site does not decode iam.user.events payloads.
       Test files (*.go with _test suffix) and vendor/ are excluded.
     out-of-repo-guidance: >-
       External consumer services must enforce lenient decoding in their own codebase.
@@ -368,7 +368,7 @@ servers:
 
 channels:
   iamUserEvents:
-    address: "iam-user-events"
+    address: "iam.user.events"
     description: |
       Single SNS topic for all IAM user lifecycle events.
       Consumers subscribe with an SNS filter policy on the EventType MessageAttribute
@@ -519,7 +519,7 @@ channels:
 
   # ── SQS consumer queue channels (HLD §9.1 fan-out) ────────────────────────
   # These channels document the downstream SQS queues that receive events from
-  # the iam-user-events SNS topic. Each queue is owned by its consuming service;
+  # the iam.user.events SNS topic. Each queue is owned by its consuming service;
   # the bindings below are informational for consumers onboarding to this topic.
 
   auditLogQueue:
@@ -872,7 +872,7 @@ operations:
       - $ref: '#/channels/iamUserEvents/messages/UserDeleted'
 
   # ── Receive operations (fan-out consumers) ─────────────────────────────────
-  # These operations document the downstream consumers of iam-user-events.
+  # These operations document the downstream consumers of iam.user.events.
   # They are informational from this service's perspective — each consuming
   # service owns its queue and implements its own idempotency and DLQ strategy.
   # Included here so the full SNS→SQS topology is self-contained in this spec.
@@ -913,10 +913,9 @@ operations:
       On UserUpdated: inspect changed_fields; if "email" is present, invalidate
         the Valkey decision-cache entry for the user (key pattern authz:{tenant}:{user}).
         Changes to other fields (display_name, timezone, etc.) are silently discarded.
-      On UserAvailabilityChanged: update the OOO/delegate state in the AuthZ cache so
-        authorization decisions reflect whether the user is OOO and who their delegate is.
-        Authoritative delegation grants are owned by the Delegation Service; this event
-        carries the display-pointer for fast cache updates without an HTTP round-trip.
+      On UserAvailabilityChanged: evict the user's ae:ctx decision-cache entry (no
+        OOO/delegate state is stored by AE — eviction triggers a live rebuild from I-8
+        on the next Check() call).
       On UserDeleted: evict the user's cache entry unconditionally so no stale
         authorization decisions are served for a deleted subject (HLD §9.4).
 
@@ -1063,7 +1062,7 @@ components:
     published:
       name: published
       description: |
-        This service is the producer. Emitted onto the iam-user-events SNS topic
+        This service is the producer. Emitted onto the iam.user.events SNS topic
         via the transactional outbox (LLD §7.3/§7.4); the five UserProvisioned /
         UserUpdated / UserStatusChanged / UserAvailabilityChanged / UserDeleted messages, the
         publishUserEvents send operation, and the downstream fan-out receive

@@ -11,6 +11,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
 
@@ -733,9 +734,9 @@ func TestToLLMContextResponse_NilCredentials_DefaultsToEmpty(t *testing.T) {
 	assert.Empty(t, resp.Credentials)
 }
 
-// ── domainErrorStatus: direct coverage of all cases ──────────────────────────
+// ── domainErrorTypes registry: verify registered HTTP status codes ────────────
 
-func TestDomainErrorStatus_AllCases(t *testing.T) {
+func TestDomainErrorTypes_StatusCodes(t *testing.T) {
 	cases := []struct {
 		code   string
 		expect int
@@ -760,13 +761,19 @@ func TestDomainErrorStatus_AllCases(t *testing.T) {
 		{"idempotency_key_reuse", http.StatusUnprocessableEntity},
 		{"ooo_window_conflict", http.StatusConflict},
 		{"tenant_mismatch", http.StatusBadRequest},
-		{"totally_unknown_code", http.StatusInternalServerError},
 	}
 	for _, tc := range cases {
 		t.Run(tc.code, func(t *testing.T) {
-			assert.Equal(t, tc.expect, domainErrorStatus(tc.code), "code=%q", tc.code)
+			typ, ok := domainErrorTypes[tc.code]
+			require.True(t, ok, "domain error code %q must be in domainErrorTypes registry", tc.code)
+			assert.Equal(t, tc.expect, typ.Status, "code=%q", tc.code)
 		})
 	}
+}
+
+func TestDomainErrorTypes_UnknownCodeFallsThrough(t *testing.T) {
+	_, ok := domainErrorTypes["totally_unknown_code"]
+	assert.False(t, ok, "unknown codes must not be in the registry — they fall through to 500 in domainErrorToProblem")
 }
 
 // ── RequireSystemRole: no RC → still returns 401 ─────────────────────────────

@@ -40,7 +40,7 @@ refuses to render the CronJob without its own ServiceAccount
 | `s3:GetObjectVersion` | The presigned GET for the Approver flow is pinned to the confirmed `signature_version_id` (LLD §8.5) | **v1.3** |
 | `kms:Encrypt` / `kms:GenerateDataKey` | KMS SSE on presigned PUT (LLD §10.3) | v1.0 |
 | `kms:Decrypt` | KMS SSE on GET during ComputeHash + presigned GET | v1.0 |
-| `sns:Publish` | Outbox → SNS `iam-user-events` topic | v1.0 |
+| `sns:Publish` | Outbox → SNS `iam.user.events` topic | v1.0 |
 | `sqs:ReceiveMessage` / `DeleteMessage` / `ChangeMessageVisibility` / `GetQueueAttributes` / `GetQueueUrl` on the two inbound queues **only** (statement `ConsumeInboundQueues`) | SQS consumers on both inbound queues — `tenant-lifecycle-user-profile-q` (TenantOffboarded) and `delegation-ended-user-profile-q` (DelegationEnded); the latter was missing before v1.2. **No `SendMessage` on these queues (v1.4)** | v1.0 / **v1.2** / **v1.4** |
 | `sqs:GetQueueAttributes` / `GetQueueUrl` / `SendMessage` on each queue's DLQ **only** (statement `ForwardToDLQ`) | platform-events DLQ forwarding (`events.WithDLQForwarding`): resolves the DLQ from the source queue's RedrivePolicy at startup (preflight) and forwards malformed / over-`SQS_MAX_RECEIVE_COUNT` messages; also the `platform_dlq_depth` sampling | **v1.2** |
 | `glue:GetSchemaByDefinition` (+ `glue:GetSchemaVersion`) | GlueCodec resolves each schema's version ID once at startup by definition — this build's embedded schema, no periodic refresh (LLD §7.3.1) | v1.0 |

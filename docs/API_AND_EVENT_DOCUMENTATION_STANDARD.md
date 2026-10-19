@@ -75,7 +75,7 @@ When adding a new API or event in this repository, create or update documentatio
 #### 3. State Progression (Before &rarr; After)
 | Persona / Entity | State Before Action | Triggering Action | State After Action | Side Effects (Outbox / Events) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Entity A** | e.g. `status: active` | e.g. `DELETE ...` | e.g. `status: deleted` | Emits `UserDeleted` to SNS `iam-user-events` |
+| **Entity A** | e.g. `status: active` | e.g. `DELETE ...` | e.g. `status: deleted` | Emits `UserDeleted` to SNS `iam.user.events` |
 
 #### 4. Resiliency, Idempotency & Edge Cases
 - **Concurrent Requests:** How is race condition prevented? (e.g. `SELECT FOR UPDATE`, Redis lock, optimistic version check)

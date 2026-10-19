@@ -48,7 +48,7 @@ internal/
     s3/              ← Signature object store (aws-sdk-go-v2)
     metrics/         ← Custom Prometheus counters/histograms
 pkg/requestctx/      ← Typed RequestContext (UserID, TenantID, Roles, ClientIP, UserAgent)
-api/asyncapi.yaml    ← AsyncAPI 3.0 events contract (iam-user-events SNS topic)
+api/asyncapi.yaml    ← AsyncAPI 3.0 events contract (iam.user.events SNS topic)
 docs/swagger/        ← Auto-generated OpenAPI spec (make swag)
 test/                ← All tests live here, not beside production code
 ```

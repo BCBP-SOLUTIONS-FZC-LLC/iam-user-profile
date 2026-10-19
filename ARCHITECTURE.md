@@ -24,7 +24,10 @@ graph TD
     end
 
     subgraph adapters_in["Inbound Adapters  —  internal/adapter/inbound/"]
-        http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — respondValidationErrors · checkRateLimit · checkPresignRateLimit\nerrors.go — mustRC · unwrapDomainError\ndto.go — ErrorResponse · ValidationError · request/response DTOs"]
+        http_h["http/\nUserHandler · AvailabilityHandler\nPreferencesHandler · SignatureHandler\nLLMContextHandler · InternalHandler\nAsyncAPIHandler · SwaggerThemeHandler · SwaggerInitializerHandler\nvalidation.go — abortValidationErrors · checkRateLimit · checkPresignRateLimit
+errors.go — mustRC · handleError · abortWithDomainError
+swagger_problem.go — ProblemDetails (swaggo doc type)
+dto.go — request/response DTOs"]
         consumer["consumer/\nUserEventConsumer{Handle} (TenantOffboarded -> ScrubTenant)\nDelegationEventConsumer{Handle} (DelegationEnded -> ClearDelegatePointer)\ndedup.go — withDedup (platform-events inbox.Handler + countingLedger) · ackUnknown\nnewSQSConsumer (events.GlueDecodeCodec · events.WithDLQForwarding)\nRequireDLQ — startup DLQ preflight per configured queue"]
     end
 
@@ -247,7 +250,7 @@ sequenceDiagram
 
     alt validation errors present
         VAL -->> H: []FieldError
-        H -->> Client: 422 ErrorResponse{error, status, trace_id, request_id, code:validation_failed, message, details:[{field,code,message}]}
+        H -->> Client: 422 application/problem+json {type, title, status:422, errorCode:VALIDATION_FAILED, validationErrors:[{field,message}]}
         Note over H: WARN log — field + code only, no PII
     else validation passes
         VAL -->> H: nil
@@ -391,7 +394,7 @@ sequenceDiagram
 
     alt validation fails
         VAL -->> API: []FieldError
-        API -->> EC: 422 ErrorResponse{error, status, trace_id, request_id, code, message, details:[{field,code,message}]}
+        API -->> EC: 422 application/problem+json {type, title, status:422, errorCode:VALIDATION_FAILED, validationErrors:[{field,message}]}
         EC -->> KC: NACK / retry
     else validation passes
         VAL -->>- API: nil
@@ -593,7 +596,7 @@ sequenceDiagram
     VAL -->>- Confirm: nil or []FieldError
 
     alt validation fails
-        Confirm -->> Client: 422 ErrorResponse{error, status, trace_id, request_id, code:validation_failed, message, details:[{field,code,message}]}
+        Confirm -->> Client: 422 application/problem+json {type, title, status:422, errorCode:VALIDATION_FAILED, validationErrors:[{field,message}]}
     else validation passes
 
         Confirm ->>+ S3Store: ComputeHash(ctx, object_key)
@@ -752,7 +755,7 @@ sequenceDiagram
     participant Validator as eventbus.ValidatingCodec (aka SchemaValidator)
     participant Runner as OutboxRunner (goroutine)
     participant Codec as GlueCodec (prod) · NoopCodec (dev) — events.Codec via events.WithCodec
-    participant SNS as AWS SNS  iam-user-events
+    participant SNS as AWS SNS  iam.user.events
     participant SQS as AWS SQS (subscriber)
     participant Consumer as Downstream Consumer
     participant InQ as SQS inbound queue (tenant-lifecycle / delegation-ended)
@@ -796,7 +799,7 @@ sequenceDiagram
                 Runner ->> Codec: Encode(ctx, event.Type, jsonPayload) — inside platform-events' SNS publisher, via events.WithCodec
                 Note over Codec: GlueCodec: prepend 18-byte Glue header<br/>[0x03][0x00][16-byte schema version UUID (big-endian)]<br/>schemaVersionID resolved ONCE at startup by definition<br/>(glue:GetSchemaByDefinition with the embedded schema — never "latest",<br/>no refresher, no per-event Glue call).<br/>Schema names are PascalCase (UserProvisioned, UserUpdated,<br/>UserStatusChanged, UserAvailabilityChanged, UserDeleted) — the event_type string<br/>IS the Glue schema name, no translation (LLD rev 0.46).<br/>NoopCodec: pass-through (dev/test — GLUE_REGISTRY_NAME unset)<br/>Applied transiently before publish — never written back to outbox_events.
                 Codec -->> Runner: (encoded bytes, schemaID)
-                Runner ->>+ SNS: Publish(<br/>  TopicArn: iam-user-events,<br/>  Message: JSON envelope,<br/>  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}<br/>)
+                Runner ->>+ SNS: Publish(<br/>  TopicArn: iam.user.events,<br/>  Message: JSON envelope,<br/>  MessageAttributes: {EventType, TenantID, Source, EventID, Subject}<br/>)
                 SNS -->>- Runner: MessageID
 
                 Runner ->>+ OB: UPDATE outbox_events<br/>SET published_at = now()<br/>WHERE id = $1
@@ -810,7 +813,7 @@ sequenceDiagram
         end
     end
 
-    SNS ->>+ SQS: fan-out to four queues (filtered by EventType MessageAttribute)<br/>user-audit-q: all events<br/>user-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted<br/>user-wf-q: UserAvailabilityChanged · UserDeleted<br/>delegation-cascade-q: UserUpdated · UserStatusChanged<br/>(both during the iam-delegation cutover — narrow to UserStatusChanged after it)
+    SNS ->>+ SQS: fan-out to four queues (filtered by EventType MessageAttribute)<br/>user-audit-q: all events<br/>user-authz-q: UserUpdated · UserAvailabilityChanged · UserDeleted<br/>user-wf-q: UserAvailabilityChanged · UserDeleted<br/>delegation-cascade-q: UserStatusChanged
     SQS -->>- Consumer: SQS message
 
     Consumer ->>+ DB: INSERT processed_events(id, consumer, processed_at)<br/>ON CONFLICT DO NOTHING
@@ -855,7 +858,7 @@ sequenceDiagram
 | `UserAvailabilityChanged` | `user_id, status, delegate_user_id?` | Workflow Service, AuthZ |
 | `UserDeleted` | `user_id` | Audit, AuthZ, Workflow safety-net |
 
-`UserStatusChanged` is never emitted alone: every status transition writes it in the same transaction as the event that carries the change — next to `UserUpdated` when `PATCH /internal/users/:id` changes `status`, and next to `UserDeleted` on soft delete (`new_status=deleted`). Enrichment of a lazy-provisioned stub emits `UserUpdated`, never a second `UserProvisioned`. The Delegation Service's `delegation-cascade-q` subscription filters on `["UserUpdated","UserStatusChanged"]` during the iam-delegation cutover (its `main` reacts to `UserUpdated{status}`, its new build to `UserStatusChanged`; the cascade is idempotent) — narrow it to `["UserStatusChanged"]` once the cutover is done (`scripts/init-floci.sh` mirrors this).
+`UserStatusChanged` is never emitted alone: every status transition writes it in the same transaction as the event that carries the change — next to `UserUpdated` when `PATCH /internal/users/:id` changes `status`, and next to `UserDeleted` on soft delete (`new_status=deleted`). Enrichment of a lazy-provisioned stub emits `UserUpdated`, never a second `UserProvisioned`. The Delegation Service's `delegation-cascade-q` subscription filters on `["UserStatusChanged"]` — cutover complete (DLG-AL-GAP-003); `scripts/init-floci.sh` mirrors this filter.
 
 **Schema name convention.** `event_type` is PascalCase on the wire, used verbatim as the Glue Schema Registry schema name — no translation layer, matching the HLD's Event Catalog (§9.4) and every sibling IAM service (`iam-delegation`'s `DelegationStarted`, `iam-realm-provisioner`'s `TenantOffboarded`, etc.). Migrated from dot-notation (`user.provisioned`, ...) while this service was still undeployed — the old `domain.GlueSchemaName(eventType)` mapping function was removed; see CHANGELOG.md and LLD rev 0.46. If a new event is added, its PascalCase constant in `internal/core/domain/events.go` is the only name to register — in `eventschema.ByEventType` (`internal/eventschema/schemas.go`) and `api/asyncapi.yaml`.
 
@@ -1181,7 +1184,7 @@ The `outbox_events` table is the durability backstop for all three options — e
 | No cross-tenant data access | PostgreSQL RLS policy on every table; GUCBridgeMiddleware on every request |
 | Event atomicity (no dual-write) | Business row + outbox row committed in the same `pgcommon.RunInTx` |
 | Cache never serves stale data across tenants | Tenant UUID is part of every cache key |
-| Validation errors never log PII | `respondValidationErrors` logs `field` and `code` only — message field excluded from log |
+| Validation errors never log PII | `abortValidationErrors` passes field+message to platform-gincommon — no PII in the error detail sent to the client |
 | Signature tenant scope | `ValidateSignatureKey` requires exactly `domain.SignatureObjectKey` (`{tenantID}/{userID}/signature`) — the key presign issued — before any S3 call |
 | Username always lowercase | Handler normalises with `strings.ToLower` before `ValidateUsername` runs |
 | Idempotent provisioning | `UserRepository.Insert` (`ON CONFLICT DO NOTHING`) for a new user — only the inserter seeds defaults and emits `UserProvisioned`; enrichment of a stub runs under `LockLive` with an in-tx re-read and emits `UserUpdated`; a live, non-provisional row is returned unchanged — safe to replay Keycloak webhooks |
@@ -1282,7 +1285,7 @@ Coverage is measured over `./internal/...` and `./pkg/...` only (`-coverpkg`), m
 
 ## Consumer conformance checklist
 
-Before a downstream service subscribes to `iam-user-events`, verify the following. This checklist is referenced from `api/asyncapi.yaml § Consumer Conformance`.
+Before a downstream service subscribes to `iam.user.events`, verify the following. This checklist is referenced from `api/asyncapi.yaml § Consumer Conformance`.
 
 **Decoding**
 - [ ] Strip the 18-byte Glue header before deserialising the `EventEnvelope` JSON
@@ -1439,7 +1442,7 @@ STRIDE analysis of `iam-user-profile`. Threats marked **External** are dependenc
 | **Tampering** | Corrupt or type-confused Valkey entry causes wrong data to be served | Valkey cache | Defensive decode: corrupt entries are evicted on unmarshal failure and re-read from DB; a `Warn` is emitted through the injected `port.Logger` (gincommon-backed) |
 | **Repudiation** | Write mutation with no auditable actor | All write paths | `actor` field (caller UUID or `"iam-system"` for background workers) in every `DomainEvent` via platform-events/v2 `events.WithActor`; outbox provides an immutable per-tenant event log |
 | **Information Disclosure** | Cross-tenant row read | PostgreSQL | RLS `tenant_isolation` policy on every table; GUC injection on every pool connection |
-| **Information Disclosure** | PII leaked through validation error logs | HTTP handlers | `respondValidationErrors` logs `field` + `code` only; the submitted value is never logged |
+| **Information Disclosure** | PII leaked through validation error logs | HTTP handlers | `abortValidationErrors` field detail passed to gincommon RFC 9457 renderer; submitted values are never echoed in the error response |
 | **Information Disclosure** | Presigned S3 URL intercepted | Signature workflow | URL lifetime `S3_PRESIGN_EXPIRY_SECONDS` (30–900, default 300); GET pinned to the confirmed version; URL not persisted in DB or cache; HTTPS enforced at the S3 bucket level |
 | **Elevation of Privilege** | In-cluster pod calls the API directly with forged identity headers | HTTP inbound | NetworkPolicy admits only the gateway and the `networkPolicy.internalCallers` allow-list (default `iam-event-consumer`, `iam-delegation`, `iam-org-membership`) on the API port — never `podSelector: {}` |
 | **Denial of Service** | Outbox runner goroutine starves API handlers under CPU spike | In-process runner | `OUTBOX_BATCH_SIZE` caps per-cycle work; HPA scales replicas on RPS; escalation: extract runner to a separate worker deployment |
@@ -1491,7 +1494,7 @@ graph LR
         arch["ARCHITECTURE.md\nembeds mermaid blocks + prose"]
         claude[".claude/CLAUDE.md\ncommands · architecture · API · tests"]
         readme["README.md\nquick start · integration guide · ops"]
-        asyncapi_yaml["api/asyncapi.yaml\nAsyncAPI 3.0 — iam-user-events SNS contract"]
+        asyncapi_yaml["api/asyncapi.yaml\nAsyncAPI 3.0 — iam.user.events SNS contract"]
         swagger_yaml["docs/swagger/swagger.yaml\nOpenAPI 3.0 — REST API contract (auto-generated by make swag)"]
     end
 

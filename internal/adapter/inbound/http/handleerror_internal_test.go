@@ -1,14 +1,14 @@
 package http
 
-// Coverage-closing internal test for handleError's dev-mode branch (line 106-108).
-// In non-prod environments handleError returns the raw error message; in prod
-// it returns the generic "an unexpected error occurred" string.
+// Coverage-closing internal test for handleError.
+// Verifies that unhandled errors produce a 500 problem response and that
+// the error detail is never leaked to the client regardless of APP_ENV.
 
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -16,33 +16,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type nopLogger struct{}
-
-func (nopLogger) Debug(string, map[string]any) {}
-func (nopLogger) Info(string, map[string]any)  {}
-func (nopLogger) Warn(string, map[string]any)  {}
-func (nopLogger) Error(string, map[string]any) {}
-
-func TestHandleError_DevMode_ReturnsRawMessage(t *testing.T) {
-	// Set APP_ENV=dev so the branch is taken. Restore after.
-	orig := os.Getenv("APP_ENV")
-	require.NoError(t, os.Setenv("APP_ENV", "dev"))
-	defer func() {
-		if orig == "" {
-			_ = os.Unsetenv("APP_ENV")
-		} else {
-			_ = os.Setenv("APP_ENV", orig)
-		}
-	}()
-
+func TestHandleError_UnhandledError_Returns500ProblemWithNoDetail(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequestWithContext(context.Background(), "GET", "/x", nil)
+	c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", nil)
 
-	handleError(c, errors.New("underlying db timeout"), nopLogger{})
+	handleError(c, errors.New("secret db timeout"))
 
-	assert.Equal(t, 500, w.Code)
-	assert.Contains(t, w.Body.String(), "underlying db timeout",
-		"dev-mode handleError must include the raw error message")
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	body := w.Body.String()
+	// Error detail must never reach the client — platform's NewInternalError
+	// stores the cause server-side only.
+	assert.NotContains(t, body, "secret db timeout", "error cause must not be disclosed to client")
+	assert.Contains(t, w.Header().Get("Content-Type"), "application/problem+json")
 }

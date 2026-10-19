@@ -141,9 +141,9 @@ func (h *UserHandler) StartRateLimiterSweep(ctx context.Context) <-chan struct{}
 // @Produce      json
 // @Param        id   path      string        true  "User UUID"  format(uuid)
 // @Success      200  {object}  UserResponse
-// @Failure      400  {object}  ErrorResponse
-// @Failure      404  {object}  ErrorResponse
-// @Failure      500  {object}  ErrorResponse
+// @Failure      400  {object}  ProblemDetails
+// @Failure      404  {object}  ProblemDetails
+// @Failure      500  {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Router       /users/{id} [get]
@@ -156,7 +156,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
@@ -165,7 +165,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 	if userID == rc.UserID && rc.UserID != uuid.Nil {
 		user, err := h.svc.EnsureSelfProvisioned(ctx, rc)
 		if err != nil {
-			handleError(c, err, h.log)
+			handleError(c, err)
 			return
 		}
 		// LLD §5.4/§8.7: deleted users are returned with their scrubbed row;
@@ -185,7 +185,7 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 	// (not the "does the user exist?" GetUser used by child endpoints).
 	user, avail, err := h.svc.GetUserForDirectory(ctx, rc.TenantID, userID)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, toUserResponse(user, avail, canSeePhone(rc, userID)))
@@ -203,14 +203,14 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 // @Header       200      {integer} X-RateLimit-Limit     "Sustained requests per second per replica (not global)"
 // @Header       200      {integer} X-RateLimit-Remaining "Remaining tokens in the current window"
 // @Header       200      {integer} X-RateLimit-Reset     "Unix timestamp when the bucket is fully replenished"
-// @Failure      400      {object}  ErrorResponse
-// @Failure      415      {object}  ErrorResponse  "Content-Type must be application/json"
-// @Failure      422      {object}  ErrorResponse
-// @Failure      429      {object}  ErrorResponse  "rate limited"
+// @Failure      400      {object}  ProblemDetails
+// @Failure      415      {object}  ProblemDetails  "Content-Type must be application/json"
+// @Failure      422      {object}  ProblemDetails
+// @Failure      429      {object}  ProblemDetails  "rate limited"
 // @Header       429      {integer} X-RateLimit-Limit     "Sustained requests per second per replica"
 // @Header       429      {integer} X-RateLimit-Remaining "Remaining tokens (0 when rate-limited)"
 // @Header       429      {integer} X-RateLimit-Reset     "Unix timestamp when the limit resets"
-// @Failure      500      {object}  ErrorResponse
+// @Failure      500      {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Router       /users:batch [post]
@@ -227,7 +227,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 
 	var req BatchRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
+		abortBindingError(c, err)
 		return
 	}
 	// Note: binding:"required,min=1,max=200" on BatchRequest.IDs already rejects
@@ -236,7 +236,7 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 
 	users, err := h.svc.BatchGetUsers(ctx, rc.TenantID, req.IDs)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 
@@ -277,12 +277,12 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 // @Param        id       path      string           true  "User UUID"  format(uuid)
 // @Param        request  body      PatchUserRequest  true  "Fields to update"
 // @Success      200      {object}  UserResponse
-// @Failure      400      {object}  ErrorResponse
-// @Failure      403      {object}  ErrorResponse
-// @Failure      409      {object}  ErrorResponse
-// @Failure      415      {object}  ErrorResponse  "Content-Type must be application/json"
-// @Failure      422      {object}  ErrorResponse  "input validation failed"
-// @Failure      500      {object}  ErrorResponse
+// @Failure      400      {object}  ProblemDetails
+// @Failure      403      {object}  ProblemDetails
+// @Failure      409      {object}  ProblemDetails
+// @Failure      415      {object}  ProblemDetails  "Content-Type must be application/json"
+// @Failure      422      {object}  ProblemDetails  "input validation failed"
+// @Failure      500      {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
 // @Router       /users/{id} [patch]
@@ -295,18 +295,18 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_id", "invalid user id", nil))
+		abortWithDomainError(c, typeInvalidID, "invalid user id")
 		return
 	}
 
 	if userID != rc.UserID && !rc.IsAdmin() {
-		c.JSON(http.StatusForbidden, newErrorResponse(c, "insufficient_permissions", "write requires admin role", nil))
+		abortForbidden(c, "write requires admin role")
 		return
 	}
 
 	var req PatchUserRequest
 	if err := bindJSONStrict(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "invalid_request", safeBindErrMessage(err), nil))
+		abortBindingError(c, err)
 		return
 	}
 
@@ -319,7 +319,7 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 		req.JobTitle == nil && req.JobTitleOverridden == nil &&
 		req.Timezone == nil && req.Locale == nil && req.Phone == nil &&
 		req.Credentials == nil && len(req.DeleteCredentials) == 0 {
-		c.JSON(http.StatusBadRequest, newErrorResponse(c, "empty_patch", "request body must contain at least one field to update", nil))
+		abortWithDomainError(c, typeEmptyPatch, "request body must contain at least one field to update")
 		return
 	}
 
@@ -342,7 +342,7 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 	if req.Credentials != nil {
 		errs = append(errs, service.ValidateCredentials("credentials", req.Credentials)...)
 	}
-	if respondValidationErrors(c, h.log, errs, rc) {
+	if abortValidationErrors(c, errs) {
 		return
 	}
 
@@ -361,7 +361,7 @@ func (h *UserHandler) PatchUser(c *gin.Context) {
 
 	user, err := h.svc.UpdateUser(ctx, rc.TenantID, userID, input)
 	if err != nil {
-		handleError(c, err, h.log)
+		handleError(c, err)
 		return
 	}
 	// PatchUser only permits self or admin writes (gated above), so the

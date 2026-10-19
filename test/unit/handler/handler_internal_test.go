@@ -86,7 +86,7 @@ func TestProvisionUser_InvalidEmail_422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "validation_failed", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 func TestProvisionUser_ForbiddenWithoutIamSystem_403(t *testing.T) {
@@ -141,7 +141,7 @@ func TestProvisionUser_VU02_UsernameTooShort_Returns400(t *testing.T) {
 		"V-U-02: username 'ab' (2 chars) must be rejected by binding min=3 → 400")
 	var resp map[string]any
 	require.NoError(t, decodeJSON(w, &resp))
-	assert.Equal(t, "invalid_request", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 // V-U-04: Username exceeds 64 characters → 400.
@@ -159,7 +159,7 @@ func TestProvisionUser_VU04_UsernameTooLong_Returns400(t *testing.T) {
 		"V-U-04: username 65 chars must be rejected by binding max=64 → 400")
 	var resp map[string]any
 	require.NoError(t, decodeJSON(w, &resp))
-	assert.Equal(t, "invalid_request", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 // M-05: Wrong Content-Type → 415 unsupported_media_type. HTTP-standard status
@@ -178,7 +178,7 @@ func TestProvisionUser_WrongContentType_Returns415(t *testing.T) {
 
 		var resp map[string]any
 		_ = json.NewDecoder(w.Body).Decode(&resp)
-		assert.Equal(t, "unsupported_media_type", resp["code"])
+		assert.Equal(t, "UNSUPPORTED_MEDIA_TYPE", resp["errorCode"])
 	}
 }
 
@@ -242,7 +242,7 @@ func TestProvisionUser_I00_EmptyIdempotencyKey_Returns400(t *testing.T) {
 		"I-00: blank Idempotency-Key must be rejected with 400")
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "invalid_idempotency_key", resp["code"],
+	assert.Equal(t, "INVALID_IDEMPOTENCY_KEY", resp["errorCode"],
 		"I-00: error code must be invalid_idempotency_key")
 }
 
@@ -262,7 +262,7 @@ func TestProvisionUser_I07_IdempotencyKey129Chars_Returns400(t *testing.T) {
 
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "invalid_idempotency_key", resp["code"])
+	assert.Equal(t, "INVALID_IDEMPOTENCY_KEY", resp["errorCode"])
 }
 
 // I-06: Retry after cache expiry → 201.
@@ -305,7 +305,7 @@ func TestProvisionUser_A06_BodyTenantDiffersFromHeader_Rejected400(t *testing.T)
 
 	w := fireProvision(t, h, uuid.New(), headerTenantID, body, "", "")
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), "tenant_mismatch")
+	assert.Contains(t, w.Body.String(), "TENANT_MISMATCH")
 }
 
 // A-07: a body naming another tenant → 400 tenant_mismatch (nothing written).
@@ -324,7 +324,7 @@ func TestProvisionUser_A07_CrossTenantInjection_Rejected400(t *testing.T) {
 
 	w := fireProvision(t, h, uuid.New(), legitimateTenantID, body, "", "")
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), "tenant_mismatch")
+	assert.Contains(t, w.Body.String(), "TENANT_MISMATCH")
 }
 
 // V-D-04: Display name exactly 200 chars → 201 (boundary).
@@ -425,7 +425,7 @@ func TestProvisionUser_C03_ReprovisionSoftDeleted_Returns404(t *testing.T) {
 
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "user_not_found", resp["code"])
+	assert.Equal(t, "USER_NOT_FOUND", resp["errorCode"])
 }
 
 // RT-01: Bulk onboarding with idempotency.
@@ -503,7 +503,7 @@ func TestProvisionUser_RT05_BodyTenantMismatch_Returns400(t *testing.T) {
 
 	w := fireProvision(t, h, uuid.New(), correctTenantID, body, "", "")
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), "tenant_mismatch")
+	assert.Contains(t, w.Body.String(), "TENANT_MISMATCH")
 }
 
 // GAP-3 / GAP-8: saml_attributes accepted and silently ignored → 201.
@@ -1191,7 +1191,7 @@ func TestPatchIdentity_EmptyPatch_400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "empty_patch", resp["code"])
+	assert.Equal(t, "EMPTY_PATCH", resp["errorCode"])
 }
 
 func TestPatchIdentity_NonSystemRole_Returns403_Coverage98(t *testing.T) {
@@ -1615,7 +1615,7 @@ func TestPatchIdentity_TC_NEW_12_DuplicateEmail_Returns409(t *testing.T) {
 
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.NotNil(t, resp["code"])
+	assert.NotNil(t, resp["errorCode"])
 }
 
 // ── InternalHandler.DeleteUser ─────────────────────────────────────────────────
@@ -1956,7 +1956,7 @@ func TestProvisionUser_IdempotencyKeyReusedWithDifferentBody_Returns422(t *testi
 	// Same key, different body: rejected, and nothing is written.
 	w = fireProvision(t, h, uuid.New(), tenantID, minimalProvisionBody(t, second, tenantID, "second@example.com"), "shared-key", "")
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
-	assert.Contains(t, w.Body.String(), "idempotency_key_reuse")
+	assert.Contains(t, w.Body.String(), "IDEMPOTENCY_KEY_REUSE")
 	_, provisioned := repo.users[second]
 	assert.False(t, provisioned)
 }

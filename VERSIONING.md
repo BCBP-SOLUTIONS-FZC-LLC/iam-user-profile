@@ -125,7 +125,7 @@ helm upgrade iam-user-profile ./deploy/helm \
 
    Separately, `.github/workflows/schema-registry.yml` and `schema-health-quarterly.yml`/`schema-prune.yml` handle registering `api/asyncapi.yaml`'s event schemas to the AWS Glue registry and its ongoing governance — see [docs/runbook-schema-registry.md](docs/runbook-schema-registry.md) and `.claude/operations.md`'s Schema Governance section. `make schema-verify` (pre-deploy Glue-vs-spec drift check) is a local/CI safety check, not itself a `release.yml` job.
 
-7. **Notify consumers** — every service that calls this API or subscribes to `iam-user-events` (Audit Log, AuthZ Enrichment, Workflow Service — see `api/asyncapi.yaml`'s fan-out queue registry) and whoever owns the Helm deployment — with upgrade notes if MINOR or MAJOR.
+7. **Notify consumers** — every service that calls this API or subscribes to `iam.user.events` (Audit Log, AuthZ Enrichment, Workflow Service — see `api/asyncapi.yaml`'s fan-out queue registry) and whoever owns the Helm deployment — with upgrade notes if MINOR or MAJOR.
 
 ### Pre-release tags (optional)
 

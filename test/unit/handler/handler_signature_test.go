@@ -103,7 +103,7 @@ func TestPresignSignature_InvalidContentType_422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "validation_failed", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 func TestPresignSignature_ForbiddenForOtherUser_403(t *testing.T) {
@@ -219,7 +219,7 @@ func TestPresignSignature_RejectsOtherFormats_Returns422(t *testing.T) {
 				"%s (%q) must be rejected at handler → 422", c.name, c.contentType)
 			var resp map[string]any
 			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-			assert.Equal(t, "validation_failed", resp["code"])
+			assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 		})
 	}
 }
@@ -535,7 +535,7 @@ func TestConfirmSignature_HashMismatch_422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "hash_mismatch", resp["code"])
+	assert.Equal(t, "HASH_MISMATCH", resp["errorCode"])
 }
 
 // SIG-08: Confirm upload with expected_version — optimistic lock → 200.
@@ -1398,7 +1398,7 @@ func TestGetSignatureURL_NonSystem_Forbidden_403(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "insufficient_permissions", resp["code"])
+	assert.Equal(t, "FORBIDDEN", resp["errorCode"])
 }
 
 func TestGetSignatureURL_InvalidUUID_400(t *testing.T) {
@@ -1434,7 +1434,7 @@ func TestGetSignatureURL_NoSignature_404(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "signature_not_found", resp["code"])
+	assert.Equal(t, "SIGNATURE_NOT_FOUND", resp["errorCode"])
 }
 
 func TestGetSignatureURL_NoRC_Returns401(t *testing.T) {
@@ -1619,7 +1619,7 @@ func TestConfirmSignature_SIG12_OversizeFile_Returns413(t *testing.T) {
 
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "invalid_size", resp["code"])
+	assert.Equal(t, "INVALID_SIZE", resp["errorCode"])
 }
 
 func TestConfirmSignature_SIG12_SmallFile_Passes200(t *testing.T) {

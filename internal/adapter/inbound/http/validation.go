@@ -2,7 +2,6 @@ package http
 
 import (
 	"encoding/json"
-	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -11,12 +10,11 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/problem"
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 	"github.com/go-playground/validator/v10"
-	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/time/rate"
 )
 
@@ -73,6 +71,8 @@ func RegisterValidators() {
 
 // bindJSONStrict decodes the JSON body and rejects unknown fields.
 // Use instead of ShouldBindJSON to return 400 for unrecognised keys.
+// Callers pass the returned error directly to gincommon.BindingError to get
+// a classified *problem.Error.
 func bindJSONStrict(c *gin.Context, v any) error {
 	dec := json.NewDecoder(c.Request.Body)
 	dec.DisallowUnknownFields()
@@ -82,81 +82,18 @@ func bindJSONStrict(c *gin.Context, v any) error {
 	return binding.Validator.ValidateStruct(v)
 }
 
-// safeBindErrMessage returns a client-safe message for a bindJSONStrict
-// error. Raw json.Decoder / validator errors can echo request-body values
-// (email addresses, phone numbers, credential values) back to the caller
-// verbatim — a PII leak in error responses. Handlers should call this before
-// putting the error message into an ErrorResponse. The full untruncated
-// error text is still available to the caller for structured logging.
-func safeBindErrMessage(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := err.Error()
-	// Common decoder / validator error shapes we can safely surface.
-	switch {
-	case strings.Contains(msg, "unknown field"):
-		// Preserve the field name (which is a schema field, not user data).
-		return msg
-	case strings.Contains(msg, "cannot unmarshal"):
-		return "malformed JSON body: type mismatch"
-	case strings.Contains(msg, "invalid character"):
-		return "malformed JSON body: invalid syntax"
-	case strings.Contains(msg, "unexpected EOF"), strings.Contains(msg, "unexpected end"):
-		return "malformed JSON body: truncated"
-	case strings.Contains(msg, "Field validation"), strings.Contains(msg, "validation for"):
-		// go-playground/validator messages reference struct fields, not values.
-		return msg
-	default:
-		return "malformed JSON body"
-	}
-}
-
-// respondValidationErrors logs each field error at WARN level (without PII) and
-// writes a 422 Unprocessable Entity response. Returns true when errors were present
-// so the caller can do: if respondValidationErrors(...) { return }.
-func respondValidationErrors(c *gin.Context, log HandlerLogger, errs []service.FieldError, rc *requestctx.RequestContext) bool {
+// abortValidationErrors converts service-layer field errors to an RFC 9457
+// validation-failed problem and aborts the chain. Returns true when errors were
+// present so the caller can do: if abortValidationErrors(c, errs) { return }.
+func abortValidationErrors(c *gin.Context, errs []service.FieldError) bool {
 	if len(errs) == 0 {
 		return false
 	}
-
-	// Prefer gincommon's cached trace ID (set by TracingMiddleware) over a
-	// direct span lookup; fall back for callers outside the full middleware
-	// chain (e.g. unit tests that attach a span without TracingMiddleware).
-	traceID := gincommon.TraceIDFromContext(c)
-	if traceID == "" {
-		if span := trace.SpanFromContext(c.Request.Context()); span.SpanContext().IsValid() {
-			traceID = span.SpanContext().TraceID().String()
-		}
-	}
-
-	method := c.Request.Method
-	endpoint := c.FullPath()
-	if endpoint == "" {
-		endpoint = c.Request.URL.Path
-	}
-
-	for _, e := range errs {
-		fields := map[string]any{
-			"field":    e.Field,
-			"code":     e.Code,
-			"trace_id": traceID,
-			"method":   method,
-			"endpoint": endpoint,
-		}
-		if rc != nil {
-			fields["user_id"] = rc.UserID.String()
-			fields["tenant_id"] = rc.TenantID.String()
-		}
-		log.Warn("input_validation_failed", fields)
-	}
-
-	details := make([]ValidationError, len(errs))
+	fields := make([]problem.FieldError, len(errs))
 	for i, e := range errs {
-		details[i] = ValidationError{Field: e.Field, Code: e.Code, Message: e.Message}
+		fields[i] = problem.FieldError{Field: e.Field, Message: e.Message}
 	}
-	c.JSON(http.StatusUnprocessableEntity, newErrorResponse(c, "validation_failed", "input validation failed", details))
-	c.Abort()
+	gincommon.AbortWithProblem(c, problem.NewError(typeValidationFailed, "input validation failed").WithFields(fields...))
 	return true
 }
 
@@ -177,7 +114,7 @@ func checkPresignRateLimit(c *gin.Context, cache port.Cache, key string, limit i
 	c.Header("X-RateLimit-Remaining", strconv.Itoa(remaining))
 	c.Header("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
 	if count > int64(limit) {
-		c.AbortWithStatusJSON(http.StatusTooManyRequests, newErrorResponse(c, "rate_limited", msg, nil))
+		gincommon.AbortWithProblem(c, problem.NewError(typeDomainRateLimited, msg))
 		return false
 	}
 	return true
@@ -198,7 +135,7 @@ func checkRateLimit(c *gin.Context, l *rate.Limiter, burstLimit int, msg string)
 		c.Header("X-RateLimit-Limit", strconv.Itoa(ratePerSec))
 		c.Header("X-RateLimit-Remaining", "0")
 		c.Header("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(d).Unix(), 10))
-		c.AbortWithStatusJSON(http.StatusTooManyRequests, newErrorResponse(c, "rate_limited", msg, nil))
+		gincommon.AbortWithProblem(c, problem.NewError(typeDomainRateLimited, msg))
 		return false
 	}
 	remaining := max(int(l.Tokens()), 0)

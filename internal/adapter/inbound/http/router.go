@@ -16,7 +16,7 @@ import (
 	swaggerFiles "github.com/swaggo/files"
 	ginSwagger "github.com/swaggo/gin-swagger"
 
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/pkg/gincommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon"
 )
 
 // Pinger is satisfied by any dependency /readyz must check. The Postgres
@@ -107,10 +107,9 @@ func NewRouter(cfg RouterConfig) *Router {
 	// 30 s hard deadline on every request.
 	r.Use(gincommon.TimeoutMiddleware(30 * time.Second))
 	// Panic recovery, request-ID, tracing, correlation, metrics, logging.
+	// ObservabilityMiddlewares also registers the global RFC 9457 error handler
+	// that renders any c.Error() call as application/problem+json.
 	r.Use(gincommon.ObservabilityMiddlewares(cfg.GinConfig)...)
-	// Normalize platform-gincommon 401 responses to include a "code" field,
-	// matching every other error path in this service.
-	r.Use(NormalizeAuthErrors())
 
 	registerInfraRoutes(r, cfg)
 	registerAPIRoutes(r, cfg)

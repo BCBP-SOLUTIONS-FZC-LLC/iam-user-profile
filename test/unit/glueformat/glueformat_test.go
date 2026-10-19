@@ -15,7 +15,7 @@ import (
 // TestPrependHeader_DecodesWithPlatformGlueDecodeCodec pins wire
 // compatibility between this service's publish-side header and
 // platform-events' decode-only GlueDecodeCodec, which the inbound SQS
-// consumers use (and every other platform consumer of iam-user-events).
+// consumers use (and every other platform consumer of iam.user.events).
 func TestPrependHeader_DecodesWithPlatformGlueDecodeCodec(t *testing.T) {
 	payload := []byte(`{"tenant_id":"abc"}`)
 	encoded, err := glueformat.PrependHeader(uuid.New().String(), payload)

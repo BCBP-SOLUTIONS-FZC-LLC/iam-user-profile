@@ -321,7 +321,7 @@ func TestPutLLMPrefs_InvalidTone_422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "validation_failed", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 func TestPutLLMPrefs_AdminCanUpdateOthersPrefs(t *testing.T) {
@@ -363,7 +363,7 @@ func TestPutLLMPrefs_UF04_UnknownField_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var resp map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "invalid_request", resp["code"])
+	assert.Equal(t, "VALIDATION_FAILED", resp["errorCode"])
 }
 
 // LP-03: writing_tone "casual" is not a valid tone → 422.
@@ -979,7 +979,7 @@ func TestGetLLMContext_InvalidUUID_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "invalid_id", body["code"])
+	assert.Equal(t, "INVALID_ID", body["errorCode"])
 }
 
 // HDL-UA-34: GetLLMContext — caller without iam-system role returns 403.
@@ -1000,7 +1000,7 @@ func TestGetLLMContext_NonSystemRole_Returns403(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "insufficient_permissions", body["code"])
+	assert.Equal(t, "FORBIDDEN", body["errorCode"])
 }
 
 // HDL-UA-35: GetLLMContext — tenant_admin role (not iam-system) returns 403.
@@ -1113,7 +1113,7 @@ func TestGetLLMContext_LC10_NumericID_Returns400(t *testing.T) {
 
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, "invalid_id", body["code"])
+	assert.Equal(t, "INVALID_ID", body["errorCode"])
 }
 
 // LC-12: Cross-tenant access — LLD contract requires 200 with defaults, not

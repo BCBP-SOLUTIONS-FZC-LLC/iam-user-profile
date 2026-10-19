@@ -19,7 +19,7 @@ import (
 
 // Queue and DLQ names match the fan-out registry in api/asyncapi.yaml.
 const (
-	SNSTopicName           = "iam-user-events"
+	SNSTopicName           = "iam.user.events"
 	AuditQueueName         = "user-audit-q"
 	AuditDLQName           = "user-audit-q-dlq"
 	AuthZQueueName         = "user-authz-q"
@@ -31,7 +31,7 @@ const (
 )
 
 // FlociSNSSQS holds a running floci container pre-configured with the
-// iam-user-events SNS topic and the four fan-out SQS queues from the AsyncAPI spec,
+// iam.user.events SNS topic and the four fan-out SQS queues from the AsyncAPI spec,
 // each with its DLQ and SNS subscription filter policy:
 //
 //	user-audit-q        — all event types (no filter)
@@ -46,7 +46,7 @@ type FlociSNSSQS struct {
 	Region      string
 	SNSClient   *sns.Client
 	SQSClient   *sqs.Client
-	// TopicARN is the ARN of the pre-created iam-user-events SNS topic.
+	// TopicARN is the ARN of the pre-created iam.user.events SNS topic.
 	TopicARN string
 	// AuditQueueURL is the URL of user-audit-q (subscribed to all event types).
 	AuditQueueURL string
@@ -61,7 +61,7 @@ type FlociSNSSQS struct {
 }
 
 // NewFlociSNSSQS starts a floci container with SNS+SQS enabled,
-// creates the iam-user-events topic and the three fan-out queues with their DLQs,
+// creates the iam.user.events topic and the three fan-out queues with their DLQs,
 // and subscribes each queue to the topic with RawMessageDelivery=true and the
 // correct SNS filter policy from api/asyncapi.yaml.
 func NewFlociSNSSQS(ctx context.Context, t *testing.T) *FlociSNSSQS {
@@ -142,11 +142,10 @@ func NewFlociSNSSQS(ctx context.Context, t *testing.T) *FlociSNSSQS {
 		{AuditQueueName, AuditDLQName, nil, &ls.AuditQueueURL},
 		{AuthZQueueName, AuthZDLQName, []string{"UserUpdated", "UserAvailabilityChanged", "UserDeleted"}, &ls.AuthZQueueURL},
 		{WorkflowQueueName, WorkflowDLQName, []string{"UserAvailabilityChanged", "UserDeleted"}, &ls.WorkflowQueueURL},
-		// GAP-DEL-3: delegation-cascade-q receives the status transitions so
-		// the delegation service can end active delegations when a delegate
-		// is disabled (DLG-D26). Both types during the UserStatusChanged
-		// cutover — mirrors scripts/init-floci.sh.
-		{DelegationCascadeQueue, DelegationCascadeDLQ, []string{"UserUpdated", "UserStatusChanged"}, &ls.DelegationCascadeQueueURL},
+		// Delegation Service disabled-delegate cascade (DLG-D26). Cutover complete:
+		// iam-delegation's UserStatusChanged consumer is deployed; filter is
+		// UserStatusChanged only — mirrors scripts/init-floci.sh.
+		{DelegationCascadeQueue, DelegationCascadeDLQ, []string{"UserStatusChanged"}, &ls.DelegationCascadeQueueURL},
 	}
 	for _, spec := range specs {
 		*spec.dest = createQueueWithDLQAndSubscribe(ctx, t, snsClient, sqsClient, topicARN, spec.name, spec.dlqName, spec.filterTypes)
