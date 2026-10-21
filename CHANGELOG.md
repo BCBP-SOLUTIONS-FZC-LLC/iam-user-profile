@@ -8,6 +8,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — RFC 9457 leftovers (2026-10-21, LLD rev 0.72)
+
+- **Docs routes go through platform-gincommon.** `/swagger/*`, `/asyncapi` and
+  `/asyncapi.yaml` are now registered behind `ObservabilityMiddlewares`; the
+  prod bearer-token check answers `401 UNAUTHORIZED` and the token-less prod
+  guard `404 NOT_FOUND`, both via `gincommon.AbortWithProblem`
+  (`application/problem+json` with `traceId`). Previously legacy
+  `{"code","message"}` JSON bodies outside every middleware.
+- **Request timeout inside observability.** `gincommon.TimeoutMiddleware(30s)`
+  (outermost) replaced by `gincommon.Config.RequestTimeout` (innermost), per the
+  platform-gincommon v2 order — the timeout `503` problem is now recorded as
+  `503` by metrics/logs/spans.
+- **Swagger `ProblemDetails`** is an alias of `problem.Problem`; the hand-written
+  `ProblemDetails`/`FieldValidationError` structs are removed; `docs/swagger/`
+  regenerated.
+- Tests assert `application/problem+json`, `errorCode`, `instance`, `traceId`
+  and no legacy `error`/`code` keys on the docs 401/404, and a `413
+  PAYLOAD_TOO_LARGE` problem on the body-size limit.
+- Confirmed: no error body carries a legacy top-level `"error"` field.
+
 ### Security — runtime CA bundle (DLA-4845-1, 2026-10-21)
 
 - Trivy failed the CI image on DLA-4845-1: distroless static-debian12

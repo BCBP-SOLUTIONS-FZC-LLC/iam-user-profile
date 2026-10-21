@@ -17,6 +17,7 @@ import (
 	ginSwagger "github.com/swaggo/gin-swagger"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/problem"
 )
 
 // Pinger is satisfied by any dependency /readyz must check. The Postgres
@@ -44,6 +45,10 @@ type DocsConfig struct {
 // platform-gincommon's observability identity, so the service cannot start
 // with it.
 const envProd = "prod"
+
+// requestTimeout is the hard per-request deadline, applied innermost by
+// ObservabilityMiddlewares when GinConfig.RequestTimeout is unset.
+const requestTimeout = 30 * time.Second
 
 func (d DocsConfig) active() bool {
 	return d.Environment != envProd || d.Enabled
@@ -93,24 +98,27 @@ func NewRouter(cfg RouterConfig) *Router {
 	// but the HTTP method is not registered, instead of the default 404.
 	r.HandleMethodNotAllowed = true
 
-	// Docs surface is registered BEFORE any middleware so the timeout and
-	// observability wrappers don't interfere with their streaming response
-	// writers.
-	registerDocsRoutes(r, cfg)
-
 	// 1 MB body cap to prevent memory exhaustion via oversized credentials
 	// maps, template arrays, or context-document lists.
 	r.Use(func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
 		c.Next()
 	})
-	// 30 s hard deadline on every request.
-	r.Use(gincommon.TimeoutMiddleware(30 * time.Second))
-	// Panic recovery, request-ID, tracing, correlation, metrics, logging.
-	// ObservabilityMiddlewares also registers the global RFC 9457 error handler
-	// that renders any c.Error() call as application/problem+json.
-	r.Use(gincommon.ObservabilityMiddlewares(cfg.GinConfig)...)
+	// Panic recovery, request-ID, tracing, correlation, metrics, logging, the
+	// 30 s request deadline (innermost, via Config.RequestTimeout, so metrics,
+	// logs and spans record the same 503 the client gets) and the global
+	// RFC 9457 error handler that renders any c.Error() call — and every
+	// bodiless error status, including unregistered-route 404/405 — as
+	// application/problem+json.
+	ginCfg := cfg.GinConfig
+	if ginCfg.RequestTimeout <= 0 {
+		ginCfg.RequestTimeout = requestTimeout
+	}
+	r.Use(gincommon.ObservabilityMiddlewares(ginCfg)...)
 
+	// The docs surface sits behind ObservabilityMiddlewares too, so its 401/404
+	// are platform problems carrying a traceId like every other error.
+	registerDocsRoutes(r, cfg)
 	registerInfraRoutes(r, cfg)
 	registerAPIRoutes(r, cfg)
 
@@ -217,10 +225,7 @@ func registerDocsRoutes(r *gin.Engine, cfg RouterConfig) {
 			authMiddleware = func(c *gin.Context) {
 				// Constant-time: a byte-wise != leaks the token's prefix length.
 				if subtle.ConstantTimeCompare([]byte(c.GetHeader("Authorization")), want) != 1 {
-					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-						"code":    "unauthorized",
-						"message": "docs require Authorization: Bearer <DOCS_AUTH_TOKEN>",
-					})
+					gincommon.AbortWithProblem(c, problem.NewUnauthorizedError("Docs require Authorization: Bearer <DOCS_AUTH_TOKEN>."))
 				}
 			}
 		} else {
@@ -230,10 +235,7 @@ func registerDocsRoutes(r *gin.Engine, cfg RouterConfig) {
 				cfg.GinConfig.Logger.Warn("DOCS_ENABLED in production without DOCS_AUTH_TOKEN — docs are not served; set DOCS_AUTH_TOKEN", nil)
 			}
 			authMiddleware = func(c *gin.Context) {
-				c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
-					"code":    "not_found",
-					"message": "docs are disabled: DOCS_AUTH_TOKEN is not set",
-				})
+				gincommon.AbortWithProblem(c, problem.NewNotFoundError("Docs are disabled: DOCS_AUTH_TOKEN is not set."))
 			}
 		}
 	}

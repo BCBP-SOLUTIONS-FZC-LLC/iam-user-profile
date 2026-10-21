@@ -451,7 +451,7 @@ func main() {
 	}
 
 	// 9. Router — follow the middleware order from platform-gincommon README:
-	//    TimeoutMiddleware → ObservabilityMiddlewares → public routes
+	//    ObservabilityMiddlewares (RequestTimeout innermost) → docs + public routes
 	//    → ProtectedMiddlewares → GUCBridgeMiddleware → API routes
 	userH := httpadapter.NewUserHandler(userSvc, availSvc, log)
 	availH := httpadapter.NewAvailabilityHandler(availSvc, log)

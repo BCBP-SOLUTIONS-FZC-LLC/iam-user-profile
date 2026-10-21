@@ -20,6 +20,8 @@ import (
 	inboundhttp "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/http"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/problem"
 )
 
 // ── mustRC behaviour ──────────────────────────────────────────────────────────
@@ -127,8 +129,8 @@ func TestBodySizeLimit_RejectsOversizedPayload(t *testing.T) {
 	t.Parallel()
 	r := makeRouter(func(c *gin.Context) {
 		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": err.Error()})
+		if err := gincommon.ShouldBindJSON(c, &body); err != nil {
+			gincommon.AbortWithProblem(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, nil)
@@ -140,15 +142,19 @@ func TestBodySizeLimit_RejectsOversizedPayload(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(w, req)
 
-	assert.NotEqual(t, http.StatusOK, w.Code)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+	assert.True(t, problem.IsProblemContentType(w.Header().Get("Content-Type")), w.Header().Get("Content-Type"))
+	p, err := problem.Decode(w.Body)
+	require.NoError(t, err)
+	assert.Equal(t, problem.TypePayloadTooLarge.Code, p.ErrorCode)
 }
 
 func TestBodySizeLimit_AcceptsNormalPayload(t *testing.T) {
 	t.Parallel()
 	r := makeRouter(func(c *gin.Context) {
 		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		if err := gincommon.ShouldBindJSON(c, &body); err != nil {
+			gincommon.AbortWithProblem(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"received": body["key"]})

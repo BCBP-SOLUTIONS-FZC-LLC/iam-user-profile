@@ -1191,7 +1191,7 @@ Everything goes through the platform libraries and follows the Enterprise Platfo
 | **Internal endpoints** | `/internal/*` routes require the `iam-system` role, but that role is just a header — the real control is the network: the gateway does not route `/api/v1/internal`, and the chart's NetworkPolicy admits direct pod traffic only from `networkPolicy.internalCallers`. Keep that allow-list to the actual internal callers. |
 | **Postgres TLS** | In `prod`/`staging` every Postgres DSN (`DATABASE_URL`, `MIGRATION_DATABASE_URL`, `SYSTEM_DATABASE_URL`) and `PG_SSLMODE` must require TLS (`require`/`verify-ca`/`verify-full`); otherwise startup aborts. |
 | **Valkey TLS** | `VALKEY_URL` must use `rediss://` (TLS) scheme in `prod` and `staging` (`APP_ENV`) environments. The service fails to start if a plaintext URL is detected in those environments. |
-| **Developer tools auth** | When `APP_ENV=prod`, `/swagger` and `/asyncapi` are served only with `DOCS_ENABLED=true`, and then require `Authorization: Bearer <DOCS_AUTH_TOKEN>` (constant-time compare). Without a token they fail closed (404, startup warning). |
+| **Developer tools auth** | When `APP_ENV=prod`, `/swagger` and `/asyncapi` are served only with `DOCS_ENABLED=true`, and then require `Authorization: Bearer <DOCS_AUTH_TOKEN>` (constant-time compare); a wrong or missing token is a `401 UNAUTHORIZED` problem. Without a token they fail closed (`404 NOT_FOUND` problem, startup warning). |
 
 ---
 
