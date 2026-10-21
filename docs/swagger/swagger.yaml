@@ -1,5 +1,17 @@
 basePath: /api/v1
 definitions:
+  github_com_BCBP-SOLUTIONS-FZC-LLC_platform-gincommon_v2_internal_problem.FieldError:
+    properties:
+      field:
+        description: Field is the JSON path of the invalid field (e.g. "deadline",
+          "items[0].sku").
+        type: string
+      message:
+        description: |-
+          Message is a fixed phrase ("is required", "must be in the future"). It never
+          echoes the rejected value, which may be PII.
+        type: string
+    type: object
   http.AvailabilityResp:
     properties:
       delegate_id:
@@ -108,19 +120,6 @@ definitions:
     required:
     - object_key
     - sha256
-    type: object
-  http.FieldValidationError:
-    properties:
-      field:
-        description: |-
-          Field is the JSON path of the invalid field.
-          example: display_name
-        type: string
-      message:
-        description: |-
-          Message is a fixed phrase describing the failure (never echoes the value).
-          example: must be 200 characters or fewer
-        type: string
     type: object
   http.LLMContextResponse:
     properties:
@@ -365,54 +364,43 @@ definitions:
     properties:
       detail:
         description: |-
-          Detail is an occurrence-specific sentence. Never contains internal error text.
-          example: user not found
+          Detail is a sentence the service wrote about this occurrence. It never
+          carries exception text, SQL, secrets or tenant information.
         type: string
       errorCode:
-        description: |-
-          ErrorCode is the stable, machine-readable UPPER_SNAKE_CASE code.
-          example: USER_NOT_FOUND
+        description: ErrorCode is the stable, upper snake case, machine-readable code.
         type: string
       instance:
-        description: |-
-          Instance is the request path.
-          example: /api/v1/users/a1b2c3d4-e5f6-7890-abcd-ef1234567890
+        description: Instance is the request path (never the query string, which may
+          carry tokens).
         type: string
       status:
-        description: |-
-          Status mirrors the HTTP response status code.
-          example: 404
+        description: Status is the HTTP status code; it always equals the response
+          status.
         type: integer
       tenantId:
-        description: |-
-          TenantID is set only for requests with a verified tenant context.
-          example: 550e8400-e29b-41d4-a716-446655440000
+        description: TenantID is set only for a request with a verified tenant context.
         type: string
       timestamp:
-        description: |-
-          Timestamp is when the problem was created (RFC 3339 UTC, second precision).
-          example: 2026-10-17T14:30:00Z
+        description: Timestamp is when the problem was created, formatted with TimestampLayout.
         type: string
       title:
-        description: |-
-          Title is the short, fixed summary of the problem type.
-          example: User Not Found
+        description: Title is the short, fixed summary of the type. It never varies
+          per occurrence.
         type: string
       traceId:
-        description: |-
-          TraceID correlates the response with server logs and traces.
-          example: 4bf92f3577b34da6a3ce929d0e0e4736
+        description: TraceID correlates the response with the server's logs and traces.
         type: string
       type:
         description: |-
-          Type is the absolute type URI identifying the error class.
-          example: https://errors.company.com/user-profile/user-not-found
+          Type is the absolute, stable type URI ({base}/{domain}/{error}), or
+          "about:blank" for a status without a registered type (RFC 9457 §4.2.1).
         type: string
       validationErrors:
-        description: ValidationErrors lists the invalid fields for validation-failed
-          problems.
+        description: ValidationErrors lists the invalid fields of a validation-failed
+          problem.
         items:
-          $ref: '#/definitions/http.FieldValidationError'
+          $ref: '#/definitions/github_com_BCBP-SOLUTIONS-FZC-LLC_platform-gincommon_v2_internal_problem.FieldError'
         type: array
     type: object
   http.ProvisionRequest:

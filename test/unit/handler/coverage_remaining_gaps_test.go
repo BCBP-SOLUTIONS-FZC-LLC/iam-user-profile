@@ -6,7 +6,9 @@
 package handler_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -21,6 +23,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/problem"
 )
 
 // ── handleError: dependency unavailable → 503 ────────────────────────────────
@@ -58,6 +61,25 @@ func TestHandleError_DependencyUnavailable_Returns503(t *testing.T) {
 
 // ── Production docs: AuthToken bearer check (router.go:209-230) ───────────────
 
+// assertDocsProblem asserts the /asyncapi response w is an RFC 9457 problem
+// rendered by platform-gincommon behind ObservabilityMiddlewares:
+// application/problem+json, the given status and errorCode, /asyncapi as
+// instance, a traceId, and no legacy "error"/"code" keys.
+func assertDocsProblem(t *testing.T, w *httptest.ResponseRecorder, status int, code string) {
+	t.Helper()
+	require.True(t, problem.IsProblemContentType(w.Header().Get("Content-Type")), "Content-Type = %q", w.Header().Get("Content-Type"))
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &raw), w.Body.String())
+	assert.NotContains(t, raw, "error")
+	assert.NotContains(t, raw, "code")
+	p, err := problem.Decode(bytes.NewReader(w.Body.Bytes()))
+	require.NoError(t, err)
+	assert.Equal(t, status, p.Status)
+	assert.Equal(t, code, p.ErrorCode)
+	assert.Equal(t, "/asyncapi", p.Instance)
+	assert.NotEmpty(t, p.TraceID)
+}
+
 // productionDocsRouter builds a router in production mode with the given auth token
 // and optional logger. Uses withMinimalHandlers to provide real handler instances.
 func productionDocsRouter(authToken string, logger gincommon.Config) inboundhttp.RouterConfig {
@@ -94,6 +116,7 @@ func TestProductionDocs_WithAuthToken_WrongToken_Returns401(t *testing.T) {
 	h.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assertDocsProblem(t, w, http.StatusUnauthorized, problem.TypeUnauthorized.Code)
 }
 
 // TestProductionDocs_WithAuthToken_CorrectToken_Returns200 covers router.go:212-217.
@@ -136,6 +159,7 @@ func TestProductionDocs_WithAuthToken_NoToken_Returns401(t *testing.T) {
 	h.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assertDocsProblem(t, w, http.StatusUnauthorized, problem.TypeUnauthorized.Code)
 }
 
 // TestProductionDocs_NoAuthToken_WithLogger_ServesUnauthenticated covers router.go:219-221.
@@ -175,6 +199,7 @@ func TestProductionDocs_NoAuthToken_WithLogger_NotServed(t *testing.T) {
 	// Fail closed: production docs without DOCS_AUTH_TOKEN are not served
 	// (they used to be served unauthenticated).
 	assert.Equal(t, http.StatusNotFound, w.Code)
+	assertDocsProblem(t, w, http.StatusNotFound, problem.TypeNotFound.Code)
 }
 
 // TestProductionDocs_NoAuthToken_NoLogger_ServesUnauthenticated covers router.go:227-230.
@@ -209,4 +234,5 @@ func TestProductionDocs_NoAuthToken_NoLogger_NotServed(t *testing.T) {
 
 	// Fail closed without DOCS_AUTH_TOKEN, logger or not.
 	assert.Equal(t, http.StatusNotFound, w.Code)
+	assertDocsProblem(t, w, http.StatusNotFound, problem.TypeNotFound.Code)
 }
