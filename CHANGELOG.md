@@ -8,6 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security — runtime CA bundle (DLA-4845-1, 2026-10-21)
+
+- Trivy failed the CI image on DLA-4845-1: distroless static-debian12
+  (pinned digest already the latest upstream) ships ca-certificates
+  20250419~deb12u1; deb12u2 removes the distrusted Comodo "AAA Certificate
+  Services" and "emSign ECC Root CA - G3" roots.
+- **Changes:**
+  - A new digest-pinned `debian:bookworm-slim` `certs` stage installs
+    deb12u2; its bundle replaces distroless's
+    `/etc/ssl/certs/ca-certificates.crt` (verified in the built image:
+    148 certs, both roots absent). The Alpine builder's bundle is not used —
+    it still carries the emSign root.
+  - `.trivyignore` gains `DLA-4845-1 exp:2026-11-21` (Trivy still reads
+    distroless's dpkg metadata).
+  - `.docker-digests` and `make pin-base-images` cover the new stage.
+  - Remove all of these once distroless ships deb12u2. Same fix as
+    iam-org-membership `9bc235e`.
+
 ### Changed — platform-gincommon/v2 v2.1.0 (2026-10-21)
 
 - `platform-gincommon/v2` v2.0.0 → **v2.1.0** — additive release (RFC 9457

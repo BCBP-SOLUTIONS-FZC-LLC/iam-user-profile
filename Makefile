@@ -300,13 +300,16 @@ rls-check:
 pin-base-images:
 	@echo "Fetching SHA digests for Dockerfile base images..."
 	@GOLANG_DIGEST=$$(docker buildx imagetools inspect golang:1.26.10-alpine --format '{{.Manifest.Digest}}') && \
+	 DEBIAN_DIGEST=$$(docker buildx imagetools inspect debian:bookworm-slim --format '{{.Manifest.Digest}}') && \
 	 DISTROLESS_DIGEST=$$(docker buildx imagetools inspect gcr.io/distroless/static-debian12:nonroot --format '{{.Manifest.Digest}}') && \
 	 sed -E -i.bak \
 	   -e "s|FROM golang:1.26.10-alpine(@sha256:[0-9a-f]+)?|FROM golang:1.26.10-alpine@$$GOLANG_DIGEST|" \
+	   -e "s|FROM debian:bookworm-slim(@sha256:[0-9a-f]+)?|FROM debian:bookworm-slim@$$DEBIAN_DIGEST|" \
 	   -e "s|FROM gcr.io/distroless/static-debian12:nonroot(@sha256:[0-9a-f]+)?|FROM gcr.io/distroless/static-debian12:nonroot@$$DISTROLESS_DIGEST|" \
 	   Dockerfile && rm -f Dockerfile.bak && \
 	 echo "golang:1.26.10-alpine $$GOLANG_DIGEST" > .docker-digests && \
 	 echo "gcr.io/distroless/static-debian12:nonroot $$DISTROLESS_DIGEST" >> .docker-digests && \
+	 echo "debian:bookworm-slim $$DEBIAN_DIGEST" >> .docker-digests && \
 	 echo "Digests written to .docker-digests — commit both Dockerfile and .docker-digests"
 
 # -----------------------------
