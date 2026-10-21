@@ -295,8 +295,8 @@ readinessProbe:
 # gateway namespace and the monitoring namespace (for /metrics). Override to false
 # only in environments where the CNI plugin does not support NetworkPolicy.
 #
-# Envoy Gateway: data-plane Envoy proxy pods run in the same namespace as the
-# Gateway resource (not envoy-gateway-system, which is the control plane).
+# Envoy Gateway: the data-plane Envoy proxy pods run in the platform `gateway`
+# namespace (alongside the Gateway resource).
 # Set ingressControllerNamespaceSelector to the Gateway's namespace label and
 # ingressControllerPodSelector to the Envoy pod labels so the NetworkPolicy
 # allows only gateway traffic, not arbitrary pods in that namespace.
@@ -309,7 +309,7 @@ networkPolicy:
   # nginx-ingress:   kubernetes.io/metadata.name: ingress-nginx
   # Envoy Gateway:   kubernetes.io/metadata.name: <namespace where Gateway lives>
   ingressControllerNamespaceSelector:
-    kubernetes.io/metadata.name: envoy-gateway-system
+    kubernetes.io/metadata.name: gateway
   # Optional pod label selector — combined with namespaceSelector (logical AND).
   # Envoy Gateway data-plane pods carry:
   #   gateway.envoyproxy.io/owning-gateway-name: <gateway-name>
@@ -321,7 +321,7 @@ networkPolicy:
     enabled: true
     # Namespace where Prometheus runs.
     namespaceSelector:
-      kubernetes.io/metadata.name: monitoring
+      kubernetes.io/metadata.name: observability
     # Pod label selector for the Prometheus pod.
     podSelector:
       app.kubernetes.io/name: prometheus
@@ -439,7 +439,7 @@ ingress:
   #   kind: Gateway
   #   metadata:
   #     name: iam-gateway
-  #     namespace: envoy-gateway-system
+  #     namespace: gateway
   #   spec:
   #     gatewayClassName: eg
   #     listeners:

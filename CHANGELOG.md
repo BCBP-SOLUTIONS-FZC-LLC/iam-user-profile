@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — deploy: platform namespace names gateway / observability (2026-10-22)
+
+- Helm NetworkPolicy ingress selector `envoy-gateway-system` → `gateway` (Envoy Gateway data plane) and metrics-ingress selector `monitoring` → `observability` (Prometheus), matching the platform namespace list (AWS dev environment HLD). `deploy/monitoring/prometheus-adapter-rule.yaml` namespace → `observability`.
+
 ### Fixed — Helm SecurityPolicy merges with the Gateway policy (2026-10-22)
 
 - **Helm: the route SecurityPolicy now merges with the Gateway-level policy**
