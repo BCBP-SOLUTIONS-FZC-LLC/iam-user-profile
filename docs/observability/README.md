@@ -18,7 +18,7 @@ How this service implements the standard defined and enforced by [platform-ginco
 
 | Library | Version | Emits here | Wiring |
 |---|---|---|---|
-| platform-gincommon | v1.6.0 | `platform_http_*`, `platform_build_info`, `platform_library_info{library="platform-gincommon"}`; owns the registry and `metricslint` | `gincommon.ObservabilityMiddlewares(cfg)` in `cmd/server/main.go` (also applied by `NewRouter`); `/metrics` served by `gincommon.MetricsHandler()` on `METRICS_PORT` (9090), separate from the API port |
+| platform-gincommon/v2 | v2.1.0 | `platform_http_*`, `platform_build_info`, `platform_library_info{library="platform-gincommon"}`; owns the registry and `metricslint` | `gincommon.ObservabilityMiddlewares(cfg)` in `cmd/server/main.go` (also applied by `NewRouter`); `/metrics` served by `gincommon.MetricsHandler()` on `METRICS_PORT` (9090), separate from the API port |
 | platform-events/v2 | v2.1.0 | `platform_messages_{received,processed,failed}_total`, `platform_message_processing_duration_seconds`, `platform_dlq_messages_total`, `platform_duplicate_messages_total` (inbox), `platform_outbox_*`, `platform_dependency_request_seconds` (SNS/SQS/codec), `platform_queue_depth` / `platform_dlq_depth` (when `SQS_QUEUE_DEPTH_INTERVAL` is set), ... | `events.InitMetrics(events.MetricsIdentityFromLabels(gincommon.MetricsConstLabels()), gincommon.MetricsRegisterer())` |
 | platform-pgcommon/v2 | v2.0.0 | `platform_db_*`, for the app pool and the BYPASSRLS `sysPool` | `pgmetrics.InitWithIdentity(pgmetrics.IdentityFromLabels(...), gincommon.MetricsRegisterer())`, before `pgcommon.NewPool` |
 

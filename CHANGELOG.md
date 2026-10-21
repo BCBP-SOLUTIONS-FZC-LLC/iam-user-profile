@@ -8,6 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — platform-gincommon/v2 v2.1.0 (2026-10-21)
+
+- `platform-gincommon/v2` v2.0.0 → **v2.1.0** — additive release (RFC 9457
+  extension members); no new dependencies, no code change, and the new
+  extension API is not adopted. The Platform Observability Registry is
+  unchanged for this service (`make metrics-inventory` only moves the
+  version line in `docs/observability/metric-registry.md`).
+- Version mentions updated: README, `.claude/CLAUDE.md`, LLD §3 `require`
+  block, `docs/observability/README.md` and the VERSIONING compatibility
+  matrix (the last two still named v1.6.0).
+
 ### Security — Go 1.26.10 (GO-2026-6809, 2026-10-21)
 
 - `govulncheck` (CI `vuln-check`) reports GO-2026-6809 (CVE-2026-111943,
