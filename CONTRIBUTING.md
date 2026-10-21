@@ -4,7 +4,7 @@ This is an internal IAM microservice for the XpertPMS platform. This guide cover
 
 ## Prerequisites
 
-- Go 1.26.9+ (matches `go.mod`)
+- Go 1.26.10+ (matches `go.mod`)
 - Docker (required for PostgreSQL + Valkey integration tests via `testcontainers-go`)
 - `golangci-lint` and `swag` are managed as Go tools — no separate install needed
 - `GOPRIVATE=github.com/BCBP-SOLUTIONS-FZC-LLC/*` (private module access)

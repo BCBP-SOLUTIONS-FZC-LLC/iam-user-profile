@@ -8,6 +8,53 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security — runtime CA bundle (DLA-4845-1, 2026-10-21)
+
+- Trivy failed the CI image on DLA-4845-1: distroless static-debian12
+  (pinned digest already the latest upstream) ships ca-certificates
+  20250419~deb12u1; deb12u2 removes the distrusted Comodo "AAA Certificate
+  Services" and "emSign ECC Root CA - G3" roots.
+- **Changes:**
+  - A new digest-pinned `debian:bookworm-slim` `certs` stage installs
+    deb12u2; its bundle replaces distroless's
+    `/etc/ssl/certs/ca-certificates.crt` (verified in the built image:
+    148 certs, both roots absent). The Alpine builder's bundle is not used —
+    it still carries the emSign root.
+  - `.trivyignore` gains `DLA-4845-1 exp:2026-11-21` (Trivy still reads
+    distroless's dpkg metadata).
+  - `.docker-digests` and `make pin-base-images` cover the new stage.
+  - Remove all of these once distroless ships deb12u2. Same fix as
+    iam-org-membership `9bc235e`.
+
+### Changed — platform-gincommon/v2 v2.1.0 (2026-10-21)
+
+- `platform-gincommon/v2` v2.0.0 → **v2.1.0** — additive release (RFC 9457
+  extension members); no new dependencies, no code change, and the new
+  extension API is not adopted. The Platform Observability Registry is
+  unchanged for this service (`make metrics-inventory` only moves the
+  version line in `docs/observability/metric-registry.md`).
+- Version mentions updated: README, `.claude/CLAUDE.md`, LLD §3 `require`
+  block, `docs/observability/README.md` and the VERSIONING compatibility
+  matrix (the last two still named v1.6.0).
+
+### Security — Go 1.26.10 (GO-2026-6809, 2026-10-21)
+
+- `govulncheck` (CI `vuln-check`) reports GO-2026-6809 (CVE-2026-111943,
+  HIGH) in `crypto/x509@go1.26.9` as reachable from this service's code;
+  Trivy flags the same CVE in the built binaries. Fixed in Go 1.26.10.
+- **Changes:**
+  - `go.mod` now requires `go 1.26.10`, which CI's `setup-go` reads via
+    `go-version-file`.
+  - The Dockerfile builder image is `golang:1.26.10-alpine`, pinned by digest
+    (`sha256:9ce231b2…f7ca`, index digest verified with
+    `docker buildx imagetools inspect`) and matched in `.docker-digests`.
+  - The `pin-base-images` target and the digest-check example in
+    `validate-quality.yml` are updated.
+  - Version mentions in the docs and the VERSIONING compatibility matrix are
+    updated.
+- No dependency changes (`go mod tidy` is a no-op). `make vuln-check`: no
+  reachable vulnerabilities.
+
 ### Changed — platform-gincommon v1 → v2 migration and RFC 9457 Problem Details adoption (2026-10-17)
 
 **Platform library upgrade:**

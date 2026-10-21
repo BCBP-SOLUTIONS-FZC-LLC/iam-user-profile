@@ -3,7 +3,7 @@
 Application-side user record for the XpertPMS platform — everything about a user that Keycloak does not own.
 
 **Repository:** `github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`  
-**Module:** Go 1.26.9+ · private module · designed to run as a containerised microservice (3–10 replicas, HPA on CPU/memory utilization with RPS as an optional third metric) — not yet deployed to any live environment (`v0.1.0` is the only Git tag pushed so far; see [`VERSIONING.md`](VERSIONING.md))
+**Module:** Go 1.26.10+ · private module · designed to run as a containerised microservice (3–10 replicas, HPA on CPU/memory utilization with RPS as an optional third metric) — not yet deployed to any live environment (`v0.1.0` is the only Git tag pushed so far; see [`VERSIONING.md`](VERSIONING.md))
 
 ---
 
@@ -209,7 +209,7 @@ Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, 
 
 | Library | Version | Purpose |
 |---------|---------|---------|
-| `platform-gincommon/v2` | v2.0.0 | HTTP middleware, Zap logging (`logger.NewLogger`), OTel tracing (`InitTracingWithConfig`, `NewSpanTracer` for pgx query spans), metrics (`NewSharedCounterVec` for registry Tier 1/2, `NewCounterVec`/`NewGauge` for Tier 3, `MetricsHandler` for `/metrics`), **RFC 9457 Problem Details** (`gincommon.AbortWithProblem`, `gincommon.BindingError`, `pkg/problem.New*Error`, `pkg/problem.FromResponse`) — all logs/metrics/traces/errors route through this library only |
+| `platform-gincommon/v2` | v2.1.0 | HTTP middleware, Zap logging (`logger.NewLogger`), OTel tracing (`InitTracingWithConfig`, `NewSpanTracer` for pgx query spans), metrics (`NewSharedCounterVec` for registry Tier 1/2, `NewCounterVec`/`NewGauge` for Tier 3, `MetricsHandler` for `/metrics`), **RFC 9457 Problem Details** (`gincommon.AbortWithProblem`, `gincommon.BindingError`, `pkg/problem.New*Error`, `pkg/problem.FromResponse`) — all logs/metrics/traces/errors route through this library only |
 | `platform-pgcommon/v2` | v2.0.2 | pgx/v5 pool (`NewPool`, `ConfigFromEnv` — incl. `PG_STATEMENT_TIMEOUT`/`PG_LOCK_TIMEOUT`, applied per transaction with `SET LOCAL`), `MigrationDSNFromEnv`, RLS GUC injection, migrations, pool/query metrics (`pgmetrics.InitWithIdentity`), error helpers (`IsUniqueViolation`, `ConstraintName`, `IsConnectionException`, `IsInsufficientResources`, `IsOperatorIntervention`, `IsQueryCanceled`, `IsLockNotAvailable`, `IsSystemError`, `IsPoolClosed`) — all DB connections/config/operations route through this library only |
 | `platform-events/v2` | v2.1.0 | Transactional outbox (`outbox.Enqueue`, `outbox.Runner`), SNS publisher (`events.NewSNSPublisher`), SQS consumer (`events.NewSQSConsumerWithClient`, `events.GlueDecodeCodec`), consumer dedup (`inbox.Store`, `inbox.Handler`, `Store.Prune`), DLQ forwarding (`events.NewSQSDLQPublisherWithClient`, `events.WithDLQForwarding`, `ResolveDLQ` preflight), env config (`config.LoadSQS`/`LoadOutbox`/`LoadSNS`), metrics (`events.InitMetrics`), codec (`events.Codec`, `events.NoopCodec`) — all event/outbox/dedup operations route through this library only |
 
@@ -645,7 +645,7 @@ These run independently of the HTTP path and are worth knowing about when integr
 
 ### Prerequisites
 
-- Go 1.26.9+
+- Go 1.26.10+
 - Docker (for PostgreSQL, Valkey, and floci)
 - `GOPRIVATE=github.com/BCBP-SOLUTIONS-FZC-LLC/*` (private modules)
 
