@@ -144,7 +144,7 @@ iam-user-profile/
 │   │       ├── servicemonitor.yaml    # scrapes the metrics port; honorLabels keeps the app's `service` label
 │   │       ├── httproute.yaml         # Gateway API HTTPRoute (ingress.type: HTTPRoute — Envoy Gateway); ingress.blockedPathPrefixes (/api/v1/internal) matched with no backend
 │   │       ├── ingress.yaml           # classic Ingress alternative (ingress.type)
-│   │       ├── securitypolicy.yaml    # Envoy Gateway SecurityPolicy (CORS only)
+│   │       ├── securitypolicy.yaml    # Envoy Gateway SecurityPolicy (CORS only; mergeType StrategicMerge keeps the gateway's JWT + ext_authz — EG ≥ v1.8)
 │   │       ├── backendtrafficpolicy.yaml # Envoy Gateway BackendTrafficPolicy (gateway-level rate limit — SecurityPolicy has no rateLimit)
 │   │       └── signature-erasure-cronjob.yaml # K8s CronJob for cmd/reconciler (*/5 * * * *; own ServiceAccount signatureErasure.serviceAccount)
 │   ├── monitoring/                    # README.md (files + enabling RPS autoscaling), app-alerts.yml (flat copy of the Helm PrometheusRule — same 18 rules, each with a `runbook` annotation), schema-registry-alerts.yml (4 rules), prometheus-adapter-rule.yaml (HPA RPS input)

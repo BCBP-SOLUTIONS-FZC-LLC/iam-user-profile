@@ -4,6 +4,12 @@
 # gateway layer. Rate limiting is a BackendTrafficPolicy
 # (backendtrafficpolicy.yaml): SecurityPolicy has no rateLimit field, so a
 # limit configured here was silently dropped.
+# mergeType (ingress.securityPolicy.mergeType, default StrategicMerge) merges
+# this route policy with the Gateway-level SecurityPolicy. Unset, Envoy
+# Gateway applies only the most specific policy, so this one would REPLACE the
+# gateway's — dropping its JWT validation and ext_authz (AuthZ Enrichment,
+# which sets the trusted x-tenant-id / x-user-id / ... identity headers) on
+# these routes. mergeType needs Envoy Gateway v1.8+.
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: SecurityPolicy
 metadata:
@@ -15,6 +21,9 @@ spec:
     group: gateway.networking.k8s.io
     kind: HTTPRoute
     name: {{ include "iam-user-profile.fullname" . }}
+  {{- with .Values.ingress.securityPolicy.mergeType }}
+  mergeType: {{ . }}
+  {{- end }}
   {{- if .Values.ingress.securityPolicy.cors.enabled }}
   cors:
     allowOrigins:
