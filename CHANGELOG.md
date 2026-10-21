@@ -8,6 +8,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Helm SecurityPolicy merges with the Gateway policy (2026-10-22)
+
+- **Helm: the route SecurityPolicy now merges with the Gateway-level policy**
+  (`ingress.securityPolicy.mergeType`, default `StrategicMerge`, rendered into
+  the SecurityPolicy spec only when non-empty). Without `mergeType`, Envoy
+  Gateway applies only the most specific SecurityPolicy, so enabling this
+  chart's HTTPRoute policy REPLACED the Gateway's on these routes — dropping
+  its JWT validation and ext_authz (AuthZ Enrichment, which sets the trusted
+  identity headers; IAM HLD §11.1). `mergeType` requires Envoy Gateway ≥ v1.8;
+  set `""` only on an older gateway, and there leave the policy disabled.
+  Dormant by default (`securityPolicy.enabled: false`).
+
 ### Changed — RFC 9457 leftovers (2026-10-21, LLD rev 0.72)
 
 - **Docs routes go through platform-gincommon.** `/swagger/*`, `/asyncapi` and
