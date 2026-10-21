@@ -141,7 +141,7 @@ Both match `release.yml`'s tag trigger (`v[0-9]*.[0-9]*.[0-9]*-*`) and produce a
 | iam-user-profile | Go (`go.mod`) | `platform-gincommon` | `platform-events` | `platform-pgcommon` | `platform-schemagov` (`schema-gov` CLI) |
 |---|---|---|---|---|---|
 | `v0.1.0` | `1.26.5+` | `v1.2.1` | `v1.3.1` | `v1.1.2` | `0.3.0` |
-| `main` (unreleased) | `1.26.9+` | `v1.6.0` | `v2.1.0` (`/v2`) | `v2.0.0` (`/v2`) | `0.4` (CI pip-installs `schema-gov`) |
+| `main` (unreleased) | `1.26.10+` | `v1.6.0` | `v2.1.0` (`/v2`) | `v2.0.0` (`/v2`) | `0.4` (CI pip-installs `schema-gov`) |
 
 Other key runtime dependencies pinned in `go.mod` at the time of a given release (see `CHANGELOG.md` for exact per-release bumps): AWS SDK v2 (`sns`, `sqs`, `s3`, `glue`), `pgx/v5`, `go-redis/v9`, `santhosh-tekuri/jsonschema/v6` (event payload validation). None are re-exported — a consumer of this *service* never needs any of them as a direct dependency.
 

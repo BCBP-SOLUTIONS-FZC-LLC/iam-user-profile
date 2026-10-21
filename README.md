@@ -3,7 +3,7 @@
 Application-side user record for the XpertPMS platform — everything about a user that Keycloak does not own.
 
 **Repository:** `github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`  
-**Module:** Go 1.26.9+ · private module · designed to run as a containerised microservice (3–10 replicas, HPA on CPU/memory utilization with RPS as an optional third metric) — not yet deployed to any live environment (`v0.1.0` is the only Git tag pushed so far; see [`VERSIONING.md`](VERSIONING.md))
+**Module:** Go 1.26.10+ · private module · designed to run as a containerised microservice (3–10 replicas, HPA on CPU/memory utilization with RPS as an optional third metric) — not yet deployed to any live environment (`v0.1.0` is the only Git tag pushed so far; see [`VERSIONING.md`](VERSIONING.md))
 
 ---
 
@@ -645,7 +645,7 @@ These run independently of the HTTP path and are worth knowing about when integr
 
 ### Prerequisites
 
-- Go 1.26.9+
+- Go 1.26.10+
 - Docker (for PostgreSQL, Valkey, and floci)
 - `GOPRIVATE=github.com/BCBP-SOLUTIONS-FZC-LLC/*` (private modules)
 

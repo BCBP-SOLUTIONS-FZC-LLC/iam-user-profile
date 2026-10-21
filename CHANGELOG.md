@@ -8,6 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security — Go 1.26.10 (GO-2026-6809, 2026-10-21)
+
+- `govulncheck` (CI `vuln-check`) reports GO-2026-6809 (CVE-2026-111943,
+  HIGH) in `crypto/x509@go1.26.9` as reachable from this service's code;
+  Trivy flags the same CVE in the built binaries. Fixed in Go 1.26.10.
+- **Changes:**
+  - `go.mod` now requires `go 1.26.10`, which CI's `setup-go` reads via
+    `go-version-file`.
+  - The Dockerfile builder image is `golang:1.26.10-alpine`, pinned by digest
+    (`sha256:9ce231b2…f7ca`, index digest verified with
+    `docker buildx imagetools inspect`) and matched in `.docker-digests`.
+  - The `pin-base-images` target and the digest-check example in
+    `validate-quality.yml` are updated.
+  - Version mentions in the docs and the VERSIONING compatibility matrix are
+    updated.
+- No dependency changes (`go mod tidy` is a no-op). `make vuln-check`: no
+  reachable vulnerabilities.
+
 ### Changed — platform-gincommon v1 → v2 migration and RFC 9457 Problem Details adoption (2026-10-17)
 
 **Platform library upgrade:**

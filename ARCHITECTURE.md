@@ -5,7 +5,7 @@
 
 This document describes the internal structure, dependency rules, and runtime data flows of `iam-user-profile`.
 
-`iam-user-profile` is a **private Go service** (`github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`, Go 1.26.9+) designed to run as a containerised microservice (3–10 replicas, HPA on CPU/memory utilization with RPS as an optional third metric) — not yet deployed to any live environment (see [`VERSIONING.md`](VERSIONING.md)). It owns the application-side user record — everything Keycloak does not own.
+`iam-user-profile` is a **private Go service** (`github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile`, Go 1.26.10+) designed to run as a containerised microservice (3–10 replicas, HPA on CPU/memory utilization with RPS as an optional third metric) — not yet deployed to any live environment (see [`VERSIONING.md`](VERSIONING.md)). It owns the application-side user record — everything Keycloak does not own.
 
 ---
 
