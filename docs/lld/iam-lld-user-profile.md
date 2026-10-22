@@ -275,7 +275,7 @@ iam-user-profile/
 ```
 require (
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2         v2.1.0  // /v2 module path; RFC 9457 Problem Details in pkg/problem + pkg/gincommon
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2              v2.1.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2              v2.2.1
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2            v2.0.2
     github.com/aws/aws-sdk-go-v2/service/glue                      v1.157.0 // Glue Schema Registry client (GetSchemaByDefinition at startup)
     github.com/prometheus/client_golang                            v1.25.0  // only prometheus/push (reconciler Pushgateway); collectors come from gincommon
