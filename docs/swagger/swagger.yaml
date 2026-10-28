@@ -689,11 +689,14 @@ paths:
         when the email/username belongs to another user in the tenant; 409 duplicate_request
         while another request with the same Idempotency-Key is in flight. tenant_id
         must equal the x-tenant-id header (400 tenant_mismatch). email must be a valid
-        lowercase RFC 5322 address. display_name must be 1-200 chars with no control
-        characters (optional). Supply Idempotency-Key to make the call safe for event-retry:
-        the first successful 200 response is cached for 24h and returned verbatim
-        on subsequent calls with the same key and body (a different body is 422 idempotency_key_reuse).
-        Response status is 200 OK (LLD §8.8.15 sequence).'
+        fully-lowercase RFC 5322 address (RFC 5321: max 254 chars total, local part
+        ≤ 64 chars; RFC 5322: no consecutive dots, no leading/trailing dot in local
+        part; TLD ≥ 2 chars; ASCII domain only — IDN must be punycode-encoded). display_name
+        must be 1-200 chars with no control characters (optional). Supply Idempotency-Key
+        to make the call safe for event-retry: the first successful 200 response is
+        cached for 24h and returned verbatim on subsequent calls with the same key
+        and body (a different body is 422 idempotency_key_reuse). Response status
+        is 200 OK (LLD §8.8.15 sequence).'
       parameters:
       - description: Required. Client-generated idempotency key (UUID recommended,
           max 128 chars). Blank or missing → 400 invalid_idempotency_key. Successful
@@ -793,12 +796,14 @@ paths:
       - application/json
       description: 'Updates identity fields (email, username, display name, job title,
         attributes) derived from a Keycloak user-updated event. If provided, email
-        must be a valid lowercase RFC 5322 address and display_name must be 1-200
-        chars with no control characters. `event_time` is intended for the Event Consumer
-        only — it is the Keycloak webhook envelope timestamp used by the recency guard
-        (LLD §8.8.16); direct callers should omit it. When `event_time` is supplied
-        but is <= `users.last_idp_sync_at`, the patch is silently accepted as a no-op
-        (HTTP 200 with the unchanged record) and the response carries `X-IdP-Sync-Skipped:
+        must be a valid fully-lowercase RFC 5322 address (RFC 5321: local part ≤ 64
+        chars, max 254 total; RFC 5322: no consecutive dots, no leading/trailing dot
+        in local part; TLD ≥ 2 chars; ASCII domain only) and display_name must be
+        1-200 chars with no control characters. `event_time` is intended for the Event
+        Consumer only — it is the Keycloak webhook envelope timestamp used by the
+        recency guard (LLD §8.8.16); direct callers should omit it. When `event_time`
+        is supplied but is <= `users.last_idp_sync_at`, the patch is silently accepted
+        as a no-op (HTTP 200 with the unchanged record) and the response carries `X-IdP-Sync-Skipped:
         true`.'
       parameters:
       - description: User UUID

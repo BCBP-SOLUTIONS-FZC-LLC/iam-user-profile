@@ -390,7 +390,7 @@ sequenceDiagram
     Note over API: x-tenant-roles: iam-system<br/>GUCBridgeMiddleware sets RLS GUC
 
     API ->>+ VAL: ValidateEmail, ValidateDisplayName, ValidateUsername
-    Note over VAL: email — RFC 5322, lowercase, max 254, TLD≥2<br/>username — 3-64 chars, [a-z0-9_-] after ToLower<br/>display_name — 1-200 chars, no control chars
+    Note over VAL: email — RFC 5321+5322, lowercase, max 254 total, local≤64, no consecutive/leading/trailing dots, TLD≥2<br/>username — 3-64 chars, [a-z0-9_-] after ToLower<br/>display_name — 1-200 chars, no control chars
 
     alt validation fails
         VAL -->> API: []FieldError

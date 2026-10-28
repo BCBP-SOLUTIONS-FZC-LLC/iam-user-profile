@@ -63,6 +63,7 @@ var (
 const (
 	oooMaxDays         = 180
 	emailMaxLen        = 254 // RFC 5321 §4.5.3
+	localPartMaxLen    = 64  // RFC 5321 §4.5.3
 	usernameMinLen     = 3
 	usernameMaxLen     = 64
 	credItemMaxLen     = 64
@@ -115,8 +116,24 @@ func ValidateEmail(field, v string) []FieldError {
 	if v != strings.ToLower(v) {
 		return []FieldError{fe(field, "not_lowercase", "email address must be lowercase")}
 	}
+	atIdx := strings.LastIndex(v, "@")
+	local := v[:atIdx]
+	domain := v[atIdx+1:]
+
+	// RFC 5321 §4.5.3: local part must not exceed 64 characters.
+	if len(local) > localPartMaxLen {
+		return []FieldError{fe(field, "invalid_format", "local part must not exceed 64 characters")}
+	}
+	// RFC 5322: consecutive dots are not permitted in the local part.
+	if strings.Contains(local, "..") {
+		return []FieldError{fe(field, "invalid_format", "local part must not contain consecutive dots")}
+	}
+	// RFC 5322: local part must not start or end with a dot.
+	if strings.HasPrefix(local, ".") || strings.HasSuffix(local, ".") {
+		return []FieldError{fe(field, "invalid_format", "local part must not start or end with a dot")}
+	}
+
 	// TLD must be at least 2 chars to prevent injection and spoofing.
-	domain := v[strings.LastIndex(v, "@")+1:]
 	// Reject non-ASCII domain (IDN must be punycode-encoded before reaching this service).
 	for _, r := range domain {
 		if r > 127 {
