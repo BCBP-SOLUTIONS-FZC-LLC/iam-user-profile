@@ -120,14 +120,16 @@ func TestEmail_TooLong(t *testing.T) {
 
 func TestEmail_ExactlyMaxLen(t *testing.T) {
 	t.Parallel()
-	// 254 chars is the maximum — should be valid (format permitting).
-	// Build something mail.ParseAddress will actually accept.
-	local := strings.Repeat("a", 242)
-	email := local + "@example.com" // 242 + 12 = 254 chars
+	// Build a valid 254-char email satisfying BOTH the 254-char envelope limit
+	// (RFC 5321 §4.5.3) and the 64-char local part limit.
+	// local (64) + @ (1) + domain (189) = 254.
+	local := strings.Repeat("a", 64)
+	domain := strings.Repeat("a", 185) + ".com" // 185 + 4 = 189 chars
+	email := local + "@" + domain
 	require.Len(t, email, 254, "test setup error")
-	// This is syntactically valid RFC 5322 so no too_long error.
 	errs := service.ValidateEmail("email", email)
 	assert.False(t, hasErr(errs, "email", "too_long"))
+	assert.False(t, hasErr(errs, "email", "invalid_format"))
 }
 
 func TestEmail_InvalidFormat(t *testing.T) {
@@ -180,6 +182,44 @@ func TestEmail_TLDExactlyTwoChars(t *testing.T) {
 func TestEmail_TLDLong(t *testing.T) {
 	t.Parallel()
 	noErr(t, service.ValidateEmail("email", "user@example.travel"), "long TLD")
+}
+
+func TestEmail_LocalPartTooLong(t *testing.T) {
+	t.Parallel()
+	// RFC 5321 §4.5.3: local part must not exceed 64 characters.
+	local := strings.Repeat("a", 65)
+	errs := service.ValidateEmail("email", local+"@example.com")
+	assert.True(t, hasErr(errs, "email", "invalid_format"), "local part > 64 chars must be rejected")
+}
+
+func TestEmail_LocalPartExactlyMaxLen(t *testing.T) {
+	t.Parallel()
+	local := strings.Repeat("a", 64)
+	noErr(t, service.ValidateEmail("email", local+"@example.com"), "local part at exactly 64 chars must be valid")
+}
+
+func TestEmail_ConsecutiveDots(t *testing.T) {
+	t.Parallel()
+	cases := []string{
+		"a..b@example.com",
+		"user..name@example.com",
+	}
+	for _, v := range cases {
+		errs := service.ValidateEmail("email", v)
+		assert.True(t, hasErr(errs, "email", "invalid_format"), "consecutive dots must be rejected: %q", v)
+	}
+}
+
+func TestEmail_LeadingTrailingDot(t *testing.T) {
+	t.Parallel()
+	cases := []string{
+		".user@example.com",
+		"user.@example.com",
+	}
+	for _, v := range cases {
+		errs := service.ValidateEmail("email", v)
+		assert.True(t, hasErr(errs, "email", "invalid_format"), "leading/trailing dot must be rejected: %q", v)
+	}
 }
 
 // ── ValidatePhone ─────────────────────────────────────────────────────────────

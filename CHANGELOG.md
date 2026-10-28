@@ -8,6 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — ValidateEmail RFC gap coverage (2026-10-28)
+
+Three validation gaps in `ValidateEmail` (`internal/core/service/validator.go`) that `net/mail.ParseAddress` does not cover:
+
+- **RFC 5321 §4.5.3 — local part ≤ 64 chars** (`localPartMaxLen = 64`): a 65-char local part now returns `invalid_format`. The existing `TestEmail_ExactlyMaxLen` test was reconstructed to build a valid 254-char email that satisfies both the 254-char envelope and the 64-char local-part limits (previous construction used a 242-char local part, which now correctly fails).
+- **RFC 5322 — no consecutive dots in local part**: `a..b@example.com` returns `invalid_format`.
+- **RFC 5322 — no leading or trailing dot in local part**: `.user@example.com` and `user.@example.com` return `invalid_format`.
+
+Four new tests added (`TestEmail_LocalPartTooLong`, `TestEmail_LocalPartExactlyMaxLen`, `TestEmail_ConsecutiveDots`, `TestEmail_LeadingTrailingDot`). No API, database, or event-schema change. No new dependency — stdlib only (`strings`).
+
+**Normalisation note:** this service validates but never normalises email. The upstream BFF must apply `strings.ToLower(strings.TrimSpace(email))` before forwarding to Keycloak/Event Consumer, or UPS will reject mixed-case addresses with `not_lowercase`.
+
+Docs updated: `README.md` field-rules table, `ARCHITECTURE.md` sequence-diagram note, `docs/lld/iam-lld-user-profile.md` §5.1, `api/asyncapi.yaml` email field descriptions, `internal/adapter/inbound/http/internal_handler.go` Swagger annotations (`make swag` regenerated), `.claude/key-files.md` validator entry.
+
 ### Changed — platform-events/v2 v2.2.1 (2026-10-22)
 
 - **`platform-events/v2` v2.1.0 → v2.2.1**: handler-initiated dead-letters are settled once — after a successful `SendToDLQ` (handler ctx) the consumer deletes the message whatever the handler returns; a nil return after a *failed* `SendToDLQ` now leaves the message visible for retry (`platform_messages_failed_total{reason="dead_letter_error"}`) instead of deleting it; a message forwarded to the DLQ whose `DeleteMessage` fails is retried 3× and, if still undeleted, its redelivery to the same replica is deleted (12 h memory) instead of being forwarded again. v2.2.1 is the same code released with the go1.26.10 toolchain. Reviewed `rejectPermanent` (consumer/dedup.go): it forwards with the handler's ctx and returns an error when `SendToDLQ` fails (`TestRejectPermanent_DLQSendFails_ReturnsError` still holds under the new `mock.Consumer.Inject` semantics). No code change.

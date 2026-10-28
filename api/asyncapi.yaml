@@ -1639,6 +1639,13 @@ components:
         email:
           type: string
           format: email
+          description: |
+            Primary email address. Must be fully lowercase, RFC 5322 syntactically
+            valid, ≤ 254 chars total (RFC 5321 §4.5.3), local part ≤ 64 chars
+            (RFC 5321 §4.5.3), no consecutive dots, no leading/trailing dot in the
+            local part (RFC 5322), ASCII domain only (IDN must be punycode-encoded),
+            TLD ≥ 2 chars. Normalisation is the caller's responsibility (BFF →
+            Keycloak → Event Consumer); this service validates but never normalises.
           example: "alice@example.com"
         username:
           type: string
@@ -1741,6 +1748,8 @@ components:
           format: email
           description: |
             New email value. Present only when the email address changed.
+            Always fully lowercase (RFC 5321+5322: local part ≤ 64 chars, no
+            consecutive dots, no leading/trailing dot, ASCII domain, TLD ≥ 2 chars).
             AuthZ Enrichment Service subscribes to receive this field.
         status:
           type: string

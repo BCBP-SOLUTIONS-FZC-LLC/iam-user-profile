@@ -115,7 +115,7 @@ All write endpoints collect **all** field errors before responding. Validation f
 | Field | Rule | Error codes |
 |-------|------|-------------|
 | `display_name` | 1–200 chars, no control characters | `required` · `too_long` · `invalid_chars` |
-| `email` | RFC 5322, lowercase only, max 254 chars, TLD ≥ 2 chars. IdP is source of truth — validated on ingest from the IdP but not user-mutable here. | `required` · `too_long` · `invalid_format` · `not_lowercase` · `invalid_tld` |
+| `email` | RFC 5321 + RFC 5322, fully lowercase, max 254 chars total, local part ≤ 64 chars, no consecutive dots, no leading/trailing dot in local part, TLD ≥ 2 chars, ASCII domain only (IDN must be punycode-encoded). IdP is source of truth — validated on ingest from the IdP but not user-mutable here. | `required` · `too_long` · `invalid_format` · `not_lowercase` · `invalid_tld` |
 | `phone` | E.164 format (`+` followed by 7–15 digits, no spaces/dashes) or empty | `invalid_format` |
 | `timezone` | Non-empty valid IANA timezone name (e.g. `America/New_York`) | `invalid_timezone` |
 | `locale` | BCP-47 tag (e.g. `en-US`, `zh-Hans-CN`) or empty | `invalid_locale` |
