@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security — CVE-2026-78661 / CVE-2026-97045 (golang.org/x/net, 2026-10-28)
+
+- **`golang.org/x/net` v0.61.0 → v0.62.0** (indirect dependency): fixes two HTML-rendering vulnerabilities in `x/net/html`. This service is a JSON REST API and never calls `x/net/html`; `govulncheck` confirms 0 reachable call sites. Both CVEs suppressed in `.trivyignore` (exp: 2026-11-30) as a CI gate fallback until the rebuilt image propagates through the Trivy scan.
+
 ### Fixed — ValidateEmail RFC gap coverage (2026-10-28)
 
 Three validation gaps in `ValidateEmail` (`internal/core/service/validator.go`) that `net/mail.ParseAddress` does not cover:
