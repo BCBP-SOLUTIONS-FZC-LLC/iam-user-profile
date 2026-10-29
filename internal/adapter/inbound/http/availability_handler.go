@@ -156,12 +156,12 @@ func (h *AvailabilityHandler) InternalPutAvailability(c *gin.Context) {
 	h.PutAvailability(c)
 }
 
-// InternalDeleteDelegatePointer clears the delegate_id pointer from a user's
+// InternalDeleteDelegatePointer clears the delegate_user_id pointer from a user's
 // availability record without changing their status. Called by the Delegation
 // Service when a delegation ends, is cancelled, or expires (Gap 3 Option B).
 //
 // @Summary      Clear delegate pointer (internal)
-// @Description  Clears only the delegate_id field on the user's availability record. Status, OOO window, and note are preserved. Idempotent — safe to retry.
+// @Description  Clears only the delegate_user_id field on the user's availability record. Status, OOO window, and note are preserved. Idempotent — safe to retry.
 // @Tags         Internal
 // @Param        id           path      string  true   "User UUID"  format(uuid)
 // @Param        delegate_id  query     string  false  "Clear only if the pointer still names this delegate (the ended delegation's); omit to clear unconditionally"  format(uuid)
@@ -214,13 +214,13 @@ func (h *AvailabilityHandler) InternalDeleteDelegatePointer(c *gin.Context) {
 
 func toAvailabilityResponse(a *domain.Availability) gin.H {
 	return gin.H{
-		"user_id":        a.UserID,
-		"status":         a.Status,
-		"ooo_from":       a.OOOFrom,
-		"ooo_until":      a.OOOUntil,
-		"delegate_id":    a.DelegateID,
-		"note":           a.Note,
-		"record_version": a.RecordVersion,
-		"updated_at":     a.UpdatedAt,
+		"user_id":          a.UserID,
+		"status":           a.Status,
+		"ooo_from":         a.OOOFrom,
+		"ooo_until":        a.OOOUntil,
+		"delegate_user_id": a.DelegateID,
+		"note":             a.Note,
+		"record_version":   a.RecordVersion,
+		"updated_at":       a.UpdatedAt,
 	}
 }

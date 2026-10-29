@@ -356,16 +356,19 @@ networkPolicy:
         app.kubernetes.io/name: iam-delegation       # OOO availability + delegate pointer
     - podSelector:
         app.kubernetes.io/name: iam-org-membership   # internal user lookups
-  # ── REQUIRED: add RAG service and Tender workflow per environment ──────────
-  # Uncomment and set real labels/namespaces for each deployment target:
-  # - podSelector:
-  #     app.kubernetes.io/name: rag-generation       # GET /internal/users/:id/llm-context
-  #   namespaceSelector:
-  #     kubernetes.io/metadata.name: ai
-  # - podSelector:
-  #     app.kubernetes.io/name: tender-approver      # GET /internal/users/:id/signature
-  #   namespaceSelector:
-  #     kubernetes.io/metadata.name: workflow
+  # ── REQUIRED: verify labels/namespaces match your actual deployment ────────
+  # These entries are active defaults. Override per environment via --set-json
+  # or a per-environment values file if the real pod selector or namespace
+  # differs from the placeholder below. Leaving an entry with wrong labels is
+  # equivalent to having no entry — the NetworkPolicy will silently drop calls.
+  - podSelector:
+      app.kubernetes.io/name: rag-generation       # GET /internal/users/:id/llm-context
+    namespaceSelector:
+      kubernetes.io/metadata.name: ai              # ← verify/override per env
+  - podSelector:
+      app.kubernetes.io/name: tender-service        # GET /internal/users/:id/signature (Tender Service; HLD §12.8 step 4)
+    namespaceSelector:
+      kubernetes.io/metadata.name: workflow         # ← verify/override per env
   # Extra ingress rules (raw NetworkPolicy ingress spec entries).
   additionalIngressRules: []
   # Extra egress rules (raw NetworkPolicy egress spec entries).

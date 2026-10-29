@@ -209,10 +209,10 @@ func TestGetAvailability_GAV13_AvailableStatus_OOOFieldsAreNull(t *testing.T) {
 	assert.Equal(t, "available", resp["status"], "GAV-13: status must be 'available'")
 	assert.Contains(t, resp, "ooo_from", "GAV-13: ooo_from key must be present")
 	assert.Contains(t, resp, "ooo_until", "GAV-13: ooo_until key must be present")
-	assert.Contains(t, resp, "delegate_id", "GAV-13: delegate_id key must be present")
+	assert.Contains(t, resp, "delegate_user_id", "GAV-13: delegate_user_id key must be present")
 	assert.Nil(t, resp["ooo_from"], "GAV-13: ooo_from must be null")
 	assert.Nil(t, resp["ooo_until"], "GAV-13: ooo_until must be null")
-	assert.Nil(t, resp["delegate_id"], "GAV-13: delegate_id must be null")
+	assert.Nil(t, resp["delegate_user_id"], "GAV-13: delegate_user_id must be null")
 }
 
 // GAV-14: SQL injection attempt in GET availability path → 400.
@@ -351,10 +351,10 @@ func TestPutAvailability_OOO_NoUntil_IamSystemCaller_ReproducesOpenEndedDelegati
 
 	from := time.Now().UTC()
 	body := jsonBody(map[string]any{
-		"status":      "ooo",
-		"ooo_from":    from.Format(time.RFC3339),
-		"delegate_id": delegateID.String(),
-		"note":        "annual leave",
+		"status":           "ooo",
+		"ooo_from":         from.Format(time.RFC3339),
+		"delegate_user_id": delegateID.String(),
+		"note":             "annual leave",
 		// deliberately no "ooo_until" key — matches the real HTTP client's
 		// omission for an open-ended (EndsAt == nil) delegation.
 	})
@@ -828,7 +828,7 @@ func TestPutAvailability_DelegateSameAsUser_Returns422(t *testing.T) {
 
 	oooFrom := time.Now().Add(time.Hour).Format(time.RFC3339)
 	oooUntil := time.Now().Add(2 * time.Hour).Format(time.RFC3339)
-	body := `{"status":"ooo","ooo_from":"` + oooFrom + `","ooo_until":"` + oooUntil + `","delegate_id":"` + userID.String() + `"}`
+	body := `{"status":"ooo","ooo_from":"` + oooFrom + `","ooo_until":"` + oooUntil + `","delegate_user_id":"` + userID.String() + `"}`
 	w := serveWith(r, http.MethodPut, "/users/"+userID.String()+"/availability", body)
 	assert.NotEqual(t, http.StatusOK, w.Code)
 }

@@ -503,7 +503,7 @@ const docTemplate = `{
         },
         "/internal/users/{id}/availability/delegate": {
             "delete": {
-                "description": "Clears only the delegate_id field on the user's availability record. Status, OOO window, and note are preserved. Idempotent — safe to retry.",
+                "description": "Clears only the delegate_user_id field on the user's availability record. Status, OOO window, and note are preserved. Idempotent — safe to retry.",
                 "tags": [
                     "Internal"
                 ],
@@ -1657,7 +1657,7 @@ const docTemplate = `{
         "http.AvailabilityResp": {
             "type": "object",
             "properties": {
-                "delegate_id": {
+                "delegate_user_id": {
                     "type": "string",
                     "format": "uuid",
                     "example": "b2c3d4e5-f6a7-8901-bcde-f12345678901"
@@ -1689,7 +1689,7 @@ const docTemplate = `{
         "http.AvailabilityResponse": {
             "type": "object",
             "properties": {
-                "delegate_id": {
+                "delegate_user_id": {
                     "type": "string",
                     "format": "uuid",
                     "example": "b2c3d4e5-f6a7-8901-bcde-f12345678901"
@@ -2268,7 +2268,7 @@ const docTemplate = `{
                 "status"
             ],
             "properties": {
-                "delegate_id": {
+                "delegate_user_id": {
                     "type": "string",
                     "format": "uuid",
                     "example": "b2c3d4e5-f6a7-8901-bcde-f12345678901"

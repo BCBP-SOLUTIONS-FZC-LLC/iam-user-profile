@@ -1349,7 +1349,7 @@ Composed from `users` + `user_llm_preferences` in a single tenant-scoped read, c
 // 200 OK — signature_url here is a freshly-minted, short-lived presigned GET URL
 { "user_id": "2b1f...",
   "signature_url": "https://iam-signatures.s3.ap-south-1.amazonaws.com/<tenant_id>/<user_id>/signature?X-Amz-...",
-  "signature_image_hash": "sha256:9f86d0...", "updated_at": "2026-05-02T10:14:00Z" }
+  "signature_image_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "updated_at": "2026-05-02T10:14:00Z" }
 // 404 if the user has never uploaded a signature
 ```
 
@@ -1470,6 +1470,8 @@ Cache: AWS ElastiCache Valkey via `go-redis/v9` (HLD §3.3). The User Profile re
 | `up:notif:{tenant}:{user}` | JSON array of notification prefs | 300 s ± 30 s jitter | local write to notification prefs |
 
 All keys are tenant-prefixed so a cache entry can never be served to the wrong tenant even if a `user` UUID somehow collided across tenants. TTLs are deliberately short (≤ 10 min) so that even a missed invalidation self-heals quickly; correctness does not depend on invalidation being perfect, only timely.
+
+**Accepted bounded staleness risk (cross-service pre-flight reads).** `Invalidate` writes the tombstone **after** the DB commit in a best-effort, non-transactional call. If Valkey is unavailable at that moment, or if a reader's `Fill`/`Refresh` races the tombstone write in the window between commit and the `Invalidate` call, the stale pre-commit snapshot can be served for up to the full key TTL (≤ 330 s). The Delegation Service's pre-flight `GET /users/:id/availability` call is the primary consumer exposed to this window: in the worst case it may see `available` for a user who has just been set to `ooo` via `PUT /internal/users/:id/availability`. This is an accepted operational risk because: (1) the `ooo_window_conflict` check in `SetAvailability` and the `FOR NO KEY UPDATE` lock on the user row prevent double-activation at the DB level; (2) a stale `available` read enables delegation creation at most for the cache TTL window, after which the next read reflects the committed state; (3) the same tombstone mechanism protects all other cached fields on the same TTL schedule. Callers who require strictly fresh availability (e.g. for safety-critical routing) should add `Cache-Control: no-cache` to their request — the service honours it by reading from Postgres directly.
 
 **Cache operations (`port.Cache`, as built rev 0.63/0.66).**
 
