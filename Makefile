@@ -86,6 +86,7 @@ help:
 	@echo "  make swag             - generate Swagger docs from annotations (output: docs/swagger/)"
 	@echo "  make swag-check       - fail if Swagger regeneration changes docs/swagger/"
 	@echo "  make install-hooks    - install local git hooks (.githooks → .git/hooks)"
+	@echo "  make trivy            - build the Docker image and Trivy-scan it (CRITICAL/HIGH/UNKNOWN, fixed only); run by .githooks/pre-push"
 	@echo "  make godoc            - serve docs locally via pkgsite (http://localhost:8080)"
 	@echo "  make clean            - remove build artefacts"
 	@echo "  make pin-base-images  - fetch SHA digests and pin Dockerfile base images"
