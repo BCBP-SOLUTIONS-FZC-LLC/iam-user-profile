@@ -20,7 +20,7 @@ This file provides guidance to Claude Code when working with the **User Profile 
 ## Common Commands
 
 ```bash
-make setup           # Copy .env-example → .env if missing + install .githooks/pre-commit (run once before anything else)
+make setup           # Copy .env-example → .env if missing + install .githooks/pre-commit and pre-push (run once before anything else)
 make tidy            # go mod tidy
 make fmt             # go fmt ./...
 make fmt-check       # Verify gofmt formatting without modifying files (mirrors CI)
@@ -50,7 +50,8 @@ make schema-validate # extract-schemas + schema-gov validate (8 passes, no AWS)
 make schema-register # Register produced schemas to Glue (PascalCase staged copy; AWS or floci) — also schema-diff CURRENT=… PROPOSED=…, schema-prune [EXECUTE=true], schema-pull
 make schema-verify   # Pre-deploy check: each produced schema definition registered + AVAILABLE (get-schema-by-definition, the pod's startup lookup)
 make godoc           # Serve package docs locally via pkgsite (http://localhost:8080)
-make install-hooks   # Copy .githooks/pre-commit into .git/hooks
+make install-hooks   # Copy .githooks/pre-commit and pre-push into .git/hooks
+make trivy           # Build Docker image (linux/amd64) + Trivy CVE scan (CRITICAL/HIGH/UNKNOWN, ignore-unfixed); skip with SKIP_TRIVY=1 or --no-verify
 make pin-base-images # Re-pin Dockerfile base-image digests (+ .docker-digests)
 make docker-up       # Start PostgreSQL + PgBouncer + Valkey + floci (Docker required)
 make docker-down     # Stop containers
@@ -70,6 +71,19 @@ go test ./test/postgres/... -run TestRLSPolicyEnforcement -v
 **Testcontainers note:** Postgres and Valkey integration tests spin up real containers via `testcontainers-go`. Docker must be running. Pass `-short` to skip integration tests without Docker.
 
 **Tool directive note:** `golangci-lint` and `swag` are declared as `tool` entries in `go.mod` and invoked via `go tool <name>`. They do not need to be installed separately.
+
+## Claude Code configuration
+
+`.claude/settings.json` wires two hooks on every `Edit|Write|MultiEdit`:
+
+- **PreToolUse — `guard-invariants.sh`**: blocks nine classes of edit that CI would reject: `.env` edits, modifying a migration already on `origin/main`, session-level RLS GUC, direct `database/sql`/pgxpool construction, SQS/SNS SDK outside `cmd/server/main.go`, `outbox.Enqueue*` outside `eventbus/publisher.go`, `internal/core/*` importing adapters, `"additionalProperties": false` in `internal/eventschema/*.json`, and `DisallowUnknownFields`/`sonic.ConfigStrict` in consumer code.
+- **PostToolUse — `gofmt.sh`**: runs `gofmt -w` on every edited `.go` file so `make fmt-check` never fails on Claude's edits.
+
+`.claude/` also contains:
+- `hooks/` — the shell scripts above (`guard-invariants.sh`, `gofmt.sh`)
+- `skills/preflight/` — `/preflight` skill: runs `fmt-check → vet → lint → arch-lint → metrics-lint` in CI order, stops on first failure
+- `agents/arch-reviewer.md` — checks Go file changes against `.go-arch-lint.yml` layer rules
+- `agents/schema-auditor.md` — audits AsyncAPI/JSON schema changes for backward-compatibility and Glue registration impact
 
 ## Architecture
 

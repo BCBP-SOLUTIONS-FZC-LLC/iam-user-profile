@@ -652,7 +652,7 @@ These run independently of the HTTP path and are worth knowing about when integr
 ### Setup
 
 ```bash
-make setup    # copies .env-example → .env and installs .githooks/pre-commit (run once before anything else)
+make setup    # copies .env-example → .env and installs .githooks/pre-commit and .githooks/pre-push (run once before anything else)
 make tidy     # go mod tidy
 make docker-up  # start PostgreSQL + PgBouncer + Valkey + floci + floci-ui via docker-compose
 ```
@@ -661,7 +661,7 @@ make docker-up  # start PostgreSQL + PgBouncer + Valkey + floci + floci-ui via d
 
 | Command | Description |
 |---------|-------------|
-| `make setup` | Copy `.env-example` → `.env` and install `.githooks/pre-commit` |
+| `make setup` | Copy `.env-example` → `.env` and install `.githooks/pre-commit` and `.githooks/pre-push` |
 | `make tidy` | `go mod tidy` |
 | `make fmt` | `go fmt ./...` |
 | `make fmt-check` | Verify formatting without modifying files (mirrors CI) |
@@ -684,7 +684,8 @@ make docker-up  # start PostgreSQL + PgBouncer + Valkey + floci + floci-ui via d
 | `make cover-func` | Per-function coverage summary (terminal) |
 | `make swag` | Regenerate Swagger docs from handler annotations → `docs/swagger/` |
 | `make swag-check` | Fail if regenerating Swagger docs would change `docs/swagger/` |
-| `make install-hooks` | Install local git hooks (`.githooks/` → `.git/hooks/`); also run by `make setup` |
+| `make install-hooks` | Install `.githooks/pre-commit` and `.githooks/pre-push` into `.git/hooks/`; also run by `make setup` |
+| `make trivy` | Build the Docker image (`linux/amd64`) and scan it for CRITICAL/HIGH/UNKNOWN CVEs with fixes using Trivy — mirrors the `ci.yml` gate. Requires `trivy` (`brew install trivy`) and Docker. Suppress a specific CVE by adding it to `.trivyignore` with an expiry date and a comment. Skip once with `SKIP_TRIVY=1 git push` or `git push --no-verify` |
 | `make ci` | `tidy` + `fmt-check` + `vet` + `lint` + `arch-lint` + `metrics-lint` + `test-ci` + `build` (full pipeline) |
 | `make docker-up` | Start PostgreSQL + PgBouncer + Valkey + floci + floci-ui |
 | `make docker-down` | Stop containers |
@@ -699,6 +700,19 @@ make docker-up  # start PostgreSQL + PgBouncer + Valkey + floci + floci-ui via d
 | `make schema-register` | Register the produced schemas (PascalCase staged copy) to Glue (requires `GLUE_REGISTRY_NAME`) |
 | `make schema-verify` | Pre-deploy check that every produced schema definition is registered and `AVAILABLE` — the same lookup the pod runs at startup |
 | `make schema-prune` | Dry-run: list orphaned Glue schemas; add `EXECUTE=true` to delete |
+
+### Pre-push hook (CVE scanning)
+
+`.githooks/pre-push` runs `make trivy` before every push — a Trivy CVE scan that fails on CRITICAL/HIGH/UNKNOWN vulnerabilities with a fix available. `.trivyignore` suppresses known accepted CVEs (each entry must carry an expiry date and a justification comment).
+
+Skip the scan when needed:
+
+```bash
+SKIP_TRIVY=1 git push          # skip via env var
+git push --no-verify           # skip via git flag
+```
+
+A push that only deletes remote refs (no commits) skips the scan automatically. If Docker is not running the hook exits with an error — start Docker or skip with one of the methods above.
 
 ### Database migrations
 
