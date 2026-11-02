@@ -164,7 +164,7 @@ func (h *AvailabilityHandler) InternalPutAvailability(c *gin.Context) {
 // @Description  Clears only the delegate_user_id field on the user's availability record. Status, OOO window, and note are preserved. Idempotent — safe to retry.
 // @Tags         Internal
 // @Param        id           path      string  true   "User UUID"  format(uuid)
-// @Param        delegate_id  query     string  false  "Clear only if the pointer still names this delegate (the ended delegation's); omit to clear unconditionally"  format(uuid)
+// @Param        delegate_user_id  query     string  false  "Clear only if the pointer still names this delegate (the ended delegation's); omit to clear unconditionally"  format(uuid)
 // @Success      204  "No Content"
 // @Failure      400  {object}  ProblemDetails
 // @Failure      403  {object}  ProblemDetails  "caller lacks the iam-system role"
@@ -192,14 +192,14 @@ func (h *AvailabilityHandler) InternalDeleteDelegatePointer(c *gin.Context) {
 		return
 	}
 
-	// Optional ?delegate_id= makes the clear conditional, like the
+	// Optional ?delegate_user_id= makes the clear conditional, like the
 	// DelegationEnded consumer's: if delegation A's late clear arrives after
 	// delegation B set a new pointer, B's pointer is left alone.
 	var endedDelegate *uuid.UUID
-	if raw := c.Query("delegate_id"); raw != "" {
+	if raw := c.Query("delegate_user_id"); raw != "" {
 		id, err := uuid.Parse(raw)
 		if err != nil {
-			abortWithDomainError(c, typeInvalidID, "invalid delegate_id")
+			abortWithDomainError(c, typeInvalidID, "invalid delegate_user_id")
 			return
 		}
 		endedDelegate = &id

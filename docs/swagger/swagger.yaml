@@ -921,7 +921,7 @@ paths:
           delegation's); omit to clear unconditionally
         format: uuid
         in: query
-        name: delegate_id
+        name: delegate_user_id
         type: string
       responses:
         "204":

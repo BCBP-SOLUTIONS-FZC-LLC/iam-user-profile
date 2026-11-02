@@ -521,7 +521,7 @@ const docTemplate = `{
                         "type": "string",
                         "format": "uuid",
                         "description": "Clear only if the pointer still names this delegate (the ended delegation's); omit to clear unconditionally",
-                        "name": "delegate_id",
+                        "name": "delegate_user_id",
                         "in": "query"
                     }
                 ],
