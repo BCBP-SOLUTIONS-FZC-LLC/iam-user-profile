@@ -2,6 +2,9 @@ package glueformat_test
 
 import (
 	"context"
+	"encoding/base64"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -9,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/glueformat"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
 )
 
@@ -58,4 +62,48 @@ func TestPrependHeader_StripHeader_RoundTrip(t *testing.T) {
 	decoded, err := glueformat.StripHeader(encoded)
 	require.NoError(t, err)
 	assert.Equal(t, payload, []byte(decoded))
+}
+
+// TestGoldenUserAvailabilityChangedGlueFrame_RoundTrip pins the cross-service
+// wire contract: the golden Glue-framed fixture produced by
+// fixtures.GoldenUserAvailabilityChangedGlueFrame decodes back to the
+// canonical OOO payload via both our StripHeader and platform-events'
+// GlueDecodeCodec (the codec the Workflow service consumer uses).
+func TestGoldenUserAvailabilityChangedGlueFrame_RoundTrip(t *testing.T) {
+	frame := fixtures.GoldenUserAvailabilityChangedGlueFrame(fixtures.GoldenSchemaVersionID)
+
+	require.GreaterOrEqual(t, len(frame), glueformat.HeaderSize)
+	assert.Equal(t, glueformat.HeaderVersion, frame[0], "Glue magic byte must be 0x03")
+	assert.Equal(t, glueformat.NoCompression, frame[1], "compression byte must be 0x00")
+
+	// Strip with our glueformat package
+	stripped, err := glueformat.StripHeader(frame)
+	require.NoError(t, err)
+
+	// Strip with platform-events' GlueDecodeCodec (what the Workflow consumer uses)
+	decoded, err := (events.GlueDecodeCodec{}).Decode(context.Background(), "any", frame)
+	require.NoError(t, err)
+	assert.Equal(t, []byte(stripped), []byte(decoded), "both decoders must strip the same bytes")
+
+	// Stripped payload must match the canonical golden JSON
+	assert.Equal(t, []byte(fixtures.GoldenUserAvailabilityChangedPayloadJSON()), []byte(stripped))
+}
+
+// TestGoldenUserAvailabilityChangedGlueFrame_MatchesTestdata ensures the
+// testdata/golden_user_availability_changed_ooo_glue_frame.b64 file never
+// drifts from what GoldenUserAvailabilityChangedGlueFrame produces. If this
+// fails, regenerate with:
+//
+//	go run test/fixtures/gen_golden_frame/main.go > \
+//	  test/fixtures/testdata/golden_user_availability_changed_ooo_glue_frame.b64
+func TestGoldenUserAvailabilityChangedGlueFrame_MatchesTestdata(t *testing.T) {
+	raw, err := os.ReadFile("../../fixtures/testdata/golden_user_availability_changed_ooo_glue_frame.b64")
+	require.NoError(t, err)
+
+	fromFile, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	require.NoError(t, err)
+
+	live := fixtures.GoldenUserAvailabilityChangedGlueFrame(fixtures.GoldenSchemaVersionID)
+	assert.Equal(t, fromFile, live,
+		"testdata b64 file is stale — regenerate it from GoldenUserAvailabilityChangedGlueFrame(GoldenSchemaVersionID)")
 }
