@@ -32,10 +32,6 @@ DLA-4845-1 exp:2026-11-21
 # :nonroot digest (sha256:afa5c872…) still ships tzdata 2026b. Remove this
 # entry and re-pin once distroless ships tzdata >= 2026e.
 DLA-4854-1 exp:2026-11-30
-# DLA-4867-1: tzdata 2026f — same upstream pattern as DLA-4854-1.
-# distroless/static-debian12:nonroot has not yet shipped tzdata 2026f.
-# Remove once distroless ships tzdata >= 2026f and the image is re-pinned.
-DLA-4867-1 exp:2026-11-30
 
 # CVE-2026-78661 / CVE-2026-97045: golang.org/x/net — raw-text HTML rendering
 # vulnerabilities in the x/net/html package.
