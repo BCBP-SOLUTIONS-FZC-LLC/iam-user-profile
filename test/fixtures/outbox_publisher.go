@@ -6,13 +6,13 @@ import (
 	"errors"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
-	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/txcontext"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/outbox"
 )
 
 // OutboxPublisher is a test-only helper that enqueues domain events into the
-// transactional outbox on the transaction attached to ctx (via port.WithTx /
+// transactional outbox on the transaction attached to ctx (via txcontext.WithTx /
 // TxRunner) WITHOUT JSON Schema validation. Production composition MUST use
 // eventbus.Publisher (ValidatingCodec → outbox.Enqueue) — this helper exists
 // only so integration tests can exercise the outbox path without compiling
@@ -29,9 +29,9 @@ func NewOutboxPublisher(source string) *OutboxPublisher {
 }
 
 // Enqueue marshals the event payload and inserts it into outbox_events on the
-// pgcommon transaction stored in ctx via port.WithTx.
+// pgcommon transaction stored in ctx via txcontext.WithTx.
 func (p *OutboxPublisher) Enqueue(ctx context.Context, event *domain.DomainEvent) error {
-	tx, ok := port.TxFromContext(ctx)
+	tx, ok := txcontext.TxFromContext(ctx)
 	if !ok {
 		return errors.New("event enqueue requires an open RunInTx transaction")
 	}

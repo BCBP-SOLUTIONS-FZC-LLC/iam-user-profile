@@ -283,7 +283,9 @@ func main() {
 	}
 
 	// 7. Repositories and services
-	if n, err := strconv.Atoi(os.Getenv("CACHE_TTL_SECONDS")); err == nil && n > 0 {
+	validateCacheTTL()
+	if s := os.Getenv("CACHE_TTL_SECONDS"); s != "" {
+		n, _ := strconv.Atoi(s) // already validated above
 		service.CacheBaseTTL = time.Duration(n) * time.Second
 	}
 	// LLD §4.4: attach sysPool to the two repositories that run cross-tenant
@@ -415,14 +417,22 @@ func main() {
 		}
 	}()
 	processedEventsTTL := 8 * 24 * time.Hour
-	if n, err := strconv.Atoi(os.Getenv("PROCESSED_EVENTS_TTL_DAYS")); err == nil && n > 0 {
-		processedEventsTTL = time.Duration(n) * 24 * time.Hour
+	if s := os.Getenv("PROCESSED_EVENTS_TTL_DAYS"); s != "" {
+		if n, err := strconv.Atoi(s); err != nil || n <= 0 {
+			log.Warn("PROCESSED_EVENTS_TTL_DAYS is not a positive integer; using default 8 days", map[string]interface{}{"value": s})
+		} else {
+			processedEventsTTL = time.Duration(n) * 24 * time.Hour
+		}
 	}
 	// Outbox prune retention is independent of the consumer dedup ledger
 	// (matches iam-org-membership OUTBOX_RETENTION_DAYS → PrunePublished).
 	outboxRetention := 8 * 24 * time.Hour
-	if n, err := strconv.Atoi(os.Getenv("OUTBOX_RETENTION_DAYS")); err == nil && n > 0 {
-		outboxRetention = time.Duration(n) * 24 * time.Hour
+	if s := os.Getenv("OUTBOX_RETENTION_DAYS"); s != "" {
+		if n, err := strconv.Atoi(s); err != nil || n <= 0 {
+			log.Warn("OUTBOX_RETENTION_DAYS is not a positive integer; using default 8 days", map[string]interface{}{"value": s})
+		} else {
+			outboxRetention = time.Duration(n) * 24 * time.Hour
+		}
 	}
 	go runOOOSweep(ctx, availSvc, log)
 	sweeper := pgadapter.NewMaintenanceSweeper(pool).WithSysPool(sysPool)
@@ -605,8 +615,10 @@ func main() {
 	cancelBackgroundWork()
 
 	// 4. Drain SQS consumers — wait for any in-flight handlers to finish.
-	//    In parallel: each waits up to SQS_DRAIN_TIMEOUT, and run one after
-	//    the other they would take 2× that out of the grace period.
+	//    Both Stop() calls run in parallel; each internally honours
+	//    SQS_DRAIN_TIMEOUT via events.WithDrainTimeout. The outer select adds a
+	//    hard ceiling so a deadlocked handler (e.g. waiting on a DB that's
+	//    already draining) cannot block pod shutdown past the grace period budget.
 	var consumersStopped sync.WaitGroup
 	for name, c := range map[string]events.Consumer{"SQS consumer": sqsConsumer, "delegation events consumer": delegationConsumer} {
 		consumersStopped.Go(func() {
@@ -615,7 +627,21 @@ func main() {
 			}
 		})
 	}
-	consumersStopped.Wait()
+	sqsDrainBudget := 10 * time.Second // matches the grace-period budget comment below
+	if s := os.Getenv("SQS_DRAIN_TIMEOUT"); s != "" {
+		if d, err := time.ParseDuration(s); err != nil || d <= 0 {
+			log.Warn("SQS_DRAIN_TIMEOUT is not a valid positive duration; using default 10s", map[string]interface{}{"value": s})
+		} else {
+			sqsDrainBudget = d + 2*time.Second // small buffer above Stop()'s own timeout
+		}
+	}
+	consumerStopDone := make(chan struct{})
+	go func() { consumersStopped.Wait(); close(consumerStopDone) }()
+	select {
+	case <-consumerStopDone:
+	case <-time.After(sqsDrainBudget):
+		log.Warn("SQS consumer drain timed out; proceeding with shutdown", nil)
+	}
 
 	// 5. Close Valkey client — drains the connection pool after all cache reads
 	//    from in-flight requests have completed (HTTP server already shut down).
@@ -696,6 +722,21 @@ var ragHTTPClient = &http.Client{
 	},
 }
 
+// validateCacheTTL panics at startup when CACHE_TTL_SECONDS is set to a value
+// outside the allowed range [60, 3600]. An unset variable is a no-op (the
+// default from service.CacheBaseTTL is used). Extracted so env_test.go can
+// call it without starting the full server.
+func validateCacheTTL() {
+	s := os.Getenv("CACHE_TTL_SECONDS")
+	if s == "" {
+		return
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 60 || n > 3600 {
+		panic(fmt.Sprintf("CACHE_TTL_SECONDS must be an integer between 60 and 3600, got %q", s))
+	}
+}
+
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -708,7 +749,9 @@ func startModelFetcher(ctx context.Context, log port.Logger) func() []string {
 
 	pollInterval := 5 * time.Minute
 	if s := os.Getenv("RAG_MODELS_CACHE_TTL"); s != "" {
-		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+		if d, err := time.ParseDuration(s); err != nil || d <= 0 {
+			log.Warn("RAG_MODELS_CACHE_TTL is not a valid positive duration; using default 5m", map[string]interface{}{"value": s})
+		} else {
 			pollInterval = d
 		}
 	}
@@ -880,6 +923,20 @@ func validateRequiredEnv(appEnv string) {
 		}
 		if mode := os.Getenv("PG_SSLMODE"); mode != "" && !tlsSSLModes[mode] {
 			missing = append(missing, "PG_SSLMODE: must be require, verify-ca or verify-full in production/staging — got "+mode)
+		}
+	}
+
+	// AWS_REGION must be a valid AWS region name. An invalid value is not caught
+	// at startup by the SDK (it defaults silently) but causes all AWS API calls
+	// to route to the wrong endpoint, producing confusing runtime failures.
+	if region := os.Getenv("AWS_REGION"); region != "" {
+		// AWS regions follow the pattern <geo>-<direction>-<number>, e.g. ap-south-1.
+		if !strings.HasPrefix(region, "us-") && !strings.HasPrefix(region, "eu-") &&
+			!strings.HasPrefix(region, "ap-") && !strings.HasPrefix(region, "ca-") &&
+			!strings.HasPrefix(region, "sa-") && !strings.HasPrefix(region, "af-") &&
+			!strings.HasPrefix(region, "me-") && !strings.HasPrefix(region, "il-") &&
+			!strings.HasPrefix(region, "mx-") {
+			missing = append(missing, fmt.Sprintf("AWS_REGION: %q does not look like a valid AWS region (expected prefix like us-, eu-, ap-)", region))
 		}
 	}
 

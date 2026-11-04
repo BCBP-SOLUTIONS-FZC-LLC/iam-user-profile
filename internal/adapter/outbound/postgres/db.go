@@ -8,8 +8,8 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/txcontext"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
-	"github.com/jackc/pgx/v5"
 )
 
 // DSNFromEnv builds a PostgreSQL connection URL for the application pool by
@@ -136,8 +136,8 @@ var writeRetryOpts = pgcommon.RetryOptions{
 // unchanged for service-layer classification. Contended writes retry via
 // pgcommon.RunInTxWithRetryOpts on deadlock / serialization failure.
 func (r *TxRunner) RunInTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	return wrapConnErr(pgcommon.RunInTxWithRetryOpts(ctx, r.pool, pgx.TxOptions{}, writeRetryOpts, func(ctx context.Context, tx pgx.Tx) error {
-		txCtx := WithTx(ctx, tx)
+	return wrapConnErr(pgcommon.RunInTxWithRetryOpts(ctx, r.pool, pgcommon.TxOptions{}, writeRetryOpts, func(ctx context.Context, tx pgcommon.Tx) error {
+		txCtx := txcontext.WithTx(ctx, tx)
 		if r.events != nil {
 			txCtx = port.WithEventPublisher(txCtx, r.events)
 		}
@@ -145,25 +145,25 @@ func (r *TxRunner) RunInTx(ctx context.Context, fn func(ctx context.Context) err
 	}))
 }
 
-// WithTx re-exports port.WithTx for existing call sites in this package.
-func WithTx(ctx context.Context, tx pgx.Tx) context.Context {
-	return port.WithTx(ctx, tx)
+// WithTx stores tx in ctx via pkg/txcontext so repository helpers and
+// EventPublisher.Enqueue join the same pgcommon transaction.
+func WithTx(ctx context.Context, tx pgcommon.Tx) context.Context {
+	return txcontext.WithTx(ctx, tx)
 }
 
-// TxFromContext re-exports port.TxFromContext for existing call sites in
-// this package's tests. New code should call port.TxFromContext directly.
-func TxFromContext(ctx context.Context) (pgx.Tx, bool) {
-	return port.TxFromContext(ctx)
+// TxFromContext retrieves the active pgcommon.Tx set by WithTx, if any.
+func TxFromContext(ctx context.Context) (pgcommon.Tx, bool) {
+	return txcontext.TxFromContext(ctx)
 }
 
 // withPool runs fn inside a transaction, joining an existing one if present
 // in ctx. Used by repository helpers so a read outside a service tx still
 // binds RLS via pgcommon.RunInTx's checkout hook.
-func withPool(ctx context.Context, pool *pgcommon.Pool, fn func(pgx.Tx) error) error {
-	if tx, ok := TxFromContext(ctx); ok {
+func withPool(ctx context.Context, pool *pgcommon.Pool, fn func(pgcommon.Tx) error) error {
+	if tx, ok := txcontext.TxFromContext(ctx); ok {
 		return wrapConnErr(fn(tx))
 	}
-	return wrapConnErr(pgcommon.RunInTx(ctx, pool, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+	return wrapConnErr(pgcommon.RunInTx(ctx, pool, pgcommon.TxOptions{}, func(ctx context.Context, tx pgcommon.Tx) error {
 		return fn(tx)
 	}))
 }
@@ -209,15 +209,9 @@ func isDBUnavailable(err error) bool {
 }
 
 // isNoRows reports whether err is the pgx "no rows" sentinel.
-//
-// pgcommon does not re-export pgx.ErrNoRows, so this thin wrapper
-// lives here to keep the pgx import confined to the postgres adapter package.
-// No code outside internal/adapter/outbound/postgres/ should import pgx
-// directly; call sites within this package use isNoRows instead of
-// errors.Is(err, pgx.ErrNoRows) so the pgx dependency boundary is visible
-// in one place.
+// pgcommon.ErrNoRows aliases pgx.ErrNoRows so this package needs no pgx import.
 func isNoRows(err error) bool {
-	return errors.Is(err, pgx.ErrNoRows)
+	return errors.Is(err, pgcommon.ErrNoRows)
 }
 
 // RolePosture is how the role a pool connects as relates to row-level
@@ -241,7 +235,7 @@ func (p RolePosture) BypassesRLS() bool { return p.Superuser || p.BypassRLS }
 // see zero rows). cmd/server and cmd/reconciler check both at startup.
 func PoolRolePosture(ctx context.Context, pool *pgcommon.Pool) (RolePosture, error) {
 	var p RolePosture
-	err := wrapConnErr(pgcommon.RunInTx(ctx, pool, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(ctx context.Context, tx pgx.Tx) error {
+	err := wrapConnErr(pgcommon.RunInTx(ctx, pool, pgcommon.TxOptions{AccessMode: "READ ONLY"}, func(ctx context.Context, tx pgcommon.Tx) error {
 		return tx.QueryRow(ctx,
 			`SELECT current_user, rolsuper, rolbypassrls,
 			        CASE WHEN to_regclass('public.users') IS NULL THEN true

@@ -69,6 +69,12 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 	if contextDocs == nil {
 		contextDocs = []string{}
 	}
+	// Default to an empty map so JSON serialises as {} rather than null.
+	// Downstream LLM services expect a map and may panic on a JSON null.
+	creds := user.Credentials
+	if creds == nil {
+		creds = map[string]string{}
+	}
 
 	lc := &domain.LLMContext{
 		UserID:             userID,
@@ -77,7 +83,7 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 		JobTitle:           user.JobTitle,
 		Timezone:           user.Timezone,
 		Locale:             user.Locale,
-		Credentials:        user.Credentials,
+		Credentials:        creds,
 		PreferredModel:     llmPrefs.PreferredModel,
 		WritingTone:        llmPrefs.WritingTone,
 		Templates:          templates,

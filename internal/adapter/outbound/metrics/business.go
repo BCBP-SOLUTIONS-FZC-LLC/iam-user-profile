@@ -41,79 +41,79 @@ import (
 var (
 	// UsersProvisioned counts successful user profile creations (both full Provision
 	// and lazy EnsureSelfProvisioned paths).
-	UsersProvisioned *prometheus.CounterVec
+	UsersProvisioned *gincommon.CounterVec
 
 	// UsersDeleted counts successful GDPR soft-deletions.
-	UsersDeleted *prometheus.CounterVec
+	UsersDeleted *gincommon.CounterVec
 
 	// AvailabilityChanges counts successful availability status updates, labelled
 	// by the new status so you can track OOO load independently.
-	AvailabilityChanges *prometheus.CounterVec
+	AvailabilityChanges *gincommon.CounterVec
 
 	// SignaturesUploaded counts successful signature confirmation calls.
-	SignaturesUploaded *prometheus.CounterVec
+	SignaturesUploaded *gincommon.CounterVec
 
 	// SignaturesDeleted counts successful signature deletion calls.
-	SignaturesDeleted *prometheus.CounterVec
+	SignaturesDeleted *gincommon.CounterVec
 
 	// StaleIdpSyncSkipped counts IdP-sourced PATCHes rejected by the recency guard
 	// because event_time <= users.last_idp_sync_at. Non-zero rates indicate
 	// webhook reordering or clock skew (LLD §11.2, §8.8.16).
-	StaleIdpSyncSkipped *prometheus.CounterVec
+	StaleIdpSyncSkipped *gincommon.CounterVec
 
 	// ProvisionalUsersStale gauges the number of provisional user rows whose
 	// last_idp_sync_at is older than the freshness threshold. Emitted by the
 	// stale-provisional CronJob (LLD §11.2).
-	ProvisionalUsersStale prometheus.Gauge
+	ProvisionalUsersStale gincommon.Gauge
 
 	// SignatureErasurePending gauges the current count of users with
 	// signature_erasure_pending = true (LLD §11.2).
-	SignatureErasurePending prometheus.Gauge
+	SignatureErasurePending gincommon.Gauge
 
 	// SignatureErasurePendingStale gauges users whose erasure has been pending
 	// for longer than the LLD §11.1 SLA (default 15m). Non-zero on a stable
 	// alert window is a stronger operator signal than the raw pending count —
 	// it means the reconciler cannot make progress. Populated by the
 	// long-running server pods so it survives CronJob pod turnover.
-	SignatureErasurePendingStale prometheus.Gauge
+	SignatureErasurePendingStale gincommon.Gauge
 
 	// SignatureErasureFailed counts erasure reconciler attempts that raised an
 	// unexpected error while deleting the S3 object versions (LLD §11.2).
 	// Labelled by error_reason so operators can distinguish AWS-side failures
 	// (IAM misconfig, replica unavailable) from DB-side ones (RLS misconfig).
-	SignatureErasureFailed *prometheus.CounterVec
+	SignatureErasureFailed *gincommon.CounterVec
 
 	// RLSViolations counts audit rows written by rls_violation_log, exported by
 	// a periodic scrape of the audit table (LLD §11.2). Labelled by
 	// violation_type so alerts can page on cross_tenant_access separately from
 	// warn-level missing_or_invalid_guc. Tier 2, registry-shared across IAM
 	// services; record through AddRLSViolations.
-	RLSViolations *prometheus.CounterVec
+	RLSViolations *gincommon.CounterVec
 
 	// ProcessedEventsDuplicates counts SQS redeliveries filtered by the
 	// processed_events ledger (IDEMP-4), by consumer. Authoritative until
 	// platform_duplicate_messages_total (Proposed) is ratified.
-	ProcessedEventsDuplicates *prometheus.CounterVec
+	ProcessedEventsDuplicates *gincommon.CounterVec
 
 	// UnknownEventAcknowledged counts inbound events with no registered
 	// handler — acked forward-compat so new event types do not wedge the queue.
-	UnknownEventAcknowledged *prometheus.CounterVec
+	UnknownEventAcknowledged *gincommon.CounterVec
 
 	// ── Tier 1 (platform_*) ────────────────────────────────────────────────────
 
 	// DuplicateMessages is platform_duplicate_messages_total{queue,event_type}
 	// (registry-shared, Proposed). platform-events' inbox increments it on a
 	// duplicate delivery; this package only holds the shared collector.
-	DuplicateMessages *prometheus.CounterVec
+	DuplicateMessages *gincommon.CounterVec
 
 	// CacheHits counts successful Valkey reads (live entry found), labelled by
 	// operation (key-prefix: user, llmctx, sig, llmprefs, notif).
-	CacheHits *prometheus.CounterVec
+	CacheHits *gincommon.CounterVec
 
 	// CacheMisses counts Valkey reads that found nothing (cache miss or
 	// tombstone), labelled by operation. rate(hits)/rate(hits+misses) gives the
 	// hit ratio per operation.
-	CacheMisses *prometheus.CounterVec
+	CacheMisses *gincommon.CounterVec
 )
 
 // ObservabilityDomain is the `domain` const label value of every metric this

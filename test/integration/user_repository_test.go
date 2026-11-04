@@ -705,6 +705,65 @@ func TestUserRepository_UpsertPrimaryEmail_UserEmailsTableMissing(t *testing.T) 
 	require.Error(t, err, "must fail when user_emails table does not exist")
 }
 
+// TestUserRepository_Update_ConcurrentVersionConflict verifies that when two
+// goroutines race to update the same user record using the same record_version,
+// exactly one succeeds and the other receives ErrVersionConflict (409). This
+// exercises the compare-and-swap semantics in Update's WHERE record_version = $N
+// clause at the real Postgres level — unit tests cannot cover this because they
+// use mock repositories.
+func TestUserRepository_Update_ConcurrentVersionConflict(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUser(ctx, t, rawPool, tenantID, userID, "concurrent@example.com")
+
+	repo := pgadapter.NewUserRepository(pool)
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+
+	// Read initial state — both goroutines will use this same record_version.
+	initial, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err)
+	version := initial.RecordVersion
+
+	type result struct{ err error }
+	ch := make(chan result, 2)
+
+	// Both goroutines submit an update with the same record_version.
+	// The DB's UPDATE WHERE record_version=N ensures only one can win.
+	for _, name := range []string{"Goroutine-A", "Goroutine-B"} {
+		go func(displayName string) {
+			u := *initial
+			u.DisplayName = displayName
+			err := repo.Update(appCtx, &u, &version)
+			ch <- result{err: err}
+		}(name)
+	}
+
+	r1, r2 := <-ch, <-ch
+	errs := []error{r1.err, r2.err}
+
+	successes := 0
+	conflicts := 0
+	for _, e := range errs {
+		if e == nil {
+			successes++
+		} else if errors.Is(e, domain.ErrVersionConflict) {
+			conflicts++
+		} else {
+			t.Fatalf("unexpected error (not nil and not ErrVersionConflict): %v", e)
+		}
+	}
+	assert.Equal(t, 1, successes, "exactly one goroutine must win the CAS race")
+	assert.Equal(t, 1, conflicts, "exactly one goroutine must receive ErrVersionConflict")
+
+	// The winning update bumped record_version; verify the DB reflects it.
+	updated, err := repo.FindByID(appCtx, tenantID, userID)
+	require.NoError(t, err)
+	assert.Greater(t, updated.RecordVersion, version, "record_version must have been incremented by the winning update")
+}
+
 func seedUser(ctx context.Context, t *testing.T, rawPool *dbseed.Pool, tenantID, userID uuid.UUID, email string) {
 	t.Helper()
 	now := time.Now().UTC()

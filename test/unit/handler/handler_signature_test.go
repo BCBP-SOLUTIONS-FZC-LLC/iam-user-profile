@@ -1653,3 +1653,28 @@ func TestConfirmSignature_SIG12_SmallFile_Passes200(t *testing.T) {
 	assert.True(t, w.Code == http.StatusOK || w.Code == http.StatusCreated,
 		"SIG-12 positive control: small file (<1 MB) must succeed with 200/201, got %d", w.Code)
 }
+
+// TestPresignSignature_UnknownField_Returns400 verifies that PresignSignature
+// uses bindJSONStrict and rejects extra fields with 400, consistent with every
+// other write endpoint in the service.
+func TestPresignSignature_UnknownField_Returns400(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	prefsRepo := fixtures.NewFakePreferencesRepo()
+	cache := fixtures.NewMockCache()
+	txRunner := &fixtures.FakeTxRunner{}
+	userSvc := service.NewUserService(repo, availRepo, prefsRepo, cache, txRunner)
+	h := inboundhttp.NewSignatureHandler(userSvc, &mockObjectStore{}, cache, nopLogger{})
+
+	r := gin.New()
+	r.Use(withRC(userID, tenantID, "tenant_user"))
+	r.POST("/users/:id/signature/presign", h.PresignSignature)
+
+	body := `{"content_type":"image/png","byte_size":1024,"unknown_field":"should_be_rejected"}`
+	w := serveWith(r, http.MethodPost, "/users/"+userID.String()+"/signature/presign", body)
+	assert.Equal(t, http.StatusBadRequest, w.Code,
+		"PresignSignature must reject unknown fields with 400 (bindJSONStrict)")
+}

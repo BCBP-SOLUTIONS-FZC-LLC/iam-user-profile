@@ -7,7 +7,6 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 type PreferencesRepository struct {
@@ -20,7 +19,7 @@ func NewPreferencesRepository(pool *pgcommon.Pool) *PreferencesRepository {
 
 func (r *PreferencesRepository) FindLLMPrefs(ctx context.Context, tenantID, userID uuid.UUID) (*domain.LLMPreferences, error) {
 	var p domain.LLMPreferences
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		row := tx.QueryRow(ctx, `
 			SELECT user_id, tenant_id, preferred_model, writing_tone,
 			       templates, context_documents, record_version, updated_at
@@ -65,7 +64,7 @@ func (r *PreferencesRepository) UpsertLLMPrefs(ctx context.Context, p *domain.LL
 	if p.WritingTone != "" {
 		writingTone = &p.WritingTone
 	}
-	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	return withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		if expectedVersion != nil {
 			result, err := tx.Exec(ctx, `
 				INSERT INTO user_llm_preferences (user_id, tenant_id, preferred_model, writing_tone, templates, context_documents)
@@ -103,7 +102,7 @@ func (r *PreferencesRepository) UpsertLLMPrefs(ctx context.Context, p *domain.LL
 
 func (r *PreferencesRepository) FindNotifPrefs(ctx context.Context, tenantID, userID uuid.UUID) ([]*domain.NotificationPreference, error) {
 	var prefs []*domain.NotificationPreference
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT user_id, tenant_id, event_type, channels, urgency_threshold,
 			       record_version, deleted_at, created_at, updated_at
@@ -135,7 +134,7 @@ func (r *PreferencesRepository) FindNotifPrefs(ctx context.Context, tenantID, us
 }
 
 func (r *PreferencesRepository) ReplaceNotifPrefs(ctx context.Context, tenantID, userID uuid.UUID, prefs []*domain.NotificationPreference) error {
-	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	return withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		if _, err := tx.Exec(ctx,
 			`DELETE FROM user_notification_preferences WHERE user_id = $1 AND tenant_id = $2`,
 			userID, tenantID,

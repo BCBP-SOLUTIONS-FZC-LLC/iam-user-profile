@@ -17,6 +17,7 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/txcontext"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/outbox"
 )
@@ -76,7 +77,7 @@ func (p *Publisher) Enqueue(ctx context.Context, event *domain.DomainEvent) erro
 	}
 	opts = append(opts, traceEnvelopeOpts(ctx)...)
 	env := events.NewEnvelope(event.Type, p.source, json.RawMessage(raw), opts...)
-	tx, ok := port.TxFromContext(ctx)
+	tx, ok := txcontext.TxFromContext(ctx)
 	if !ok {
 		return errors.New("event enqueue requires an open RunInTx transaction")
 	}

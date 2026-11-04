@@ -8,6 +8,54 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — production-readiness hardening round 2 (2026-11-04, LLD rev 0.73)
+
+**Platform library wiring audited and completed:**
+
+- **All logs/metrics/traces → `platform-gincommon/v2` exclusively.** Confirmed: `otel.Tracer()` (global OTEL tracer) replaced by `gincommon.NewTracer()` in `internal/adapter/outbound/eventbus/codec.go` and `internal/adapter/outbound/s3/object_store.go`; all metric variable types changed from `*prometheus.CounterVec`/`prometheus.Gauge` to `*gincommon.CounterVec`/`gincommon.Gauge` in `metrics/business.go`. No production code now accesses the global OTEL `TracerProvider` or constructs bare `prometheus.*Vec` types.
+- **All DB connections/config/operations → `platform-pgcommon/v2` exclusively.** `pgx/v5` removed from `internal/core/port/tx_runner.go` (architecture violation — `port` may not import vendor packages other than those transitively allowed). All repository files now use `pgcommon.Tx`, `pgcommon.TxOptions`, `pgcommon.ErrNoRows` (type aliases added in pgcommon v2.0.2) instead of importing `pgx/v5` directly.
+- **All events/outbox/dedup → `platform-events/v2` exclusively.** Full audit confirmed: no raw SNS publishes, no raw SQS polling, no manual `INSERT INTO processed_events`, no raw `DELETE FROM outbox_events` anywhere in production code.
+- **`pkg/txcontext` — new package** (`pkg/txcontext/txcontext.go`): carries the active `pgcommon.Tx` in context via `WithTx`/`TxFromContext`. Replaces `port.WithTx`/`port.TxFromContext` (which required a `pgx/v5` import in the core layer). Both the postgres adapter (transaction creator) and the eventbus adapter (outbox enqueuer) import `pkg/txcontext` to coordinate without depending on each other — `adapters_outbound` components may not depend on each other per `go-arch-lint`. `txcontext` added to both `adapters_outbound` and `adapters_inbound` allowlists in `.go-arch-lint.yml`.
+
+**Security and input validation:**
+
+- **`bindJSONStrict` applied to `PresignSignature` and `ConfirmSignature`** (`internal/adapter/inbound/http/signature_handler.go` lines 85, 156): these two endpoints were using `c.ShouldBindJSON` while every other write endpoint used `bindJSONStrict`. Unknown fields in the request body now return 400. Owner-only design intent (presign/confirm restricted to self, delete allowed for admins) explicitly documented in code comments.
+- **`CACHE_TTL_SECONDS` validated at startup** (`cmd/server/main.go`): value must be an integer 60–3600; values outside this range or non-integer strings now panic at startup with a clear message, matching the pattern already used by `S3_PRESIGN_EXPIRY_SECONDS`. Extracted into `validateCacheTTL()` function so `cmd/server/env_test.go` can test it.
+- **`AWS_REGION` format validated at startup**: values that don't start with a known AWS geo prefix (`us-`, `eu-`, `ap-`, `ca-`, `sa-`, `af-`, `me-`, `il-`, `mx-`) now panic at startup.
+- **Duration env vars log warnings on parse failure** (previously silent): `PROCESSED_EVENTS_TTL_DAYS`, `OUTBOX_RETENTION_DAYS`, `SQS_DRAIN_TIMEOUT`, `RAG_MODELS_CACHE_TTL` now log `Warn` with the bad value when they can't be parsed instead of silently using the default.
+
+**Reliability:**
+
+- **Consumer shutdown outer timeout** (`cmd/server/main.go`): `consumersStopped.Wait()` now wrapped in a `select` with a `time.After` guard keyed on `SQS_DRAIN_TIMEOUT` (default 10 s) so a deadlocked handler cannot block pod shutdown indefinitely until Kubernetes force-kills.
+- **LLM context nil credentials** (`internal/core/service/llm_context_service.go`): `user.Credentials == nil` now defaults to `map[string]string{}` before constructing the LLM context, ensuring the JSON response serialises `credentials` as `{}` not `null`. Downstream LLM services expect a JSON object.
+- **`FieldError.Code` platform gap documented** (`internal/adapter/inbound/http/validation.go`): the service generates precise machine-readable codes (`"required"`, `"too_long"`, `"invalid_format"`, etc.) on every validation error, but `problem.FieldError` in platform-gincommon (all versions up to v2.3.0) only has `{Field, Message}` — no `Code` field. Comment added with platform feature request tracking note.
+- **Rate limiting strategy documented** (`internal/adapter/inbound/http/router.go`): comment at the middleware registration point explains the two-tier strategy (application-level limits on batch + presign; Envoy Gateway `BackendTrafficPolicy` for all other endpoints).
+
+**Dependencies updated:**
+
+- `platform-gincommon/v2` v2.1.0 → **v2.3.0** (additive; `pkg/txcontext` now uses its `Tx`/`TxOptions`/`ErrNoRows` type aliases added in v2.0.2; metric registry regenerated to reference v2.3.0)
+- `jackc/pgx/v5` v5.11.0 → **v5.12.0**
+- `aws-sdk-go-v2` v1.47.3 → v1.47.5 (and all 16 AWS sub-packages in lock-step)
+- `go-playground/validator/v10` v10.30.5 → v10.30.6
+- `aws/smithy-go` v1.28.5 → v1.28.8
+- `govulncheck`: **0 vulnerabilities** in production packages; 1 unreachable in a required module (pre-existing suppression)
+
+**Tests added (9 new tests):**
+
+- `TestPresignSignature_UnknownField_Returns400` — verifies `bindJSONStrict` parity with `ConfirmSignature`
+- `TestCacheTTLSeconds_TooLow/TooHigh/NotANumber_Panics`, `_AtLowerBound/AtUpperBound/Unset_DoesNotPanic` (5 tests) — `CACHE_TTL_SECONDS` bounds
+- `TestValidateRequiredEnv_InvalidAWSRegion_Panics`, `_ValidRegion_DoesNotPanic` — `AWS_REGION` format
+- `TestGetLLMContext_NilCredentials_SerializesToEmptyObject` — nil credentials → `{}` in JSON
+- `TestUserRepository_Update_ConcurrentVersionConflict` ← **integration, real Postgres**: two goroutines race with the same `record_version`; exactly one wins, one gets `ErrVersionConflict` — previously only unit-mocked
+- `TestAvailabilityRepository_ResetExpiredOOO_OutboxRowWrittenExactlyOnce` ← **integration, real Postgres**: OOO sweep writes exactly one outbox row per expired user; second call produces zero additional rows
+- `TestInboxHandler_HandlerError_DoesNotMarkProcessed` ← **integration, real Postgres**: handler error does NOT write to `processed_events`; subsequent valid redelivery is not silently skipped
+
+**Documentation:**
+
+- LLD updated to rev 0.73 (library versions, `pgx.Tx`/`pgx.TxOptions` in code examples → `pgcommon.Tx`/`pgcommon.TxOptions`, `CACHE_TTL_SECONDS` and `AWS_REGION` env table notes)
+- README, ARCHITECTURE, `.claude/` files updated: `pkg/txcontext` added to directory tree and arch-lint component list; stale `port.TxFromContext`/`pgx.Tx` references corrected; version numbers bumped
+- `docs/observability/metric-registry.md` regenerated (references platform-gincommon v2.3.0)
+
 ### Security — CVE-2026-78661 / CVE-2026-97045 (golang.org/x/net, 2026-10-28)
 
 - **`golang.org/x/net` v0.61.0 → v0.62.0** (indirect dependency): fixes two HTML-rendering vulnerabilities in `x/net/html`. This service is a JSON REST API and never calls `x/net/html`; `govulncheck` confirms 0 reachable call sites. Both CVEs suppressed in `.trivyignore` (exp: 2026-11-30) as a CI gate fallback until the rebuilt image propagates through the Trivy scan.

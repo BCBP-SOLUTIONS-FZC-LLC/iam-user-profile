@@ -41,6 +41,56 @@ func TestValidateRequiredEnv_ProdPassesWhenComplete(t *testing.T) {
 	assert.NotPanics(t, func() { validateRequiredEnv("prod") })
 }
 
+// ── CACHE_TTL_SECONDS validation ─────────────────────────────────────────────
+
+func TestCacheTTLSeconds_TooLow_Panics(t *testing.T) {
+	t.Setenv("CACHE_TTL_SECONDS", "59")
+	assert.Panics(t, func() {
+		// inline the validated block from main() so this test doesn't start the server
+		validateCacheTTL()
+	})
+}
+
+func TestCacheTTLSeconds_TooHigh_Panics(t *testing.T) {
+	t.Setenv("CACHE_TTL_SECONDS", "3601")
+	assert.Panics(t, func() { validateCacheTTL() })
+}
+
+func TestCacheTTLSeconds_NotANumber_Panics(t *testing.T) {
+	t.Setenv("CACHE_TTL_SECONDS", "five-minutes")
+	assert.Panics(t, func() { validateCacheTTL() })
+}
+
+func TestCacheTTLSeconds_AtLowerBound_DoesNotPanic(t *testing.T) {
+	t.Setenv("CACHE_TTL_SECONDS", "60")
+	assert.NotPanics(t, func() { validateCacheTTL() })
+}
+
+func TestCacheTTLSeconds_AtUpperBound_DoesNotPanic(t *testing.T) {
+	t.Setenv("CACHE_TTL_SECONDS", "3600")
+	assert.NotPanics(t, func() { validateCacheTTL() })
+}
+
+func TestCacheTTLSeconds_Unset_DoesNotPanic(t *testing.T) {
+	t.Setenv("CACHE_TTL_SECONDS", "")
+	assert.NotPanics(t, func() { validateCacheTTL() })
+}
+
+// ── AWS_REGION validation ─────────────────────────────────────────────────────
+
+func TestValidateRequiredEnv_InvalidAWSRegion_Panics(t *testing.T) {
+	setProdEnv(t)
+	t.Setenv("AWS_REGION", "invalid-region")
+	assert.Panics(t, func() { validateRequiredEnv("prod") },
+		"an AWS_REGION that does not start with a known geo prefix must panic")
+}
+
+func TestValidateRequiredEnv_ValidAWSRegion_DoesNotPanic(t *testing.T) {
+	setProdEnv(t)
+	t.Setenv("AWS_REGION", "ap-south-1")
+	assert.NotPanics(t, func() { validateRequiredEnv("prod") })
+}
+
 func setProdEnv(t *testing.T) {
 	t.Helper()
 	for k, v := range map[string]string{

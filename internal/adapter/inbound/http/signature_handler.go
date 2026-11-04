@@ -69,6 +69,11 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 		return
 	}
 
+	// Presign is intentionally owner-only: the signed URL is a bearer credential
+	// for the S3 upload slot. Issuing it to anyone other than the target user
+	// (even a tenant admin) would let a third party intercept the URL and upload
+	// arbitrary content under the user's key. Admins may delete a signature
+	// (DeleteSignature below) but not initiate an upload on behalf of another user.
 	if userID != rc.UserID {
 		abortForbidden(c, "signature upload is owner-only")
 		return
@@ -82,7 +87,7 @@ func (h *SignatureHandler) PresignSignature(c *gin.Context) {
 	}
 
 	var req PresignRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := bindJSONStrict(c, &req); err != nil {
 		abortBindingError(c, err)
 		return
 	}
@@ -147,13 +152,16 @@ func (h *SignatureHandler) ConfirmSignature(c *gin.Context) {
 		return
 	}
 
+	// Confirm is owner-only for the same reason as PresignSignature: the hash
+	// and object_key were obtained from the presigned upload flow, which only
+	// the owner can initiate. See PresignSignature for the full rationale.
 	if userID != rc.UserID {
 		abortForbidden(c, "signature upload is owner-only")
 		return
 	}
 
 	var req ConfirmSignatureRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := bindJSONStrict(c, &req); err != nil {
 		abortBindingError(c, err)
 		return
 	}

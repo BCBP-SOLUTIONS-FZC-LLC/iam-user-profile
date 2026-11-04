@@ -160,6 +160,7 @@ iam-user-profile/
 │           ├── s3/                    # Signature object store (aws-sdk-go-v2)
 │           └── metrics/               # Registry-shared Tier 1/2 + Tier 3 iam_user_profile_* collectors, all built by platform-gincommon (Enterprise Platform Observability Standard); standard_test.go pins the registration order and writes the scrape metricslint checks
 ├── pkg/requestctx/                    # Typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}
+├── pkg/txcontext/                     # Context carrier for active pgcommon.Tx — bridges postgres adapter (transaction creator) and eventbus adapter (outbox enqueuer) without either importing the other (go-arch-lint: adapters_outbound members may not depend on each other)
 ├── api/
 │   ├── asyncapi.yaml                  # AsyncAPI 3.0 spec — iam.user.events SNS channel + Glue schemas, plus the two consumed messages, TenantOffboarded and DelegationEnded (tagged `published`/`consumed`)
 │   └── embed.go                       # `//go:embed asyncapi.yaml` → AsyncAPISpec []byte, so GET /asyncapi(.yaml) work from the compiled binary alone — the Dockerfile's distroless stage never copies the source tree in
@@ -209,7 +210,7 @@ Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, 
 
 | Library | Version | Purpose |
 |---------|---------|---------|
-| `platform-gincommon/v2` | v2.1.0 | HTTP middleware, Zap logging (`logger.NewLogger`), OTel tracing (`InitTracingWithConfig`, `NewSpanTracer` for pgx query spans), metrics (`NewSharedCounterVec` for registry Tier 1/2, `NewCounterVec`/`NewGauge` for Tier 3, `MetricsHandler` for `/metrics`), **RFC 9457 Problem Details** (`gincommon.AbortWithProblem`, `gincommon.BindingError`, `pkg/problem.New*Error`, `pkg/problem.FromResponse`) — all logs/metrics/traces/errors route through this library only |
+| `platform-gincommon/v2` | v2.3.0 | HTTP middleware, Zap logging (`logger.NewLogger`), OTel tracing (`InitTracingWithConfig`, `NewSpanTracer` for DB query spans, `NewTracer` for S3/Glue spans), metrics (`NewSharedCounterVec` for registry Tier 1/2, `NewCounterVec`/`NewGauge` for Tier 3, `MetricsHandler` for `/metrics`), type aliases (`pgcommon.Tx`, `pgcommon.TxOptions`, `pgcommon.ErrNoRows`) eliminating direct pgx imports from adapters, **RFC 9457 Problem Details** (`gincommon.AbortWithProblem`, `gincommon.BindingError`, `pkg/problem.New*Error`, `pkg/problem.FromResponse`) — all logs/metrics/traces/errors route through this library only |
 | `platform-pgcommon/v2` | v2.0.2 | pgx/v5 pool (`NewPool`, `ConfigFromEnv` — incl. `PG_STATEMENT_TIMEOUT`/`PG_LOCK_TIMEOUT`, applied per transaction with `SET LOCAL`), `MigrationDSNFromEnv`, RLS GUC injection, migrations, pool/query metrics (`pgmetrics.InitWithIdentity`), error helpers (`IsUniqueViolation`, `ConstraintName`, `IsConnectionException`, `IsInsufficientResources`, `IsOperatorIntervention`, `IsQueryCanceled`, `IsLockNotAvailable`, `IsSystemError`, `IsPoolClosed`) — all DB connections/config/operations route through this library only |
 | `platform-events/v2` | v2.2.1 | Transactional outbox (`outbox.Enqueue`, `outbox.Runner`), SNS publisher (`events.NewSNSPublisher`), SQS consumer (`events.NewSQSConsumerWithClient`, `events.GlueDecodeCodec`), consumer dedup (`inbox.Store`, `inbox.Handler`, `Store.Prune`), DLQ forwarding (`events.NewSQSDLQPublisherWithClient`, `events.WithDLQForwarding`, `ResolveDLQ` preflight), env config (`config.LoadSQS`/`LoadOutbox`/`LoadSNS`), metrics (`events.InitMetrics`), codec (`events.Codec`, `events.NoopCodec`) — all event/outbox/dedup operations route through this library only |
 
@@ -1105,7 +1106,7 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | `SQS_DRAIN_TIMEOUT` | `10s` | `30s` (library) | How long consumer `Stop()` waits for in-flight handlers; 10 s (both consumers stop in parallel) keeps the sequential shutdown (preStop 5 s + HTTP 30 s + outbox 30 s + SQS + pool 5 s) inside the 85 s grace period. `SQS_HANDLER_TIMEOUT` is deliberately unset (a large tenant scrub must not be cut off) |
 | `SQS_QUEUE_DEPTH_INTERVAL` | `60s` (Helm) | `0` (off) | `platform_queue_depth` / `platform_dlq_depth` sampling interval (Proposed metrics) |
 | `DELEGATION_EVENTS_QUEUE_URL` | `http://localhost:4566/.../delegation-ended-user-profile-q` | — | DelegationEnded consumer queue (empty = idle); shares the `SQS_*` settings above. **Required outside dev** (`validateRequiredEnv`; dev may leave it empty), and the Helm prod render guard requires it. |
-| `AWS_REGION` | `ap-south-1` | `ap-south-1` | AWS region |
+| `AWS_REGION` | `ap-south-1` | `ap-south-1` | AWS region. **Validated at startup**: value must start with a known geo prefix (`us-`, `eu-`, `ap-`, `ca-`, `sa-`, `af-`, `me-`, `il-`, `mx-`); invalid values panic |
 | `AWS_ACCESS_KEY_ID` | `test` | — | Local/floci only. Deployed pods use IRSA — the Helm chart passes no static AWS keys (reference IAM policy, Terraform snippet, and setup guide live under [`deploy/iam/`](deploy/iam/)) |
 | `AWS_SECRET_ACCESS_KEY` | `test` | — | Local/floci only (see `AWS_ACCESS_KEY_ID`) |
 | `AWS_ENDPOINT_URL` | `http://localhost:4566` | — | floci endpoint (leave unset in production) |
@@ -1131,7 +1132,7 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | `SIGNATURE_ERASURE_RECONCILE_BATCH` | `100` | `100` | Max user rows processed per signature-erasure reconcile tick |
 | `PROMETHEUS_PUSHGATEWAY_URL` | `http://pushgateway:9091` | — (no push) | Signature-erasure CronJob only: Pushgateway its run's metrics are pushed to (job `iam-user-profile-reconciler`, grouping `cronjob="signature-erasure"`). A CronJob pod is never scraped, so without it `iam_user_profile_signature_erasure_failed_total` never reaches Prometheus. **Required outside dev** — `cmd/reconciler` exits without it; empty in dev = no push |
 | `PROCESSED_EVENTS_TTL_DAYS` | `8` | `8` | Days to retain processed SQS event IDs in `processed_events` before pruning via platform-events' `inbox.Store.Prune`, per consumer (PE-1: strictly > 7-day SQS lifetime) |
-| `CACHE_TTL_SECONDS` | `300` | `300` | Base TTL in seconds for Valkey cache entries (actual TTL = base ± 30 s jitter). Invalidation tombstones are a fixed 60 s |
+| `CACHE_TTL_SECONDS` | `300` | `300` | Base TTL in seconds for Valkey cache entries (actual TTL = base ± 30 s jitter). Invalidation tombstones are a fixed 60 s. **Validated at startup**: must be an integer 60–3600; values outside this range panic |
 | `OOO_SWEEP_INTERVAL_SECONDS` | `60` | `60` | Interval of the OOO sweep (activates scheduled windows, then expires ended ones) |
 | `RAG_SERVICE_URL` | `http://localhost:8081` | — | RAG & Generation service (LLM model allow-list). Required outside dev |
 | `RAG_MODELS_CACHE_TTL` | `5m` | `5m` | Cache TTL for allowed model list |

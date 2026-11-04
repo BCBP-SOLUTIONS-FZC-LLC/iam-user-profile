@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
-	"github.com/jackc/pgx/v5"
 )
 
 // DefaultHousekeepingBatchLimit bounds each DELETE so a large backlog of
@@ -56,7 +55,7 @@ func (s *MaintenanceSweeper) pruneRLSViolationLog(ctx context.Context, cutoff ti
 	var total int64
 	for {
 		var batch int64
-		err := withPool(ctx, s.pool, func(tx pgx.Tx) error {
+		err := withPool(ctx, s.pool, func(tx pgcommon.Tx) error {
 			tag, e := tx.Exec(ctx, `
 				DELETE FROM rls_violation_log
 				WHERE id IN (
@@ -95,7 +94,7 @@ func (s *MaintenanceSweeper) CountProvisionalStale(ctx context.Context, olderTha
 	// rows. Prefer sysPool; app pool would zero out under RLS.
 	if s.sysPool != nil {
 		var count int64
-		err := withPool(ctx, s.sysPool, func(tx pgx.Tx) error {
+		err := withPool(ctx, s.sysPool, func(tx pgcommon.Tx) error {
 			return tx.QueryRow(ctx, `
 				SELECT COUNT(*)::bigint
 				FROM users
@@ -108,7 +107,7 @@ func (s *MaintenanceSweeper) CountProvisionalStale(ctx context.Context, olderTha
 		return count, err
 	}
 	var count int64
-	err := withPool(ctx, s.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, s.pool, func(tx pgcommon.Tx) error {
 		return tx.QueryRow(ctx, `
 			SELECT COUNT(*)::bigint
 			FROM users
@@ -152,7 +151,7 @@ func (s *MaintenanceSweeper) ClaimRLSViolations(ctx context.Context, limit int) 
 	total := make(map[string]int64)
 	for {
 		var batch map[string]int64
-		err := withPool(ctx, pool, func(tx pgx.Tx) error {
+		err := withPool(ctx, pool, func(tx pgcommon.Tx) error {
 			var innerErr error
 			batch, innerErr = queryAndDrain(
 				func() (scanRows, error) {

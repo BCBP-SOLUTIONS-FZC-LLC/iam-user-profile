@@ -11,20 +11,14 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/google/uuid"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	oteltrace "go.opentelemetry.io/otel/trace"
 )
-
-// s3TracerName is the instrumentation scope name for S3 operation spans.
-// gincommon.InitTracingWithConfig sets the global TracerProvider; spans export
-// through the same OTLP pipeline as HTTP and DB spans.
-const s3TracerName = "iam-user-profile/s3"
 
 // ObjectStore implements port.ObjectStore backed by AWS S3.
 //
@@ -40,6 +34,7 @@ type ObjectStore struct {
 	presignClient *s3.PresignClient
 	bucket        string
 	presignExpiry time.Duration
+	tracer        gincommon.Tracer
 
 	// replicaClient and replicaBucket are optional; when both are set,
 	// DeleteAllVersions issues an additional list+delete pass against the
@@ -56,6 +51,7 @@ func New(client *s3.Client, bucket string, presignExpiry time.Duration) *ObjectS
 		presignClient: s3.NewPresignClient(client),
 		bucket:        bucket,
 		presignExpiry: presignExpiry,
+		tracer:        gincommon.NewTracer("iam-user-profile/s3"),
 	}
 }
 
@@ -76,11 +72,8 @@ func (s *ObjectStore) WithReplica(client *s3.Client, bucket string) *ObjectStore
 }
 
 func (s *ObjectStore) PresignPut(ctx context.Context, tenantID, userID uuid.UUID, contentType string, byteSize int64) (*port.PresignResult, error) {
-	ctx, span := otel.Tracer(s3TracerName).Start(ctx, "s3.presign_put",
-		oteltrace.WithAttributes(
-			attribute.String("s3.bucket", s.bucket),
-			attribute.String("s3.content_type", contentType),
-		))
+	ctx, span := s.tracer.Start(ctx, "s3.presign_put")
+	span.SetAttributes(attribute.String("s3.bucket", s.bucket), attribute.String("s3.content_type", contentType))
 	defer span.End()
 	key := domain.SignatureObjectKey(tenantID, userID)
 
@@ -120,8 +113,8 @@ func (s *ObjectStore) PresignPut(ctx context.Context, tenantID, userID uuid.UUID
 // error_reason, which then leaves signature_erasure_pending set for a
 // later retry.
 func (s *ObjectStore) DeleteAllVersions(ctx context.Context, objectKey string) error {
-	ctx, span := otel.Tracer(s3TracerName).Start(ctx, "s3.delete_all_versions",
-		oteltrace.WithAttributes(attribute.String("s3.bucket", s.bucket)))
+	ctx, span := s.tracer.Start(ctx, "s3.delete_all_versions")
+	span.SetAttributes(attribute.String("s3.bucket", s.bucket))
 	defer span.End()
 	if err := s.deleteAllVersionsInBucket(ctx, s.client, s.bucket, objectKey); err != nil {
 		return err
@@ -198,8 +191,8 @@ func (s *ObjectStore) deleteAllVersionsInBucket(ctx context.Context, client *s3.
 }
 
 func (s *ObjectStore) PresignGet(ctx context.Context, objectKey, versionID string) (string, error) {
-	ctx, span := otel.Tracer(s3TracerName).Start(ctx, "s3.presign_get",
-		oteltrace.WithAttributes(attribute.String("s3.bucket", s.bucket)))
+	ctx, span := s.tracer.Start(ctx, "s3.presign_get")
+	span.SetAttributes(attribute.String("s3.bucket", s.bucket))
 	defer span.End()
 	input := &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
@@ -225,8 +218,8 @@ func (s *ObjectStore) PresignGet(ctx context.Context, objectKey, versionID strin
 // object the client just PUT via presigned URL, since that upload happens
 // client-side, never through this service.
 func (s *ObjectStore) ComputeHash(ctx context.Context, objectKey string) (string, string, error) {
-	ctx, span := otel.Tracer(s3TracerName).Start(ctx, "s3.compute_hash",
-		oteltrace.WithAttributes(attribute.String("s3.bucket", s.bucket)))
+	ctx, span := s.tracer.Start(ctx, "s3.compute_hash")
+	span.SetAttributes(attribute.String("s3.bucket", s.bucket))
 	defer span.End()
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),

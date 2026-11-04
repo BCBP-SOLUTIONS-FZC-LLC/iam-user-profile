@@ -11,7 +11,6 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 // UserRepository is the postgres-backed implementation of port.UserRepository.
@@ -44,7 +43,7 @@ func (r *UserRepository) WithSysPool(sysPool *pgcommon.Pool) *UserRepository {
 
 func (r *UserRepository) FindByID(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, error) {
 	var u domain.User
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		// LLD §5.4: soft-deleted rows ARE returned with their scrubbed fields
 		// (status='deleted', email='deleted+<id>@invalid', display_name='Deleted user',
 		// phone/job_title/credentials null). Dashboards and audit views reference
@@ -82,7 +81,7 @@ func (r *UserRepository) FindManyByIDs(ctx context.Context, tenantID uuid.UUID, 
 	pgArrayLiteral := "{" + strings.Join(strs, ",") + "}"
 
 	var users []*domain.User
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		// LLD §5.4: soft-deleted rows ARE included in batch reads with scrubbed
 		// fields (status='deleted'). Callers rely on this to distinguish "was
 		// deleted" (present in `users` with status:deleted) from "never existed"
@@ -121,7 +120,7 @@ func (r *UserRepository) Upsert(ctx context.Context, user *domain.User) error {
 	// json.Marshal(map[string]string{}) never returns error — string maps are always serialisable.
 	credRaw, _ := json.Marshal(user.Credentials)
 	credJSON := string(credRaw)
-	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	return withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO users (
 				id, tenant_id, email, username, display_name, display_name_overridden,
@@ -208,7 +207,7 @@ func (r *UserRepository) Insert(ctx context.Context, user *domain.User) (bool, e
 	}
 	credRaw, _ := json.Marshal(user.Credentials)
 	var inserted bool
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO users (
 				id, tenant_id, email, username, display_name, display_name_overridden,
@@ -243,7 +242,7 @@ func (r *UserRepository) LockLive(ctx context.Context, tenantID, userID uuid.UUI
 		q = `SELECT status FROM users WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE`
 	}
 	var status domain.UserStatus
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		return tx.QueryRow(ctx, q, userID, tenantID).Scan(&status)
 	})
 	if err != nil {
@@ -265,7 +264,7 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 	// json.Marshal(map[string]string{}) never returns error — string maps are always serialisable.
 	credRaw, _ := json.Marshal(user.Credentials)
 	credJSON := string(credRaw)
-	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	return withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		// NULLIF on the nullable text columns (phone, signature_key, signature_image_hash)
 		// preserves NULL for absent values. Without it, a domain object read from a NULL
 		// column round-trips to '' on write, and OLD (NULL) IS DISTINCT FROM NEW ('') fires
@@ -377,7 +376,7 @@ func (r *UserRepository) Update(ctx context.Context, user *domain.User, expected
 }
 
 func (r *UserRepository) UpsertPrimaryEmail(ctx context.Context, tenantID, userID uuid.UUID, email string) error {
-	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	return withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		// Soft-delete the current primary address — retained as history.
 		if _, err := tx.Exec(ctx, `
 			UPDATE user_emails
@@ -405,7 +404,7 @@ func (r *UserRepository) UpsertPrimaryEmail(ctx context.Context, tenantID, userI
 
 func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.UUID) error {
 	now := time.Now().UTC()
-	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	return withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		// Scrub ALL PII fields (GDPR Art. 17 — right to erasure).
 		// job_title, timezone, locale, and the *_overridden flags are included
 		// because job title can identify an individual and the flags reveal that
@@ -470,7 +469,7 @@ func (r *UserRepository) SoftDelete(ctx context.Context, tenantID, userID uuid.U
 // that's fine — the recency guard runs before any other writes so this is the
 // only write in the tx when nothing else changed.
 func (r *UserRepository) TouchLastIdpSync(ctx context.Context, tenantID, userID uuid.UUID, at time.Time) error {
-	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	return withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		_, err := tx.Exec(ctx, `
 			UPDATE users SET last_idp_sync_at = GREATEST(COALESCE(last_idp_sync_at, $1), $1)
 			WHERE id = $2 AND tenant_id = $3 AND deleted_at IS NULL`,
@@ -488,7 +487,7 @@ func (r *UserRepository) TouchLastIdpSync(ctx context.Context, tenantID, userID 
 // delivery — see internal/adapter/inbound/consumer.
 func (r *UserRepository) ListActiveUserIDs(ctx context.Context, tenantID uuid.UUID) ([]uuid.UUID, error) {
 	var ids []uuid.UUID
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		var innerErr error
 		ids, innerErr = queryAndDrain(
 			func() (scanRows, error) {
@@ -517,7 +516,7 @@ func (r *UserRepository) ListSignatureErasurePending(ctx context.Context, limit 
 	}
 	if r.sysPool != nil {
 		var out []port.PendingErasure
-		err := withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+		err := withPool(ctx, r.sysPool, func(tx pgcommon.Tx) error {
 			var innerErr error
 			out, innerErr = queryAndDrain(
 				func() (scanRows, error) {
@@ -535,7 +534,7 @@ func (r *UserRepository) ListSignatureErasurePending(ctx context.Context, limit 
 		return out, err
 	}
 	var out []port.PendingErasure
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		var innerErr error
 		out, innerErr = queryAndDrain(
 			func() (scanRows, error) {
@@ -571,7 +570,7 @@ func (r *UserRepository) ClearSignatureErasurePending(ctx context.Context, tenan
 	if r.sysPool != nil {
 		pool = r.sysPool
 	}
-	return withPool(ctx, pool, func(tx pgx.Tx) error {
+	return withPool(ctx, pool, func(tx pgcommon.Tx) error {
 		_, err := tx.Exec(ctx, `
 			UPDATE users SET
 				signature_erasure_pending = false,
@@ -596,7 +595,7 @@ func (r *UserRepository) CountSignatureErasurePendingStale(ctx context.Context, 
 	cutoff := time.Now().UTC().Add(-olderThan)
 	if r.sysPool != nil {
 		var n int64
-		err := withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+		err := withPool(ctx, r.sysPool, func(tx pgcommon.Tx) error {
 			return tx.QueryRow(ctx, `
 				SELECT COUNT(*)::bigint
 				FROM users
@@ -607,7 +606,7 @@ func (r *UserRepository) CountSignatureErasurePendingStale(ctx context.Context, 
 		return n, err
 	}
 	var n int64
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		return tx.QueryRow(ctx, `
 			SELECT COUNT(*)::bigint
 			FROM users
@@ -622,14 +621,14 @@ func (r *UserRepository) CountSignatureErasurePending(ctx context.Context) (int6
 	// Cross-tenant scalar count — prefer sysPool so RLS does not zero it.
 	if r.sysPool != nil {
 		var n int64
-		err := withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+		err := withPool(ctx, r.sysPool, func(tx pgcommon.Tx) error {
 			return tx.QueryRow(ctx, `
 				SELECT COUNT(*)::bigint FROM users WHERE signature_erasure_pending = true`).Scan(&n)
 		})
 		return n, err
 	}
 	var n int64
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		return tx.QueryRow(ctx, `
 			SELECT COUNT(*)::bigint FROM users WHERE signature_erasure_pending = true`).Scan(&n)
 	})
