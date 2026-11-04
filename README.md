@@ -1132,7 +1132,7 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | `SIGNATURE_ERASURE_RECONCILE_BATCH` | `100` | `100` | Max user rows processed per signature-erasure reconcile tick |
 | `PROMETHEUS_PUSHGATEWAY_URL` | `http://pushgateway:9091` | — (no push) | Signature-erasure CronJob only: Pushgateway its run's metrics are pushed to (job `iam-user-profile-reconciler`, grouping `cronjob="signature-erasure"`). A CronJob pod is never scraped, so without it `iam_user_profile_signature_erasure_failed_total` never reaches Prometheus. **Required outside dev** — `cmd/reconciler` exits without it; empty in dev = no push |
 | `PROCESSED_EVENTS_TTL_DAYS` | `8` | `8` | Days to retain processed SQS event IDs in `processed_events` before pruning via platform-events' `inbox.Store.Prune`, per consumer (PE-1: strictly > 7-day SQS lifetime) |
-| `CACHE_TTL_SECONDS` | `300` | `300` | Base TTL in seconds for Valkey cache entries (actual TTL = base ± 30 s jitter). Invalidation tombstones are a fixed 60 s. **Validated at startup**: must be an integer 60–3600; values outside this range panic |
+| `CACHE_TTL_SECONDS` | `300` | `300` | Base TTL in seconds for Valkey cache entries (actual TTL = base ± 30 s jitter). Invalidation tombstones are a fixed 60 s. Valid range: 60–3600; out-of-range or non-integer values log a `Warn` and fall back to 300 s (never blocks startup) |
 | `OOO_SWEEP_INTERVAL_SECONDS` | `60` | `60` | Interval of the OOO sweep (activates scheduled windows, then expires ended ones) |
 | `RAG_SERVICE_URL` | `http://localhost:8081` | — | RAG & Generation service (LLM model allow-list). Required outside dev |
 | `RAG_MODELS_CACHE_TTL` | `5m` | `5m` | Cache TTL for allowed model list |

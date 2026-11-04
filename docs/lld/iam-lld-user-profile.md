@@ -2614,7 +2614,7 @@ OTel tracing is initialised by `gincommon.InitTracingWithConfig` in both binarie
 | Var | Helm | Local | Read by / notes |
 |---|---|---|---|
 | `VALKEY_URL` | Secret | `localhost:6379` | Required; must be `rediss://` in `prod`/`staging` |
-| `CACHE_TTL_SECONDS` | — (code 300) | `300` | profile/llm/notif keys; startup panics outside **60–3600** (rev 0.73) |
+| `CACHE_TTL_SECONDS` | — (code 300) | `300` | profile/llm/notif keys; valid range **60–3600**; out-of-range or non-integer logs `Warn` and falls back to 300 s (rev 0.73 — changed from panic to warn to avoid blocking pod startup on a non-critical misconfiguration) |
 | `S3_BUCKET` | Secret | `user-profile-signatures` | Required; private, SSE-KMS |
 | `S3_PRESIGN_EXPIRY_SECONDS` | `300` | `300` | PUT and GET presign lifetime, reported as `expires_in`; startup panics outside **30–900** (rev 0.66) |
 | `S3_REPLICA_BUCKET` / `S3_REPLICA_REGION` | `signatureErasure.replicaBucket/Region` (CronJob only) | commented | CRR replica purge for GDPR erasure (K2) — read by `cmd/reconciler` only; the Deployment no longer receives them (rev 0.62) |

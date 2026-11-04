@@ -283,9 +283,8 @@ func main() {
 	}
 
 	// 7. Repositories and services
-	validateCacheTTL()
-	if s := os.Getenv("CACHE_TTL_SECONDS"); s != "" {
-		n, _ := strconv.Atoi(s) // already validated above
+	if s := os.Getenv("CACHE_TTL_SECONDS"); s != "" && validateCacheTTL(log) {
+		n, _ := strconv.Atoi(s) // validateCacheTTL already confirmed it's a valid integer in [60,3600]
 		service.CacheBaseTTL = time.Duration(n) * time.Second
 	}
 	// LLD §4.4: attach sysPool to the two repositories that run cross-tenant
@@ -722,19 +721,25 @@ var ragHTTPClient = &http.Client{
 	},
 }
 
-// validateCacheTTL panics at startup when CACHE_TTL_SECONDS is set to a value
-// outside the allowed range [60, 3600]. An unset variable is a no-op (the
-// default from service.CacheBaseTTL is used). Extracted so env_test.go can
-// call it without starting the full server.
-func validateCacheTTL() {
+// validateCacheTTL checks CACHE_TTL_SECONDS and returns whether the value is
+// usable. An unset variable is a no-op (service.CacheBaseTTL default applies).
+// A set-but-invalid value is logged as a Warn and the default is used — cache
+// TTL is not critical enough to block pod startup. Valid range: [60, 3600].
+// Extracted so env_test.go can call it without starting the full server.
+func validateCacheTTL(log port.Logger) bool {
 	s := os.Getenv("CACHE_TTL_SECONDS")
 	if s == "" {
-		return
+		return true
 	}
 	n, err := strconv.Atoi(s)
 	if err != nil || n < 60 || n > 3600 {
-		panic(fmt.Sprintf("CACHE_TTL_SECONDS must be an integer between 60 and 3600, got %q", s))
+		if log != nil {
+			log.Warn("CACHE_TTL_SECONDS is not a valid integer in [60, 3600]; using default",
+				map[string]interface{}{"value": s})
+		}
+		return false
 	}
+	return true
 }
 
 func envOr(key, def string) string {

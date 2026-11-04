@@ -1459,7 +1459,8 @@ paths:
         — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited
         to 10 requests per minute per user, enforced via a shared Valkey counter so
         the limit is consistent across all replicas. X-RateLimit-Limit, X-RateLimit-Remaining,
-        and X-RateLimit-Reset headers are set on every response.'
+        and X-RateLimit-Reset headers are set on every response. **Strict JSON binding:**
+        unknown fields in the request body return 400 BAD_REQUEST.'
       parameters:
       - description: User UUID
         format: uuid
@@ -1550,7 +1551,8 @@ paths:
         re-reads the object to compute the hash, so any content that reached S3 has
         already passed the MIME check. expected_version is an optional optimistic-concurrency
         token — if supplied and it does not match the current record_version the request
-        is rejected with 409.
+        is rejected with 409. **Strict JSON binding:** unknown fields in the request
+        body return 400 BAD_REQUEST.
       parameters:
       - description: User UUID
         format: uuid

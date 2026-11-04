@@ -42,38 +42,37 @@ func TestValidateRequiredEnv_ProdPassesWhenComplete(t *testing.T) {
 }
 
 // ── CACHE_TTL_SECONDS validation ─────────────────────────────────────────────
+// validateCacheTTL warns and returns false on bad values (never panics — cache
+// TTL is not critical enough to block pod startup).
 
-func TestCacheTTLSeconds_TooLow_Panics(t *testing.T) {
+func TestCacheTTLSeconds_TooLow_ReturnsFalse(t *testing.T) {
 	t.Setenv("CACHE_TTL_SECONDS", "59")
-	assert.Panics(t, func() {
-		// inline the validated block from main() so this test doesn't start the server
-		validateCacheTTL()
-	})
+	assert.False(t, validateCacheTTL(nil), "value below 60 must return false")
 }
 
-func TestCacheTTLSeconds_TooHigh_Panics(t *testing.T) {
+func TestCacheTTLSeconds_TooHigh_ReturnsFalse(t *testing.T) {
 	t.Setenv("CACHE_TTL_SECONDS", "3601")
-	assert.Panics(t, func() { validateCacheTTL() })
+	assert.False(t, validateCacheTTL(nil))
 }
 
-func TestCacheTTLSeconds_NotANumber_Panics(t *testing.T) {
+func TestCacheTTLSeconds_NotANumber_ReturnsFalse(t *testing.T) {
 	t.Setenv("CACHE_TTL_SECONDS", "five-minutes")
-	assert.Panics(t, func() { validateCacheTTL() })
+	assert.False(t, validateCacheTTL(nil))
 }
 
-func TestCacheTTLSeconds_AtLowerBound_DoesNotPanic(t *testing.T) {
+func TestCacheTTLSeconds_AtLowerBound_ReturnsTrue(t *testing.T) {
 	t.Setenv("CACHE_TTL_SECONDS", "60")
-	assert.NotPanics(t, func() { validateCacheTTL() })
+	assert.True(t, validateCacheTTL(nil))
 }
 
-func TestCacheTTLSeconds_AtUpperBound_DoesNotPanic(t *testing.T) {
+func TestCacheTTLSeconds_AtUpperBound_ReturnsTrue(t *testing.T) {
 	t.Setenv("CACHE_TTL_SECONDS", "3600")
-	assert.NotPanics(t, func() { validateCacheTTL() })
+	assert.True(t, validateCacheTTL(nil))
 }
 
-func TestCacheTTLSeconds_Unset_DoesNotPanic(t *testing.T) {
+func TestCacheTTLSeconds_Unset_ReturnsTrue(t *testing.T) {
 	t.Setenv("CACHE_TTL_SECONDS", "")
-	assert.NotPanics(t, func() { validateCacheTTL() })
+	assert.True(t, validateCacheTTL(nil), "unset var is a no-op — valid")
 }
 
 // ── AWS_REGION validation ─────────────────────────────────────────────────────
