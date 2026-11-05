@@ -14,7 +14,7 @@ definitions:
     type: object
   http.AvailabilityResp:
     properties:
-      delegate_id:
+      delegate_user_id:
         example: b2c3d4e5-f6a7-8901-bcde-f12345678901
         format: uuid
         type: string
@@ -36,7 +36,7 @@ definitions:
     type: object
   http.AvailabilityResponse:
     properties:
-      delegate_id:
+      delegate_user_id:
         example: b2c3d4e5-f6a7-8901-bcde-f12345678901
         format: uuid
         type: string
@@ -462,7 +462,7 @@ definitions:
     type: object
   http.PutAvailabilityRequest:
     properties:
-      delegate_id:
+      delegate_user_id:
         example: b2c3d4e5-f6a7-8901-bcde-f12345678901
         format: uuid
         type: string
@@ -908,8 +908,8 @@ paths:
       - Internal
   /internal/users/{id}/availability/delegate:
     delete:
-      description: Clears only the delegate_id field on the user's availability record.
-        Status, OOO window, and note are preserved. Idempotent — safe to retry.
+      description: Clears only the delegate_user_id field on the user's availability
+        record. Status, OOO window, and note are preserved. Idempotent — safe to retry.
       parameters:
       - description: User UUID
         format: uuid
@@ -921,7 +921,7 @@ paths:
           delegation's); omit to clear unconditionally
         format: uuid
         in: query
-        name: delegate_id
+        name: delegate_user_id
         type: string
       responses:
         "204":
@@ -1459,7 +1459,8 @@ paths:
         — ConfirmSignature enforces this server-side (413 if exceeded). Rate-limited
         to 10 requests per minute per user, enforced via a shared Valkey counter so
         the limit is consistent across all replicas. X-RateLimit-Limit, X-RateLimit-Remaining,
-        and X-RateLimit-Reset headers are set on every response.'
+        and X-RateLimit-Reset headers are set on every response. **Strict JSON binding:**
+        unknown fields in the request body return 400 BAD_REQUEST.'
       parameters:
       - description: User UUID
         format: uuid
@@ -1550,7 +1551,8 @@ paths:
         re-reads the object to compute the hash, so any content that reached S3 has
         already passed the MIME check. expected_version is an optional optimistic-concurrency
         token — if supplied and it does not match the current record_version the request
-        is rejected with 409.
+        is rejected with 409. **Strict JSON binding:** unknown fields in the request
+        body return 400 BAD_REQUEST.
       parameters:
       - description: User UUID
         format: uuid

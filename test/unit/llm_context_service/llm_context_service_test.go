@@ -334,6 +334,39 @@ func TestGetLLMContext_CorruptCacheBytes_EvictionError(t *testing.T) {
 	assert.Equal(t, userID, lc.UserID)
 }
 
+// TestGetLLMContext_NilCredentials_SerializesToEmptyObject verifies that when a
+// user has never set any credentials (Credentials == nil in the DB row), the
+// LLM context response serialises the field as {} not null. Downstream LLM
+// services expect a JSON object and may panic on a null.
+func TestGetLLMContext_NilCredentials_SerializesToEmptyObject(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {
+			ID: userID, TenantID: tenantID, Status: domain.UserStatusActive,
+			Credentials: nil, // explicitly nil — user has never set any credentials
+		},
+	}}
+	svc := newSvc(repo)
+
+	lc, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.NotNil(t, lc.Credentials, "Credentials must be an empty map, not nil")
+	assert.Empty(t, lc.Credentials, "Credentials must be empty when unset")
+
+	// Verify JSON serialisation uses {} not null — LLMContext has no json tags
+	// so the field name is the Go struct field name ("Credentials").
+	// This matters for the cache round-trip: a nil map serialises as null and
+	// deserialises back as nil, losing the distinction with "not set".
+	raw, err := json.Marshal(lc)
+	require.NoError(t, err)
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(raw, &m))
+	creds, ok := m["Credentials"] // capital C: no json tag on domain.LLMContext
+	require.True(t, ok, "Credentials key must be present in marshalled JSON")
+	assert.IsType(t, map[string]any{}, creds, "Credentials must serialise as a JSON object {}, not null")
+}
+
 func (r *fakeUserRepo) Insert(_ context.Context, u *domain.User) (bool, error) {
 	if _, ok := r.users[u.ID]; ok {
 		return false, nil

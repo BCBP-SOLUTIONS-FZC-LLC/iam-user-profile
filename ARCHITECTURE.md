@@ -102,7 +102,7 @@ dto.go — request/response DTOs"]
     integration -.-> fixtures
 ```
 
-**Rule:** `domain` ← `port` ← `service` ← `adapter` ← `cmd`. `core/service` may also import `pkg/requestctx` (allowed by `.go-arch-lint.yml`). Nothing in `core/` imports `adapter/`. Tests import service and domain packages but are not part of the production dependency chain. Enforced in CI by `go-arch-lint` (`make arch-lint`), whose components are: `domain`, `port`, `service`, `requestctx`, the dependency-free leaves `eventschema`, `glueformat`, `api_spec` (`api/`) and `observability` (`adapter/outbound/metrics` — instrumentation, importable by both adapter groups), `adapters_inbound` (`http`, `consumer` → service/port/domain/requestctx/observability/api_spec), `adapters_outbound` (`postgres`, `valkey`, `eventbus`, `s3` → port/domain/eventschema/observability/glueformat — never service, never inbound), `docs_swagger`, and `cmd` (both binaries, may import everything). The two adapter groups never import each other: `eventbus` reads the active `pgx.Tx` through `port.TxFromContext`, not the postgres package.
+**Rule:** `domain` ← `port` ← `service` ← `adapter` ← `cmd`. `core/service` may also import `pkg/requestctx` (allowed by `.go-arch-lint.yml`). Nothing in `core/` imports `adapter/`. Tests import service and domain packages but are not part of the production dependency chain. Enforced in CI by `go-arch-lint` (`make arch-lint`), whose components are: `domain`, `port`, `service`, `requestctx`, `txcontext` (new — `pkg/txcontext`, carries `pgcommon.Tx` in context), the dependency-free leaves `eventschema`, `glueformat`, `api_spec` (`api/`) and `observability` (`adapter/outbound/metrics` — instrumentation, importable by both adapter groups), `adapters_inbound` (`http`, `consumer` → service/port/domain/requestctx/txcontext/observability/api_spec), `adapters_outbound` (`postgres`, `valkey`, `eventbus`, `s3` → port/domain/eventschema/observability/glueformat/txcontext — never service, never inbound), `docs_swagger`, and `cmd` (both binaries, may import everything). The two adapter groups never import each other: `eventbus` reads the active `pgcommon.Tx` through `pkg/txcontext.TxFromContext` (not `port` — which must stay pgx-free — and not the `postgres` package directly).
 
 ---
 
@@ -1459,6 +1459,21 @@ STRIDE analysis of `iam-user-profile`. Threats marked **External** are dependenc
 ---
 
 ## Developer tools
+
+### Local development tooling
+
+**Git hooks** (installed by `make setup` or `make install-hooks`; source in `.githooks/`):
+
+| Hook | Trigger | What it does |
+|------|---------|--------------|
+| `pre-commit` | every commit | `make tidy`, `make fmt-check`, `make lint`, Swagger staleness check |
+| `pre-push` | every push | `make trivy` — builds the Docker image and runs a Trivy CVE scan (CRITICAL/HIGH/UNKNOWN, ignore-unfixed). Skip with `SKIP_TRIVY=1 git push` or `git push --no-verify`. Only-deletion pushes skip automatically. |
+
+**`make trivy`** — local mirror of the `ci.yml` Trivy gate: builds the `linux/amd64` image as `iam-user-profile-trivy`, then runs `trivy image --severity CRITICAL,HIGH,UNKNOWN --ignore-unfixed --ignorefile .trivyignore`. Requires `trivy` (`brew install trivy`), Docker, and `GO_PRIVATE_TOKEN` (falls back to `gh auth token`). `.trivyignore` suppressions must carry an expiry date and a justification comment; CI applies the same file.
+
+**Claude Code automations** (`.claude/`): `settings.json` wires a `guard-invariants.sh` PreToolUse hook (blocks nine classes of edit that CI rejects) and a `gofmt.sh` PostToolUse hook. Skills and agents under `.claude/skills/` and `.claude/agents/` accelerate review and quality-gate workflows — see `.claude/CLAUDE.md` for the full list.
+
+### API documentation viewers
 
 Two API documentation viewers are registered in `cmd/server/main.go` when `APP_ENV != "prod"`. Both use the BCBP Solutions brand theme (purple→magenta→red gradient, Poppins font, dark/light mode toggle). Neither viewer imports from `core/` — they are pure inbound adapters.
 

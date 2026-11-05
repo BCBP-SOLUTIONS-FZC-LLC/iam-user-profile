@@ -591,11 +591,20 @@ channels:
       - $ref: '#/servers/sqsWorkflowService'
     description: |
       SQS queue subscribed to UserAvailabilityChanged and UserDeleted.
-      Workflow Service consumes UserAvailabilityChanged to surface the "Bob is OOO"
-      warning on the override screen (HLD §10.5) and UserDeleted as a safety-net
-      guard — if a user is deleted without going through the §8.9 reconciliation
-      flow, Workflow auto-pauses affected workflow instances and pages on-call
-      (HLD §8.9 safety-net).
+      Workflow Execution Service reacts to availability state changes and user deletion:
+        - UserAvailabilityChanged(status=ooo, no active delegation): pauses all affected
+          workflow instances (initiator=ooo). Also surfaces "Bob is OOO, delegate: Carol"
+          on the task override screen (HLD §10.5).
+          status=ooo with active delegation: routes assignments to delegate; no pause.
+          status=available: resumes all ooo-paused instances.
+          status=busy: no instance state change; display surface updated only.
+          NOTE: OOO activation is eventually consistent — up to OOO_SWEEP_INTERVAL_SECONDS
+          (default 60 s) may elapse between ooo_from wall-clock time and this event
+          being emitted. Consumers must not assume real-time OOO state from this event.
+        - UserDeleted: vacates every active assignment the deleted user holds,
+          per-assignment and tenant-wide. Multi-assignee task instances keep running
+          if a co-assignee remains active. Fires a SEV-2 UserLifecycleBypass alert
+          if the deletion bypassed the §8.9 reconciliation flow (HLD §8.9 safety-net).
       SNS subscription filter policy:
         { "EventType": ["UserAvailabilityChanged", "UserDeleted"] }
     messages:
@@ -931,23 +940,34 @@ operations:
       $ref: '#/channels/workflowServiceQueue'
     tags:
       - $ref: '#/components/tags/published'
-    summary: Workflow Service reacts to OOO changes and user deletion
+    summary: Workflow Execution Service reacts to OOO changes and user deletion
     description: |
-      Consumer: Workflow Service
+      Consumer: Workflow Execution Service
       Queue   : user-wf-q  |  DLQ: user-wf-q-dlq
       Filter  : EventType IN [UserAvailabilityChanged, UserDeleted]
 
-      On UserAvailabilityChanged: update the OOO warning surface on the task
-        override screen — "Bob is OOO, delegate: Carol" (HLD §10.5, §8.6 step 1).
-        This is a display hint only; authoritative task rerouting is driven by
-        delegation-lifecycle events on the Delegation Service's own iam.delegation.events
-        topic, not this one.
-      On UserDeleted: safety-net guard. If a user deletion bypassed the §8.9
-        active-workflow reconciliation (SCIM sync, operator script, API misuse),
-        Workflow auto-pauses any affected workflow instances and fires a SEV-2
-        UserLifecycleBypass alert via Grafana OnCall (HLD §8.9 safety-net).
+      On UserAvailabilityChanged:
+        status=ooo, no active delegation → pauses all affected workflow instances
+          (initiator=ooo). Also updates the "Bob is OOO, delegate: Carol" display
+          surface on the task override screen (HLD §10.5, §8.6 step 1).
+        status=ooo, with active delegation → task assignments routed to delegate;
+          no instance pause. Delegation lifecycle drives routing via
+          iam.delegation.events, not this event.
+        status=available → resumes all ooo-paused instances (initiator=ooo).
+        status=busy → no instance state change; display surface updated only.
+        NOTE: OOO activation is eventually consistent — up to
+          OOO_SWEEP_INTERVAL_SECONDS (default 60 s) may elapse between ooo_from
+          wall-clock time and this event being emitted. Consumers must not assume
+          real-time OOO state from this event.
 
-      Idempotency key: (id, consumer="workflow-service") in processed_events.
+      On UserDeleted: vacates every active assignment the deleted user holds,
+        per-assignment and tenant-wide. Multi-assignee task instances keep
+        running if a co-assignee remains active. If the deletion bypassed the
+        §8.9 active-workflow reconciliation (SCIM sync, operator script, API
+        misuse), fires a SEV-2 UserLifecycleBypass alert via Grafana OnCall
+        (HLD §8.9 safety-net).
+
+      Idempotency key: (id, consumer="user-execution") in processed_events.
     messages:
       - $ref: '#/channels/workflowServiceQueue/messages/UserAvailabilityChanged'
       - $ref: '#/channels/workflowServiceQueue/messages/UserDeleted'

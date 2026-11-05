@@ -5,6 +5,7 @@ package postgres_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -75,6 +76,45 @@ func TestInboxHandler_SkipsDuplicateDelivery(t *testing.T) {
 
 	require.Error(t, h(ctx, events.Envelope[json.RawMessage]{ID: "not-a-uuid", Type: "DelegationEnded"}),
 		"a non-UUID envelope id cannot be deduplicated and must be retried / dead-lettered")
+}
+
+// TestInboxHandler_HandlerError_DoesNotMarkProcessed verifies a critical dedup
+// invariant: when the handler returns an error (e.g., the message is permanently
+// invalid and was sent to the DLQ, or a transient failure occurred), the
+// processed_events ledger must NOT be updated. If it were, a subsequent valid
+// redelivery of the same envelope ID would be silently skipped as a "duplicate",
+// causing data loss (GDPR scrubs, delegate-pointer clears would never run).
+func TestInboxHandler_HandlerError_DoesNotMarkProcessed(t *testing.T) {
+	pool, rawPool := setupTestDB(t)
+	ctx := context.Background()
+	store, err := inbox.NewStore(pool, string(domain.ConsumerTenantLifecycle))
+	require.NoError(t, err)
+
+	handlerErr := errors.New("permanently invalid: missing required field tenant_id")
+	h := inbox.Handler(store, func(context.Context, events.Envelope[json.RawMessage]) error {
+		return handlerErr // simulate DLQ-forwarding path returning an error
+	})
+	env := events.Envelope[json.RawMessage]{ID: uuid.New().String(), Type: "TenantOffboarded"}
+
+	// Handler returns error — message is NOT marked as processed.
+	gotErr := h(ctx, env)
+	require.Error(t, gotErr, "handler error must propagate so SQS retries / DLQ-forwards the message")
+
+	// The event ID must NOT be in processed_events.
+	var n int
+	require.NoError(t, rawPool.QueryRow(ctx,
+		`SELECT count(*) FROM processed_events WHERE event_id = $1`, env.ID).Scan(&n))
+	assert.Equal(t, 0, n, "failed handler must not write to processed_events (would permanently block redelivery)")
+
+	// A subsequent delivery of the same envelope ID must run the handler again,
+	// proving the dedup ledger was not poisoned.
+	calls := 0
+	successH := inbox.Handler(store, func(context.Context, events.Envelope[json.RawMessage]) error {
+		calls++
+		return nil
+	})
+	require.NoError(t, successH(ctx, env), "second delivery after handler failure must succeed")
+	assert.Equal(t, 1, calls, "handler must run on the second delivery — the first failure must not have blocked it")
 }
 
 func TestInboxStore_Prune_DeletesOnlyExpiredRowsOfItsConsumer(t *testing.T) {

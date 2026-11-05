@@ -41,6 +41,55 @@ func TestValidateRequiredEnv_ProdPassesWhenComplete(t *testing.T) {
 	assert.NotPanics(t, func() { validateRequiredEnv("prod") })
 }
 
+// ── CACHE_TTL_SECONDS validation ─────────────────────────────────────────────
+// validateCacheTTL warns and returns false on bad values (never panics — cache
+// TTL is not critical enough to block pod startup).
+
+func TestCacheTTLSeconds_TooLow_ReturnsFalse(t *testing.T) {
+	t.Setenv("CACHE_TTL_SECONDS", "59")
+	assert.False(t, validateCacheTTL(nil), "value below 60 must return false")
+}
+
+func TestCacheTTLSeconds_TooHigh_ReturnsFalse(t *testing.T) {
+	t.Setenv("CACHE_TTL_SECONDS", "3601")
+	assert.False(t, validateCacheTTL(nil))
+}
+
+func TestCacheTTLSeconds_NotANumber_ReturnsFalse(t *testing.T) {
+	t.Setenv("CACHE_TTL_SECONDS", "five-minutes")
+	assert.False(t, validateCacheTTL(nil))
+}
+
+func TestCacheTTLSeconds_AtLowerBound_ReturnsTrue(t *testing.T) {
+	t.Setenv("CACHE_TTL_SECONDS", "60")
+	assert.True(t, validateCacheTTL(nil))
+}
+
+func TestCacheTTLSeconds_AtUpperBound_ReturnsTrue(t *testing.T) {
+	t.Setenv("CACHE_TTL_SECONDS", "3600")
+	assert.True(t, validateCacheTTL(nil))
+}
+
+func TestCacheTTLSeconds_Unset_ReturnsTrue(t *testing.T) {
+	t.Setenv("CACHE_TTL_SECONDS", "")
+	assert.True(t, validateCacheTTL(nil), "unset var is a no-op — valid")
+}
+
+// ── AWS_REGION validation ─────────────────────────────────────────────────────
+
+func TestValidateRequiredEnv_InvalidAWSRegion_Panics(t *testing.T) {
+	setProdEnv(t)
+	t.Setenv("AWS_REGION", "invalid-region")
+	assert.Panics(t, func() { validateRequiredEnv("prod") },
+		"an AWS_REGION that does not start with a known geo prefix must panic")
+}
+
+func TestValidateRequiredEnv_ValidAWSRegion_DoesNotPanic(t *testing.T) {
+	setProdEnv(t)
+	t.Setenv("AWS_REGION", "ap-south-1")
+	assert.NotPanics(t, func() { validateRequiredEnv("prod") })
+}
+
 func setProdEnv(t *testing.T) {
 	t.Helper()
 	for k, v := range map[string]string{

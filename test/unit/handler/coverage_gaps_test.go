@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// ?delegate_id= makes the clear conditional: a late clear for an ended
+// ?delegate_user_id= makes the clear conditional: a late clear for an ended
 // delegation must not wipe the pointer a newer delegation set.
 func TestInternalDeleteDelegatePointer_ConditionalOnDelegateID(t *testing.T) {
 	repo := newFakeUserRepo()
@@ -36,15 +36,15 @@ func TestInternalDeleteDelegatePointer_ConditionalOnDelegateID(t *testing.T) {
 	r.DELETE("/internal/users/:id/availability/delegate", h.InternalDeleteDelegatePointer)
 	path := "/internal/users/" + userID.String() + "/availability/delegate"
 
-	w := serveWith(r, http.MethodDelete, path+"?delegate_id=not-a-uuid")
+	w := serveWith(r, http.MethodDelete, path+"?delegate_user_id=not-a-uuid")
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 
-	w = serveWith(r, http.MethodDelete, path+"?delegate_id="+ended.String())
+	w = serveWith(r, http.MethodDelete, path+"?delegate_user_id="+ended.String())
 	require.Equal(t, http.StatusNoContent, w.Code)
 	require.NotNil(t, availRepo.Avails[userID].DelegateID)
 	assert.Equal(t, current, *availRepo.Avails[userID].DelegateID, "a stale clear leaves the newer delegate")
 
-	w = serveWith(r, http.MethodDelete, path+"?delegate_id="+current.String())
+	w = serveWith(r, http.MethodDelete, path+"?delegate_user_id="+current.String())
 	require.Equal(t, http.StatusNoContent, w.Code)
 	assert.Nil(t, availRepo.Avails[userID].DelegateID, "the matching delegate is cleared")
 }

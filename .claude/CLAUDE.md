@@ -20,7 +20,7 @@ This file provides guidance to Claude Code when working with the **User Profile 
 ## Common Commands
 
 ```bash
-make setup           # Copy .env-example → .env if missing + install .githooks/pre-commit (run once before anything else)
+make setup           # Copy .env-example → .env if missing + install .githooks/pre-commit and pre-push (run once before anything else)
 make tidy            # go mod tidy
 make fmt             # go fmt ./...
 make fmt-check       # Verify gofmt formatting without modifying files (mirrors CI)
@@ -50,7 +50,8 @@ make schema-validate # extract-schemas + schema-gov validate (8 passes, no AWS)
 make schema-register # Register produced schemas to Glue (PascalCase staged copy; AWS or floci) — also schema-diff CURRENT=… PROPOSED=…, schema-prune [EXECUTE=true], schema-pull
 make schema-verify   # Pre-deploy check: each produced schema definition registered + AVAILABLE (get-schema-by-definition, the pod's startup lookup)
 make godoc           # Serve package docs locally via pkgsite (http://localhost:8080)
-make install-hooks   # Copy .githooks/pre-commit into .git/hooks
+make install-hooks   # Copy .githooks/pre-commit and pre-push into .git/hooks
+make trivy           # Build Docker image (linux/amd64) + Trivy CVE scan (CRITICAL/HIGH/UNKNOWN, ignore-unfixed); skip with SKIP_TRIVY=1 or --no-verify
 make pin-base-images # Re-pin Dockerfile base-image digests (+ .docker-digests)
 make docker-up       # Start PostgreSQL + PgBouncer + Valkey + floci (Docker required)
 make docker-down     # Stop containers
@@ -71,6 +72,19 @@ go test ./test/postgres/... -run TestRLSPolicyEnforcement -v
 
 **Tool directive note:** `golangci-lint` and `swag` are declared as `tool` entries in `go.mod` and invoked via `go tool <name>`. They do not need to be installed separately.
 
+## Claude Code configuration
+
+`.claude/settings.json` wires two hooks on every `Edit|Write|MultiEdit`:
+
+- **PreToolUse — `guard-invariants.sh`**: blocks nine classes of edit that CI would reject: `.env` edits, modifying a migration already on `origin/main`, session-level RLS GUC, direct `database/sql`/pgxpool construction, SQS/SNS SDK outside `cmd/server/main.go`, `outbox.Enqueue*` outside `eventbus/publisher.go`, `internal/core/*` importing adapters, `"additionalProperties": false` in `internal/eventschema/*.json`, and `DisallowUnknownFields`/`sonic.ConfigStrict` in consumer code.
+- **PostToolUse — `gofmt.sh`**: runs `gofmt -w` on every edited `.go` file so `make fmt-check` never fails on Claude's edits.
+
+`.claude/` also contains:
+- `hooks/` — the shell scripts above (`guard-invariants.sh`, `gofmt.sh`)
+- `skills/preflight/` — `/preflight` skill: runs `fmt-check → vet → lint → arch-lint → metrics-lint` in CI order, stops on first failure
+- `agents/arch-reviewer.md` — checks Go file changes against `.go-arch-lint.yml` layer rules
+- `agents/schema-auditor.md` — audits AsyncAPI/JSON schema changes for backward-compatibility and Glue registration impact
+
 ## Architecture
 
 Clean Architecture — dependencies point inward; outer layers never import inner layers.
@@ -81,14 +95,14 @@ See [File Map](file-map.md) for the full annotated directory tree.
 
 ```go
 require (
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2  v2.1.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2  v2.3.0
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2     v2.2.1
     github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2   v2.0.2
 )
 ```
 
-- `platform-gincommon/v2` — HTTP middleware, logging (Zap), tracing (`InitTracingWithConfig`, `NewSpanTracer`), metrics (registry-shared `NewShared*Vec`, Tier 3 `NewCounterVec`/`NewGauge`, `MetricsHandler`), **RFC 9457 Problem Details** (`pkg/problem` — `MustType`, `NewError`, `New*Error`, `FromResponse`, `FieldError`; `pkg/gincommon` — `AbortWithProblem`, `BindingError`, `ShouldBindJSON`, `PropagateIdentityHeaders`). Import path is `/v2`: `github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon` and `.../pkg/problem`.
-- `platform-pgcommon/v2` — PostgreSQL pool (`pgx/v5`), RLS GUC injection, migrations, error helpers
+- `platform-gincommon/v2` — HTTP middleware, logging (Zap), tracing (`InitTracingWithConfig`, `NewSpanTracer` for DB query spans, `NewTracer` for S3/Glue instrumentation scopes), metrics (registry-shared `NewShared*Vec`, Tier 3 `NewCounterVec`/`NewGauge`, `MetricsHandler`), type aliases (`Tx`, `TxOptions`, `ErrNoRows`) so adapters import pgcommon not pgx, **RFC 9457 Problem Details** (`pkg/problem` — `MustType`, `NewError`, `New*Error`, `FromResponse`, `FieldError`; `pkg/gincommon` — `AbortWithProblem`, `BindingError`, `ShouldBindJSON`, `PropagateIdentityHeaders`). Import path is `/v2`: `github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon` and `.../pkg/problem`.
+- `platform-pgcommon/v2` — PostgreSQL pool (`pgx/v5` under the hood, exposed via type aliases in pgcommon), RLS GUC injection, migrations, error helpers. All postgres adapters use `pgcommon.Tx`/`pgcommon.TxOptions`/`pgcommon.ErrNoRows` — **no direct `jackc/pgx/v5` import** in any adapter or port file.
 - `platform-events/v2` — transactional outbox, SNS publisher, SQS consumers (TenantOffboarded → ScrubTenant, DelegationEnded → ClearDelegatePointer; other event types acked via `ackUnknown`), DLQ forwarding, `inbox` consumer dedup, `GlueDecodeCodec`
 
 **Not a dependency:** `iam-keycloakclient` (User Profile never calls Keycloak Admin API).
@@ -99,7 +113,7 @@ require (
 - `core/port` imports only `core/domain`
 - `core/service` imports only `core/domain`, `core/port`, and `pkg/requestctx`
 - `adapter/*` implements `core/port`; nothing in `core/` imports `adapter/`
-- Finer-grained, within `adapter/`: `adapters_inbound` (`inbound/http`, `inbound/consumer`) and `adapters_outbound` (`outbound/postgres`, `outbound/valkey`, `outbound/eventbus`, `outbound/s3`) may never depend on each other — each adapter reaches shared logic only through `core/port` or a small no-internal-deps leaf package (`eventschema` and `glueformat` for outbound; `api_spec` — the `api/` embed — for inbound), never through another adapter's package directly. `adapters_inbound` no longer depends on `glueformat` (consumers decode with platform-events' `events.GlueDecodeCodec`). See `.go-arch-lint.yml`.
+- Finer-grained, within `adapter/`: `adapters_inbound` (`inbound/http`, `inbound/consumer`) and `adapters_outbound` (`outbound/postgres`, `outbound/valkey`, `outbound/eventbus`, `outbound/s3`) may never depend on each other — each adapter reaches shared logic only through `core/port` or a small no-internal-deps leaf package (`eventschema` and `glueformat` for outbound; `api_spec` — the `api/` embed — for inbound; `pkg/txcontext` for both — carries the active `pgcommon.Tx` in context so `eventbus.Publisher.Enqueue` can join the same transaction as the postgres write without importing the postgres package), never through another adapter's package directly. `adapters_inbound` no longer depends on `glueformat` (consumers decode with platform-events' `events.GlueDecodeCodec`). See `.go-arch-lint.yml`.
 
 ## Key Files to Know
 

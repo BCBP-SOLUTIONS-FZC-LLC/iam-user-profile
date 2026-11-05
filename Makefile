@@ -48,6 +48,8 @@ setup:
 	@mkdir -p .git/hooks
 	@cp .githooks/pre-commit .git/hooks/pre-commit
 	@chmod +x .git/hooks/pre-commit
+	@cp .githooks/pre-push .git/hooks/pre-push
+	@chmod +x .git/hooks/pre-push
 	@echo "Environment ready (.env)"
 
 .PHONY: help
@@ -84,6 +86,7 @@ help:
 	@echo "  make swag             - generate Swagger docs from annotations (output: docs/swagger/)"
 	@echo "  make swag-check       - fail if Swagger regeneration changes docs/swagger/"
 	@echo "  make install-hooks    - install local git hooks (.githooks → .git/hooks)"
+	@echo "  make trivy            - build the Docker image and Trivy-scan it (CRITICAL/HIGH/UNKNOWN, fixed only); run by .githooks/pre-push"
 	@echo "  make godoc            - serve docs locally via pkgsite (http://localhost:8080)"
 	@echo "  make clean            - remove build artefacts"
 	@echo "  make pin-base-images  - fetch SHA digests and pin Dockerfile base images"
@@ -223,6 +226,25 @@ test-postgres:
 .PHONY: test-e2e
 test-e2e:
 	$(GO) test $(TEST_E2E_PKGS) -tags=e2e -count=1 -timeout 300s -v
+
+# trivy: local mirror of ci.yml's "Trivy CVE scan" gate — build the amd64
+# image, then fail on CRITICAL/HIGH/UNKNOWN CVEs that have a fix (.trivyignore
+# applies automatically). The Dockerfile needs the go_private_token build
+# secret: GO_PRIVATE_TOKEN from the environment, else `gh auth token`.
+TRIVY_IMAGE ?= iam-user-profile-trivy
+GO_PRIVATE_TOKEN ?= $(shell gh auth token 2>/dev/null)
+export GO_PRIVATE_TOKEN
+
+.PHONY: trivy
+trivy:
+	@command -v trivy >/dev/null || { echo "trivy not found (brew install trivy)"; exit 1; }
+	@test -n "$$GO_PRIVATE_TOKEN" || { echo "GO_PRIVATE_TOKEN is empty: export it or run 'gh auth login'"; exit 1; }
+	docker buildx build --platform linux/amd64 \
+	  --load \
+	  --secret id=go_private_token,env=GO_PRIVATE_TOKEN \
+	  -t $(TRIVY_IMAGE) .
+	trivy image --severity CRITICAL,HIGH,UNKNOWN --ignore-unfixed \
+	  --ignorefile .trivyignore --exit-code 1 $(TRIVY_IMAGE)
 
 # test-smoke: image size + startup gate checks against the CI-built image.
 # Uses .github/scripts/smoke-tests.sh (same script the CI 'smoke' job runs). CI's
@@ -382,6 +404,8 @@ install-hooks:
 	@mkdir -p .git/hooks
 	@cp .githooks/pre-commit .git/hooks/pre-commit
 	@chmod +x .git/hooks/pre-commit
+	@cp .githooks/pre-push .git/hooks/pre-push
+	@chmod +x .git/hooks/pre-push
 	@echo "Installed git hooks"
 
 # -----------------------------

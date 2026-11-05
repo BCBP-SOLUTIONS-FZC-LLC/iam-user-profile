@@ -11,6 +11,7 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/dbseed"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/test/fixtures"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -161,6 +162,61 @@ func TestAvailabilityRepository_ResetExpiredOOO(t *testing.T) {
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
+
+// TestAvailabilityRepository_ResetExpiredOOO_EnqueueFnCalledExactlyOnce verifies
+// the core idempotency property of ResetExpiredOOOAtomic: the enqueueFn is
+// called exactly once for an expired OOO row on the first sweep, and zero times
+// on a second sweep (the row is now 'available' — no longer expired).
+// This guards against double-emission of UserAvailabilityChanged events under
+// retries or concurrent sweeps. The outbox write itself is tested separately in
+// TestOutboxPublisher_Enqueue_WritesRow and TestTxRunner_RunInTx_WithEventsPublisher.
+func TestAvailabilityRepository_ResetExpiredOOO_EnqueueFnCalledExactlyOnce(t *testing.T) {
+	ctx := context.Background()
+	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	tenantID, userID := uuid.New(), uuid.New()
+	seedUserForAvail(ctx, t, rawPool, tenantID, userID)
+
+	// Seed an OOO availability row that has already expired.
+	now := time.Now().UTC()
+	_, err := rawPool.Exec(ctx, `
+		INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until)
+		VALUES ($1, $2, 'ooo', $3, $4)`,
+		userID, tenantID, now.Add(-2*time.Hour), now.Add(-1*time.Minute),
+	)
+	require.NoError(t, err)
+
+	sysPool := sysPoolForAvail(ctx, t, rawPool)
+	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, sysPool)
+
+	enqueued := 0
+	enqueueFn := func(_ context.Context, _ *domain.Availability) error {
+		enqueued++
+		return nil
+	}
+
+	// First sweep: processes the one expired row; enqueueFn called once.
+	count, err := availRepo.ResetExpiredOOOAtomic(ctx, enqueueFn)
+	require.NoError(t, err)
+	assert.Equal(t, 1, count, "first sweep must process exactly one expired row")
+	assert.Equal(t, 1, enqueued, "enqueueFn must be called exactly once")
+
+	// Second sweep: row is now 'available' — no expired OOO rows remain.
+	count, err = availRepo.ResetExpiredOOOAtomic(ctx, enqueueFn)
+	require.NoError(t, err)
+	assert.Equal(t, 0, count, "second sweep must find no expired rows")
+	assert.Equal(t, 1, enqueued, "enqueueFn must NOT be called again on second sweep")
+}
+
+// sysPoolForAvail creates a BYPASSRLS pool needed by ResetExpiredOOOAtomic.
+func sysPoolForAvail(ctx context.Context, t *testing.T, rawPool *dbseed.Pool) *pgcommon.Pool {
+	t.Helper()
+	sysPool, err := pgcommon.NewPool(ctx, pgadapter.SystemPoolConfig(rawPool.DSN(), nil))
+	require.NoError(t, err)
+	t.Cleanup(sysPool.Close)
+	return sysPool
+}
 
 func seedUserForAvail(ctx context.Context, t *testing.T, rawPool *dbseed.Pool, tenantID, userID uuid.UUID) {
 	t.Helper()

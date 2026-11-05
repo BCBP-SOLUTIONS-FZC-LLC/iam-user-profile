@@ -104,6 +104,16 @@ func NewRouter(cfg RouterConfig) *Router {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
 		c.Next()
 	})
+	// Rate-limiting strategy: application-level limits are applied only where
+	// the risk of abuse is highest and burst behaviour must be bounded per user:
+	//   • POST /users:batch         — 20 req/s per user (CPU + DB fan-out cost)
+	//   • POST /users/{id}/signature — 10 req/min per user (S3 presign bearer creds)
+	// All other endpoints are protected at the infrastructure layer: the Envoy
+	// Gateway BackendTrafficPolicy (deploy/helm/templates/backendtrafficpolicy.yaml)
+	// applies per-tenant token-bucket limits before requests reach this service.
+	// If running without an Envoy Gateway (e.g. local dev), consider adding
+	// per-IP limits via a reverse proxy or enabling RATE_LIMIT_ALL_ENDPOINTS=true
+	// once that env var is wired (tracked as a future hardening item).
 	// Panic recovery, request-ID, tracing, correlation, metrics, logging, the
 	// 30 s request deadline (innermost, via Config.RequestTimeout, so metrics,
 	// logs and spans record the same 503 the client gets) and the global

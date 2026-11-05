@@ -33,6 +33,22 @@ DLA-4845-1 exp:2026-11-21
 # entry and re-pin once distroless ships tzdata >= 2026e.
 DLA-4854-1 exp:2026-11-30
 
+# DLA-4867-1: tzdata 2026b-0+deb12u1 → 2026f-0+deb12u1, same package and
+# situation as DLA-4854-1 above (Debian LTS advisory, not a CVE). Distroless
+# still ships tzdata 2026b; cannot be patched without a new base-image digest.
+# Remove once gcr.io/distroless/static-debian12:nonroot ships tzdata >= 2026f
+# and `make pin-base-images` is re-run.
+DLA-4867-1 exp:2026-12-15
+
+# GO-2026-5932: golang.org/x/crypto — advisory that the openpgp sub-package is
+# unmaintained and should not be used. This service never calls x/crypto/openpgp
+# or any sibling package; it pulls x/crypto only as a transitive dependency.
+# govulncheck ./internal/... ./pkg/... confirms 0 reachable call sites.
+# The "fixed" version (v0.58.1-0.20261009181718-2f1f834330b2) is an unreleased
+# pre-release commit — no tagged release is available yet. Remove once
+# golang.org/x/crypto tags a release that resolves this advisory.
+GO-2026-5932 exp:2026-12-15
+
 # CVE-2026-78661 / CVE-2026-97045: golang.org/x/net — raw-text HTML rendering
 # vulnerabilities in the x/net/html package.
 # Proper fix: go.mod upgraded to golang.org/x/net v0.62.0 (this commit).

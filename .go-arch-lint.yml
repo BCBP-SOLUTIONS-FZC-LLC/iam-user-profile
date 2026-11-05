@@ -32,6 +32,12 @@ components:
   requestctx:
     in: pkg/requestctx
 
+  # Transaction context carrier: holds a pgcommon.Tx in context so both the
+  # postgres adapter (writer) and the eventbus adapter (enqueuer) can join the
+  # same atomic unit of work without importing each other.
+  txcontext:
+    in: pkg/txcontext
+
   # Embedded JSON schemas for domain events (used by eventbus validating codec).
   eventschema:
     in: internal/eventschema
@@ -96,6 +102,10 @@ deps:
   requestctx:
     anyVendorDeps: true
 
+  # txcontext: no internal deps — only pgcommon for the Tx type alias
+  txcontext:
+    anyVendorDeps: true
+
   # eventschema: pure embedded assets, no internal deps
   eventschema:
     anyVendorDeps: true
@@ -108,18 +118,21 @@ deps:
   observability:
     anyVendorDeps: true
 
-  # inbound adapters: service + port + domain + requestctx + observability + api_spec
+  # inbound adapters: service + port + domain + requestctx + observability + api_spec + txcontext
   # (never business outbound adapters; observability and api_spec are cross-cutting)
+  # txcontext is included defensively: inbound adapters don't currently use it,
+  # but it carries no business logic so the allowlist is safe.
   adapters_inbound:
     mayDependOn:
       - service
       - port
       - domain
       - requestctx
+      - txcontext
       - observability
       - api_spec
 
-  # outbound adapters: port + domain + eventschema + observability + glueformat
+  # outbound adapters: port + domain + eventschema + observability + glueformat + txcontext
   # (never service, never inbound)
   adapters_outbound:
     mayDependOn:
@@ -128,6 +141,7 @@ deps:
       - eventschema
       - observability
       - glueformat
+      - txcontext
 
   # composition root: wires everything together — may import all layers
   cmd:
@@ -136,6 +150,7 @@ deps:
       - port
       - service
       - requestctx
+      - txcontext
       - eventschema
       - glueformat
       - observability

@@ -171,6 +171,34 @@ When your change touches a public contract or internal data flow, update the fol
 | New or renamed package | `ARCHITECTURE.md` layer model + `docs/architecture/mermaid/layer-model.mmd` |
 | New test layer or fixture | `test/fixtures/` godoc comment + `README.md § Testing` if the pattern is new |
 
+## Cross-service contract notes
+
+### Parsing error responses from this service
+
+All error responses use `Content-Type: application/problem+json` with **camelCase** JSON keys (`errorCode`, `traceId`, `validationErrors`). Any service that calls this service's HTTP endpoints must use `platform-gincommon/v2`'s `FromResponse` to parse errors — never a hand-rolled struct with snake_case tags (`json:"code"`, `json:"trace_id"`), which silently receives empty strings on the camelCase wire format:
+
+```go
+import "github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/problem"
+
+if resp.StatusCode >= 400 {
+    p, err := problem.FromResponse(resp)
+    if err == nil {
+        // Branch on p.ErrorCode ("VERSION_CONFLICT", "USER_NOT_FOUND", …)
+        // Never branch on p.Title or p.Detail — human-readable and may change.
+    }
+}
+```
+
+On `409 VERSION_CONFLICT` from `PUT /internal/users/:id/availability`: re-`GET` the resource to obtain the current `record_version`, then retry the write once. On `503 DEPENDENCY_UNAVAILABLE`: apply exponential backoff before retrying.
+
+### `phone` field visibility
+
+`phone` is **omitted** (not `null`) from `GET /users/:id` and `POST /users:batch` responses when the caller is not the subject user and does not hold `tenant_admin` or `tenant_owner`. Frontend components that render colleague profiles must treat a missing `phone` key as a permission-gated response, not a data error.
+
+### `delegate_user_id` field name
+
+The delegate field uses the key `delegate_user_id` on **both** transport paths — HTTP response bodies (`GET /users/:id/availability`, `PUT /users/:id/availability`) and `UserAvailabilityChanged` SNS event payloads. The database column name is `delegate_id` (internal only; never exposed on any wire format).
+
 ## Branch naming
 
 Feature branches follow one of these forms:

@@ -12,11 +12,10 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/eventschema"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/glueformat"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon"
 	"github.com/aws/aws-sdk-go-v2/service/glue"
 	gluetypes "github.com/aws/aws-sdk-go-v2/service/glue/types"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
 // GlueCodec implements platform-events' events.Codec directly
@@ -52,6 +51,7 @@ type GlueCodec struct {
 	definitions  map[string][]byte // schemaName → embedded JSON Schema
 	mu           sync.RWMutex
 	versionCache map[string]string // schemaName → schema version UUID string
+	tracer       gincommon.Tracer
 }
 
 var _ events.Codec = (*GlueCodec)(nil)
@@ -68,6 +68,7 @@ func NewGlueCodec(ctx context.Context, client *glue.Client, registryName string,
 		registryName: registryName,
 		definitions:  eventschema.ByEventType,
 		versionCache: make(map[string]string, len(schemaNames)),
+		tracer:       gincommon.NewTracer("iam-user-profile/glue"),
 	}
 	for _, name := range schemaNames {
 		id, err := c.fetchVersionID(ctx, name)
@@ -125,11 +126,8 @@ func (g *GlueCodec) versionID(ctx context.Context, schemaName string) (string, e
 }
 
 func (g *GlueCodec) fetchVersionID(ctx context.Context, schemaName string) (string, error) {
-	ctx, span := otel.Tracer("iam-user-profile/glue").Start(ctx, "glue.get_schema_by_definition",
-		oteltrace.WithAttributes(
-			attribute.String("schema.name", schemaName),
-			attribute.String("glue.registry", g.registryName),
-		))
+	ctx, span := g.tracer.Start(ctx, "glue.get_schema_by_definition")
+	span.SetAttributes(attribute.String("schema.name", schemaName), attribute.String("glue.registry", g.registryName))
 	defer span.End()
 	// schemaName IS the Glue registry schema name — no translation. Event
 	// type constants (domain.EventUserProvisioned, etc.) are already

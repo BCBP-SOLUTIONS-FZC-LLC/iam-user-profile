@@ -35,7 +35,7 @@ type AvailabilityResp struct {
 	Status     AvailabilityStatus `json:"status"               example:"ooo"`
 	OOOFrom    *time.Time         `json:"ooo_from,omitempty"   format:"date-time" example:"2026-07-01T00:00:00Z"`
 	OOOUntil   *time.Time         `json:"ooo_until,omitempty"  format:"date-time" example:"2026-07-14T23:59:59Z"`
-	DelegateID *uuid.UUID         `json:"delegate_id,omitempty" format:"uuid" example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	DelegateID *uuid.UUID         `json:"delegate_user_id,omitempty" format:"uuid" example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
 	Note       string             `json:"note,omitempty"        example:"Annual leave"`
 }
 
@@ -85,7 +85,7 @@ type PutAvailabilityRequest struct {
 	Status          AvailabilityStatus `json:"status"           binding:"required"                         example:"ooo"`
 	OOOFrom         *time.Time         `json:"ooo_from"                                                      format:"date-time" example:"2026-07-01T00:00:00Z"`
 	OOOUntil        *time.Time         `json:"ooo_until"                                                     format:"date-time" example:"2026-07-14T23:59:59Z"`
-	DelegateID      *uuid.UUID         `json:"delegate_id"  format:"uuid"                                                       example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	DelegateID      *uuid.UUID         `json:"delegate_user_id"  format:"uuid"                                                  example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
 	Note            string             `json:"note"             binding:"omitempty,max=500"                  example:"Annual leave — contact delegate"`
 	ExpectedVersion *int64             `json:"expected_version" binding:"omitempty,min=1"                    example:"1"`
 }
@@ -213,7 +213,7 @@ type AvailabilityResponse struct {
 	Status        AvailabilityStatus `json:"status"         example:"ooo"`
 	OOOFrom       *time.Time         `json:"ooo_from"       format:"date-time" example:"2026-07-01T00:00:00Z"`
 	OOOUntil      *time.Time         `json:"ooo_until"      format:"date-time" example:"2026-07-14T23:59:59Z"`
-	DelegateID    *uuid.UUID         `json:"delegate_id"    format:"uuid"      example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	DelegateID    *uuid.UUID         `json:"delegate_user_id" format:"uuid"    example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
 	Note          string             `json:"note"           example:"Annual leave"`
 	RecordVersion int64              `json:"record_version" example:"2"`
 	UpdatedAt     time.Time          `json:"updated_at"     format:"date-time" example:"2026-01-01T00:00:00Z"`

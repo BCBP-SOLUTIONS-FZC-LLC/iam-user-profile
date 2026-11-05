@@ -8,7 +8,6 @@ import (
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2/pkg/pgcommon"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 type AvailabilityRepository struct {
@@ -31,7 +30,7 @@ func NewAvailabilityRepositoryWithSysPool(pool *pgcommon.Pool, sysPool *pgcommon
 
 func (r *AvailabilityRepository) FindByUserID(ctx context.Context, tenantID, userID uuid.UUID) (*domain.Availability, error) {
 	var a domain.Availability
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		row := tx.QueryRow(ctx, `
 			SELECT user_id, tenant_id, status, ooo_from, ooo_until,
 			       delegate_id, note, record_version, updated_at
@@ -58,7 +57,7 @@ func (r *AvailabilityRepository) FindByUserID(ctx context.Context, tenantID, use
 }
 
 func (r *AvailabilityRepository) Upsert(ctx context.Context, a *domain.Availability, expectedVersion *int64) error {
-	return withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	return withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		args := []any{a.UserID, a.TenantID, a.Status, a.OOOFrom, a.OOOUntil, a.DelegateID, a.Note}
 		var q string
 		if expectedVersion != nil {
@@ -115,7 +114,7 @@ func (r *AvailabilityRepository) ResetExpiredOOO(ctx context.Context) ([]*domain
 		pool = r.sysPool
 	}
 	var result []*domain.Availability
-	err := withPool(ctx, pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, pool, func(tx pgcommon.Tx) error {
 		var innerErr error
 		result, innerErr = queryAndDrain(
 			func() (scanRows, error) { return tx.Query(ctx, q) },
@@ -158,7 +157,7 @@ func (r *AvailabilityRepository) ResetExpiredOOOAtomic(
 		FROM user_availability
 		WHERE status = 'ooo' AND ooo_until IS NOT NULL AND ooo_until < now()`
 	var candidates []candidatePair
-	err := withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.sysPool, func(tx pgcommon.Tx) error {
 		var innerErr error
 		candidates, innerErr = queryAndDrain(
 			func() (scanRows, error) { return tx.Query(ctx, selectCandidates) },
@@ -211,7 +210,7 @@ func (r *AvailabilityRepository) ResetExpiredOOOAtomic(
 // EventPublisher.Enqueue joins the same transaction.
 func (r *AvailabilityRepository) newRunInTxFn() runInTxFunc {
 	return func(ctx context.Context, fn func(context.Context, resetOneRowTx) error) error {
-		return withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+		return withPool(ctx, r.sysPool, func(tx pgcommon.Tx) error {
 			return fn(WithTx(ctx, tx), &pgxTxWrapper{inner: tx})
 		})
 	}
@@ -244,7 +243,7 @@ func (r *AvailabilityRepository) ActivatePendingOOOAtomic(
 		FROM user_availability
 		WHERE status <> 'ooo' AND ooo_from IS NOT NULL AND ooo_from <= now()`
 	var candidates []candidatePair
-	err := withPool(ctx, r.sysPool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.sysPool, func(tx pgcommon.Tx) error {
 		var innerErr error
 		candidates, innerErr = queryAndDrain(
 			func() (scanRows, error) { return tx.Query(ctx, selectCandidates) },
@@ -308,7 +307,7 @@ func (r *AvailabilityRepository) ActivatePendingOOOAtomic(
 // QueryRow) — the rest of pgx.Tx is accessible via .inner for callers that
 // need to reach through (e.g., the enqueueFn callback which speaks the full
 // pgx.Tx interface).
-type pgxTxWrapper struct{ inner pgx.Tx }
+type pgxTxWrapper struct{ inner pgcommon.Tx }
 
 func (w *pgxTxWrapper) QueryRow(ctx context.Context, sql string, args ...any) resetOneRow {
 	return w.inner.QueryRow(ctx, sql, args...)
@@ -326,7 +325,7 @@ func (w *pgxTxWrapper) QueryRow(ctx context.Context, sql string, args ...any) re
 // clause.
 func (r *AvailabilityRepository) ClearInboundDelegates(ctx context.Context, tenantID, targetUserID uuid.UUID) ([]*domain.Availability, error) {
 	var affected []*domain.Availability
-	err := withPool(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		var innerErr error
 		affected, innerErr = queryAndDrain(
 			func() (scanRows, error) {

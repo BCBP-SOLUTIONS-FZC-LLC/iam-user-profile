@@ -91,6 +91,10 @@ func abortValidationErrors(c *gin.Context, errs []service.FieldError) bool {
 	}
 	fields := make([]problem.FieldError, len(errs))
 	for i, e := range errs {
+		// platform-gincommon's problem.FieldError currently only carries Field
+		// and Message; the service-layer Code (e.g. "required", "too_long",
+		// "invalid_format") cannot be surfaced until the platform library adds a
+		// Code field. Track: platform-gincommon feature request for FieldError.Code.
 		fields[i] = problem.FieldError{Field: e.Field, Message: e.Message}
 	}
 	gincommon.AbortWithProblem(c, problem.NewError(typeValidationFailed, "input validation failed").WithFields(fields...))

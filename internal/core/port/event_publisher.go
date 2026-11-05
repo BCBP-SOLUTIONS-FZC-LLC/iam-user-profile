@@ -11,8 +11,8 @@ import (
 // commit atomically.
 //
 // Callers never pass a pgx.Tx. TxRunner.RunInTx stores the open transaction
-// on ctx; the eventbus adapter reads it via port.TxFromContext and writes
-// outbox_events on that tx — matching iam-org-membership.
+// on ctx via pkg/txcontext; the eventbus adapter reads it via
+// txcontext.TxFromContext and writes outbox_events on that tx.
 type EventPublisher interface {
 	Enqueue(ctx context.Context, event *domain.DomainEvent) error
 }
