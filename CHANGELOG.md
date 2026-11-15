@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed — production-readiness hardening round 2 (2026-11-04, LLD rev 0.73)
 
+- **platform-events v2.2.1 → v2.3.0, platform-gincommon → v2.6.0** (governance decision PA-D34): the outbox oldest-pending-age gauge is now `platform_outbox_oldest_pending_age_seconds`. v2.3.0 emits it alongside the deprecated `platform_outbox_oldest_pending_age` (same value) until the sunset (not before 2026-12-15); gincommon v2.6.0's registry has the new entry and flags the old name as deprecated. `docs/observability/metric-registry.md` regenerated (`make metrics-inventory`).
+
 **Platform library wiring audited and completed:**
 
 - **All logs/metrics/traces → `platform-gincommon/v2` exclusively.** Confirmed: `otel.Tracer()` (global OTEL tracer) replaced by `gincommon.NewTracer()` in `internal/adapter/outbound/eventbus/codec.go` and `internal/adapter/outbound/s3/object_store.go`; all metric variable types changed from `*prometheus.CounterVec`/`prometheus.Gauge` to `*gincommon.CounterVec`/`gincommon.Gauge` in `metrics/business.go`. No production code now accesses the global OTEL `TracerProvider` or constructs bare `prometheus.*Vec` types.
