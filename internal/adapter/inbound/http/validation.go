@@ -101,6 +101,16 @@ func abortValidationErrors(c *gin.Context, errs []service.FieldError) bool {
 	return true
 }
 
+// abortDelegateAliasMismatch writes a 400 VALIDATION_FAILED when a request
+// names the delegate twice (delegate_id and its alias delegate_user_id) with
+// different values, and aborts the chain.
+func abortDelegateAliasMismatch(c *gin.Context) {
+	gincommon.AbortWithProblem(c, problem.NewValidationError(problem.FieldError{
+		Field:   "delegate_id",
+		Message: "delegate_id and delegate_user_id must be equal when both are given",
+	}))
+}
+
 // checkPresignRateLimit enforces the shared per-user presign rate limit via a
 // Valkey fixed-window counter. Returns false (and writes a 429) when the caller
 // has exceeded limit requests within window. When Valkey is unavailable it

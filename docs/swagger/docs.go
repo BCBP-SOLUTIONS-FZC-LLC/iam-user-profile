@@ -520,7 +520,14 @@ const docTemplate = `{
                     {
                         "type": "string",
                         "format": "uuid",
-                        "description": "Clear only if the pointer still names this delegate (the ended delegation's); omit to clear unconditionally",
+                        "description": "Clear only if the pointer still names this delegate (the ended delegation's); on a mismatch nothing is written and 204 is returned. Omit to clear unconditionally",
+                        "name": "delegate_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "Accepted alias of delegate_id. If both are given they must be equal, otherwise 400 VALIDATION_FAILED",
                         "name": "delegate_user_id",
                         "in": "query"
                     }
@@ -2268,6 +2275,12 @@ const docTemplate = `{
                 "status"
             ],
             "properties": {
+                "delegate_id": {
+                    "description": "Accepted alias of delegate_user_id (the name iam-delegation sends). If both are given they must be equal, otherwise 400 VALIDATION_FAILED.",
+                    "type": "string",
+                    "format": "uuid",
+                    "example": "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+                },
                 "delegate_user_id": {
                     "type": "string",
                     "format": "uuid",

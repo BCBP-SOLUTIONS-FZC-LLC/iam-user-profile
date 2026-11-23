@@ -100,6 +100,15 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 		abortBindingError(c, err)
 		return
 	}
+	// iam-delegation sends the delegate as "delegate_id"; accept it as an
+	// alias of "delegate_user_id". Both given and different → 400.
+	if req.DelegateIDAlias != nil {
+		if req.DelegateID != nil && *req.DelegateID != *req.DelegateIDAlias {
+			abortDelegateAliasMismatch(c)
+			return
+		}
+		req.DelegateID = req.DelegateIDAlias
+	}
 
 	var errs []service.FieldError
 	errs = append(errs, service.ValidateAvailabilityStatus("status", string(req.Status))...)
@@ -164,7 +173,8 @@ func (h *AvailabilityHandler) InternalPutAvailability(c *gin.Context) {
 // @Description  Clears only the delegate_user_id field on the user's availability record. Status, OOO window, and note are preserved. Idempotent — safe to retry.
 // @Tags         Internal
 // @Param        id           path      string  true   "User UUID"  format(uuid)
-// @Param        delegate_user_id  query     string  false  "Clear only if the pointer still names this delegate (the ended delegation's); omit to clear unconditionally"  format(uuid)
+// @Param        delegate_id       query     string  false  "Clear only if the pointer still names this delegate (the ended delegation's); on a mismatch nothing is written and 204 is returned. Omit to clear unconditionally"  format(uuid)
+// @Param        delegate_user_id  query     string  false  "Accepted alias of delegate_id. If both are given they must be equal, otherwise 400 VALIDATION_FAILED"  format(uuid)
 // @Success      204  "No Content"
 // @Failure      400  {object}  ProblemDetails
 // @Failure      403  {object}  ProblemDetails  "caller lacks the iam-system role"
@@ -192,14 +202,24 @@ func (h *AvailabilityHandler) InternalDeleteDelegatePointer(c *gin.Context) {
 		return
 	}
 
-	// Optional ?delegate_user_id= makes the clear conditional, like the
+	// Optional ?delegate_id= (LLD §5.4 #19, what iam-delegation sends) or its
+	// alias ?delegate_user_id= makes the clear conditional, like the
 	// DelegationEnded consumer's: if delegation A's late clear arrives after
-	// delegation B set a new pointer, B's pointer is left alone.
+	// delegation B set a new pointer, B's pointer is left alone. Both given
+	// and different → 400; neither → unconditional clear.
 	var endedDelegate *uuid.UUID
-	if raw := c.Query("delegate_user_id"); raw != "" {
+	for _, name := range []string{"delegate_id", "delegate_user_id"} {
+		raw := c.Query(name)
+		if raw == "" {
+			continue
+		}
 		id, err := uuid.Parse(raw)
 		if err != nil {
-			abortWithDomainError(c, typeInvalidID, "invalid delegate_user_id")
+			abortWithDomainError(c, typeInvalidID, "invalid "+name)
+			return
+		}
+		if endedDelegate != nil && *endedDelegate != id {
+			abortDelegateAliasMismatch(c)
 			return
 		}
 		endedDelegate = &id

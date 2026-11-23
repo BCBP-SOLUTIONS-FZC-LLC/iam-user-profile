@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **iam-delegation contract (delegate pointer):** `DELETE /internal/users/:id/availability/delegate` accepts `?delegate_id=` again (the LLD name iam-delegation sends; #73 had silently renamed it, making every clear unconditional) plus `?delegate_user_id=` as an alias, and `PUT …/availability` accepts body key `delegate_id` as an alias of `delegate_user_id` (it was rejected with 400); both names given with different values → 400 `VALIDATION_FAILED`.
+
 ### Security
 
 - **Go 1.26.10 → 1.26.11** — fixes GO-2026-6859 / CVE-2026-97054 (`net/http`), flagged by `govulncheck` and the Trivy image scan on `main`. `go.mod` → `go 1.26.11`; the digest-pinned Go builder image and docs bumped to match.
