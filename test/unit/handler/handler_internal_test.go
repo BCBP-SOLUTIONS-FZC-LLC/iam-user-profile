@@ -1328,6 +1328,58 @@ func TestPatchIdentity_InvalidStatus_Returns422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 }
 
+// status "" means "not provided" on the internal PATCH: it previously reached
+// the UPDATE and failed on the user_status enum (500).
+
+func TestPatchIdentity_EmptyStatusOnly_Returns400EmptyPatch_NothingWritten(t *testing.T) {
+	t.Parallel()
+	tenantID, userRepo, _, _, h := newInternalHandlerTestHarness(t)
+	userID := uuid.New()
+	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
+	before := *userRepo.users[userID]
+
+	w := serveHTTP(http.MethodPatch, fmt.Sprintf("/internal/users/%s/identity", userID), "/internal/users/:id/identity",
+		[]gin.HandlerFunc{withRC(uuid.New(), tenantID, "iam-system")}, h.PatchIdentity,
+		[]byte(`{"status":""}`), "application/json")
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	var resp map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal(t, "EMPTY_PATCH", resp["errorCode"])
+	assert.Equal(t, before.Status, userRepo.users[userID].Status, "status must not change")
+	assert.Equal(t, before.RecordVersion, userRepo.users[userID].RecordVersion, "nothing may be written")
+}
+
+func TestPatchIdentity_EmptyStatusWithOtherField_AppliesField_StatusUnchanged(t *testing.T) {
+	t.Parallel()
+	tenantID, userRepo, _, _, h := newInternalHandlerTestHarness(t)
+	userID := uuid.New()
+	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
+	before := userRepo.users[userID].Status
+
+	w := serveHTTP(http.MethodPatch, fmt.Sprintf("/internal/users/%s/identity", userID), "/internal/users/:id/identity",
+		[]gin.HandlerFunc{withRC(uuid.New(), tenantID, "iam-system")}, h.PatchIdentity,
+		[]byte(`{"status":"","display_name":"Renamed By IdP"}`), "application/json")
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "Renamed By IdP", userRepo.users[userID].DisplayName, "the other field must be applied")
+	assert.Equal(t, before, userRepo.users[userID].Status, "empty status must leave the status unchanged")
+}
+
+func TestPatchIdentity_StatusDisabled_StillApplied(t *testing.T) {
+	t.Parallel()
+	tenantID, userRepo, _, _, h := newInternalHandlerTestHarness(t)
+	userID := uuid.New()
+	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	w := serveHTTP(http.MethodPatch, fmt.Sprintf("/internal/users/%s/identity", userID), "/internal/users/:id/identity",
+		[]gin.HandlerFunc{withRC(uuid.New(), tenantID, "iam-system")}, h.PatchIdentity,
+		[]byte(`{"status":"disabled"}`), "application/json")
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, domain.UserStatusDisabled, userRepo.users[userID].Status)
+}
+
 func TestPatchIdentity_JobTitle_Validation(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()

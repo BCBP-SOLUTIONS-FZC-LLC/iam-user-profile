@@ -279,6 +279,14 @@ func (h *InternalHandler) PatchIdentity(c *gin.Context) {
 		return
 	}
 
+	// status "" means "not provided" (same as omitting it): a body of only
+	// {"status":""} is an empty patch, and with other fields the status stays
+	// unchanged. Without this, "" reached the UPDATE and failed on the
+	// user_status enum (500).
+	if req.Status != nil && *req.Status == "" {
+		req.Status = nil
+	}
+
 	if req.Email == nil && req.Username == nil && req.DisplayName == nil &&
 		req.JobTitle == nil && req.Status == nil &&
 		req.Credentials == nil && len(req.DeleteCredentials) == 0 {
