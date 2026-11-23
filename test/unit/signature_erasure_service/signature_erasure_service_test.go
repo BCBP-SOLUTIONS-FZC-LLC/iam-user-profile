@@ -281,8 +281,26 @@ func TestSignatureErasureService_Reconcile_ClearError_IsPerRow_SiblingCleared(t 
 
 func TestSignatureErasureService_Reconcile_BatchSizeZero_UsesDefault(t *testing.T) {
 	t.Parallel()
-	// The reconciler forwards batchSize to ListSignatureErasurePending
-	// unchanged; the stub records the requested limit.
+
+	// Original case (restored): an empty repo with batch size 0.
+	t.Run("empty repo", func(t *testing.T) {
+		t.Parallel()
+		svc := service.NewSignatureErasureService(newRepo(), newStore())
+		res, err := svc.Reconcile(context.Background(), 0)
+		require.NoError(t, err)
+		assert.Equal(t, 0, res.Attempted, "zero pending → zero attempted regardless of batch size")
+	})
+
+	t.Run("pending rows, limit forwarded unchanged", func(t *testing.T) {
+		t.Parallel()
+		reconcileBatchSizeZeroWithRows(t)
+	})
+}
+
+// The reconciler forwards batchSize to ListSignatureErasurePending
+// unchanged; the stub records the requested limit.
+func reconcileBatchSizeZeroWithRows(t *testing.T) {
+	t.Helper()
 	tenantID, userA, userB := uuid.New(), uuid.New(), uuid.New()
 	repo := newRepo(
 		port.PendingErasure{TenantID: tenantID, UserID: userA, SignatureKey: "t/a/signature"},

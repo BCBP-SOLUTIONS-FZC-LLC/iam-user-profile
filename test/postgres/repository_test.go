@@ -406,23 +406,44 @@ func TestUserRepository_ListSignatureErasurePending_ZeroLimitUsesDefault(t *test
 	ctx := context.Background()
 	repo := pgadapter.NewUserRepository(pool)
 
-	tenantID, userID := uuid.New(), uuid.New()
+	// Seed 101 pending rows in one tenant: one more than the default limit,
+	// so the default (100) is observable.
+	tenantID := uuid.New()
 	now := time.Now().UTC()
-	_, err := rawPool.Exec(ctx, `
-		INSERT INTO users (id, tenant_id, email, status, signature_key,
-		                    signature_erasure_pending, record_version, created_at, updated_at)
-		VALUES ($1, $2, $3, 'active', 'k', true, 1, $4, $4)`,
-		userID, tenantID, fmt.Sprintf("z-%s@example.com", userID), now,
-	)
-	require.NoError(t, err)
+	var firstUser uuid.UUID
+	for i := 0; i < 101; i++ {
+		userID := uuid.New()
+		if i == 0 {
+			firstUser = userID
+		}
+		_, err := rawPool.Exec(ctx, `
+			INSERT INTO users (id, tenant_id, email, status, signature_key,
+			                    signature_erasure_pending, record_version, created_at, updated_at)
+			VALUES ($1, $2, $3, 'active', $4, true, 1, $5, $5)`,
+			userID, tenantID, fmt.Sprintf("z-%s@example.com", userID), tenantID.String()+"/"+userID.String()+"/signature", now,
+		)
+		require.NoError(t, err)
+	}
 
-	rc := &requestctx.RequestContext{UserID: userID, TenantID: tenantID}
+	rc := &requestctx.RequestContext{UserID: firstUser, TenantID: tenantID}
 	ctxWithGUC := withGUC(ctx, rc)
 
-	// limit=0 → guard fires and internal default (100) is applied. Row still returned.
+	// limit=0 → the repository applies its default of 100.
 	pending, err := repo.ListSignatureErasurePending(ctxWithGUC, 0)
 	require.NoError(t, err)
-	require.Len(t, pending, 1)
+	require.Len(t, pending, 100, "limit 0 must return exactly the default 100 of 101 pending rows")
+	seen := make(map[uuid.UUID]bool, len(pending))
+	for _, p := range pending {
+		assert.Equal(t, tenantID, p.TenantID)
+		assert.NotEmpty(t, p.SignatureKey)
+		assert.False(t, seen[p.UserID], "no duplicate rows")
+		seen[p.UserID] = true
+	}
+
+	// Control: an explicit limit above 101 returns every pending row.
+	all, err := repo.ListSignatureErasurePending(ctxWithGUC, 500)
+	require.NoError(t, err)
+	assert.Len(t, all, 101)
 }
 
 // ── LLD-v10 T-73: ResetExpiredOOOAtomic without sysPool errors ──────────────
