@@ -139,3 +139,21 @@ func TestAsyncAPIHandler_RendersWithoutPanic(t *testing.T) {
 	assert.True(t, w.Code == http.StatusOK || w.Code == http.StatusInternalServerError,
 		"AsyncAPIHandler must not panic even on schema traversal edge cases")
 }
+
+// LLD-v10 T-87 (LLD §7.3): the AsyncAPI page shows each published message's
+// SNS EventType attribute (renderMessage → snsEventType).
+func TestAsyncAPIHandler_RendersSNSEventTypeAttribute(t *testing.T) {
+	t.Parallel()
+	r := gin.New()
+	r.GET("/asyncapi", inboundhttp.AsyncAPIHandler)
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/asyncapi", nil)
+	w := doRequest(r, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	body := w.Body.String()
+	for _, eventType := range []string{"UserProvisioned", "UserUpdated", "UserStatusChanged"} {
+		assert.Contains(t, body, `<span class="sns-attr">event_type: `+eventType+`</span>`,
+			"message card must show the SNS EventType attribute for "+eventType)
+	}
+}

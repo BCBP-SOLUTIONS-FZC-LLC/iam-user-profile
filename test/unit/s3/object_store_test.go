@@ -7,7 +7,9 @@ package s3_test
 import (
 	"context"
 	"encoding/xml"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -52,13 +54,22 @@ func TestPresignPut_WithByteSize_BindsContentLength(t *testing.T) {
 	tenantID, userID := uuid.New(), uuid.New()
 	res, err := store.PresignPut(context.Background(), tenantID, userID, "image/png", 48213)
 	require.NoError(t, err)
-	// A ContentLength-bound presigned URL includes the size in the request
-	// canonicalisation. AWS SDK v2 signs `content-length` as a header that S3
-	// enforces on the actual PUT. We assert the URL is non-empty and carries
-	// SignedHeaders that would include content-length; the mock transport
-	// receives no request because PresignPut is offline.
-	assert.NotEmpty(t, res.URL)
-	assert.Contains(t, res.URL, "X-Amz-Signature=")
+	// A ContentLength-bound presigned URL lists content-length among the
+	// SigV4 signed headers, so S3 rejects a PUT whose body length differs
+	// (enforcement itself needs real S3 — see workbook SIG-12).
+	require.Contains(t, res.URL, "X-Amz-Signature=")
+	assert.Contains(t, signedHeaders(t, res.URL), "content-length",
+		"byte_size > 0 must bind content-length into the signature")
+}
+
+// signedHeaders returns the X-Amz-SignedHeaders list of a presigned URL.
+func signedHeaders(t *testing.T, rawURL string) []string {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	require.NoError(t, err)
+	h := u.Query().Get("X-Amz-SignedHeaders")
+	require.NotEmpty(t, h, "presigned URL must carry X-Amz-SignedHeaders")
+	return strings.Split(h, ";")
 }
 
 // ── LLD-v10 T-19: PresignPut with byte_size 0 does not bind (dev fallback) ────
@@ -72,8 +83,10 @@ func TestPresignPut_WithZeroByteSize_SkipsBinding(t *testing.T) {
 	res, err := store.PresignPut(context.Background(), tenantID, userID, "image/png", 0)
 	require.NoError(t, err)
 	// byteSize=0 disables the ContentLength binding (dev/test only per port
-	// docstring). URL still generates.
-	assert.NotEmpty(t, res.URL)
+	// docstring). The URL is still generated and signed, without content-length.
+	require.Contains(t, res.URL, "X-Amz-Signature=")
+	assert.NotContains(t, signedHeaders(t, res.URL), "content-length",
+		"byte_size 0 must not bind content-length")
 }
 
 // ── LLD-v10 T-20: DeleteAllVersions walks versions + batch-deletes them ──────
@@ -84,6 +97,7 @@ func TestPresignPut_WithZeroByteSize_SkipsBinding(t *testing.T) {
 type listVersionsMockTransport struct {
 	listBodies   [][]byte // one per pagination page
 	deleteCalled int
+	deleteBody   []byte // body of the last DeleteObjects request
 	listCalled   int
 }
 
@@ -91,6 +105,13 @@ func (t *listVersionsMockTransport) RoundTrip(req *http.Request) (*http.Response
 	// DeleteObjects is a POST to /?delete
 	if req.Method == http.MethodPost && strings.Contains(req.URL.RawQuery, "delete") {
 		t.deleteCalled++
+		if req.Body != nil {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			t.deleteBody = body
+		}
 		return &http.Response{
 			StatusCode: 200,
 			Body:       http.NoBody,
