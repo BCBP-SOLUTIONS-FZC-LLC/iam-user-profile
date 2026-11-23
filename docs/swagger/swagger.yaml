@@ -928,13 +928,13 @@ paths:
           to clear unconditionally
         format: uuid
         in: query
-        name: delegate_id
+        name: delegate_user_id
         type: string
-      - description: Accepted alias of delegate_id. If both are given they must be
-          equal, otherwise 400 VALIDATION_FAILED
+      - description: Accepted alias of delegate_user_id (sent by iam-delegation).
+          If both are given they must be equal, otherwise 400 VALIDATION_FAILED
         format: uuid
         in: query
-        name: delegate_user_id
+        name: delegate_id
         type: string
       responses:
         "204":
@@ -1110,7 +1110,8 @@ paths:
           schema:
             $ref: '#/definitions/http.UserResponse'
         "400":
-          description: Bad Request
+          description: INVALID_ID, EMPTY_PATCH, or VALIDATION_FAILED from the binding
+            rules (field length limits, unknown keys; e.g. locale shorter than 2 chars)
           schema:
             $ref: '#/definitions/http.ProblemDetails'
         "403":
@@ -1118,7 +1119,7 @@ paths:
           schema:
             $ref: '#/definitions/http.ProblemDetails'
         "409":
-          description: Conflict
+          description: VERSION_CONFLICT
           schema:
             $ref: '#/definitions/http.ProblemDetails'
         "415":
@@ -1126,7 +1127,8 @@ paths:
           schema:
             $ref: '#/definitions/http.ProblemDetails'
         "422":
-          description: input validation failed
+          description: VALIDATION_FAILED with validationErrors[] from the service
+            rules (display_name, phone, timezone, locale, credentials)
           schema:
             $ref: '#/definitions/http.ProblemDetails'
         "500":

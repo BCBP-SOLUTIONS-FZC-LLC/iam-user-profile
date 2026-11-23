@@ -48,7 +48,7 @@
 | 16 | `PATCH` | `/internal/users/:id` | Event Consumer — apply Keycloak-derived change; accepts optional `event_time` (RFC 3339); recency guard compares against `last_idp_sync_at` and skips (no-op, 200) if the event is older. **Rejects `status="deleted"` with 422 `invalid_status_transition`** — deletion must use endpoint 17. |
 | 17 | `DELETE` | `/internal/users/:id` | Event Consumer — soft-delete + PII scrub (GDPR). **Returns 200 OK** (LLD §8.8.17, not 204). Idempotent — repeated deletes for the same user id also return 200. |
 | 18 | `PUT` | `/internal/users/:id/availability` | Delegation Service (`iam-delegation`) — set OOO with delegation |
-| 19 | `DELETE` | `/internal/users/:id/availability/delegate` | Delegation Service (DEL-6) — clear only the `delegate_id` pointer (status/window/note kept); optional `?delegate_id=` clears only while the pointer still names that delegate. Idempotent |
+| 19 | `DELETE` | `/internal/users/:id/availability/delegate` | Delegation Service (DEL-6) — clear only the delegate pointer (status/window/note kept); optional `?delegate_user_id=` (primary) or its accepted alias `?delegate_id=` (what iam-delegation sends) clears only while the pointer still names that delegate — mismatch is `204` with no write; both names different → `400`. Idempotent |
 
 **Error envelope shape (LLD §17):** Every 4xx/5xx response uses a hybrid `ErrorResponse` that carries both the LLD-mandated `gincommon.ErrorResponse` fields AND the legacy fields for client backwards compatibility:
 

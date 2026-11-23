@@ -277,11 +277,11 @@ func (h *UserHandler) BatchGetUsers(c *gin.Context) {
 // @Param        id       path      string           true  "User UUID"  format(uuid)
 // @Param        request  body      PatchUserRequest  true  "Fields to update"
 // @Success      200      {object}  UserResponse
-// @Failure      400      {object}  ProblemDetails
+// @Failure      400      {object}  ProblemDetails  "INVALID_ID, EMPTY_PATCH, or VALIDATION_FAILED from the binding rules (field length limits, unknown keys; e.g. locale shorter than 2 chars)"
 // @Failure      403      {object}  ProblemDetails
-// @Failure      409      {object}  ProblemDetails
+// @Failure      409      {object}  ProblemDetails  "VERSION_CONFLICT"
 // @Failure      415      {object}  ProblemDetails  "Content-Type must be application/json"
-// @Failure      422      {object}  ProblemDetails  "input validation failed"
+// @Failure      422      {object}  ProblemDetails  "VALIDATION_FAILED with validationErrors[] from the service rules (display_name, phone, timezone, locale, credentials)"
 // @Failure      500      {object}  ProblemDetails
 // @Security     UserID
 // @Security     TenantID
