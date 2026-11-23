@@ -176,7 +176,7 @@ Step 2 MUST come before step 3. The outbox Runner respects the ctx passed to `St
 | `PG_SLOW_QUERY_THRESHOLD` | `200ms` | Slow-query log threshold |
 | `VALKEY_URL` | `localhost:6379` | Valkey address; required. `prod`/`staging`: must be `rediss://` (TLS) |
 | `SNS_TOPIC_ARN` | — | `iam.user.events` topic ARN. Required outside dev; empty in dev = `noopPublisher` (outbox rows are drained and dropped, nothing reaches SNS) |
-| `SQS_QUEUE_URL` | — | Inbound `TenantOffboarded` consumer queue; empty = the consumer idles with a single INFO log (dev only). **Required outside dev** (`local`/`dev`/`test`) — `validateRequiredEnv` panics, and the chart will not render in prod/staging without it |
+| `SQS_QUEUE_URL` | — | Inbound `TenantOffboarded` consumer queue; empty in dev/local/test = the consumer goroutine is never started, so nothing is consumed and nothing is logged; in prod/staging an empty value panics at startup. **Required outside dev** (`local`/`dev`/`test`) — `validateRequiredEnv` panics, and the chart will not render in prod/staging without it |
 | `SQS_CONCURRENCY` | `2` | Concurrent message handler goroutines (`eventcfg.LoadSQS`, `platform-events`) |
 | `SQS_MAX_MESSAGES` | `10` | Messages per `ReceiveMessage` poll |
 | `SQS_WAIT_SECONDS` | `20` | Long-poll wait time |
