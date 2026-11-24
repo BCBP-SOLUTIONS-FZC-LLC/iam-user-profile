@@ -33,7 +33,7 @@ func (r *AvailabilityRepository) FindByUserID(ctx context.Context, tenantID, use
 	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
 		row := tx.QueryRow(ctx, `
 			SELECT user_id, tenant_id, status, ooo_from, ooo_until,
-			       delegate_id, note, record_version, updated_at
+			       delegate_user_id, note, record_version, updated_at
 			FROM user_availability
 			WHERE user_id = $1 AND tenant_id = $2`, userID, tenantID)
 		return row.Scan(
@@ -61,24 +61,24 @@ func (r *AvailabilityRepository) Upsert(ctx context.Context, a *domain.Availabil
 		args := []any{a.UserID, a.TenantID, a.Status, a.OOOFrom, a.OOOUntil, a.DelegateID, a.Note}
 		var q string
 		if expectedVersion != nil {
-			q = `INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until, delegate_id, note)
+			q = `INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until, delegate_user_id, note)
 				VALUES ($1,$2,$3,$4,$5,$6,$7)
 				ON CONFLICT (user_id, tenant_id) DO UPDATE SET
 					status      = EXCLUDED.status,
 					ooo_from    = EXCLUDED.ooo_from,
 					ooo_until   = EXCLUDED.ooo_until,
-					delegate_id = EXCLUDED.delegate_id,
+					delegate_user_id = EXCLUDED.delegate_user_id,
 					note        = EXCLUDED.note
 				WHERE user_availability.record_version = $8`
 			args = append(args, *expectedVersion)
 		} else {
-			q = `INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until, delegate_id, note)
+			q = `INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until, delegate_user_id, note)
 				VALUES ($1,$2,$3,$4,$5,$6,$7)
 				ON CONFLICT (user_id, tenant_id) DO UPDATE SET
 					status      = EXCLUDED.status,
 					ooo_from    = EXCLUDED.ooo_from,
 					ooo_until   = EXCLUDED.ooo_until,
-					delegate_id = EXCLUDED.delegate_id,
+					delegate_user_id = EXCLUDED.delegate_user_id,
 					note        = EXCLUDED.note`
 		}
 		result, err := tx.Exec(ctx, q, args...)
@@ -103,7 +103,7 @@ func (r *AvailabilityRepository) Upsert(ctx context.Context, a *domain.Availabil
 func (r *AvailabilityRepository) ResetExpiredOOO(ctx context.Context) ([]*domain.Availability, error) {
 	const q = `
 		UPDATE user_availability
-		SET status = 'available', ooo_from = NULL, ooo_until = NULL, delegate_id = NULL, note = ''
+		SET status = 'available', ooo_from = NULL, ooo_until = NULL, delegate_user_id = NULL, note = ''
 		WHERE status = 'ooo' AND ooo_until IS NOT NULL AND ooo_until < now()
 		RETURNING user_id, tenant_id`
 
@@ -175,7 +175,7 @@ func (r *AvailabilityRepository) ResetExpiredOOOAtomic(
 	// with the same WHERE predicate as the SELECT is our compare-and-swap.
 	const updateOne = `
 		UPDATE user_availability
-		SET status = 'available', ooo_from = NULL, ooo_until = NULL, delegate_id = NULL, note = ''
+		SET status = 'available', ooo_from = NULL, ooo_until = NULL, delegate_user_id = NULL, note = ''
 		WHERE user_id = $1 AND tenant_id = $2
 		  AND status = 'ooo' AND ooo_until IS NOT NULL AND ooo_until < now()
 		RETURNING user_id, tenant_id`
@@ -274,11 +274,11 @@ func (r *AvailabilityRepository) ActivatePendingOOOAtomic(
 		SET status = CASE WHEN ooo_until > now() THEN 'ooo' ELSE status END,
 		    ooo_from = CASE WHEN ooo_until IS NULL OR ooo_until <= now() THEN NULL ELSE ooo_from END,
 		    ooo_until = CASE WHEN ooo_until IS NULL OR ooo_until <= now() THEN NULL ELSE ooo_until END,
-		    delegate_id = CASE WHEN ooo_until IS NULL OR ooo_until <= now() THEN NULL ELSE delegate_id END,
+		    delegate_user_id = CASE WHEN ooo_until IS NULL OR ooo_until <= now() THEN NULL ELSE delegate_user_id END,
 		    note = CASE WHEN ooo_until IS NULL OR ooo_until <= now() THEN '' ELSE note END
 		WHERE user_id = $1 AND tenant_id = $2
 		  AND status <> 'ooo' AND ooo_from IS NOT NULL AND ooo_from <= now()
-		RETURNING user_id, tenant_id, status, ooo_from, ooo_until, delegate_id, note`
+		RETURNING user_id, tenant_id, status, ooo_from, ooo_until, delegate_user_id, note`
 
 	runInTx := r.newRunInTxFn()
 	adaptedEnqueue := func(ctx context.Context, _ resetOneRowTx, a *activationPayload) error {
@@ -313,7 +313,7 @@ func (w *pgxTxWrapper) QueryRow(ctx context.Context, sql string, args ...any) re
 	return w.inner.QueryRow(ctx, sql, args...)
 }
 
-// ClearInboundDelegates clears every delegate_id pointer that targets
+// ClearInboundDelegates clears every delegate_user_id pointer that targets
 // targetUserID within tenantID and returns the affected delegators' actual,
 // post-clear availability rows (status/ooo_from/ooo_until/note as they
 // already stood — clearing the delegate pointer does not itself change the
@@ -331,8 +331,8 @@ func (r *AvailabilityRepository) ClearInboundDelegates(ctx context.Context, tena
 			func() (scanRows, error) {
 				return tx.Query(ctx, `
 					UPDATE user_availability
-					SET delegate_id = NULL
-					WHERE tenant_id = $1 AND delegate_id = $2
+					SET delegate_user_id = NULL
+					WHERE tenant_id = $1 AND delegate_user_id = $2
 					RETURNING user_id, status, ooo_from, ooo_until, note`,
 					tenantID, targetUserID,
 				)

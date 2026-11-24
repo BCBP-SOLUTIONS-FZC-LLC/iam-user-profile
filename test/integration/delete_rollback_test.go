@@ -90,7 +90,7 @@ func seedDeleteFixture(ctx context.Context, t *testing.T, rawPool *dbseed.Pool) 
 	seedUser(ctx, t, rawPool, f.tenantID, f.delegator, "delegator-"+f.delegator.String()[:8]+"@example.com")
 	from := time.Now().UTC().Add(-time.Hour)
 	_, err := rawPool.Exec(ctx, `
-		INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until, delegate_id)
+		INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until, delegate_user_id)
 		VALUES ($1, $2, 'ooo', $3, $4, $5)`,
 		f.delegator, f.tenantID, from, from.Add(72*time.Hour), f.target)
 	require.NoError(t, err)
@@ -113,7 +113,7 @@ func readDBState(ctx context.Context, t *testing.T, rawPool *dbseed.Pool, f dele
 		f.target, f.tenantID).Scan(&s.targetStatus, &s.targetDeleted))
 	require.NoError(t, rawPool.QueryRow(ctx, `SELECT count(*) FROM outbox_events`).Scan(&s.outboxRows))
 	require.NoError(t, rawPool.QueryRow(ctx,
-		`SELECT delegate_id FROM user_availability WHERE user_id = $1 AND tenant_id = $2`,
+		`SELECT delegate_user_id FROM user_availability WHERE user_id = $1 AND tenant_id = $2`,
 		f.delegator, f.tenantID).Scan(&s.delegatePtr))
 	return s
 }

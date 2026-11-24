@@ -256,7 +256,7 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 		{unrelatedDelegator, unrelatedTarget},
 	} {
 		_, err := rawPool.Exec(ctx, `
-			INSERT INTO user_availability (user_id, tenant_id, status, delegate_id, ooo_from, ooo_until)
+			INSERT INTO user_availability (user_id, tenant_id, status, delegate_user_id, ooo_from, ooo_until)
 			VALUES ($1, $2, 'ooo', $3, $4, $5)`,
 			row.user, tenantID, row.delegate, now, now.Add(24*time.Hour),
 		)
@@ -292,7 +292,7 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 
 	// T-66: unrelated delegator's pointer is untouched.
 	var stillDelegating uuid.UUID
-	err = rawPool.QueryRow(ctx, `SELECT delegate_id FROM user_availability WHERE user_id = $1`,
+	err = rawPool.QueryRow(ctx, `SELECT delegate_user_id FROM user_availability WHERE user_id = $1`,
 		unrelatedDelegator).Scan(&stillDelegating)
 	require.NoError(t, err)
 	assert.Equal(t, unrelatedTarget, stillDelegating,
@@ -301,7 +301,7 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 	// Verify the affected rows' delegate_id is now NULL.
 	for _, uid := range []uuid.UUID{delegatorA, delegatorB} {
 		var d *uuid.UUID
-		err = rawPool.QueryRow(ctx, `SELECT delegate_id FROM user_availability WHERE user_id = $1`, uid).Scan(&d)
+		err = rawPool.QueryRow(ctx, `SELECT delegate_user_id FROM user_availability WHERE user_id = $1`, uid).Scan(&d)
 		require.NoError(t, err)
 		assert.Nil(t, d, "delegator %s must have delegate_id=NULL after sweep", uid)
 	}
