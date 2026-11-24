@@ -18,19 +18,19 @@ This document establishes the **standard documentation framework** for the `iam-
 
 ### 2. `delegation-ended-user-profile-q`
 * **The Issue:**
-  When a delegation ends or expires, `iam-delegation` attempts to notify UP through a direct synchronous HTTP call to clear the `delegate_id` pointer (`DELETE /api/v1/internal/users/:id/availability/delegate`). If UP is restarting, deploying, or experiencing transient network drops, that HTTP call may fail. As a result, UP could retain a stale delegate pointer indefinitely, falsely showing that the user still has an active delegate.
+  When a delegation ends or expires, `iam-delegation` attempts to notify UP through a direct synchronous HTTP call to clear the `delegate_user_id` pointer (`DELETE /api/v1/internal/users/:id/availability/delegate`). If UP is restarting, deploying, or experiencing transient network drops, that HTTP call may fail. As a result, UP could retain a stale delegate pointer indefinitely, falsely showing that the user still has an active delegate.
 * **Producer:** `iam-delegation` (DEL)  
   Publishes a `DelegationEnded` event whenever a delegation ends.
 * **Consumer:** `iam-user-profile` (UP)  
   Reads from this queue via `DelegationEventConsumer`.
 * **Why this SQS exists:**
-  It acts as an asynchronous backup and self-healing mechanism. Even if the direct HTTP call fails, UP receives this event from the queue and reliably sets `delegate_id = nil` in PostgreSQL.
+  It acts as an asynchronous backup and self-healing mechanism. Even if the direct HTTP call fails, UP receives this event from the queue and reliably sets `delegate_user_id = nil` in PostgreSQL.
 
 ### Quick Comparison Matrix
 | Queue Name | Producer | Consumer | Issue | Architectural Fix |
 | :--- | :--- | :--- | :--- | :--- |
 | **`delegation-cascade-q`** | `iam-user-profile` | `iam-delegation` | A disabled/offboarded user might still approve tasks for others. | DEL immediately ends the delegation (`ended_reason: delegate_disabled`). |
-| **`delegation-ended-user-profile-q`** | `iam-delegation` | `iam-user-profile` | HTTP call failure leaves UP with a stale delegate pointer. | UP receives `DelegationEnded` via SQS and self-heals by setting `delegate_id = nil`. |
+| **`delegation-ended-user-profile-q`** | `iam-delegation` | `iam-user-profile` | HTTP call failure leaves UP with a stale delegate pointer. | UP receives `DelegationEnded` via SQS and self-heals by setting `delegate_user_id = nil`. |
 
 ---
 
@@ -38,13 +38,13 @@ This document establishes the **standard documentation framework** for the `iam-
 
 | # | Test Case / ID | Real-World Scenario | User A (Delegator) | User B (Delegate) | Action / API Call | User A Status (Before &rarr; After) | User B Status | Affected Service | Solution / Behavior in One Line |
 | :---: | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
-| **1** | **TC-DEL-01**<br>Happy Path Clear | Sharmila went on leave and delegated approvals to Pooja. Delegation period completed normally. | **Sharmila** | **Pooja** | `DELETE /api/v1/internal/users/:id/availability/delegate` | `ooo`<br>(`delegate_id`: Pooja &rarr; `null`) | `available` | `iam-user-profile` | Dedicated `DELETE` endpoint clears pointer with `204 No Content` without modifying leave status. |
+| **1** | **TC-DEL-01**<br>Happy Path Clear | Sharmila went on leave and delegated approvals to Pooja. Delegation period completed normally. | **Sharmila** | **Pooja** | `DELETE /api/v1/internal/users/:id/availability/delegate` | `ooo`<br>(`delegate_user_id`: Pooja &rarr; `null`) | `available` | `iam-user-profile` | Dedicated `DELETE` endpoint clears pointer with `204 No Content` without modifying leave status. |
 | **2** | **TC-DEL-02**<br>Status Preserved | Sharmila is on leave for 7 days (Sep 18–25), but Pooja was delegated for 2 days (Sep 18–20). On Sep 20, Pooja's delegation ends while Sharmila is still away. | **Sharmila** | **Pooja** | DEL calls `DELETE .../availability/delegate` on Sep 20 | `ooo` &rarr; **`ooo`** | `available` | `iam-user-profile` | Sharmila's leave status is **never overwritten** to `available`; she safely remains `ooo` until Sep 25. |
 | **3** | **TC-DEL-03**<br>Leave Window Preserved | Sharmila's HR leave dates are recorded as Sep 18–25. When Pooja's delegation ends, Sharmila's leave dates in the database must not be erased or corrupted. | **Sharmila** | **Pooja** | DEL clears pointer | `ooo_from` & `ooo_until` **remain Sep 18 & Sep 25** | N/A | `iam-user-profile` | Leave start and end calendar timestamps are completely untouched. |
 | **4** | **TC-DEL-04**<br>Note Preserved | Sharmila left a custom note: *"On medical leave, Pooja handling tenders"*. When Pooja is removed, the reason note must stay visible on Sharmila's profile. | **Sharmila** | **Pooja** | DEL clears pointer | Note text **remains intact** | N/A | `iam-user-profile` | The `note` column in PostgreSQL is preserved intact. |
 | **5** | **TC-DEL-05**<br>Idempotent Retries | Due to network latency, DEL retries the clear-delegate HTTP call a second time for Sharmila whose delegate is already `null`. | **Sharmila** | **Pooja** | DEL calls `DELETE` twice with same headers | `ooo` &rarr; `ooo`<br>(pointer already `null`) | `available` | `iam-user-profile` | Second call returns `204 No Content` safely without 404 or duplicate event generation. |
 | **6** | **TC-DEL-10**<br>OOO Pre-flight Check | Sharmila tries to delegate approvals to Pooja, but Pooja is currently marked Out of Office. | **Sharmila** | **Pooja** | DEL calls `GET /api/v1/users/:id/availability` | Sharmila: `available` | Pooja: `ooo` | `iam-delegation` + `iam-user-profile` | DEL blocks the delegation immediately with `422 delegate_unavailable`. |
-| **7** | **TC-DEL-15**<br>Self-Healing SQS Backup | DEL HTTP call to UP dropped during deployment; DEL emitted `DelegationEnded` to SQS instead. | **Sharmila** | **Pooja** | UP SQS Consumer handles `DelegationEnded` | `ooo`<br>(`delegate_id`: Pooja &rarr; `null`) | `available` | `iam-user-profile` | UP consumer clears `delegate_id` pointer asynchronously to eliminate stale state. |
+| **7** | **TC-DEL-15**<br>Self-Healing SQS Backup | DEL HTTP call to UP dropped during deployment; DEL emitted `DelegationEnded` to SQS instead. | **Sharmila** | **Pooja** | UP SQS Consumer handles `DelegationEnded` | `ooo`<br>(`delegate_user_id`: Pooja &rarr; `null`) | `available` | `iam-user-profile` | UP consumer clears `delegate_user_id` pointer asynchronously to eliminate stale state. |
 | **8** | **TC-EC-07**<br>Admin Disable Event | Keycloak admin disables Pooja's account because she transitioned to another team. | **Sharmila** | **Pooja** | EC calls `PATCH /api/v1/internal/users/:id` with `status: disabled` | N/A | `active` &rarr; **`disabled`** | `iam-user-profile` | UP updates status to `disabled` and publishes `UserUpdated` event to `delegation-cascade-q`. |
 | **9** | **TC-EC-09**<br>Recency Guard | Keycloak webhooks for user attribute changes arrive out-of-order due to network retries. | **User** | N/A | EC calls `PATCH /api/v1/internal/users/:id` with older `event_time` | Attributes unchanged | N/A | `iam-user-profile` | UP recency guard compares `event_time <= last_idp_sync_at` and silently returns `200` with `X-IdP-Sync-Skipped: true`. |
 | **10** | **TC-EC-11**<br>GDPR Soft-Delete | Admin deletes a user account; GDPR right to erasure requires immediate scrubbing. | **User** | N/A | EC calls `DELETE /api/v1/internal/users/:id` | `active` &rarr; **`deleted`** | N/A | `iam-user-profile` + Downstream Services | UP soft-deletes profile, scrubs PII, and emits `UserDeleted` so downstream queues (Audit, ACL) purge references. |

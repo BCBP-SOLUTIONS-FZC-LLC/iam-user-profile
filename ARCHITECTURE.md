@@ -468,11 +468,11 @@ sequenceDiagram
         DEL -->> User: 422 invalid_delegate
     else delegate valid
 
-        DEL ->>+ UPAvail: PUT /api/v1/internal/users/:id/availability<br/>{status:ooo, ooo_from, ooo_until, delegate_id, ...}<br/>x-tenant-roles: iam-system
+        DEL ->>+ UPAvail: PUT /api/v1/internal/users/:id/availability<br/>{status:ooo, ooo_from, ooo_until, delegate_id (deprecated alias of delegate_user_id), ...}<br/>x-tenant-roles: iam-system
         Note over UPAvail: validate OOO window (until>from, max 180 days)
 
         UPAvail ->>+ AvailSVC: SetAvailability(ctx, tenantID, userID, input)
-        Note over AvailSVC: target must exist and not be soft-deleted (404)<br/>status=ooo needs BOTH ooo_from and ooo_until — a half window is rejected (422 invalid_ooo_window)<br/>non-ooo status + window already started → window cleared · future window kept (must be complete)<br/>delegate_id = self → 422 invalid_delegate
+        Note over AvailSVC: target must exist and not be soft-deleted (404)<br/>status=ooo needs BOTH ooo_from and ooo_until — a half window is rejected (422 invalid_ooo_window)<br/>non-ooo status + window already started → window cleared · future window kept (must be complete)<br/>delegate_user_id = self → 422 invalid_delegate
 
         AvailSVC ->>+ DB: RunInTx{
         AvailSVC ->> DB: LockLive(user, FOR NO KEY UPDATE) — serialises with a concurrent soft-delete
@@ -487,7 +487,7 @@ sequenceDiagram
             opt future-dated OOO (ooo_from > now) — scheduleFutureOOO
                 Note over AvailSVC,DB: not in an active absence → stored, status kept (activation sweep flips it at ooo_from)<br/>active absence + new window starts ≤ its end → EXTENDS it (keeps current start, later end)<br/>active absence + separate later window → 409 ooo_window_conflict
             end
-            AvailSVC ->> DB: UPSERT user_availability (status, ooo_from, ooo_until, delegate_id, ...)
+            AvailSVC ->> DB: UPSERT user_availability (status, ooo_from, ooo_until, delegate_user_id, ...)
             AvailSVC ->> OB: INSERT outbox_events(UserAvailabilityChanged) — EnqueueOrdered user/{tenant}/{user}
             DB -->>- AvailSVC: committed — atomic, if either fails both roll back
 
@@ -514,7 +514,7 @@ sequenceDiagram
     ProvSVC ->>+ DB: RunInTx{
     Note over DB: The users UPDATE, delegate-pointer clear,<br/>and per-delegator UserAvailabilityChanged events<br/>all commit atomically. A crash mid-sweep is impossible.
     ProvSVC ->> DB: UPDATE users SET status=deleted (SoftDelete, under LockLive — + PII scrub) / disabled (PatchIdentity, CAS)<br/>+ UserDeleted or UserUpdated, plus UserStatusChanged
-    ProvSVC ->> DB: sweepInboundDelegatesTx:<br/>UPDATE user_availability<br/>SET delegate_id = NULL<br/>WHERE tenant_id = $1 AND delegate_id = $target<br/>RETURNING user_id → affected[]
+    ProvSVC ->> DB: sweepInboundDelegatesTx:<br/>UPDATE user_availability<br/>SET delegate_user_id = NULL<br/>WHERE tenant_id = $1 AND delegate_user_id = $target<br/>RETURNING user_id → affected[]
     loop for each delegator uid in affected[]
         ProvSVC ->> OB: INSERT outbox_events(UserAvailabilityChanged for uid)<br/>via port.EventPublisherFromContext(txCtx)
     end
@@ -525,7 +525,7 @@ sequenceDiagram
         ProvSVC ->>+ Cache: Invalidate(up:user:{tenant}:{uid}, up:llmctx:{tenant}:{uid}) — tombstones
         Cache -->>- ProvSVC: ok (best-effort, TTL heals on failure)
     end
-    Note over ProvSVC,Cache: Guarantees no dangling delegate_id after a user goes inactive/deleted<br/>(a concurrent SetAvailability naming the target held FOR SHARE, so the sweep sees its pointer)
+    Note over ProvSVC,Cache: Guarantees no dangling delegate_user_id after a user goes inactive/deleted<br/>(a concurrent SetAvailability naming the target held FOR SHARE, so the sweep sees its pointer)
 ```
 
 **Scheduling rules.** The availability row holds one window. `status=ooo` requires both `ooo_from` and `ooo_until` (a half window is rejected, `422 invalid_ooo_window`; ≤ 180 days). A future-dated window (`ooo_from > now`) is stored without activating; `runOOOSweep` (`OOO_SWEEP_INTERVAL_SECONDS`, default 60) activates it when `ooo_from` is reached. While an absence is in progress, a new window that starts no later than the current one ends **extends** it (current start, later end); a separate later window is rejected with `409 ooo_window_conflict` until the current absence is over. A non-`ooo` status with a window that has already started clears that window (a future window is kept, and must be complete). The activation sweep clears — instead of activating — a window whose `ooo_until` already passed or is missing (a legacy half window would violate `chk_ooo_window` on every tick and back the sweep off for every tenant).
@@ -536,12 +536,12 @@ When a user is soft-deleted **or** transitions to `status = disabled`, they must
 
 ```sql
 UPDATE user_availability
-   SET delegate_id = NULL
- WHERE tenant_id = $1 AND delegate_id = $2
+   SET delegate_user_id = NULL
+ WHERE tenant_id = $1 AND delegate_user_id = $2
 RETURNING user_id;
 ```
 
-For each returned `user_id` (the delegator whose delegate just went away) the service emits a `UserAvailabilityChanged` event via the outbox and, after commit, tombstones the delegator's `up:user:{tenant}:{delegator}` and `up:llmctx:{tenant}:{delegator}` keys. This guarantees dashboards and downstream authZ never observe a dangling `delegate_id` pointing at an inactive or deleted user, and it converges without requiring the Delegation service to reconcile.
+For each returned `user_id` (the delegator whose delegate just went away) the service emits a `UserAvailabilityChanged` event via the outbox and, after commit, tombstones the delegator's `up:user:{tenant}:{delegator}` and `up:llmctx:{tenant}:{delegator}` keys. This guarantees dashboards and downstream authZ never observe a dangling `delegate_user_id` pointing at an inactive or deleted user, and it converges without requiring the Delegation service to reconcile.
 
 ---
 
@@ -715,7 +715,7 @@ flowchart TD
     end
 
     subgraph sweep["Delegate Sweep Invalidation\n(soft-delete OR status→disabled) — LLD §8.7 J1"]
-        D1([target user becomes inactive]) --> D2["RunInTx starts:<br/>UPDATE users SET status=deleted/disabled<br/>sweepInboundDelegatesTx →<br/>UPDATE user_availability SET delegate_id=NULL<br/>WHERE tenant_id=X AND delegate_id=target<br/>RETURNING user_id → affected[]"]
+        D1([target user becomes inactive]) --> D2["RunInTx starts:<br/>UPDATE users SET status=deleted/disabled<br/>sweepInboundDelegatesTx →<br/>UPDATE user_availability SET delegate_user_id=NULL<br/>WHERE tenant_id=X AND delegate_user_id=target<br/>RETURNING user_id → affected[]"]
         D2 --> D3["emit UserAvailabilityChanged per uid in affected[]<br/>via tx-bound publisher (port.EventPublisherFromContext(txCtx))"]
         D3 --> D3a["TX COMMITS — all writes + events atomic"]
         D3a --> D4["POST-COMMIT ONLY:<br/>tombstone up:user:{tenant}:{delegator}, up:llmctx:{tenant}:{delegator}<br/>per affected delegator<br/>(pre-commit DEL would race with concurrent reads<br/>and re-populate stale data)"]
@@ -736,7 +736,7 @@ flowchart TD
 - A back-fill never overwrites an invalidation: `Invalidate` writes a 60 s tombstone, `Fill` is `SET NX`, and `Refresh` (replace unless tombstoned) is atomic with the tombstone check
 - `up:sig:{tenant}:{user}` is a real read-through key for `GET /internal/users/:id/signature` (`GetSignatureRef`; only populated refs are cached, the key is masked while erasure is pending)
 
-**Fan-out invalidation — inbound-delegate sweep.** When a user is soft-deleted or transitions to `status = disabled`, the delegate sweep clears `user_availability.delegate_id = NULL` for every delegator that pointed at them, and tombstones `up:user:{tenant}:{delegator}` and `up:llmctx:{tenant}:{delegator}` per affected `user_id` returned by the `RETURNING` clause. This is the only cache-invalidation path in the codebase that mutates keys for users other than the request target — every other write path invalidates only the target user's own keys.
+**Fan-out invalidation — inbound-delegate sweep.** When a user is soft-deleted or transitions to `status = disabled`, the delegate sweep clears `user_availability.delegate_user_id = NULL` for every delegator that pointed at them, and tombstones `up:user:{tenant}:{delegator}` and `up:llmctx:{tenant}:{delegator}` per affected `user_id` returned by the `RETURNING` clause. This is the only cache-invalidation path in the codebase that mutates keys for users other than the request target — every other write path invalidates only the target user's own keys.
 
 ---
 
@@ -833,7 +833,7 @@ sequenceDiagram
     else already in processed_events (inbox.Store.IsProcessed)
         Own -->> InQ: ack — duplicate (platform_duplicate_messages_total + iam_user_profile_processed_events_duplicates_total)
     else new event
-        Own ->> Own: handler — TenantOffboarded → ScrubTenant · DelegationEnded → ClearDelegatePointer(delegate_id) · other types → ackUnknown
+        Own ->> Own: handler — TenantOffboarded → ScrubTenant · DelegationEnded → ClearDelegatePointer(delegate_user_id, fallback delegate_id) · other types → ackUnknown
         alt never-succeeding message (bad tenant_id, invalid payload, payload tenant ≠ envelope tenant)
             Own ->> DLQ: rejectPermanent → SendToDLQ (DLQReason invalid_tenant_id / consumed_schema_violation / tenant_id_mismatch) — not recorded, redrive replays it
         else handler succeeds
@@ -1204,7 +1204,7 @@ The `outbox_events` table is the durability backstop for all three options — e
 | Consumer dedup never records an unprocessed message | platform-events `inbox.Handler` (`consumer/dedup.go`): ledger check → handler → `MarkProcessed` only on success and only when the message was not dead-lettered; a non-UUID envelope id is an error, never processed unguarded |
 | Cross-tenant work never runs on the RLS-scoped pool by accident | `SYSTEM_DATABASE_URL` required outside dev in both binaries |
 | GDPR signature erasure is crash-safe | `SoftDelete` only flips `signature_erasure_pending = true`; `cmd/reconciler/` calls `DeleteAllVersions` (paginated `ListObjectVersions` + `DeleteObjects` loop) and clears the flag on success — a failed reconciler run leaves the flag set for retry on the next run |
-| No dangling `delegate_id` after user goes inactive | Inbound-delegate sweep on soft-delete and status→disabled: `UPDATE user_availability SET delegate_id = NULL … RETURNING user_id`, then `UserAvailabilityChanged` per delegator + post-commit tombstones on `up:user:` / `up:llmctx:{tenant}:{delegator}`; a concurrent `SetAvailability` naming the target holds it `FOR SHARE`, so the sweep always sees the pointer |
+| No dangling `delegate_user_id` after user goes inactive | Inbound-delegate sweep on soft-delete and status→disabled: `UPDATE user_availability SET delegate_user_id = NULL … RETURNING user_id`, then `UserAvailabilityChanged` per delegator + post-commit tombstones on `up:user:` / `up:llmctx:{tenant}:{delegator}`; a concurrent `SetAvailability` naming the target holds it `FOR SHARE`, so the sweep always sees the pointer |
 | App pool cannot bypass RLS | `checkPoolRoles` panics at startup unless the app role is `NOSUPERUSER NOBYPASSRLS`; the system role must bypass RLS and hold `UPDATE` |
 | Glue schema names are PascalCase, no translation layer | `domain.EventUser*` constants (`internal/core/domain/events.go`) are PascalCase and used verbatim as the Glue schema name — `GlueCodec` fetches schema version IDs at startup keyed directly by event type; any new event type only needs one registration (`eventschema.ByEventType`) |
 

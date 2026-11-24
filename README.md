@@ -93,7 +93,7 @@ Reachable only from the in-cluster callers admitted by the Helm `networkPolicy.i
 | `GET` | `/internal/users/:id/llm-context` | Composed LLM context snapshot (consumed by RAG service) |
 | `GET` | `/internal/users/:id/signature` | Presigned GET URL (consumed by Approver service) |
 | `PUT` | `/internal/users/:id/availability` | Admin/system availability override |
-| `DELETE` | `/internal/users/:id/availability/delegate` | Clear the delegate pointer (status/window kept); optional `?delegate_user_id=` (alias `?delegate_id=`) clears only if the pointer still names that delegate — mismatch is `204` with no write; both names with different values → `400`. `204`, idempotent |
+| `DELETE` | `/internal/users/:id/availability/delegate` | Clear the delegate pointer (status/window kept); optional `?delegate_user_id=` (deprecated alias `?delegate_id=`) clears only if the pointer still names that delegate — mismatch is `204` with no write; both names with different values → `400`. `204`, idempotent |
 
 ---
 
@@ -242,7 +242,7 @@ Read endpoints (`GET /users/:id`, `POST /users:batch`, `GET /users/:id/availabil
 |---|---|---|
 | **RAG & Generation Service** | `GET /internal/users/:id/llm-context` | Fetch personalised LLM context (model, tone, templates, context docs) for system-prompt assembly |
 | **Approver Service** | `GET /internal/users/:id/signature` | Fetch presigned S3 URL to render the user's signature in approval documents |
-| **Delegation Service** | `GET /users/:id/availability`, `PUT /internal/users/:id/availability`, `DELETE /internal/users/:id/availability/delegate?delegate_user_id=` (iam-delegation sends the accepted alias `delegate_id`) | OOO pre-flight check; set delegator to OOO with delegate pointer; clear delegate pointer on delegation end (conditional on the ended delegate) |
+| **Delegation Service** | `GET /users/:id/availability`, `PUT /internal/users/:id/availability`, `DELETE /internal/users/:id/availability/delegate?delegate_user_id=` (iam-delegation still sends the deprecated alias `delegate_id`) | OOO pre-flight check; set delegator to OOO with delegate pointer; clear delegate pointer on delegation end (conditional on the ended delegate) |
 | **Event Consumer** (`iam-event-consumer`) | `POST /internal/users`, `PATCH /internal/users/:id`, `DELETE /internal/users/:id` | Keycloak webhook bridge — provisions, patches, and soft-deletes user rows based on Keycloak events (`REGISTER`, `USER-UPDATE`, `USER-DELETE`) |
 | **Realm Provisioner** | — (event producer only) | Publishes `TenantOffboarded` on `iam.tenant.events`; this service consumes it to run tenant-wide GDPR PII scrub (`ScrubTenant`) |
 
@@ -253,7 +253,7 @@ Read endpoints (`GET /users/:id`, `POST /users:batch`, `GET /users/:id/availabil
 | Queue | Producer | Events | Action |
 |---|---|---|---|
 | `tenant-lifecycle-user-profile-q` | Realm Provisioner | `TenantOffboarded` | Scrubs all user PII for the offboarded tenant (`ScrubTenant`) |
-| `delegation-ended-user-profile-q` | Delegation Service | `DelegationEnded` | Self-heals stale `delegate_id` pointer in `user_availability` (Gap 7 Option C) |
+| `delegation-ended-user-profile-q` | Delegation Service | `DelegationEnded` | Self-heals stale `delegate_user_id` pointer in `user_availability` (Gap 7 Option C) |
 
 **Events this service produces** (via `iam.user.events` SNS) and their downstream consumers:
 
@@ -461,7 +461,7 @@ Content-Type:   application/json
 }
 ```
 
-`delegate_id` is accepted as an alias of `delegate_user_id` (iam-delegation sends it); both with different values → `400 VALIDATION_FAILED`.
+`delegate_id` is a deprecated alias of `delegate_user_id` (iam-delegation still sends it; remove the alias once it sends `delegate_user_id`); both with different values → `400 VALIDATION_FAILED`.
 
 **Call order is critical:**
 1. The Delegation service validates delegate (active, same tenant).
@@ -472,7 +472,7 @@ This ordering guarantees no `DelegationStarted` event without a matching `user_a
 
 Scheduling rules: a future `ooo_from` stores the window without activating it (the OOO sweep activates it); a window that starts no later than the current absence ends extends it, while one starting after it ends returns `409 ooo_window_conflict` until the current absence is over. The write locks the user's row (`UserRepository.LockLive`, `FOR NO KEY UPDATE`) and the delegate's row `FOR SHARE`, so a concurrent disable/delete of either cannot interleave.
 
-When a delegation ends, clear the pointer with `DELETE /api/v1/internal/users/:id/availability/delegate?delegate_user_id=<ended delegate>` (alias `?delegate_id=`) — the clear is skipped (`204`, no write, no event) if a newer delegation has already set a different delegate; UUIDs are compared parsed, so case does not matter.
+When a delegation ends, clear the pointer with `DELETE /api/v1/internal/users/:id/availability/delegate?delegate_user_id=<ended delegate>` (deprecated alias `?delegate_id=`) — the clear is skipped (`204`, no write, no event) if a newer delegation has already set a different delegate; UUIDs are compared parsed, so case does not matter.
 
 ### 8. Event Consumer (Keycloak provisioning)
 
