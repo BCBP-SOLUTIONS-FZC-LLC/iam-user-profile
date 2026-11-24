@@ -535,7 +535,7 @@ func (s *ProvisioningService) SoftDelete(ctx context.Context, tenantID, userID u
 	// LLD §8.7 J1: the users UPDATE, UserDeleted event, ClearInboundDelegates,
 	// and per-delegator UserAvailabilityChanged events must all commit
 	// atomically. A crash between the primary write and the delegate sweep
-	// would leave dangling delegate_id pointers at a scrubbed identity —
+	// would leave dangling delegate_user_id pointers at a scrubbed identity —
 	// dashboards would then display "delegating to Deleted user".
 	var affectedDelegators []uuid.UUID
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {

@@ -28,7 +28,7 @@ func TestInternalDeleteDelegatePointer_ConditionalOnDelegateID(t *testing.T) {
 	tenantID, userID, current, ended := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 	until := time.Now().UTC().Add(24 * time.Hour)
-	availRepo.Avails[userID] = &domain.Availability{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO, OOOUntil: &until, DelegateID: &current}
+	availRepo.Avails[userID] = &domain.Availability{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO, OOOUntil: &until, DelegateUserID: &current}
 	h := inboundhttp.NewAvailabilityHandler(
 		service.NewAvailabilityService(availRepo, repo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{}), nopLogger{})
 	r := gin.New()
@@ -41,12 +41,12 @@ func TestInternalDeleteDelegatePointer_ConditionalOnDelegateID(t *testing.T) {
 
 	w = serveWith(r, http.MethodDelete, path+"?delegate_user_id="+ended.String())
 	require.Equal(t, http.StatusNoContent, w.Code)
-	require.NotNil(t, availRepo.Avails[userID].DelegateID)
-	assert.Equal(t, current, *availRepo.Avails[userID].DelegateID, "a stale clear leaves the newer delegate")
+	require.NotNil(t, availRepo.Avails[userID].DelegateUserID)
+	assert.Equal(t, current, *availRepo.Avails[userID].DelegateUserID, "a stale clear leaves the newer delegate")
 
 	w = serveWith(r, http.MethodDelete, path+"?delegate_user_id="+current.String())
 	require.Equal(t, http.StatusNoContent, w.Code)
-	assert.Nil(t, availRepo.Avails[userID].DelegateID, "the matching delegate is cleared")
+	assert.Nil(t, availRepo.Avails[userID].DelegateUserID, "the matching delegate is cleared")
 }
 
 // expires_in reports the store's real lifetime (it was a hard-coded 300).

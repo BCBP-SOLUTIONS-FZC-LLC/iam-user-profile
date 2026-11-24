@@ -28,7 +28,7 @@ func TestProvision_EnrichProvisionalStub_KeepsSettings_EmitsUserUpdated(t *testi
 	}
 	avail := fixtures.NewFakeAvailabilityRepo()
 	until := time.Now().UTC().Add(48 * time.Hour)
-	avail.Avails[userID] = &domain.Availability{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO, OOOUntil: &until, DelegateID: &delegate}
+	avail.Avails[userID] = &domain.Availability{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO, OOOUntil: &until, DelegateUserID: &delegate}
 	prefs := fixtures.NewFakePreferencesRepo()
 	prefs.LLMPrefs[userID] = &domain.LLMPreferences{UserID: userID, TenantID: tenantID, WritingTone: "formal"}
 	pub := fixtures.NewMockEventPublisher()
@@ -40,8 +40,8 @@ func TestProvision_EnrichProvisionalStub_KeepsSettings_EmitsUserUpdated(t *testi
 	require.NoError(t, err)
 
 	assert.Equal(t, domain.AvailabilityOOO, avail.Avails[userID].Status, "OOO must not be reset")
-	require.NotNil(t, avail.Avails[userID].DelegateID)
-	assert.Equal(t, delegate, *avail.Avails[userID].DelegateID)
+	require.NotNil(t, avail.Avails[userID].DelegateUserID)
+	assert.Equal(t, delegate, *avail.Avails[userID].DelegateUserID)
 	assert.Equal(t, "formal", prefs.LLMPrefs[userID].WritingTone, "LLM preferences must not be reset")
 
 	evts := pub.Events()

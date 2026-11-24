@@ -38,7 +38,7 @@ func (r *AvailabilityRepository) FindByUserID(ctx context.Context, tenantID, use
 			WHERE user_id = $1 AND tenant_id = $2`, userID, tenantID)
 		return row.Scan(
 			&a.UserID, &a.TenantID, &a.Status,
-			&a.OOOFrom, &a.OOOUntil, &a.DelegateID,
+			&a.OOOFrom, &a.OOOUntil, &a.DelegateUserID,
 			&a.Note, &a.RecordVersion, &a.UpdatedAt,
 		)
 	})
@@ -58,7 +58,7 @@ func (r *AvailabilityRepository) FindByUserID(ctx context.Context, tenantID, use
 
 func (r *AvailabilityRepository) Upsert(ctx context.Context, a *domain.Availability, expectedVersion *int64) error {
 	return withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
-		args := []any{a.UserID, a.TenantID, a.Status, a.OOOFrom, a.OOOUntil, a.DelegateID, a.Note}
+		args := []any{a.UserID, a.TenantID, a.Status, a.OOOFrom, a.OOOUntil, a.DelegateUserID, a.Note}
 		var q string
 		if expectedVersion != nil {
 			q = `INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until, delegate_user_id, note)
@@ -284,7 +284,7 @@ func (r *AvailabilityRepository) ActivatePendingOOOAtomic(
 	adaptedEnqueue := func(ctx context.Context, _ resetOneRowTx, a *activationPayload) error {
 		return enqueueFn(ctx, &domain.Availability{
 			UserID: a.UserID, TenantID: a.TenantID, Status: a.Status,
-			OOOFrom: a.OOOFrom, OOOUntil: a.OOOUntil, DelegateID: a.DelegateID, Note: a.Note,
+			OOOFrom: a.OOOFrom, OOOUntil: a.OOOUntil, DelegateUserID: a.DelegateUserID, Note: a.Note,
 		})
 	}
 	var (

@@ -103,11 +103,11 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 	// iam-delegation sends the delegate as "delegate_id"; accept it as an
 	// alias of "delegate_user_id". Both given and different → 400.
 	if req.DelegateIDAlias != nil {
-		if req.DelegateID != nil && *req.DelegateID != *req.DelegateIDAlias {
+		if req.DelegateUserID != nil && *req.DelegateUserID != *req.DelegateIDAlias {
 			abortDelegateAliasMismatch(c)
 			return
 		}
-		req.DelegateID = req.DelegateIDAlias
+		req.DelegateUserID = req.DelegateIDAlias
 	}
 
 	var errs []service.FieldError
@@ -124,7 +124,7 @@ func (h *AvailabilityHandler) PutAvailability(c *gin.Context) {
 		Status:          domain.AvailabilityStatus(req.Status),
 		OOOFrom:         req.OOOFrom,
 		OOOUntil:        req.OOOUntil,
-		DelegateID:      req.DelegateID,
+		DelegateUserID:  req.DelegateUserID,
 		Note:            req.Note,
 		ExpectedVersion: req.ExpectedVersion,
 	}
@@ -238,7 +238,7 @@ func toAvailabilityResponse(a *domain.Availability) gin.H {
 		"status":           a.Status,
 		"ooo_from":         a.OOOFrom,
 		"ooo_until":        a.OOOUntil,
-		"delegate_user_id": a.DelegateID,
+		"delegate_user_id": a.DelegateUserID,
 		"note":             a.Note,
 		"record_version":   a.RecordVersion,
 		"updated_at":       a.UpdatedAt,

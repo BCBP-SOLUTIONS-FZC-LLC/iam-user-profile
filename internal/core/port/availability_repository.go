@@ -21,8 +21,8 @@ type AvailabilityRepository interface {
 	// can write outbox_events on that same tx, then commits atomically.
 	// Returns the number of successfully reset users and the first error encountered.
 	ResetExpiredOOOAtomic(ctx context.Context, enqueueFn func(ctx context.Context, avail *domain.Availability) error) (int, error)
-	// ClearInboundDelegates sets delegate_id = NULL on every user_availability
-	// row whose delegate_id points at targetUserID within tenantID, and returns
+	// ClearInboundDelegates sets delegate_user_id = NULL on every user_availability
+	// row whose delegate_user_id points at targetUserID within tenantID, and returns
 	// each affected delegator's actual, post-clear availability row (status,
 	// ooo_from, ooo_until, note as they already stood — clearing the delegate
 	// pointer does not itself change the delegator's own status) so callers

@@ -144,18 +144,18 @@ func TestSetAvailability_OOO_FutureStart_DoesNotActivateImmediately(t *testing.T
 	tenantID, userID := uuid.New(), uuid.New()
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID)
-	delegateID := uuid.New()
-	userRepo.users[delegateID] = &domain.User{ID: delegateID, TenantID: tenantID, Status: domain.UserStatusActive}
+	delegateUserID := uuid.New()
+	userRepo.users[delegateUserID] = &domain.User{ID: delegateUserID, TenantID: tenantID, Status: domain.UserStatusActive}
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	svc := newSvc(availRepo, userRepo)
 
 	from := time.Now().UTC().Add(7 * 24 * time.Hour) // starts_at a week out
 	until := from.Add(48 * time.Hour)
 	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
-		Status:     domain.AvailabilityOOO,
-		OOOFrom:    &from,
-		OOOUntil:   &until,
-		DelegateID: &delegateID,
+		Status:         domain.AvailabilityOOO,
+		OOOFrom:        &from,
+		OOOUntil:       &until,
+		DelegateUserID: &delegateUserID,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, domain.AvailabilityAvailable, a.Status,
@@ -164,8 +164,8 @@ func TestSetAvailability_OOO_FutureStart_DoesNotActivateImmediately(t *testing.T
 	assert.True(t, a.OOOFrom.Equal(from), "the scheduled window must still be persisted for the activation sweep")
 	require.NotNil(t, a.OOOUntil)
 	assert.True(t, a.OOOUntil.Equal(until))
-	require.NotNil(t, a.DelegateID)
-	assert.Equal(t, delegateID, *a.DelegateID, "the delegate pointer must still be persisted ahead of activation")
+	require.NotNil(t, a.DelegateUserID)
+	assert.Equal(t, delegateUserID, *a.DelegateUserID, "the delegate pointer must still be persisted ahead of activation")
 }
 
 func TestSetAvailability_OOO_FutureStart_PreservesCurrentBusyStatus(t *testing.T) {
@@ -250,7 +250,7 @@ func TestSetAvailability_OOO_EqualTimesInvalid(t *testing.T) {
 func TestSetAvailability_DelegateNotFound(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
-	delegateID := uuid.New() // not in user repo
+	delegateUserID := uuid.New() // not in user repo
 	userRepo := &fakeUserRepo{users: make(map[uuid.UUID]*domain.User)}
 	seedUser(userRepo, tenantID, userID) // target user must exist; delegate intentionally absent
 	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
@@ -258,10 +258,10 @@ func TestSetAvailability_DelegateNotFound(t *testing.T) {
 	from := time.Now().UTC()
 	until := from.Add(24 * time.Hour)
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
-		Status:     domain.AvailabilityOOO,
-		OOOFrom:    &from,
-		OOOUntil:   &until,
-		DelegateID: &delegateID,
+		Status:         domain.AvailabilityOOO,
+		OOOFrom:        &from,
+		OOOUntil:       &until,
+		DelegateUserID: &delegateUserID,
 	})
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrInvalidDelegate))
@@ -270,9 +270,9 @@ func TestSetAvailability_DelegateNotFound(t *testing.T) {
 func TestSetAvailability_DelegateInactive(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
-	delegateID := uuid.New()
+	delegateUserID := uuid.New()
 	userRepo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
-		delegateID: {ID: delegateID, TenantID: tenantID, Status: domain.UserStatusDisabled},
+		delegateUserID: {ID: delegateUserID, TenantID: tenantID, Status: domain.UserStatusDisabled},
 	}}
 	seedUser(userRepo, tenantID, userID)
 	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
@@ -280,10 +280,10 @@ func TestSetAvailability_DelegateInactive(t *testing.T) {
 	from := time.Now().UTC()
 	until := from.Add(24 * time.Hour)
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
-		Status:     domain.AvailabilityOOO,
-		OOOFrom:    &from,
-		OOOUntil:   &until,
-		DelegateID: &delegateID,
+		Status:         domain.AvailabilityOOO,
+		OOOFrom:        &from,
+		OOOUntil:       &until,
+		DelegateUserID: &delegateUserID,
 	})
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrInvalidDelegate))
@@ -292,9 +292,9 @@ func TestSetAvailability_DelegateInactive(t *testing.T) {
 func TestSetAvailability_DelegateActive_Succeeds(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
-	delegateID := uuid.New()
+	delegateUserID := uuid.New()
 	userRepo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
-		delegateID: {ID: delegateID, TenantID: tenantID, Status: domain.UserStatusActive},
+		delegateUserID: {ID: delegateUserID, TenantID: tenantID, Status: domain.UserStatusActive},
 	}}
 	seedUser(userRepo, tenantID, userID)
 	svc := newSvc(fixtures.NewFakeAvailabilityRepo(), userRepo)
@@ -302,14 +302,14 @@ func TestSetAvailability_DelegateActive_Succeeds(t *testing.T) {
 	from := time.Now().UTC()
 	until := from.Add(24 * time.Hour)
 	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
-		Status:     domain.AvailabilityOOO,
-		OOOFrom:    &from,
-		OOOUntil:   &until,
-		DelegateID: &delegateID,
+		Status:         domain.AvailabilityOOO,
+		OOOFrom:        &from,
+		OOOUntil:       &until,
+		DelegateUserID: &delegateUserID,
 	})
 	require.NoError(t, err)
-	require.NotNil(t, a.DelegateID)
-	assert.Equal(t, delegateID, *a.DelegateID)
+	require.NotNil(t, a.DelegateUserID)
+	assert.Equal(t, delegateUserID, *a.DelegateUserID)
 }
 
 func TestSetAvailability_VersionConflict(t *testing.T) {
@@ -508,10 +508,10 @@ func TestSetAvailability_DelegateSameAsUser_Rejected(t *testing.T) {
 	from := time.Now().UTC()
 	until := from.Add(24 * time.Hour)
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
-		Status:     domain.AvailabilityOOO,
-		OOOFrom:    &from,
-		OOOUntil:   &until,
-		DelegateID: &userID, // same as target user
+		Status:         domain.AvailabilityOOO,
+		OOOFrom:        &from,
+		OOOUntil:       &until,
+		DelegateUserID: &userID, // same as target user
 	})
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrInvalidDelegate))

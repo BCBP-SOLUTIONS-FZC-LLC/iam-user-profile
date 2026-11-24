@@ -287,7 +287,7 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 		require.NotNil(t, a.OOOUntil)
 		assert.WithinDuration(t, now, *a.OOOFrom, time.Second)
 		assert.WithinDuration(t, now.Add(24*time.Hour), *a.OOOUntil, time.Second)
-		assert.Nil(t, a.DelegateID, "returned row must reflect the just-cleared delegate_id")
+		assert.Nil(t, a.DelegateUserID, "returned row must reflect the just-cleared delegate_id")
 	}
 
 	// T-66: unrelated delegator's pointer is untouched.

@@ -72,16 +72,16 @@ func TestClearDelegatePointer_StaleEndedDelegate_NewerDelegateKept(t *testing.T)
 	userRepo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{}}
 	tenantID, delegator, oldDelegate, newDelegate := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	seedUser(userRepo, tenantID, delegator)
-	availRepo.Avails[delegator] = &domain.Availability{UserID: delegator, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateID: &newDelegate, RecordVersion: 4}
+	availRepo.Avails[delegator] = &domain.Availability{UserID: delegator, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateUserID: &newDelegate, RecordVersion: 4}
 
 	svc := newSvc(availRepo, userRepo)
 	require.NoError(t, svc.ClearDelegatePointer(context.Background(), tenantID, delegator, &oldDelegate))
-	require.NotNil(t, availRepo.Avails[delegator].DelegateID)
-	assert.Equal(t, newDelegate, *availRepo.Avails[delegator].DelegateID, "the newer delegate must survive")
+	require.NotNil(t, availRepo.Avails[delegator].DelegateUserID)
+	assert.Equal(t, newDelegate, *availRepo.Avails[delegator].DelegateUserID, "the newer delegate must survive")
 
 	// The matching DelegationEnded does clear it.
 	require.NoError(t, svc.ClearDelegatePointer(context.Background(), tenantID, delegator, &newDelegate))
-	assert.Nil(t, availRepo.Avails[delegator].DelegateID)
+	assert.Nil(t, availRepo.Avails[delegator].DelegateUserID)
 	assert.Equal(t, domain.AvailabilityOOO, availRepo.Avails[delegator].Status, "status is not touched")
 }
 

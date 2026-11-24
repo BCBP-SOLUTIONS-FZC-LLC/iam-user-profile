@@ -163,7 +163,7 @@ func TestGetAvailability_CachedUserNoAvailability_FallsThroughToDB(t *testing.T)
 	delegate := uuid.New()
 	seeded := &domain.Availability{
 		UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO,
-		OOOFrom: &from, OOOUntil: &until, DelegateID: &delegate, Note: "on leave", RecordVersion: 4,
+		OOOFrom: &from, OOOUntil: &until, DelegateUserID: &delegate, Note: "on leave", RecordVersion: 4,
 	}
 	availRepo.Avails[userID] = seeded
 
@@ -184,7 +184,7 @@ func TestGetAvailability_CachedUserNoAvailability_FallsThroughToDB(t *testing.T)
 	assert.Equal(t, 1, availRepo.findCalls, "availability-less cache entry must fall through to the DB read")
 	assert.Same(t, seeded, a, "the DB row is returned, not a default")
 	assert.Equal(t, domain.AvailabilityOOO, a.Status)
-	assert.Equal(t, delegate, *a.DelegateID)
+	assert.Equal(t, delegate, *a.DelegateUserID)
 }
 
 // ── LLD-v10 T-82: GetAvailability with cache.Set failure still returns ──────

@@ -127,10 +127,10 @@ func (r *FakeAvailabilityRepo) ActivatePendingOOOAtomic(
 func (r *FakeAvailabilityRepo) ClearInboundDelegates(_ context.Context, tenantID, targetUserID uuid.UUID) ([]*domain.Availability, error) {
 	var affected []*domain.Availability
 	for _, a := range r.Avails {
-		if a.TenantID != tenantID || a.DelegateID == nil || *a.DelegateID != targetUserID {
+		if a.TenantID != tenantID || a.DelegateUserID == nil || *a.DelegateUserID != targetUserID {
 			continue
 		}
-		a.DelegateID = nil
+		a.DelegateUserID = nil
 		affected = append(affected, a)
 	}
 	return affected, nil

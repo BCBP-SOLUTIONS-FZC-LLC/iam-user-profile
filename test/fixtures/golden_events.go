@@ -30,13 +30,13 @@ const GoldenSchemaVersionID = "550e8400-e29b-41d4-a716-446655440000"
 func GoldenUserAvailabilityChangedOOO() domain.UserAvailabilityChangedPayload {
 	oooFrom := time.Date(2026, 11, 2, 8, 0, 0, 0, time.UTC)
 	oooUntil := time.Date(2026, 11, 7, 17, 0, 0, 0, time.UTC)
-	delegateID := GoldenAvailabilityDelegateID
+	delegateUserID := GoldenAvailabilityDelegateID
 	return domain.UserAvailabilityChangedPayload{
 		UserID:         GoldenAvailabilityUserID,
 		Status:         domain.AvailabilityOOO,
 		OooFrom:        &oooFrom,
 		OooUntil:       &oooUntil,
-		DelegateUserID: &delegateID,
+		DelegateUserID: &delegateUserID,
 	}
 }
 

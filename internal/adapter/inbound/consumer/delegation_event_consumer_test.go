@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -59,15 +60,15 @@ func TestDelegationEventConsumer_TC_DEL_15_PointerCleared(t *testing.T) {
 
 	tenantID := uuid.New()
 	delegatorID := uuid.New()
-	delegateID := uuid.New()
+	delegateUserID := uuid.New()
 
 	// Seed delegator user and availability
 	userRepo.users[delegatorID] = newUser(tenantID, delegatorID)
 	availRepo.Avails[delegatorID] = &domain.Availability{
-		UserID:     delegatorID,
-		TenantID:   tenantID,
-		Status:     domain.AvailabilityOOO,
-		DelegateID: &delegateID,
+		UserID:         delegatorID,
+		TenantID:       tenantID,
+		Status:         domain.AvailabilityOOO,
+		DelegateUserID: &delegateUserID,
 	}
 
 	payload, _ := json.Marshal(map[string]string{
@@ -84,7 +85,7 @@ func TestDelegationEventConsumer_TC_DEL_15_PointerCleared(t *testing.T) {
 	require.NoError(t, err)
 
 	avail := availRepo.Avails[delegatorID]
-	assert.Nil(t, avail.DelegateID, "delegate_id should be cleared to null")
+	assert.Nil(t, avail.DelegateUserID, "delegate_id should be cleared to null")
 }
 
 // TC-DEL-16: Status preserved after DelegationEnded
@@ -93,20 +94,20 @@ func TestDelegationEventConsumer_TC_DEL_16_StatusPreserved(t *testing.T) {
 
 	tenantID := uuid.New()
 	delegatorID := uuid.New()
-	delegateID := uuid.New()
+	delegateUserID := uuid.New()
 	from := time.Now().UTC()
 	until := from.Add(7 * 24 * time.Hour)
 	note := "Preserve this note"
 
 	userRepo.users[delegatorID] = newUser(tenantID, delegatorID)
 	availRepo.Avails[delegatorID] = &domain.Availability{
-		UserID:     delegatorID,
-		TenantID:   tenantID,
-		Status:     domain.AvailabilityOOO,
-		OOOFrom:    &from,
-		OOOUntil:   &until,
-		Note:       note,
-		DelegateID: &delegateID,
+		UserID:         delegatorID,
+		TenantID:       tenantID,
+		Status:         domain.AvailabilityOOO,
+		OOOFrom:        &from,
+		OOOUntil:       &until,
+		Note:           note,
+		DelegateUserID: &delegateUserID,
 	}
 
 	payload, _ := json.Marshal(map[string]string{
@@ -127,7 +128,7 @@ func TestDelegationEventConsumer_TC_DEL_16_StatusPreserved(t *testing.T) {
 	assert.Equal(t, &from, avail.OOOFrom, "ooo_from must remain unchanged")
 	assert.Equal(t, &until, avail.OOOUntil, "ooo_until must remain unchanged")
 	assert.Equal(t, note, avail.Note, "note must remain unchanged")
-	assert.Nil(t, avail.DelegateID, "delegate_id must be cleared")
+	assert.Nil(t, avail.DelegateUserID, "delegate_id must be cleared")
 }
 
 // TC-DEL-17: Duplicate delivery — idempotent
@@ -136,14 +137,14 @@ func TestDelegationEventConsumer_TC_DEL_17_DuplicateDelivery(t *testing.T) {
 
 	tenantID := uuid.New()
 	delegatorID := uuid.New()
-	delegateID := uuid.New()
+	delegateUserID := uuid.New()
 
 	userRepo.users[delegatorID] = newUser(tenantID, delegatorID)
 	availRepo.Avails[delegatorID] = &domain.Availability{
-		UserID:     delegatorID,
-		TenantID:   tenantID,
-		Status:     domain.AvailabilityOOO,
-		DelegateID: &delegateID,
+		UserID:         delegatorID,
+		TenantID:       tenantID,
+		Status:         domain.AvailabilityOOO,
+		DelegateUserID: &delegateUserID,
 	}
 
 	eventID := uuid.New().String()
@@ -160,7 +161,7 @@ func TestDelegationEventConsumer_TC_DEL_17_DuplicateDelivery(t *testing.T) {
 	// 1st delivery
 	err := c.Handle(context.Background(), env)
 	require.NoError(t, err)
-	assert.Nil(t, availRepo.Avails[delegatorID].DelegateID)
+	assert.Nil(t, availRepo.Avails[delegatorID].DelegateUserID)
 
 	// Check that dedup marked it
 	assert.True(t, dedup.isProcessed(eventID))
@@ -268,10 +269,10 @@ func TestDelegationEventConsumer_HandlerError_NotMarkedProcessed(t *testing.T) {
 	c := NewDelegationEventConsumer(availSvc, ledger, nil, testLogger{})
 
 	tenantID := uuid.New()
-	delegatorID, delegateID := uuid.New(), uuid.New()
+	delegatorID, delegateUserID := uuid.New(), uuid.New()
 	userRepo.users[delegatorID] = newUser(tenantID, delegatorID)
 	// A delegate is set, so the clear is attempted (and its Upsert fails).
-	availRepo.Avails[delegatorID] = &domain.Availability{UserID: delegatorID, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateID: &delegateID}
+	availRepo.Avails[delegatorID] = &domain.Availability{UserID: delegatorID, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateUserID: &delegateUserID}
 
 	payload, _ := json.Marshal(map[string]string{"delegator_id": delegatorID.String()})
 	eventID := uuid.New().String()
@@ -285,18 +286,18 @@ func TestDelegationEventConsumer_HandlerError_NotMarkedProcessed(t *testing.T) {
 // clear it — the normal (non-stale) conditional path.
 func TestDelegationEventConsumer_ConditionalClear_MatchingDelegate(t *testing.T) {
 	c, availRepo, userRepo, _ := setupConsumerTest()
-	tenantID, delegatorID, delegateID := uuid.New(), uuid.New(), uuid.New()
+	tenantID, delegatorID, delegateUserID := uuid.New(), uuid.New(), uuid.New()
 	userRepo.users[delegatorID] = newUser(tenantID, delegatorID)
 	availRepo.Avails[delegatorID] = &domain.Availability{
-		UserID:     delegatorID,
-		TenantID:   tenantID,
-		Status:     domain.AvailabilityOOO,
-		DelegateID: &delegateID,
+		UserID:         delegatorID,
+		TenantID:       tenantID,
+		Status:         domain.AvailabilityOOO,
+		DelegateUserID: &delegateUserID,
 	}
 
 	payload, _ := json.Marshal(map[string]string{
 		"delegator_id": delegatorID.String(),
-		"delegate_id":  delegateID.String(),
+		"delegate_id":  delegateUserID.String(),
 	})
 	env := events.Envelope[json.RawMessage]{
 		ID:       uuid.New().String(),
@@ -306,7 +307,7 @@ func TestDelegationEventConsumer_ConditionalClear_MatchingDelegate(t *testing.T)
 	}
 
 	require.NoError(t, c.Handle(context.Background(), env))
-	assert.Nil(t, availRepo.Avails[delegatorID].DelegateID, "matching delegate_id must be cleared")
+	assert.Nil(t, availRepo.Avails[delegatorID].DelegateUserID, "matching delegate_id must be cleared")
 }
 
 // DelegationEnded with a malformed (non-UUID) delegate_id must be acked without
@@ -338,12 +339,151 @@ func TestDelegationEventConsumer_StaleDelegationEnded_KeepsNewerDelegate(t *test
 	c, availRepo, userRepo, _ := setupConsumerTest()
 	tenantID, delegatorID, oldDelegate, newDelegate := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	userRepo.users[delegatorID] = newUser(tenantID, delegatorID)
-	availRepo.Avails[delegatorID] = &domain.Availability{UserID: delegatorID, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateID: &newDelegate}
+	availRepo.Avails[delegatorID] = &domain.Availability{UserID: delegatorID, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateUserID: &newDelegate}
 
 	payload, _ := json.Marshal(map[string]string{"delegator_id": delegatorID.String(), "delegate_id": oldDelegate.String()})
 	env := events.Envelope[json.RawMessage]{ID: uuid.New().String(), Type: "DelegationEnded", TenantID: tenantID.String(), Payload: payload}
 
 	require.NoError(t, c.Handle(context.Background(), env))
-	require.NotNil(t, availRepo.Avails[delegatorID].DelegateID)
-	assert.Equal(t, newDelegate, *availRepo.Avails[delegatorID].DelegateID)
+	require.NotNil(t, availRepo.Avails[delegatorID].DelegateUserID)
+	assert.Equal(t, newDelegate, *availRepo.Avails[delegatorID].DelegateUserID)
+}
+
+// ── delegate_user_id (preferred) and delegate_id (iam-delegation's current
+// name) on DelegationEnded. Each case checks a MATCHING delegate (cleared) and
+// a STALE one (newer delegate kept), so a name that is silently ignored — which
+// would turn the conditional clear into an unconditional one — fails.
+
+// warnCapture records Warn calls; the other levels are no-ops.
+type warnCapture struct {
+	testLogger
+	mu    sync.Mutex
+	warns []map[string]interface{}
+	msgs  []string
+}
+
+func (w *warnCapture) Warn(msg string, f map[string]interface{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.msgs = append(w.msgs, msg)
+	w.warns = append(w.warns, f)
+}
+
+type delegateNameCase struct {
+	t                     *testing.T
+	c                     *DelegationEventConsumer
+	availRepo             *fixtures.FakeAvailabilityRepo
+	ledger                *fakeLedger
+	log                   *warnCapture
+	tenantID, delegatorID uuid.UUID
+}
+
+func newDelegateNameCase(t *testing.T, current uuid.UUID) *delegateNameCase {
+	t.Helper()
+	availRepo := fixtures.NewFakeAvailabilityRepo()
+	userRepo := newFakeUserRepo()
+	ledger := newFakeLedger(domain.ConsumerDelegationEvents)
+	log := &warnCapture{}
+	availSvc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	tc := &delegateNameCase{t: t, c: NewDelegationEventConsumer(availSvc, ledger, nil, log),
+		availRepo: availRepo, ledger: ledger, log: log, tenantID: uuid.New(), delegatorID: uuid.New()}
+	userRepo.users[tc.delegatorID] = newUser(tc.tenantID, tc.delegatorID)
+	availRepo.Avails[tc.delegatorID] = &domain.Availability{
+		UserID: tc.delegatorID, TenantID: tc.tenantID, Status: domain.AvailabilityOOO, DelegateUserID: &current,
+	}
+	return tc
+}
+
+func (tc *delegateNameCase) deliver(fields map[string]string) string {
+	tc.t.Helper()
+	fields["delegator_id"] = tc.delegatorID.String()
+	payload, err := json.Marshal(fields)
+	require.NoError(tc.t, err)
+	id := uuid.New().String()
+	require.NoError(tc.t, tc.c.Handle(context.Background(), events.Envelope[json.RawMessage]{
+		ID: id, Type: "DelegationEnded", TenantID: tc.tenantID.String(), Payload: payload,
+	}))
+	return id
+}
+
+func (tc *delegateNameCase) pointer() *uuid.UUID {
+	return tc.availRepo.Avails[tc.delegatorID].DelegateUserID
+}
+
+func TestDelegationEnded_DelegateUserIDOnly_ConditionalClear(t *testing.T) {
+	cur := uuid.New()
+	match := newDelegateNameCase(t, cur)
+	match.deliver(map[string]string{"delegate_user_id": cur.String()})
+	assert.Nil(t, match.pointer(), "matching delegate_user_id clears the pointer")
+
+	stale := newDelegateNameCase(t, cur)
+	stale.deliver(map[string]string{"delegate_user_id": uuid.NewString()})
+	require.NotNil(t, stale.pointer(), "a stale delegate_user_id must not clear the newer pointer")
+	assert.Equal(t, cur, *stale.pointer())
+}
+
+func TestDelegationEnded_LegacyDelegateIDOnly_ConditionalClear(t *testing.T) {
+	cur := uuid.New()
+	match := newDelegateNameCase(t, cur)
+	match.deliver(map[string]string{"delegate_id": cur.String()})
+	assert.Nil(t, match.pointer(), "matching legacy delegate_id clears the pointer")
+
+	stale := newDelegateNameCase(t, cur)
+	stale.deliver(map[string]string{"delegate_id": uuid.NewString()})
+	require.NotNil(t, stale.pointer(), "a stale legacy delegate_id must not clear the newer pointer")
+	assert.Equal(t, cur, *stale.pointer())
+}
+
+func TestDelegationEnded_BothNamesEqual_ConditionalClear_NoWarning(t *testing.T) {
+	cur := uuid.New()
+	match := newDelegateNameCase(t, cur)
+	match.deliver(map[string]string{"delegate_user_id": cur.String(), "delegate_id": cur.String()})
+	assert.Nil(t, match.pointer())
+	assert.Empty(t, match.log.msgs, "equal names are not a conflict")
+
+	other := uuid.NewString()
+	stale := newDelegateNameCase(t, cur)
+	stale.deliver(map[string]string{"delegate_user_id": other, "delegate_id": other})
+	require.NotNil(t, stale.pointer())
+	assert.Equal(t, cur, *stale.pointer())
+	assert.Empty(t, stale.log.msgs)
+}
+
+func TestDelegationEnded_BothNamesDifferent_DelegateUserIDWins_WithWarning(t *testing.T) {
+	cur := uuid.New()
+	// delegate_user_id matches, legacy delegate_id does not → cleared.
+	win := newDelegateNameCase(t, cur)
+	legacy := uuid.NewString()
+	eventID := win.deliver(map[string]string{"delegate_user_id": cur.String(), "delegate_id": legacy})
+	assert.Nil(t, win.pointer(), "delegate_user_id wins: it matches, so the pointer is cleared")
+	require.Len(t, win.log.msgs, 1, "the conflict is logged once")
+	assert.Contains(t, win.log.msgs[0], "delegate_user_id and delegate_id differ")
+	assert.Equal(t, cur.String(), win.log.warns[0]["delegate_user_id"])
+	assert.Equal(t, legacy, win.log.warns[0]["delegate_id"])
+	assert.Equal(t, eventID, win.log.warns[0]["event_id"])
+
+	// legacy delegate_id matches, delegate_user_id does not → kept (new name wins).
+	keep := newDelegateNameCase(t, cur)
+	keep.deliver(map[string]string{"delegate_user_id": uuid.NewString(), "delegate_id": cur.String()})
+	require.NotNil(t, keep.pointer(), "delegate_user_id wins even when only the legacy name matches")
+	assert.Equal(t, cur, *keep.pointer())
+	assert.Len(t, keep.log.msgs, 1)
+}
+
+// Unchanged behaviour: with neither name the clear stays unconditional.
+func TestDelegationEnded_NeitherName_UnconditionalClear(t *testing.T) {
+	tc := newDelegateNameCase(t, uuid.New())
+	tc.deliver(map[string]string{})
+	assert.Nil(t, tc.pointer(), "no delegate in the event → unconditional clear (older producers)")
+	assert.Empty(t, tc.log.msgs)
+}
+
+// A malformed delegate_user_id is rejected (acked, not retried), naming the field.
+func TestDelegationEnded_InvalidDelegateUserID_AckedWithoutRetry(t *testing.T) {
+	cur := uuid.New()
+	tc := newDelegateNameCase(t, cur)
+	id := tc.deliver(map[string]string{"delegate_user_id": "not-a-uuid"})
+	assert.True(t, tc.ledger.isProcessed(id), "marked processed so it is not redelivered")
+	require.NotNil(t, tc.pointer(), "nothing cleared")
+	assert.Equal(t, cur, *tc.pointer())
 }

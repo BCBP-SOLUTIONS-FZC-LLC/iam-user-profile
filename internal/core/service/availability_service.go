@@ -14,7 +14,7 @@ type SetAvailabilityInput struct {
 	Status          domain.AvailabilityStatus
 	OOOFrom         *time.Time
 	OOOUntil        *time.Time
-	DelegateID      *uuid.UUID
+	DelegateUserID  *uuid.UUID
 	Note            string
 	ExpectedVersion *int64
 }
@@ -138,18 +138,18 @@ func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, use
 			return nil, err
 		}
 	}
-	if input.DelegateID != nil && *input.DelegateID == userID {
+	if input.DelegateUserID != nil && *input.DelegateUserID == userID {
 		return nil, domain.NewError(domain.ErrInvalidDelegate, "delegate must not be the same user")
 	}
 
 	avail := &domain.Availability{
-		UserID:     userID,
-		TenantID:   tenantID,
-		Status:     input.Status,
-		OOOFrom:    oooFrom,
-		OOOUntil:   oooUntil,
-		DelegateID: input.DelegateID,
-		Note:       input.Note,
+		UserID:         userID,
+		TenantID:       tenantID,
+		Status:         input.Status,
+		OOOFrom:        oooFrom,
+		OOOUntil:       oooUntil,
+		DelegateUserID: input.DelegateUserID,
+		Note:           input.Note,
 	}
 
 	err = s.db.RunInTx(ctx, func(txCtx context.Context) error {
@@ -159,11 +159,11 @@ func (s *AvailabilityService) SetAvailability(ctx context.Context, tenantID, use
 		if _, err := s.users.LockLive(txCtx, tenantID, userID, true); err != nil {
 			return err
 		}
-		if input.DelegateID != nil {
+		if input.DelegateUserID != nil {
 			// FOR SHARE on the delegate holds off a concurrent disable/delete
 			// until this commits; that write's inbound-delegate sweep then
 			// sees (and clears) the pointer set here.
-			if err := s.lockActiveDelegate(txCtx, tenantID, *input.DelegateID); err != nil {
+			if err := s.lockActiveDelegate(txCtx, tenantID, *input.DelegateUserID); err != nil {
 				return err
 			}
 		}
@@ -302,14 +302,14 @@ func (s *AvailabilityService) ActivatePendingOOO(ctx context.Context) (int64, er
 	return int64(count), err
 }
 
-// ClearDelegatePointer clears the delegate_id pointer on the delegator's
+// ClearDelegatePointer clears the delegate_user_id pointer on the delegator's
 // availability record without changing their status, OOO window, or note.
 // Called by the Delegation Service when a delegation ends — this preserves
 // whatever status the delegator had pre-delegation instead of forcing them
 // back to "available" (Gap 3 Option B fix).
 //
 // endedDelegate, when non-nil, is the delegate of the delegation that ended
-// (DelegationEnded.delegate_id): the pointer is cleared only while it still
+// (DelegationEnded.delegate_user_id, or iam-delegation's current delegate_id): the pointer is cleared only while it still
 // points at that delegate. A DelegationEnded for an old delegation that
 // arrives after a newer one was set up (outbox/SNS latency, retry, DLQ
 // redrive) must not wipe the newer delegate. nil clears whatever is set
@@ -343,23 +343,23 @@ func (s *AvailabilityService) clearDelegatePointerOnce(ctx context.Context, tena
 	if err != nil {
 		return false, err
 	}
-	if current.DelegateID == nil {
+	if current.DelegateUserID == nil {
 		return false, nil
 	}
-	if endedDelegate != nil && *current.DelegateID != *endedDelegate {
+	if endedDelegate != nil && *current.DelegateUserID != *endedDelegate {
 		logCtx(ctx, s.log).Warn("delegate pointer not cleared: it points at a newer delegate than the ended delegation's",
-			"user_id", userID.String(), "current_delegate", current.DelegateID.String(), "ended_delegate", endedDelegate.String())
+			"user_id", userID.String(), "current_delegate", current.DelegateUserID.String(), "ended_delegate", endedDelegate.String())
 		return false, nil
 	}
 	avail := &domain.Availability{
-		UserID:        userID,
-		TenantID:      tenantID,
-		Status:        current.Status,
-		OOOFrom:       current.OOOFrom,
-		OOOUntil:      current.OOOUntil,
-		DelegateID:    nil, // explicit clear — do not touch status
-		Note:          current.Note,
-		RecordVersion: current.RecordVersion,
+		UserID:         userID,
+		TenantID:       tenantID,
+		Status:         current.Status,
+		OOOFrom:        current.OOOFrom,
+		OOOUntil:       current.OOOUntil,
+		DelegateUserID: nil, // explicit clear — do not touch status
+		Note:           current.Note,
+		RecordVersion:  current.RecordVersion,
 	}
 	// Compare-and-swap on the row just read, so a concurrent PUT availability
 	// (new window, new delegate) is not overwritten with these stale values;
@@ -436,8 +436,8 @@ func scheduleFutureOOO(avail, current *domain.Availability, now time.Time) error
 
 // lockActiveDelegate locks the delegate's row FOR SHARE and requires it to be
 // active. Must run inside the write's transaction.
-func (s *AvailabilityService) lockActiveDelegate(txCtx context.Context, tenantID, delegateID uuid.UUID) error {
-	status, err := s.users.LockLive(txCtx, tenantID, delegateID, false)
+func (s *AvailabilityService) lockActiveDelegate(txCtx context.Context, tenantID, delegateUserID uuid.UUID) error {
+	status, err := s.users.LockLive(txCtx, tenantID, delegateUserID, false)
 	if errors.Is(err, domain.ErrUserNotFound) {
 		return domain.NewError(domain.ErrInvalidDelegate, "delegate not found in tenant")
 	}

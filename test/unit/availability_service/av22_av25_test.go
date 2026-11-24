@@ -32,18 +32,18 @@ import (
 func TestSetAvailability_AV22_DelegateBusy_Succeeds(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
-	delegateID := uuid.New()
+	delegateUserID := uuid.New()
 
 	userRepo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
 		// Delegate is active (User Profile only checks user status, not availability status)
-		delegateID: {ID: delegateID, TenantID: tenantID, Status: domain.UserStatusActive},
+		delegateUserID: {ID: delegateUserID, TenantID: tenantID, Status: domain.UserStatusActive},
 	}}
 	seedUser(userRepo, tenantID, userID)
 
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	// Seed the delegate as currently BUSY — User Profile must NOT reject this
-	availRepo.Avails[delegateID] = &domain.Availability{
-		UserID:   delegateID,
+	availRepo.Avails[delegateUserID] = &domain.Availability{
+		UserID:   delegateUserID,
 		TenantID: tenantID,
 		Status:   domain.AvailabilityBusy,
 	}
@@ -53,16 +53,16 @@ func TestSetAvailability_AV22_DelegateBusy_Succeeds(t *testing.T) {
 	from := time.Now().UTC()
 	until := from.Add(24 * time.Hour)
 	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
-		Status:     domain.AvailabilityOOO,
-		OOOFrom:    &from,
-		OOOUntil:   &until,
-		DelegateID: &delegateID,
+		Status:         domain.AvailabilityOOO,
+		OOOFrom:        &from,
+		OOOUntil:       &until,
+		DelegateUserID: &delegateUserID,
 	})
 
 	require.NoError(t, err,
 		"AV-22: assigning a busy delegate must succeed — User Profile does not check delegate's availability status")
-	require.NotNil(t, a.DelegateID)
-	assert.Equal(t, delegateID, *a.DelegateID,
+	require.NotNil(t, a.DelegateUserID)
+	assert.Equal(t, delegateUserID, *a.DelegateUserID,
 		"AV-22: delegate_id must be stored regardless of delegate's current busy/OOO status")
 }
 
@@ -73,10 +73,10 @@ func TestSetAvailability_AV22_DelegateBusy_Succeeds(t *testing.T) {
 func TestSetAvailability_AV25_DelegateFutureOOOOverlap_Succeeds(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
-	delegateID := uuid.New()
+	delegateUserID := uuid.New()
 
 	userRepo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
-		delegateID: {ID: delegateID, TenantID: tenantID, Status: domain.UserStatusActive},
+		delegateUserID: {ID: delegateUserID, TenantID: tenantID, Status: domain.UserStatusActive},
 	}}
 	seedUser(userRepo, tenantID, userID)
 
@@ -84,8 +84,8 @@ func TestSetAvailability_AV25_DelegateFutureOOOOverlap_Succeeds(t *testing.T) {
 	// Delegate has a future OOO window — User Profile must NOT reject this
 	futureFrom := time.Now().UTC().Add(48 * time.Hour)
 	futureUntil := futureFrom.Add(7 * 24 * time.Hour)
-	availRepo.Avails[delegateID] = &domain.Availability{
-		UserID:   delegateID,
+	availRepo.Avails[delegateUserID] = &domain.Availability{
+		UserID:   delegateUserID,
 		TenantID: tenantID,
 		Status:   domain.AvailabilityOOO,
 		OOOFrom:  &futureFrom,
@@ -98,15 +98,15 @@ func TestSetAvailability_AV25_DelegateFutureOOOOverlap_Succeeds(t *testing.T) {
 	from := time.Now().UTC()
 	until := from.Add(10 * 24 * time.Hour) // overlaps delegate's future OOO window
 	a, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
-		Status:     domain.AvailabilityOOO,
-		OOOFrom:    &from,
-		OOOUntil:   &until,
-		DelegateID: &delegateID,
+		Status:         domain.AvailabilityOOO,
+		OOOFrom:        &from,
+		OOOUntil:       &until,
+		DelegateUserID: &delegateUserID,
 	})
 
 	require.NoError(t, err,
 		"AV-25: delegate with future overlapping OOO must succeed — User Profile does not validate delegate's future OOO schedule")
-	require.NotNil(t, a.DelegateID)
-	assert.Equal(t, delegateID, *a.DelegateID,
+	require.NotNil(t, a.DelegateUserID)
+	assert.Equal(t, delegateUserID, *a.DelegateUserID,
 		"AV-25: delegate_id must be stored; Workflow Service handles routing when delegate becomes OOO")
 }

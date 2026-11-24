@@ -139,7 +139,7 @@ func sweepFixture(n int) (tenantID, target uuid.UUID, delegators []uuid.UUID, re
 		d := uuid.New()
 		delegators = append(delegators, d)
 		availRepo.Avails[d] = &domain.Availability{
-			UserID: d, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateID: &target,
+			UserID: d, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateUserID: &target,
 		}
 	}
 	return tenantID, target, delegators, repo, availRepo
@@ -198,7 +198,7 @@ func TestSweepInboundDelegates_EnqueueSucceeds_OneEventPerDelegator(t *testing.T
 	}
 	assert.ElementsMatch(t, delegators, got)
 	for _, d := range delegators {
-		assert.Nil(t, availRepo.Avails[d].DelegateID, "pointer cleared in the repo")
+		assert.Nil(t, availRepo.Avails[d].DelegateUserID, "pointer cleared in the repo")
 	}
 }
 
@@ -216,7 +216,7 @@ func TestSweepInboundDelegates_CacheDeleteError_Swallowed(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	availRepo.Avails[delegator] = &domain.Availability{
 		UserID: delegator, TenantID: tenantID,
-		Status: domain.AvailabilityOOO, DelegateID: &target,
+		Status: domain.AvailabilityOOO, DelegateUserID: &target,
 	}
 
 	// FailingOnDeleteMockCache surfaces Delete errors but succeeds on Set.

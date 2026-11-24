@@ -37,7 +37,7 @@ func newDelegateAliasHarness(t *testing.T) *delegateAliasHarness {
 	repo.users[current] = fixtures.NewUser(tenantID, current)
 	repo.users[other] = fixtures.NewUser(tenantID, other)
 	until := time.Now().UTC().Add(24 * time.Hour)
-	availRepo.Avails[userID] = &domain.Availability{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO, OOOUntil: &until, DelegateID: &current}
+	availRepo.Avails[userID] = &domain.Availability{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO, OOOUntil: &until, DelegateUserID: &current}
 	svc := service.NewAvailabilityService(availRepo, repo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
 	h := inboundhttp.NewAvailabilityHandler(svc, nopLogger{})
 	r := gin.New()
@@ -55,7 +55,7 @@ func TestDeleteDelegatePointer_DelegateIDMatches_Clears(t *testing.T) {
 	hh := newDelegateAliasHarness(t)
 	w := serveWith(hh.r, http.MethodDelete, hh.deletePath("?delegate_id="+hh.current.String()))
 	require.Equal(t, http.StatusNoContent, w.Code)
-	assert.Nil(t, hh.availRepo.Avails[hh.userID].DelegateID, "matching delegate_id clears the pointer")
+	assert.Nil(t, hh.availRepo.Avails[hh.userID].DelegateUserID, "matching delegate_id clears the pointer")
 	assert.Equal(t, domain.AvailabilityOOO, hh.availRepo.Avails[hh.userID].Status, "status is preserved")
 	assert.Len(t, hh.pub.Events(), 1, "one UserAvailabilityChanged for the clear")
 }
@@ -65,8 +65,8 @@ func TestDeleteDelegatePointer_DelegateIDMismatch_NoWriteNoEvent(t *testing.T) {
 	before := *hh.availRepo.Avails[hh.userID]
 	w := serveWith(hh.r, http.MethodDelete, hh.deletePath("?delegate_id="+hh.other.String()))
 	require.Equal(t, http.StatusNoContent, w.Code, "an already-replaced delegation ends with the same success status")
-	require.NotNil(t, hh.availRepo.Avails[hh.userID].DelegateID)
-	assert.Equal(t, hh.current, *hh.availRepo.Avails[hh.userID].DelegateID, "the newer pointer is kept")
+	require.NotNil(t, hh.availRepo.Avails[hh.userID].DelegateUserID)
+	assert.Equal(t, hh.current, *hh.availRepo.Avails[hh.userID].DelegateUserID, "the newer pointer is kept")
 	assert.Equal(t, before.RecordVersion, hh.availRepo.Avails[hh.userID].RecordVersion, "nothing written")
 	assert.Empty(t, hh.pub.Events(), "no event on a mismatch")
 }
@@ -75,7 +75,7 @@ func TestDeleteDelegatePointer_NeitherParam_ClearsAsToday(t *testing.T) {
 	hh := newDelegateAliasHarness(t)
 	w := serveWith(hh.r, http.MethodDelete, hh.deletePath(""))
 	require.Equal(t, http.StatusNoContent, w.Code)
-	assert.Nil(t, hh.availRepo.Avails[hh.userID].DelegateID)
+	assert.Nil(t, hh.availRepo.Avails[hh.userID].DelegateUserID)
 	assert.Len(t, hh.pub.Events(), 1)
 }
 
@@ -84,7 +84,7 @@ func TestDeleteDelegatePointer_BothParamsEqual_Clears(t *testing.T) {
 	id := hh.current.String()
 	w := serveWith(hh.r, http.MethodDelete, hh.deletePath("?delegate_id="+id+"&delegate_user_id="+id))
 	require.Equal(t, http.StatusNoContent, w.Code)
-	assert.Nil(t, hh.availRepo.Avails[hh.userID].DelegateID)
+	assert.Nil(t, hh.availRepo.Avails[hh.userID].DelegateUserID)
 }
 
 func TestDeleteDelegatePointer_BothParamsDifferent_Returns400(t *testing.T) {
@@ -92,7 +92,7 @@ func TestDeleteDelegatePointer_BothParamsDifferent_Returns400(t *testing.T) {
 	w := serveWith(hh.r, http.MethodDelete, hh.deletePath("?delegate_id="+hh.current.String()+"&delegate_user_id="+hh.other.String()))
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Contains(t, w.Body.String(), `"errorCode":"VALIDATION_FAILED"`)
-	assert.Equal(t, hh.current, *hh.availRepo.Avails[hh.userID].DelegateID, "nothing cleared")
+	assert.Equal(t, hh.current, *hh.availRepo.Avails[hh.userID].DelegateUserID, "nothing cleared")
 	assert.Empty(t, hh.pub.Events())
 }
 
@@ -114,8 +114,8 @@ func TestPutAvailability_DelegateIDAlias_SetsPointer(t *testing.T) {
 	w := serveWith(hh.r, http.MethodPut, "/internal/users/"+hh.userID.String()+"/availability",
 		putAvailBody(`,"delegate_id":"`+hh.other.String()+`"`))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	require.NotNil(t, hh.availRepo.Avails[hh.userID].DelegateID)
-	assert.Equal(t, hh.other, *hh.availRepo.Avails[hh.userID].DelegateID)
+	require.NotNil(t, hh.availRepo.Avails[hh.userID].DelegateUserID)
+	assert.Equal(t, hh.other, *hh.availRepo.Avails[hh.userID].DelegateUserID)
 	assert.Contains(t, w.Body.String(), `"delegate_user_id":"`+hh.other.String()+`"`, "response keeps the delegate_user_id name")
 }
 
@@ -125,7 +125,7 @@ func TestPutAvailability_BothDelegateNamesEqual_SetsPointer(t *testing.T) {
 	w := serveWith(hh.r, http.MethodPut, "/internal/users/"+hh.userID.String()+"/availability",
 		putAvailBody(`,"delegate_id":"`+id+`","delegate_user_id":"`+id+`"`))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.Equal(t, hh.other, *hh.availRepo.Avails[hh.userID].DelegateID)
+	assert.Equal(t, hh.other, *hh.availRepo.Avails[hh.userID].DelegateUserID)
 }
 
 func TestPutAvailability_BothDelegateNamesDifferent_Returns400(t *testing.T) {
