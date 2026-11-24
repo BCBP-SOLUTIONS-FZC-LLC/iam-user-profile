@@ -930,7 +930,7 @@ paths:
         in: query
         name: delegate_user_id
         type: string
-      - description: Accepted alias of delegate_user_id (sent by iam-delegation).
+      - description: Deprecated alias for delegate_user_id (sent by iam-delegation).
           If both are given they must be equal, otherwise 400 VALIDATION_FAILED
         format: uuid
         in: query

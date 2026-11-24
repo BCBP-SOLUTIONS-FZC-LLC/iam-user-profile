@@ -63,7 +63,7 @@ func TestSetAvailability_AV22_DelegateBusy_Succeeds(t *testing.T) {
 		"AV-22: assigning a busy delegate must succeed — User Profile does not check delegate's availability status")
 	require.NotNil(t, a.DelegateUserID)
 	assert.Equal(t, delegateUserID, *a.DelegateUserID,
-		"AV-22: delegate_id must be stored regardless of delegate's current busy/OOO status")
+		"AV-22: delegate_user_id must be stored regardless of delegate's current busy/OOO status")
 }
 
 // TestSetAvailability_AV25_DelegateFutureOOO_Succeeds verifies AV-25:
@@ -108,5 +108,5 @@ func TestSetAvailability_AV25_DelegateFutureOOOOverlap_Succeeds(t *testing.T) {
 		"AV-25: delegate with future overlapping OOO must succeed — User Profile does not validate delegate's future OOO schedule")
 	require.NotNil(t, a.DelegateUserID)
 	assert.Equal(t, delegateUserID, *a.DelegateUserID,
-		"AV-25: delegate_id must be stored; Workflow Service handles routing when delegate becomes OOO")
+		"AV-25: delegate_user_id must be stored; Workflow Service handles routing when delegate becomes OOO")
 }

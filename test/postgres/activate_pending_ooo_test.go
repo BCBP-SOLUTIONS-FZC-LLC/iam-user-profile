@@ -148,7 +148,7 @@ func TestAvailabilityRepository_ActivatePendingOOOAtomic_MissedWindow_ClearsInst
 	assert.Equal(t, "busy", status, "prior status must be preserved, not forced to available or ooo")
 	assert.Nil(t, from, "stale ooo_from must be cleared")
 	assert.Nil(t, until, "stale ooo_until must be cleared")
-	assert.Nil(t, delegate, "stale delegate_id must be cleared")
+	assert.Nil(t, delegate, "stale delegate_user_id must be cleared")
 	assert.Empty(t, note, "stale note must be cleared")
 }
 

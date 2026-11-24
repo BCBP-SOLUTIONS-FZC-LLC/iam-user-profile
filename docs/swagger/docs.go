@@ -527,7 +527,7 @@ const docTemplate = `{
                     {
                         "type": "string",
                         "format": "uuid",
-                        "description": "Accepted alias of delegate_user_id (sent by iam-delegation). If both are given they must be equal, otherwise 400 VALIDATION_FAILED",
+                        "description": "Deprecated alias for delegate_user_id (sent by iam-delegation). If both are given they must be equal, otherwise 400 VALIDATION_FAILED",
                         "name": "delegate_id",
                         "in": "query"
                     }

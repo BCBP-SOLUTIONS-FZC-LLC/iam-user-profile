@@ -102,7 +102,7 @@ func abortValidationErrors(c *gin.Context, errs []service.FieldError) bool {
 }
 
 // abortDelegateAliasMismatch writes a 400 VALIDATION_FAILED when a request
-// names the delegate twice (delegate_id and its alias delegate_user_id) with
+// names the delegate twice (delegate_user_id and its alias delegate_id) with
 // different values, and aborts the chain.
 func abortDelegateAliasMismatch(c *gin.Context) {
 	gincommon.AbortWithProblem(c, problem.NewValidationError(problem.FieldError{

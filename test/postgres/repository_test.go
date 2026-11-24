@@ -274,7 +274,7 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 		affectedIDs[i] = a.UserID
 	}
 	assert.ElementsMatch(t, []uuid.UUID{delegatorA, delegatorB}, affectedIDs,
-		"ClearInboundDelegates must return every user_id whose delegate_id was cleared")
+		"ClearInboundDelegates must return every user_id whose delegate_user_id was cleared")
 
 	// Bug 2 regression: both delegators were seeded 'ooo' (with ooo_from/
 	// ooo_until) — ClearInboundDelegates must return their ACTUAL status,
@@ -287,7 +287,7 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 		require.NotNil(t, a.OOOUntil)
 		assert.WithinDuration(t, now, *a.OOOFrom, time.Second)
 		assert.WithinDuration(t, now.Add(24*time.Hour), *a.OOOUntil, time.Second)
-		assert.Nil(t, a.DelegateUserID, "returned row must reflect the just-cleared delegate_id")
+		assert.Nil(t, a.DelegateUserID, "returned row must reflect the just-cleared delegate_user_id")
 	}
 
 	// T-66: unrelated delegator's pointer is untouched.
@@ -298,12 +298,12 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 	assert.Equal(t, unrelatedTarget, stillDelegating,
 		"delegators pointing at a different user must not be swept")
 
-	// Verify the affected rows' delegate_id is now NULL.
+	// Verify the affected rows' delegate_user_id is now NULL.
 	for _, uid := range []uuid.UUID{delegatorA, delegatorB} {
 		var d *uuid.UUID
 		err = rawPool.QueryRow(ctx, `SELECT delegate_user_id FROM user_availability WHERE user_id = $1`, uid).Scan(&d)
 		require.NoError(t, err)
-		assert.Nil(t, d, "delegator %s must have delegate_id=NULL after sweep", uid)
+		assert.Nil(t, d, "delegator %s must have delegate_user_id=NULL after sweep", uid)
 	}
 }
 

@@ -174,7 +174,7 @@ func (h *AvailabilityHandler) InternalPutAvailability(c *gin.Context) {
 // @Tags         Internal
 // @Param        id           path      string  true   "User UUID"  format(uuid)
 // @Param        delegate_user_id  query     string  false  "Clear only if the pointer still names this delegate (the ended delegation's); on a mismatch nothing is written and 204 is returned. Omit to clear unconditionally"  format(uuid)
-// @Param        delegate_id       query     string  false  "Accepted alias of delegate_user_id (sent by iam-delegation). If both are given they must be equal, otherwise 400 VALIDATION_FAILED"  format(uuid)
+// @Param        delegate_id       query     string  false  "Deprecated alias for delegate_user_id (sent by iam-delegation). If both are given they must be equal, otherwise 400 VALIDATION_FAILED"  format(uuid)
 // @Success      204  "No Content"
 // @Failure      400  {object}  ProblemDetails
 // @Failure      403  {object}  ProblemDetails  "caller lacks the iam-system role"
