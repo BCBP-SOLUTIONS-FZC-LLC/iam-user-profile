@@ -564,11 +564,11 @@ func TestUserUpdated_EnvelopeFields_CorrectTenantAndUser(t *testing.T) {
 // ── EVT-21: UserAvailabilityChanged with delegate → delegate_user_id in payload ──
 func TestSetAvailability_OOO_WithDelegate_PayloadIncludesDelegateID(t *testing.T) {
 	t.Parallel()
-	tenantID, userID, delegateID := uuid.New(), uuid.New(), uuid.New()
+	tenantID, userID, delegateUserID := uuid.New(), uuid.New(), uuid.New()
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	userRepo := newFakeUserRepo()
 	userRepo.users[userID] = &domain.User{ID: userID, TenantID: tenantID, Status: domain.UserStatusActive}
-	userRepo.users[delegateID] = &domain.User{ID: delegateID, TenantID: tenantID, Status: domain.UserStatusActive}
+	userRepo.users[delegateUserID] = &domain.User{ID: delegateUserID, TenantID: tenantID, Status: domain.UserStatusActive}
 
 	pub := fixtures.NewMockEventPublisher()
 	svc := service.NewAvailabilityService(availRepo, userRepo, fixtures.NewMockCache(), nil,
@@ -577,10 +577,10 @@ func TestSetAvailability_OOO_WithDelegate_PayloadIncludesDelegateID(t *testing.T
 	from := time.Now().UTC()
 	until := from.Add(24 * time.Hour)
 	_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
-		Status:     domain.AvailabilityOOO,
-		OOOFrom:    &from,
-		OOOUntil:   &until,
-		DelegateID: &delegateID,
+		Status:         domain.AvailabilityOOO,
+		OOOFrom:        &from,
+		OOOUntil:       &until,
+		DelegateUserID: &delegateUserID,
 	})
 	require.NoError(t, err)
 
@@ -590,7 +590,7 @@ func TestSetAvailability_OOO_WithDelegate_PayloadIncludesDelegateID(t *testing.T
 	require.True(t, ok)
 	require.NotNil(t, payload.DelegateUserID,
 		"delegate_user_id must be present in payload when OOO includes a delegate")
-	assert.Equal(t, delegateID, *payload.DelegateUserID)
+	assert.Equal(t, delegateUserID, *payload.DelegateUserID)
 }
 
 // ── EVT-22: No event published when UpdateUser called with no changes ──────────

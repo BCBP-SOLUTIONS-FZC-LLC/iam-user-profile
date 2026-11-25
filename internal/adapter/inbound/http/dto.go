@@ -32,11 +32,11 @@ type UserResponse struct {
 }
 
 type AvailabilityResp struct {
-	Status     AvailabilityStatus `json:"status"               example:"ooo"`
-	OOOFrom    *time.Time         `json:"ooo_from,omitempty"   format:"date-time" example:"2026-07-01T00:00:00Z"`
-	OOOUntil   *time.Time         `json:"ooo_until,omitempty"  format:"date-time" example:"2026-07-14T23:59:59Z"`
-	DelegateID *uuid.UUID         `json:"delegate_user_id,omitempty" format:"uuid" example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
-	Note       string             `json:"note,omitempty"        example:"Annual leave"`
+	Status         AvailabilityStatus `json:"status"               example:"ooo"`
+	OOOFrom        *time.Time         `json:"ooo_from,omitempty"   format:"date-time" example:"2026-07-01T00:00:00Z"`
+	OOOUntil       *time.Time         `json:"ooo_until,omitempty"  format:"date-time" example:"2026-07-14T23:59:59Z"`
+	DelegateUserID *uuid.UUID         `json:"delegate_user_id,omitempty" format:"uuid" example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	Note           string             `json:"note,omitempty"        example:"Annual leave"`
 }
 
 // PatchUserRequest updates mutable user profile fields.
@@ -85,9 +85,14 @@ type PutAvailabilityRequest struct {
 	Status          AvailabilityStatus `json:"status"           binding:"required"                         example:"ooo"`
 	OOOFrom         *time.Time         `json:"ooo_from"                                                      format:"date-time" example:"2026-07-01T00:00:00Z"`
 	OOOUntil        *time.Time         `json:"ooo_until"                                                     format:"date-time" example:"2026-07-14T23:59:59Z"`
-	DelegateID      *uuid.UUID         `json:"delegate_user_id"  format:"uuid"                                                  example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	DelegateUserID  *uuid.UUID         `json:"delegate_user_id"  format:"uuid"                                                  example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
 	Note            string             `json:"note"             binding:"omitempty,max=500"                  example:"Annual leave — contact delegate"`
 	ExpectedVersion *int64             `json:"expected_version" binding:"omitempty,min=1"                    example:"1"`
+	// Deprecated wire alias: remove when iam-delegation sends delegate_user_id.
+	// Kept in its own comment group so it does not become the Swagger description.
+
+	// Accepted alias of delegate_user_id (the name iam-delegation sends). If both are given they must be equal, otherwise 400 VALIDATION_FAILED.
+	DelegateIDAlias *uuid.UUID `json:"delegate_id,omitempty" format:"uuid" example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
 }
 
 // ── LLM Preferences ───────────────────────────────────────────────────────────
@@ -209,14 +214,14 @@ type PatchIdentityRequest struct {
 // generated spec contains accurate JSON schemas.
 
 type AvailabilityResponse struct {
-	UserID        uuid.UUID          `json:"user_id"        format:"uuid"      example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
-	Status        AvailabilityStatus `json:"status"         example:"ooo"`
-	OOOFrom       *time.Time         `json:"ooo_from"       format:"date-time" example:"2026-07-01T00:00:00Z"`
-	OOOUntil      *time.Time         `json:"ooo_until"      format:"date-time" example:"2026-07-14T23:59:59Z"`
-	DelegateID    *uuid.UUID         `json:"delegate_user_id" format:"uuid"    example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
-	Note          string             `json:"note"           example:"Annual leave"`
-	RecordVersion int64              `json:"record_version" example:"2"`
-	UpdatedAt     time.Time          `json:"updated_at"     format:"date-time" example:"2026-01-01T00:00:00Z"`
+	UserID         uuid.UUID          `json:"user_id"        format:"uuid"      example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	Status         AvailabilityStatus `json:"status"         example:"ooo"`
+	OOOFrom        *time.Time         `json:"ooo_from"       format:"date-time" example:"2026-07-01T00:00:00Z"`
+	OOOUntil       *time.Time         `json:"ooo_until"      format:"date-time" example:"2026-07-14T23:59:59Z"`
+	DelegateUserID *uuid.UUID         `json:"delegate_user_id" format:"uuid"    example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
+	Note           string             `json:"note"           example:"Annual leave"`
+	RecordVersion  int64              `json:"record_version" example:"2"`
+	UpdatedAt      time.Time          `json:"updated_at"     format:"date-time" example:"2026-01-01T00:00:00Z"`
 }
 
 type NotifPrefItemResponse struct {
@@ -301,11 +306,11 @@ func toUserResponse(u *domain.User, a *domain.Availability, showPhone bool) User
 	}
 	if a != nil {
 		ar := &AvailabilityResp{
-			Status:     AvailabilityStatus(a.Status),
-			OOOFrom:    a.OOOFrom,
-			OOOUntil:   a.OOOUntil,
-			DelegateID: a.DelegateID,
-			Note:       a.Note,
+			Status:         AvailabilityStatus(a.Status),
+			OOOFrom:        a.OOOFrom,
+			OOOUntil:       a.OOOUntil,
+			DelegateUserID: a.DelegateUserID,
+			Note:           a.Note,
 		}
 		resp.Availability = ar
 	}

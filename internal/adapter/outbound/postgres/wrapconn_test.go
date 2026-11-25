@@ -3,13 +3,17 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/puddle/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // wrapConnErr remaps SQLSTATE class 08/53/57/58 (availability failures,
@@ -82,4 +86,53 @@ func TestTxFromContext_NoTx_ReturnsFalse(t *testing.T) {
 func TestWithTx_VerifyKeyIsolation(t *testing.T) {
 	_, ok := TxFromContext(context.Background())
 	assert.False(t, ok, "empty context should not have a tx")
+}
+
+// GAP-6: a refused connection (PgBouncer/Postgres down) arrives as a real
+// *pgconn.ConnectError wrapping a *net.OpError, with no SQLSTATE. It must be
+// classified as unavailable so the API answers 503 DEPENDENCY_UNAVAILABLE.
+func refusedConnectErr(t *testing.T) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close()) // nothing listens there now → connection refused
+	_, err = pgconn.Connect(ctx, "postgres://u:p@"+addr+"/db?sslmode=disable&connect_timeout=2")
+	require.Error(t, err)
+	var ce *pgconn.ConnectError
+	require.ErrorAs(t, err, &ce, "precondition: pgx reports a *pgconn.ConnectError")
+	return err
+}
+
+func TestIsDBUnavailable_RefusedConnection_True(t *testing.T) {
+	err := refusedConnectErr(t)
+	assert.True(t, isDBUnavailable(err))
+	assert.ErrorIs(t, wrapConnErr(err), domain.ErrDependencyUnavailable)
+}
+
+func TestIsDBUnavailable_BareNetOpError_True(t *testing.T) {
+	opErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")}
+	assert.True(t, isDBUnavailable(opErr))
+}
+
+func TestIsDBUnavailable_WrappedRefusedConnection_True(t *testing.T) {
+	err := fmt.Errorf("find user: %w", fmt.Errorf("acquire: %w", refusedConnectErr(t)))
+	assert.True(t, isDBUnavailable(err))
+	assert.ErrorIs(t, wrapConnErr(err), domain.ErrDependencyUnavailable)
+}
+
+func TestIsDBUnavailable_NormalSQLErrors_False(t *testing.T) {
+	for _, code := range []string{"23505", "23503", "42P01", "22007"} {
+		assert.False(t, isDBUnavailable(&pgconn.PgError{Code: code}), code)
+	}
+	assert.False(t, isDBUnavailable(errors.New("dial tcp: connection refused")), "plain string error is not a network error")
+	assert.False(t, isDBUnavailable(context.Canceled))
+}
+
+// 57014 statement_timeout keeps its existing classification.
+func TestIsDBUnavailable_StatementTimeoutUnchanged(t *testing.T) {
+	assert.True(t, isDBUnavailable(&pgconn.PgError{Code: "57014"}))
 }

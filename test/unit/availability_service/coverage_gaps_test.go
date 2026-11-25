@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/service"
@@ -54,8 +55,12 @@ func TestGetAvailability_CachedDeletedUser_Returns404(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
 
-	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{}}
-	availRepo := fixtures.NewFakeAvailabilityRepo()
+	// The DB says ACTIVE: only the cache layer can produce the 404, and the
+	// counting repos prove no DB read happens.
+	repo := &countingUserRepo{fakeUserRepo: &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: fixtures.NewUser(tenantID, userID),
+	}}}
+	availRepo := &countingAvailRepo{FakeAvailabilityRepo: fixtures.NewFakeAvailabilityRepo()}
 
 	profile := cachedProfile{
 		User: &domain.User{
@@ -76,6 +81,29 @@ func TestGetAvailability_CachedDeletedUser_Returns404(t *testing.T) {
 	de, ok := err.(*domain.DomainError)
 	require.True(t, ok)
 	assert.Equal(t, domain.ErrUserNotFound.Error(), de.Code)
+	assert.Zero(t, repo.findByIDCalls, "tombstone guard must fire at the cache layer, without a users read")
+	assert.Zero(t, availRepo.findCalls, "no availability read either")
+}
+
+// countingUserRepo / countingAvailRepo count the DB reads GetAvailability makes.
+type countingUserRepo struct {
+	*fakeUserRepo
+	findByIDCalls int
+}
+
+func (r *countingUserRepo) FindByID(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, error) {
+	r.findByIDCalls++
+	return r.fakeUserRepo.FindByID(ctx, tenantID, userID)
+}
+
+type countingAvailRepo struct {
+	*fixtures.FakeAvailabilityRepo
+	findCalls int
+}
+
+func (r *countingAvailRepo) FindByUserID(ctx context.Context, tenantID, userID uuid.UUID) (*domain.Availability, error) {
+	r.findCalls++
+	return r.FakeAvailabilityRepo.FindByUserID(ctx, tenantID, userID)
 }
 
 // ── LLD-v10 T-76: SweepExpiredOOO with nil publisher uses legacy path ────────
@@ -128,7 +156,16 @@ func TestGetAvailability_CachedUserNoAvailability_FallsThroughToDB(t *testing.T)
 	tenantID, userID := uuid.New(), uuid.New()
 
 	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{userID: fixtures.NewUser(tenantID, userID)}}
-	availRepo := fixtures.NewFakeAvailabilityRepo()
+	availRepo := &countingAvailRepo{FakeAvailabilityRepo: fixtures.NewFakeAvailabilityRepo()}
+	// The DB holds a real OOO record; the result must be exactly this row.
+	from := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	until := from.Add(72 * time.Hour)
+	delegate := uuid.New()
+	seeded := &domain.Availability{
+		UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO,
+		OOOFrom: &from, OOOUntil: &until, DelegateUserID: &delegate, Note: "on leave", RecordVersion: 4,
+	}
+	availRepo.Avails[userID] = seeded
 
 	// Cached profile has User but no Availability — the code must fall through.
 	profile := cachedProfile{
@@ -144,7 +181,10 @@ func TestGetAvailability_CachedUserNoAvailability_FallsThroughToDB(t *testing.T)
 
 	a, err := svc.GetAvailability(context.Background(), tenantID, userID)
 	require.NoError(t, err)
-	require.NotNil(t, a, "must return synthetic default availability after DB fallback")
+	assert.Equal(t, 1, availRepo.findCalls, "availability-less cache entry must fall through to the DB read")
+	assert.Same(t, seeded, a, "the DB row is returned, not a default")
+	assert.Equal(t, domain.AvailabilityOOO, a.Status)
+	assert.Equal(t, delegate, *a.DelegateUserID)
 }
 
 // ── LLD-v10 T-82: GetAvailability with cache.Set failure still returns ──────

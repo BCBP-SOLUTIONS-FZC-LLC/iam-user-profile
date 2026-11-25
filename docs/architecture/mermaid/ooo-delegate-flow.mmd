@@ -14,11 +14,11 @@ sequenceDiagram
         DEL -->> User: 422 invalid_delegate
     else delegate valid
 
-        DEL ->>+ UPAvail: PUT /api/v1/internal/users/:id/availability<br/>{status:ooo, ooo_from, ooo_until, delegate_id, ...}<br/>x-tenant-roles: iam-system
+        DEL ->>+ UPAvail: PUT /api/v1/internal/users/:id/availability<br/>{status:ooo, ooo_from, ooo_until, delegate_id (deprecated alias of delegate_user_id), ...}<br/>x-tenant-roles: iam-system
         Note over UPAvail: validate OOO window (until>from, max 180 days)
 
         UPAvail ->>+ AvailSVC: SetAvailability(ctx, tenantID, userID, input)
-        Note over AvailSVC: target must exist and not be soft-deleted (404)<br/>status=ooo needs BOTH ooo_from and ooo_until — a half window is rejected (422 invalid_ooo_window)<br/>non-ooo status + window already started → window cleared · future window kept (must be complete)<br/>delegate_id = self → 422 invalid_delegate
+        Note over AvailSVC: target must exist and not be soft-deleted (404)<br/>status=ooo needs BOTH ooo_from and ooo_until — a half window is rejected (422 invalid_ooo_window)<br/>non-ooo status + window already started → window cleared · future window kept (must be complete)<br/>delegate_user_id = self → 422 invalid_delegate
 
         AvailSVC ->>+ DB: RunInTx{
         AvailSVC ->> DB: LockLive(user, FOR NO KEY UPDATE) — serialises with a concurrent soft-delete
@@ -33,7 +33,7 @@ sequenceDiagram
             opt future-dated OOO (ooo_from > now) — scheduleFutureOOO
                 Note over AvailSVC,DB: not in an active absence → stored, status kept (activation sweep flips it at ooo_from)<br/>active absence + new window starts ≤ its end → EXTENDS it (keeps current start, later end)<br/>active absence + separate later window → 409 ooo_window_conflict
             end
-            AvailSVC ->> DB: UPSERT user_availability (status, ooo_from, ooo_until, delegate_id, ...)
+            AvailSVC ->> DB: UPSERT user_availability (status, ooo_from, ooo_until, delegate_user_id, ...)
             AvailSVC ->> OB: INSERT outbox_events(UserAvailabilityChanged) — EnqueueOrdered user/{tenant}/{user}
             DB -->>- AvailSVC: committed — atomic, if either fails both roll back
 
@@ -60,7 +60,7 @@ sequenceDiagram
     ProvSVC ->>+ DB: RunInTx{
     Note over DB: The users UPDATE, delegate-pointer clear,<br/>and per-delegator UserAvailabilityChanged events<br/>all commit atomically. A crash mid-sweep is impossible.
     ProvSVC ->> DB: UPDATE users SET status=deleted (SoftDelete, under LockLive — + PII scrub) / disabled (PatchIdentity, CAS)<br/>+ UserDeleted or UserUpdated, plus UserStatusChanged
-    ProvSVC ->> DB: sweepInboundDelegatesTx:<br/>UPDATE user_availability<br/>SET delegate_id = NULL<br/>WHERE tenant_id = $1 AND delegate_id = $target<br/>RETURNING user_id → affected[]
+    ProvSVC ->> DB: sweepInboundDelegatesTx:<br/>UPDATE user_availability<br/>SET delegate_user_id = NULL<br/>WHERE tenant_id = $1 AND delegate_user_id = $target<br/>RETURNING user_id → affected[]
     loop for each delegator uid in affected[]
         ProvSVC ->> OB: INSERT outbox_events(UserAvailabilityChanged for uid)<br/>via port.EventPublisherFromContext(txCtx)
     end
@@ -71,4 +71,4 @@ sequenceDiagram
         ProvSVC ->>+ Cache: Invalidate(up:user:{tenant}:{uid}, up:llmctx:{tenant}:{uid}) — tombstones
         Cache -->>- ProvSVC: ok (best-effort, TTL heals on failure)
     end
-    Note over ProvSVC,Cache: Guarantees no dangling delegate_id after a user goes inactive/deleted<br/>(a concurrent SetAvailability naming the target held FOR SHARE, so the sweep sees its pointer)
+    Note over ProvSVC,Cache: Guarantees no dangling delegate_user_id after a user goes inactive/deleted<br/>(a concurrent SetAvailability naming the target held FOR SHARE, so the sweep sees its pointer)

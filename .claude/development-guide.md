@@ -70,7 +70,7 @@
 
 **Signature hash mismatch (422):** Client-supplied SHA-256 does not match server's recompute; client must re-presign, re-upload, and re-confirm with correct hash.
 
-**SQS consumer idle at startup (dev):** an empty `SQS_QUEUE_URL` / `DELEGATION_EVENTS_QUEUE_URL` idles that consumer with one INFO log; a URL whose queue does not exist yet idles it with one WARN (`SQS queue does not exist — consumer idle`). To activate, create the queue / set the URL and restart. Outside dev both URLs are required (`validateRequiredEnv`).
+**SQS consumer idle at startup (dev):** in dev/local/test an empty `SQS_QUEUE_URL` / `DELEGATION_EVENTS_QUEUE_URL` means that consumer's goroutine is never started, so nothing is consumed and nothing is logged (in prod/staging an empty value panics at startup); a URL whose queue does not exist yet idles it with one WARN (`SQS queue does not exist — consumer idle`). To activate, create the queue / set the URL and restart. Outside dev both URLs are required (`validateRequiredEnv`).
 
 **Startup panic `DLQ preflight: queue … has no usable RedrivePolicy`:** a configured inbound queue has no DLQ. Every consumed queue must have a RedrivePolicy (`scripts/init-floci.sh` creates one with `maxReceiveCount=5`), and `SQS_MAX_RECEIVE_COUNT` (4) must stay below it. A *transient* resolution error is only logged; forwarding failures then show as `platform_dependency_request_seconds_count{dependency="sqs",operation="send_message",outcome="error"}` (usually missing `sqs:SendMessage`/`GetQueueUrl` on the DLQ — `deploy/iam/policy.json` statement `ForwardToDLQ`, v1.4).
 

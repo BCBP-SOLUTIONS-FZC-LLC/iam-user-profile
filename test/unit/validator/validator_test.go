@@ -52,6 +52,19 @@ func TestDisplayName_Empty(t *testing.T) {
 	assert.True(t, hasErr(errs, "display_name", "required"))
 }
 
+// TestDisplayName_WhitespaceOnly_Required covers UPX-P-01: a name made only of
+// whitespace (spaces, non-breaking or em spaces) is treated like an empty name
+// (same "required" error). Surrounding spaces on a real name stay valid — the
+// trim is only used for the blank check, the value itself is not changed.
+func TestDisplayName_WhitespaceOnly_Required(t *testing.T) {
+	t.Parallel()
+	for _, v := range []string{" ", "   ", "  "} {
+		errs := service.ValidateDisplayName("display_name", v)
+		assert.True(t, hasErr(errs, "display_name", "required"), "%q must be rejected as blank", v)
+	}
+	noErr(t, service.ValidateDisplayName("display_name", "  Ann  "), "  Ann  ")
+}
+
 func TestDisplayName_TooLong(t *testing.T) {
 	t.Parallel()
 	errs := service.ValidateDisplayName("display_name", strings.Repeat("a", 256))

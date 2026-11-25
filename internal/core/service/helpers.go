@@ -161,7 +161,7 @@ func buildUserAvailabilityChangedEvent(ctx context.Context, a *domain.Availabili
 			Status:         a.Status,
 			OooFrom:        a.OOOFrom,
 			OooUntil:       a.OOOUntil,
-			DelegateUserID: a.DelegateID,
+			DelegateUserID: a.DelegateUserID,
 		},
 		IPAddress: ipAddressFromContext(ctx),
 		UserAgent: userAgentFromContext(ctx),

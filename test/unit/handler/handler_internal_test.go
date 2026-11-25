@@ -1328,6 +1328,58 @@ func TestPatchIdentity_InvalidStatus_Returns422(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
 }
 
+// status "" means "not provided" on the internal PATCH: it previously reached
+// the UPDATE and failed on the user_status enum (500).
+
+func TestPatchIdentity_EmptyStatusOnly_Returns400EmptyPatch_NothingWritten(t *testing.T) {
+	t.Parallel()
+	tenantID, userRepo, _, _, h := newInternalHandlerTestHarness(t)
+	userID := uuid.New()
+	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
+	before := *userRepo.users[userID]
+
+	w := serveHTTP(http.MethodPatch, fmt.Sprintf("/internal/users/%s/identity", userID), "/internal/users/:id/identity",
+		[]gin.HandlerFunc{withRC(uuid.New(), tenantID, "iam-system")}, h.PatchIdentity,
+		[]byte(`{"status":""}`), "application/json")
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	var resp map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal(t, "EMPTY_PATCH", resp["errorCode"])
+	assert.Equal(t, before.Status, userRepo.users[userID].Status, "status must not change")
+	assert.Equal(t, before.RecordVersion, userRepo.users[userID].RecordVersion, "nothing may be written")
+}
+
+func TestPatchIdentity_EmptyStatusWithOtherField_AppliesField_StatusUnchanged(t *testing.T) {
+	t.Parallel()
+	tenantID, userRepo, _, _, h := newInternalHandlerTestHarness(t)
+	userID := uuid.New()
+	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
+	before := userRepo.users[userID].Status
+
+	w := serveHTTP(http.MethodPatch, fmt.Sprintf("/internal/users/%s/identity", userID), "/internal/users/:id/identity",
+		[]gin.HandlerFunc{withRC(uuid.New(), tenantID, "iam-system")}, h.PatchIdentity,
+		[]byte(`{"status":"","display_name":"Renamed By IdP"}`), "application/json")
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "Renamed By IdP", userRepo.users[userID].DisplayName, "the other field must be applied")
+	assert.Equal(t, before, userRepo.users[userID].Status, "empty status must leave the status unchanged")
+}
+
+func TestPatchIdentity_StatusDisabled_StillApplied(t *testing.T) {
+	t.Parallel()
+	tenantID, userRepo, _, _, h := newInternalHandlerTestHarness(t)
+	userID := uuid.New()
+	userRepo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	w := serveHTTP(http.MethodPatch, fmt.Sprintf("/internal/users/%s/identity", userID), "/internal/users/:id/identity",
+		[]gin.HandlerFunc{withRC(uuid.New(), tenantID, "iam-system")}, h.PatchIdentity,
+		[]byte(`{"status":"disabled"}`), "application/json")
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, domain.UserStatusDisabled, userRepo.users[userID].Status)
+}
+
 func TestPatchIdentity_JobTitle_Validation(t *testing.T) {
 	t.Parallel()
 	tenantID, userID := uuid.New(), uuid.New()
@@ -1959,4 +2011,157 @@ func TestProvisionUser_IdempotencyKeyReusedWithDifferentBody_Returns422(t *testi
 	assert.Contains(t, w.Body.String(), "IDEMPOTENCY_KEY_REUSE")
 	_, provisioned := repo.users[second]
 	assert.False(t, provisioned)
+}
+
+// ── Batch B1 (order 2AD): internal endpoints over the REAL ProvisioningService ─
+//
+// These drive the HTTP handler through service.ProvisioningService with fake
+// repositories, so each row is proven at its HTTP status, not only at the
+// service boundary.
+
+// problemCode decodes the RFC 9457 errorCode from a response body.
+func problemCode(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	var p struct {
+		ErrorCode string `json:"errorCode"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &p), w.Body.String())
+	return p.ErrorCode
+}
+
+// b1Repo wraps fakeUserRepo with per-method fault injection and call counts.
+type b1Repo struct {
+	*fakeUserRepo
+	upsertErr    error
+	upsertCalls  int
+	touchErr     error
+	touchCalls   int
+	findFailFrom int // FindByID call number from which it fails (0 = never)
+	findErr      error
+	findCalls    int
+}
+
+func (r *b1Repo) Upsert(ctx context.Context, u *domain.User) error {
+	r.upsertCalls++
+	if r.upsertErr != nil {
+		return r.upsertErr
+	}
+	return r.fakeUserRepo.Upsert(ctx, u)
+}
+
+func (r *b1Repo) TouchLastIdpSync(ctx context.Context, tenantID, userID uuid.UUID, at time.Time) error {
+	r.touchCalls++
+	if r.touchErr != nil {
+		return r.touchErr
+	}
+	return r.fakeUserRepo.TouchLastIdpSync(ctx, tenantID, userID, at)
+}
+
+func (r *b1Repo) FindByID(ctx context.Context, tenantID, userID uuid.UUID) (*domain.User, error) {
+	r.findCalls++
+	if r.findFailFrom > 0 && r.findCalls >= r.findFailFrom {
+		return nil, r.findErr
+	}
+	return r.fakeUserRepo.FindByID(ctx, tenantID, userID)
+}
+
+// GAP-5 (LLD §5.5 409 "optimistic-version mismatch"; §17 VERSION_CONFLICT 409):
+// a version conflict raised by Upsert while enriching an existing provisional
+// stub is answered 409 VERSION_CONFLICT. Note: the real Postgres Upsert has no
+// version check, so only a fake can raise this — the test proves the mapping.
+func TestProvisionUser_GAP5_UpsertVersionConflictOnStubEnrichment_Returns409(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	stub := fixtures.NewUser(tenantID, userID)
+	stub.Provisional = true
+	repo := &b1Repo{fakeUserRepo: newFakeUserRepo(), upsertErr: domain.NewError(domain.ErrVersionConflict, "concurrent write")}
+	repo.users[userID] = stub
+
+	provSvc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	h := inboundhttp.NewInternalHandler(provSvc, fixtures.NewMockCache(), nopLogger{})
+
+	w := fireProvision(t, h, uuid.New(), tenantID, minimalProvisionBody(t, userID, tenantID, "real@example.com"), "", "")
+
+	assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Equal(t, "VERSION_CONFLICT", problemCode(t, w))
+	assert.Equal(t, 1, repo.upsertCalls, "the conflict comes from the enrichment Upsert, not from Insert")
+	assert.True(t, repo.users[userID].Provisional, "the stub is not enriched")
+}
+
+// LLDv10-T-24 (LLD §8.7 / §8.8.17: successful internal DELETE → 200): a
+// ProvisioningService built without an AvailabilityRepository skips the
+// inbound-delegate sweep (nil guard) and the delete still succeeds.
+func TestDeleteUser_T24_NilAvailabilityRepo_SweepSkipped_Returns200(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	provSvc := service.NewProvisioningService(repo, nil, fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	h := inboundhttp.NewInternalHandler(provSvc, fixtures.NewMockCache(), nopLogger{})
+
+	r := gin.New()
+	r.Use(withRC(uuid.Nil, tenantID, "iam-system"))
+	r.DELETE("/internal/users/:id", h.DeleteUser)
+	w := serveWith(r, http.MethodDelete, "/internal/users/"+userID.String())
+
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	_, stillThere := repo.users[userID]
+	assert.False(t, stillThere, "the soft-delete ran")
+}
+
+// LLDv10-T-28 (LLD §17: unclassified error → 500 INTERNAL_ERROR): when the
+// standalone recency stamp (event_time, no identity change) fails inside the
+// tx, the PATCH fails with 500 and nothing is applied.
+func TestPatchIdentity_T28_TouchLastIdpSyncError_Returns500(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	u := fixtures.NewUser(tenantID, userID)
+	u.DisplayName = "Same Name"
+	u.LastIdpSyncAt = nil
+	repo := &b1Repo{fakeUserRepo: newFakeUserRepo(), touchErr: fmt.Errorf("touch failed")}
+	repo.users[userID] = u
+	before := *u
+
+	provSvc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	h := inboundhttp.NewInternalHandler(provSvc, fixtures.NewMockCache(), nopLogger{})
+
+	r := gin.New()
+	r.Use(withRC(uuid.Nil, tenantID, "iam-system"))
+	r.PATCH("/internal/users/:id", h.PatchIdentity)
+	w := serveWith(r, http.MethodPatch, "/internal/users/"+userID.String(),
+		`{"display_name":"Same Name","event_time":"2026-07-10T12:00:00Z"}`)
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+	assert.Equal(t, "INTERNAL_ERROR", problemCode(t, w))
+	assert.Equal(t, 1, repo.touchCalls, "the standalone recency stamp was attempted")
+	assert.Equal(t, before, *repo.users[userID], "nothing applied")
+}
+
+// LLDv10-T-29 (LLD §17: unclassified error → 500 INTERNAL_ERROR): the tx
+// commits, then the post-commit refresh read fails; the PATCH answers 500.
+func TestPatchIdentity_T29_PostCommitFindByIDError_Returns500(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	u := fixtures.NewUser(tenantID, userID)
+	u.DisplayName = "Old Name"
+	repo := &b1Repo{fakeUserRepo: newFakeUserRepo(), findFailFrom: 2, findErr: fmt.Errorf("read after commit failed")}
+	repo.users[userID] = u
+
+	provSvc := service.NewProvisioningService(repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
+	h := inboundhttp.NewInternalHandler(provSvc, fixtures.NewMockCache(), nopLogger{})
+
+	r := gin.New()
+	r.Use(withRC(uuid.Nil, tenantID, "iam-system"))
+	r.PATCH("/internal/users/:id", h.PatchIdentity)
+	w := serveWith(r, http.MethodPatch, "/internal/users/"+userID.String(), `{"display_name":"New Name"}`)
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+	assert.Equal(t, "INTERNAL_ERROR", problemCode(t, w))
+	assert.Equal(t, 2, repo.findCalls, "initial load + the post-commit refresh read")
+	assert.Equal(t, "New Name", repo.users[userID].DisplayName, "the tx had committed before the refresh failed")
 }

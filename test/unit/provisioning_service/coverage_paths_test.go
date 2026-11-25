@@ -15,6 +15,7 @@ package provisioning_service_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,46 +86,120 @@ func TestSweepInboundDelegates_ClearError_RollsBackTx(t *testing.T) {
 	require.Contains(t, err.Error(), "clear inbound delegates")
 }
 
-// ── LLD-v10 T-26: sweep swallows Enqueue errors ───────────────────────────
+// ── LLD-v10 T-26: a sweep Enqueue error aborts the delete (LLD §4.2 J1, §8.7) ─
+//
+// The sweep's UserAvailabilityChanged events are enqueued in the SAME tx as the
+// soft-delete, so an enqueue failure is returned and aborts the whole delete
+// (rollback on real Postgres: test/integration/delete_rollback_test.go). The
+// old "…_Swallowed" test asserted the opposite and passed only because
+// FakeTxRunner replaced its erroring publisher, so the error never happened.
 
-// erroringPublisher lets us force Enqueue to fail without breaking the
-// primary UserDeleted enqueue that runs inside the tx (which uses a real
-// MockEventPublisher).
-type erroringPublisher struct{ err error }
+// sweepTxRunner is a test-local port.TxRunner that puts pub in the tx context
+// (instead of fixtures.FakeTxRunner's MockEventPublisher).
+type sweepTxRunner struct{ pub port.EventPublisher }
 
-func (e *erroringPublisher) Enqueue(_ context.Context, _ *domain.DomainEvent) error {
-	return e.err
+func (r sweepTxRunner) RunInTx(ctx context.Context, fn func(context.Context) error) error {
+	return fn(port.WithEventPublisher(ctx, r.pub))
 }
 
-func TestSweepInboundDelegates_EnqueueError_Swallowed(t *testing.T) {
-	t.Parallel()
-	tenantID := uuid.New()
-	target := uuid.New()
-	delegator := uuid.New()
+// sweepPublisher records every enqueue and fails the failOnAvail-th
+// UserAvailabilityChanged (0 = never fail). UserDeleted/UserStatusChanged,
+// enqueued before the sweep, always succeed.
+type sweepPublisher struct {
+	mu          sync.Mutex
+	failOnAvail int
+	availTries  int
+	availOK     []*domain.DomainEvent
+	other       []string
+	err         error
+}
 
-	repo := newFakeUserRepo()
-	repo.users[target] = fixtures.NewUser(tenantID, target)
-
-	availRepo := fixtures.NewFakeAvailabilityRepo()
-	availRepo.Avails[delegator] = &domain.Availability{
-		UserID: delegator, TenantID: tenantID,
-		Status: domain.AvailabilityOOO, DelegateID: &target,
+func (p *sweepPublisher) Enqueue(_ context.Context, e *domain.DomainEvent) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e.Type != domain.EventUserAvailabilityChanged {
+		p.other = append(p.other, e.Type)
+		return nil
 	}
+	p.availTries++
+	if p.failOnAvail > 0 && p.availTries == p.failOnAvail {
+		return p.err
+	}
+	p.availOK = append(p.availOK, e)
+	return nil
+}
 
-	// Outer context carries an always-erroring publisher, so the sweep's
-	// Enqueue call fails but the primary SoftDelete tx still succeeds.
-	badPub := &erroringPublisher{err: errors.New("outbox unreachable")}
-	ctx := port.WithEventPublisher(context.Background(), badPub)
+// sweepFixture: target user plus n OOO delegators whose pointer names target.
+func sweepFixture(n int) (tenantID, target uuid.UUID, delegators []uuid.UUID, repo *fakeUserRepo, availRepo *fixtures.FakeAvailabilityRepo) {
+	tenantID, target = uuid.New(), uuid.New()
+	repo = newFakeUserRepo()
+	repo.users[target] = fixtures.NewUser(tenantID, target)
+	availRepo = fixtures.NewFakeAvailabilityRepo()
+	for i := 0; i < n; i++ {
+		d := uuid.New()
+		delegators = append(delegators, d)
+		availRepo.Avails[d] = &domain.Availability{
+			UserID: d, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateUserID: &target,
+		}
+	}
+	return tenantID, target, delegators, repo, availRepo
+}
 
-	svc := service.NewProvisioningService(
-		repo, availRepo,
-		fixtures.NewFakePreferencesRepo(),
-		fixtures.NewMockCache(), nil,
-		// tx path uses a captured (real) publisher for the UserDeleted event.
-		&fixtures.FakeTxRunner{Publisher: fixtures.NewMockEventPublisher()},
-	)
-	require.NoError(t, svc.SoftDelete(ctx, tenantID, target),
-		"sweep Enqueue error must be swallowed — the row is already cleared")
+func TestSweepInboundDelegates_EnqueueError_AbortsSweep(t *testing.T) {
+	t.Parallel()
+	tenantID, target, delegators, repo, availRepo := sweepFixture(3)
+	enqueueErr := errors.New("outbox unreachable")
+	pub := &sweepPublisher{failOnAvail: 2, err: enqueueErr}
+
+	cache := fixtures.NewMockCache()
+	for _, d := range delegators {
+		require.NoError(t, cache.Refresh(context.Background(), cache.UserKey(tenantID, d), []byte("cached"), time.Minute))
+	}
+	svc := service.NewProvisioningService(repo, availRepo, fixtures.NewFakePreferencesRepo(), cache, nil, sweepTxRunner{pub: pub})
+
+	err := svc.SoftDelete(context.Background(), tenantID, target)
+
+	// The error reaches the caller (the real TxRunner then rolls back).
+	require.ErrorIs(t, err, enqueueErr)
+	assert.Contains(t, err.Error(), "enqueue availability event for delegator")
+	// The sweep stopped at the failing delegator: the third is never processed.
+	assert.Equal(t, 2, pub.availTries, "no further delegators after the failed enqueue")
+	assert.Len(t, pub.availOK, 1)
+	assert.Equal(t, []string{domain.EventUserDeleted, domain.EventUserStatusChanged}, pub.other,
+		"the delete's own events were enqueued before the sweep")
+	// Post-commit work did not run: delegator caches were not invalidated.
+	for _, d := range delegators {
+		v, gerr := cache.Get(context.Background(), cache.UserKey(tenantID, d))
+		require.NoError(t, gerr)
+		assert.Equal(t, []byte("cached"), v, "no post-commit cache invalidation after an aborted sweep")
+	}
+}
+
+// Companion to the test above (keeps the success path the old test executed):
+// with no enqueue failure the sweep emits exactly one UserAvailabilityChanged
+// per delegator — pointer cleared, OOO status kept — and the delete succeeds.
+func TestSweepInboundDelegates_EnqueueSucceeds_OneEventPerDelegator(t *testing.T) {
+	t.Parallel()
+	tenantID, target, delegators, repo, availRepo := sweepFixture(2)
+	pub := &sweepPublisher{}
+	svc := service.NewProvisioningService(repo, availRepo, fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, sweepTxRunner{pub: pub})
+
+	require.NoError(t, svc.SoftDelete(context.Background(), tenantID, target))
+
+	require.Len(t, pub.availOK, 2, "one event per delegator")
+	got := make([]uuid.UUID, 0, len(pub.availOK))
+	for _, e := range pub.availOK {
+		got = append(got, e.UserID)
+		payload, ok := e.Data.(domain.UserAvailabilityChangedPayload)
+		require.True(t, ok, "payload type %T", e.Data)
+		assert.Nil(t, payload.DelegateUserID, "pointer cleared in the event")
+		assert.Equal(t, domain.AvailabilityOOO, payload.Status, "delegator stays OOO")
+	}
+	assert.ElementsMatch(t, delegators, got)
+	for _, d := range delegators {
+		assert.Nil(t, availRepo.Avails[d].DelegateUserID, "pointer cleared in the repo")
+	}
 }
 
 // ── LLD-v10 T-27: sweep swallows cache.Delete errors ─────────────────────────
@@ -141,7 +216,7 @@ func TestSweepInboundDelegates_CacheDeleteError_Swallowed(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	availRepo.Avails[delegator] = &domain.Availability{
 		UserID: delegator, TenantID: tenantID,
-		Status: domain.AvailabilityOOO, DelegateID: &target,
+		Status: domain.AvailabilityOOO, DelegateUserID: &target,
 	}
 
 	// FailingOnDeleteMockCache surfaces Delete errors but succeeds on Set.

@@ -347,7 +347,7 @@ servers:
         (no other iam.delegation.events type is delivered to this queue)
       Env var: DELEGATION_EVENTS_QUEUE_URL
       Handler: DelegationEventConsumer (internal/adapter/inbound/consumer/delegation_event_consumer.go)
-      Purpose: Gap 7 Option C — self-heals stale delegate_id in user_availability
+      Purpose: Gap 7 Option C — self-heals stale delegate_user_id in user_availability
         when iam-delegation ends a delegation and the fire-and-forget DEL-6 HTTP
         call to this service fails or this service was temporarily down.
 
@@ -677,7 +677,7 @@ channels:
       iam.delegation.events whenever any delegation ends (expired, cancelled,
       reassigned, delegate_removed, review_expired, delegate_disabled).
       Drives Gap 7 Option C: User Profile self-heals a stale delegate pointer
-      in user_availability by clearing delegate_id for the delegator, emitting
+      in user_availability by clearing delegate_user_id for the delegator, emitting
       UserAvailabilityChanged, and evicting the Valkey cache — without depending
       on Delegation's fire-and-forget DEL-6 HTTP call succeeding.
       Env var: DELEGATION_EVENTS_QUEUE_URL. DLQ: delegation-ended-user-profile-q-dlq.
@@ -1037,7 +1037,7 @@ operations:
 
       Why this consumer exists (Gap 7 Option C): when iam-delegation ends any
       delegation it also fires a fire-and-forget HTTP call (DEL-6) to clear the
-      delegator's delegate_id in user_availability. If that HTTP call fails — because
+      delegator's delegate_user_id in user_availability. If that HTTP call fails — because
       this service was restarting, deploying, or experiencing a transient error — the
       pointer stays stale indefinitely. This consumer is the durable self-healing path:
       it receives DelegationEnded via SQS (at-least-once, retried automatically) and
@@ -1057,7 +1057,7 @@ operations:
            structurally bad message).
         4. Call AvailabilityService.ClearDelegatePointer(tenantID, delegatorID):
              a. Confirm delegator exists (ErrUserNotFound → log + ack, no-op).
-             b. RunInTx: UPSERT user_availability SET delegate_id=NULL
+             b. RunInTx: UPSERT user_availability SET delegate_user_id=NULL
                 (status/ooo_from/ooo_until/note preserved) + outbox.Enqueue
                 UserAvailabilityChanged.
              c. Post-commit: evict up:user:{tenant}:{id} and up:llmctx:{tenant}:{id}.
@@ -1099,7 +1099,7 @@ components:
            (LLD §8.7a). Handler: UserEventConsumer.
 
         2. DelegationEnded on iam.delegation.events (queue: delegation-ended-user-profile-q,
-           producer: iam-delegation) — self-heals stale delegate_id pointers in
+           producer: iam-delegation) — self-heals stale delegate_user_id pointers in
            user_availability when Delegation's fire-and-forget DEL-6 HTTP call fails
            (Gap 7 Option C, LLD §8.8.19, §8.9 Path A). Handler: DelegationEventConsumer.
 
@@ -1330,7 +1330,7 @@ components:
         Consumed by this service (not published). Produced by iam-delegation on
         iam.delegation.events whenever any delegation ends (expired, cancelled,
         reassigned, delegate_removed, review_expired, or delegate_disabled).
-        Drives Gap 7 Option C: this service self-heals a stale delegate_id pointer
+        Drives Gap 7 Option C: this service self-heals a stale delegate_user_id pointer
         in user_availability by calling AvailabilityService.ClearDelegatePointer
         for the delegator, emitting UserAvailabilityChanged, and evicting the
         Valkey cache — without depending on Delegation's fire-and-forget DEL-6
@@ -1940,9 +1940,12 @@ components:
       additionalProperties: true
       description: |
         Consumer-side subset of iam-delegation's DelegationEndedPayload. This
-        service only reads delegator_id (the user whose availability pointer must
-        be cleared); all other fields present in the full upstream payload are
-        ignored (no DisallowUnknownFields in the Go decoder). Keeping
+        service reads delegator_id (the user whose availability pointer must be
+        cleared) and the ended delegation's delegate for the conditional clear:
+        delegate_user_id, falling back to delegate_id (the name iam-delegation
+        still sends); if both differ, delegate_user_id wins. With neither, the
+        clear is unconditional. All other upstream fields are ignored (no
+        DisallowUnknownFields in the Go decoder). Keeping
         additionalProperties: true ensures schema-gov register treats this copy
         as open/compatible with the upstream definition rather than a competing
         narrower schema. Canonical ownership: iam-delegation's own asyncapi.yaml.
@@ -1953,7 +1956,7 @@ components:
           description: |
             UUID of the user who delegated (the delegator). This service calls
             AvailabilityService.ClearDelegatePointer(tenantID, delegatorID) to
-            null their delegate_id in user_availability. Malformed or nil UUID
+            null their delegate_user_id in user_availability. Malformed or nil UUID
             causes the message to be logged and acked without retry.
           example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
 

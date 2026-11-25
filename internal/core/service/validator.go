@@ -81,8 +81,10 @@ func fe(field, code, msg string) FieldError {
 }
 
 // ValidateDisplayName checks v is 1-200 chars with no control characters (LLD §5.1).
+// A whitespace-only value counts as empty; the trim is used only for this check
+// and does not change the value the caller stores.
 func ValidateDisplayName(field, v string) []FieldError {
-	if v == "" {
+	if strings.TrimSpace(v) == "" {
 		return []FieldError{fe(field, "required", "must not be empty")}
 	}
 	var errs []FieldError

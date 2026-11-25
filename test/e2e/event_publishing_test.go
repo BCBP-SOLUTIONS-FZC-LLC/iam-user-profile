@@ -6,9 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	inboundhttp "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/inbound/http"
 	eventbusadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/eventbus"
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -23,6 +27,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/glue"
 	gluetypes "github.com/aws/aws-sdk-go-v2/service/glue/types"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -199,57 +204,85 @@ func TestE2E_EventPublishing_GlueEncoding(t *testing.T) {
 //   - actor is the caller's UserID when a non-nil RequestContext is present;
 //     ActorSystem ("iam-system") otherwise
 func TestE2E_EventPublishing_OutboxSubjectAndActor(t *testing.T) {
+	// E2E-11 (api/asyncapi.yaml envelope.actor; service.actorFromContext):
+	// HTTP-triggered events carry the caller's user_id; system-generated ones
+	// (provisioning pipeline via the iam-system principal, background OOO
+	// sweep) carry "iam-system". Verified from the outbox payload.
 	ctx := context.Background()
 
 	pool, rawPool, cleanup := fixtures.NewTestDB(ctx, t)
 	defer cleanup()
+	// BYPASSRLS pool for the background OOO sweep (production: SYSTEM_DATABASE_URL).
+	sysPool, err := pgcommon.NewPool(ctx, pgcommon.Config{DSN: rawPool.DSN()})
+	require.NoError(t, err)
+	defer sysPool.Close()
 
 	validator, verr := eventbusadapter.NewSchemaValidator()
 	require.NoError(t, verr, "must construct schema validator")
 	publisher := eventbusadapter.New("iam-user-profile", validator)
 	txRunner := pgadapter.NewTxRunner(pool, publisher)
 	cache := fixtures.NewMockCache()
+	userRepo := pgadapter.NewUserRepository(pool)
+	availRepo := pgadapter.NewAvailabilityRepositoryWithSysPool(pool, sysPool)
 
 	tenantID, userID, callerID := uuid.New(), uuid.New(), uuid.New()
-	userCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+	// The Event Consumer's reserved system principal (LLD §4.3 / §5.3).
+	systemPrincipal := uuid.MustParse("00000000-0000-0000-0000-0000000000a1")
 
-	provSvc := service.NewProvisioningService(
-		pgadapter.NewUserRepository(pool),
-		pgadapter.NewAvailabilityRepository(pool),
-		pgadapter.NewPreferencesRepository(pool),
-		cache, nil, txRunner)
-	_, err := provSvc.Provision(userCtx, service.ProvisionInput{
+	provSvc := service.NewProvisioningService(userRepo, availRepo, pgadapter.NewPreferencesRepository(pool), cache, nil, txRunner)
+	userSvc := service.NewUserService(userRepo, availRepo, pgadapter.NewPreferencesRepository(pool), cache, txRunner)
+	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, publisher, txRunner)
+
+	// 1) Provisioning pipeline: POST /internal/users as the iam-system principal.
+	sysCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, systemPrincipal, "iam-system"))
+	_, err = provSvc.Provision(sysCtx, service.ProvisionInput{
 		UserID: userID, TenantID: tenantID, Email: "actor-test@example.com",
 	})
 	require.NoError(t, err)
-
-	// Provision has no authenticated caller in its context path → ActorSystem.
 	provRows := queryOutboxByType(ctx, t, rawPool, domain.EventUserProvisioned)
 	require.Len(t, provRows, 1)
 	provEnv := decodeEnvelope(t, provRows[0])
-	assert.Equal(t, userID.String(), provEnv.Subject,
-		"subject must always be the target user's UUID")
+	assert.Equal(t, domain.ActorSystem, provEnv.Actor, "provisioning pipeline events are attributed to iam-system")
+	assert.Equal(t, userID.String(), provEnv.Subject, "subject must always be the target user's UUID")
 
-	// UpdateUser with a caller context → actor must equal callerID.
-	callerCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, callerID))
-	userSvc := service.NewUserService(
-		pgadapter.NewUserRepository(pool),
-		pgadapter.NewAvailabilityRepository(pool),
-		pgadapter.NewPreferencesRepository(pool),
-		cache, txRunner,
-	)
-	_, err = userSvc.UpdateUser(callerCtx, tenantID, userID, service.UpdateUserInput{
-		DisplayName: strPtr("Actor Name"),
-	})
-	require.NoError(t, err)
-
+	// 2) HTTP call: a tenant_admin PATCHes another user through the real handler.
+	inboundhttp.RegisterValidators() // production router does this at startup
+	h := inboundhttp.NewUserHandler(userSvc, availSvc, &tLogger{t})
+	r := gin.New()
+	r.PATCH("/users/:id", h.PatchUser)
+	callerCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, callerID, "tenant_admin"))
+	req := httptest.NewRequestWithContext(callerCtx, http.MethodPatch, "/users/"+userID.String(),
+		strings.NewReader(`{"display_name":"Actor Name"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	updRows := queryOutboxByType(ctx, t, rawPool, domain.EventUserUpdated)
 	require.Len(t, updRows, 1)
 	updEnv := decodeEnvelope(t, updRows[0])
-	assert.Equal(t, callerID.String(), updEnv.Actor,
-		"actor must be the caller's UserID when RequestContext carries a non-nil UserID")
-	assert.Equal(t, userID.String(), updEnv.Subject,
-		"subject must always be the target user's UUID")
+	assert.Equal(t, callerID.String(), updEnv.Actor, "HTTP-triggered event: actor is the caller's user_id")
+	assert.Equal(t, userID.String(), updEnv.Subject, "subject must always be the target user's UUID")
+
+	// 3) Background OOO sweep: no request context at all.
+	_, err = rawPool.Exec(ctx, `
+		UPDATE user_availability SET status = 'ooo', ooo_from = now() - interval '2 hours',
+		       ooo_until = now() - interval '1 hour'
+		WHERE user_id = $1 AND tenant_id = $2`, userID, tenantID)
+	require.NoError(t, err)
+	n, err := availSvc.SweepExpiredOOO(context.Background())
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n, "the expired OOO window is swept")
+	var sweepEnv *events.Envelope[json.RawMessage]
+	for _, row := range queryOutboxByType(ctx, t, rawPool, domain.EventUserAvailabilityChanged) {
+		env := decodeEnvelope(t, row)
+		var data map[string]any
+		require.NoError(t, json.Unmarshal(env.Payload, &data))
+		if data["status"] == "available" && env.Subject == userID.String() {
+			sweepEnv = &env
+		}
+	}
+	require.NotNil(t, sweepEnv, "the sweep emitted UserAvailabilityChanged(status=available)")
+	assert.Equal(t, domain.ActorSystem, sweepEnv.Actor, "background OOO sweep events are attributed to iam-system")
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -337,7 +370,13 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 	userID := uuid.New()
 	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
 
-	// ── Trigger two events that will land in outbox_events. ──────────────────
+	availSvc := service.NewAvailabilityService(
+		pgadapter.NewAvailabilityRepository(pool),
+		pgadapter.NewUserRepository(pool),
+		cache, outboxPublisher, txRunner,
+	)
+
+	// ── E2E-01: Provision + Update + SetAvailability + SoftDelete. ───────────
 	_, err := provSvc.Provision(appCtx, service.ProvisionInput{
 		UserID: userID, TenantID: tenantID,
 		Email: "pipeline-test@example.com", DisplayName: "Pipeline User",
@@ -349,10 +388,26 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	oooFrom := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	oooUntil := oooFrom.Add(48 * time.Hour)
+	_, err = availSvc.SetAvailability(appCtx, tenantID, userID, service.SetAvailabilityInput{
+		Status: domain.AvailabilityOOO, OOOFrom: &oooFrom, OOOUntil: &oooUntil, Note: "pipeline",
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, provSvc.SoftDelete(appCtx, tenantID, userID))
+
+	// The four row events plus the UserStatusChanged that every status
+	// transition — deletion included — emits (LLD §7.4, rev 0.65).
+	wantTypes := []string{
+		domain.EventUserProvisioned, domain.EventUserUpdated,
+		domain.EventUserAvailabilityChanged, domain.EventUserDeleted, domain.EventUserStatusChanged,
+	}
+
 	// Verify events were written before starting the runner.
 	var outboxCount int
 	require.NoError(t, rawPool.QueryRow(ctx, `SELECT COUNT(*) FROM outbox_events WHERE published_at IS NULL`).Scan(&outboxCount))
-	require.Equal(t, 2, outboxCount, "expected 2 unpublished outbox events after provision+update")
+	require.Equal(t, len(wantTypes), outboxCount, "unpublished outbox events after provision+update+availability+delete")
 
 	// ── Create SNS publisher pointing at floci. ──────────────────────────
 	// events.NewSNSPublisher loads AWS config from the environment; the Setenv
@@ -404,13 +459,12 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 		t.Fatal("outbox runner did not become ready within 30s")
 	}
 
-	// ── Poll SQS until both events arrive (or 10 s timeout). ─────────────────
-	bodies := ls.PollQueue(ctx, t, ls.AuditQueueURL, 2, 10*time.Second)
-	require.GreaterOrEqual(t, len(bodies), 2,
-		"expected at least 2 SQS messages (UserProvisioned + UserUpdated)")
+	// ── Poll the audit queue (no filter) until every event arrives. ──────────
+	bodies := ls.PollQueue(ctx, t, ls.AuditQueueURL, len(wantTypes), 20*time.Second)
+	require.Len(t, bodies, len(wantTypes), "every outbox event must reach user-audit-q")
 
-	// ── Decode and assert envelope fields. ───────────────────────────────────
-	receivedTypes := make(map[string]bool)
+	// ── Decode and assert envelope fields and the promised payload keys. ─────
+	var receivedTypes []string
 	for _, body := range bodies {
 		var env events.Envelope[json.RawMessage]
 		require.NoError(t, json.Unmarshal([]byte(body), &env),
@@ -419,13 +473,39 @@ func TestE2E_EventPublishing_FullPipeline(t *testing.T) {
 		require.NotEmpty(t, env.Type)
 		assert.Equal(t, "iam-user-profile", env.Source)
 		assert.Equal(t, tenantID.String(), env.TenantID)
-		receivedTypes[env.Type] = true
-	}
+		assert.Equal(t, userID.String(), env.Subject)
+		receivedTypes = append(receivedTypes, env.Type)
 
-	assert.True(t, receivedTypes[domain.EventUserProvisioned],
-		"SQS must contain a UserProvisioned event")
-	assert.True(t, receivedTypes[domain.EventUserUpdated],
-		"SQS must contain a UserUpdated event")
+		var data map[string]any
+		require.NoError(t, json.Unmarshal(env.Payload, &data), "%s data must be a JSON object", env.Type)
+		for _, key := range requiredPayloadKeys(t, env.Type) {
+			assert.Contains(t, data, key, "%s payload must carry %q (schema required)", env.Type, key)
+		}
+		assert.Equal(t, userID.String(), data["user_id"], "%s payload user_id", env.Type)
+		switch env.Type {
+		case domain.EventUserAvailabilityChanged:
+			assert.Equal(t, "ooo", data["status"])
+			assert.Contains(t, data, "ooo_from", "ooo_from present when status=ooo")
+			assert.Contains(t, data, "ooo_until", "ooo_until present when status=ooo")
+		case domain.EventUserStatusChanged:
+			assert.Equal(t, "deleted", data["new_status"])
+		}
+	}
+	assert.ElementsMatch(t, wantTypes, receivedTypes, "exactly one SQS message per event")
+}
+
+// requiredPayloadKeys returns the "required" list of the embedded event
+// schema (internal/eventschema, derived from api/asyncapi.yaml).
+func requiredPayloadKeys(t *testing.T, eventType string) []string {
+	t.Helper()
+	raw, ok := eventschema.ByEventType[eventType]
+	require.True(t, ok, "no embedded schema for %s", eventType)
+	var sch struct {
+		Required []string `json:"required"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &sch))
+	require.NotEmpty(t, sch.Required, "%s schema lists required keys", eventType)
+	return sch.Required
 }
 
 // ── TestE2E_SNSFilterPolicies_QueueRouting ────────────────────────────────────

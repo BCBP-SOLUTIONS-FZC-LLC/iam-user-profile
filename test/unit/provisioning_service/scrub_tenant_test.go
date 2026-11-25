@@ -189,7 +189,7 @@ func TestScrubTenant_J1SweepEmitsAvailabilityChangedForLiveDelegator(t *testing.
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	availRepo.Avails[delegator] = &domain.Availability{
 		UserID: delegator, TenantID: tenantID,
-		Status: domain.AvailabilityOOO, DelegateID: &delegate,
+		Status: domain.AvailabilityOOO, DelegateUserID: &delegate,
 	}
 	pub := fixtures.NewMockEventPublisher()
 	// The delegate is scrubbed before its delegator, so the delegator is still
@@ -217,5 +217,5 @@ func TestScrubTenant_J1SweepEmitsAvailabilityChangedForLiveDelegator(t *testing.
 	assert.Equal(t, 3, types[domain.EventUserStatusChanged], "one per deleted user")
 	assert.Equal(t, 1, types[domain.EventUserAvailabilityChanged])
 	assert.Len(t, pub.Events(), 7)
-	assert.Nil(t, availRepo.Avails[delegator].DelegateID)
+	assert.Nil(t, availRepo.Avails[delegator].DelegateUserID)
 }

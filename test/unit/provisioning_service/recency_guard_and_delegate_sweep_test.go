@@ -192,11 +192,11 @@ func TestSoftDelete_SweepsInboundDelegates(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	availRepo.Avails[delegatorA] = &domain.Availability{
 		UserID: delegatorA, TenantID: tenantID,
-		Status: domain.AvailabilityOOO, DelegateID: &target,
+		Status: domain.AvailabilityOOO, DelegateUserID: &target,
 	}
 	availRepo.Avails[delegatorB] = &domain.Availability{
 		UserID: delegatorB, TenantID: tenantID,
-		Status: domain.AvailabilityOOO, DelegateID: &target,
+		Status: domain.AvailabilityOOO, DelegateUserID: &target,
 	}
 
 	// Also add an unrelated delegator whose pointer targets a different user —
@@ -205,7 +205,7 @@ func TestSoftDelete_SweepsInboundDelegates(t *testing.T) {
 	unrelatedTarget := uuid.New()
 	availRepo.Avails[unrelatedDelegator] = &domain.Availability{
 		UserID: unrelatedDelegator, TenantID: tenantID,
-		Status: domain.AvailabilityOOO, DelegateID: &unrelatedTarget,
+		Status: domain.AvailabilityOOO, DelegateUserID: &unrelatedTarget,
 	}
 
 	svc := service.NewProvisioningService(
@@ -216,10 +216,10 @@ func TestSoftDelete_SweepsInboundDelegates(t *testing.T) {
 	)
 	require.NoError(t, svc.SoftDelete(context.Background(), tenantID, target))
 
-	assert.Nil(t, availRepo.Avails[delegatorA].DelegateID, "delegator A's pointer must be cleared")
-	assert.Nil(t, availRepo.Avails[delegatorB].DelegateID, "delegator B's pointer must be cleared")
-	require.NotNil(t, availRepo.Avails[unrelatedDelegator].DelegateID)
-	assert.Equal(t, unrelatedTarget, *availRepo.Avails[unrelatedDelegator].DelegateID,
+	assert.Nil(t, availRepo.Avails[delegatorA].DelegateUserID, "delegator A's pointer must be cleared")
+	assert.Nil(t, availRepo.Avails[delegatorB].DelegateUserID, "delegator B's pointer must be cleared")
+	require.NotNil(t, availRepo.Avails[unrelatedDelegator].DelegateUserID)
+	assert.Equal(t, unrelatedTarget, *availRepo.Avails[unrelatedDelegator].DelegateUserID,
 		"pointers targeting a different user must be untouched")
 }
 
@@ -237,7 +237,7 @@ func TestPatchIdentity_StatusToDisabled_SweepsInboundDelegates(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	availRepo.Avails[delegator] = &domain.Availability{
 		UserID: delegator, TenantID: tenantID,
-		Status: domain.AvailabilityOOO, DelegateID: &target,
+		Status: domain.AvailabilityOOO, DelegateUserID: &target,
 	}
 
 	svc := service.NewProvisioningService(
@@ -254,7 +254,7 @@ func TestPatchIdentity_StatusToDisabled_SweepsInboundDelegates(t *testing.T) {
 		Status:   &disabled,
 	})
 	require.NoError(t, err)
-	assert.Nil(t, availRepo.Avails[delegator].DelegateID,
+	assert.Nil(t, availRepo.Avails[delegator].DelegateUserID,
 		"transitioning to `disabled` must sweep inbound delegate pointers per LLD §8.8.16 K1")
 }
 
@@ -272,7 +272,7 @@ func TestPatchIdentity_StatusToDisabled_EmitsPerDelegatorEvent(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	availRepo.Avails[delegator] = &domain.Availability{
 		UserID: delegator, TenantID: tenantID,
-		Status: domain.AvailabilityOOO, DelegateID: &target,
+		Status: domain.AvailabilityOOO, DelegateUserID: &target,
 	}
 
 	// Inject the publisher into the OUTER context so the post-commit sweep
@@ -343,10 +343,10 @@ func TestPatchIdentity_StatusToDisabled_SweepEventReflectsActualOOOWindow(t *tes
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	availRepo.Avails[sharmila] = &domain.Availability{
 		UserID: sharmila, TenantID: tenantID,
-		Status:     domain.AvailabilityOOO,
-		OOOFrom:    &oooFrom,
-		OOOUntil:   &oooUntil,
-		DelegateID: &priya,
+		Status:         domain.AvailabilityOOO,
+		OOOFrom:        &oooFrom,
+		OOOUntil:       &oooUntil,
+		DelegateUserID: &priya,
 	}
 
 	pub := fixtures.NewMockEventPublisher()
@@ -365,7 +365,7 @@ func TestPatchIdentity_StatusToDisabled_SweepEventReflectsActualOOOWindow(t *tes
 	})
 	require.NoError(t, err)
 
-	assert.Nil(t, availRepo.Avails[sharmila].DelegateID, "Priya must be cleared as Sharmila's delegate")
+	assert.Nil(t, availRepo.Avails[sharmila].DelegateUserID, "Priya must be cleared as Sharmila's delegate")
 	assert.Equal(t, domain.AvailabilityOOO, availRepo.Avails[sharmila].Status,
 		"Sharmila's own status must be untouched by clearing her delegate")
 

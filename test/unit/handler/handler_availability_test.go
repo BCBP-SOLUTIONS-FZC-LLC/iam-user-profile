@@ -341,7 +341,7 @@ func TestPutAvailability_OOO_Returns200(t *testing.T) {
 // investigating.
 func TestPutAvailability_OOO_NoUntil_IamSystemCaller_ReproducesOpenEndedDelegationCreateFailure(t *testing.T) {
 	t.Parallel()
-	tenantID, userID, delegateID := uuid.New(), uuid.New(), uuid.New()
+	tenantID, userID, delegateUserID := uuid.New(), uuid.New(), uuid.New()
 	repo := newFakeUserRepo()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 
@@ -353,7 +353,7 @@ func TestPutAvailability_OOO_NoUntil_IamSystemCaller_ReproducesOpenEndedDelegati
 	body := jsonBody(map[string]any{
 		"status":           "ooo",
 		"ooo_from":         from.Format(time.RFC3339),
-		"delegate_user_id": delegateID.String(),
+		"delegate_user_id": delegateUserID.String(),
 		"note":             "annual leave",
 		// deliberately no "ooo_until" key — matches the real HTTP client's
 		// omission for an open-ended (EndsAt == nil) delegation.

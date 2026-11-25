@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"time"
 
@@ -205,7 +206,17 @@ func wrapConnErr(err error) error {
 func isDBUnavailable(err error) bool {
 	return pgcommon.IsConnectionException(err) || pgcommon.IsInsufficientResources(err) ||
 		pgcommon.IsOperatorIntervention(err) || pgcommon.IsQueryCanceled(err) || pgcommon.IsLockNotAvailable(err) ||
-		pgcommon.IsSystemError(err) || pgcommon.IsPoolClosed(err)
+		pgcommon.IsSystemError(err) || pgcommon.IsPoolClosed(err) || isNetworkError(err)
+}
+
+// isNetworkError reports a network-level failure reaching Postgres/PgBouncer,
+// e.g. a refused or unreachable connection. pgx reports it as a
+// *pgconn.ConnectError wrapping a *net.OpError; it carries no SQLSTATE, so the
+// pgcommon class checks above miss it (GAP-6: it surfaced as a 500). Detected
+// via the stdlib type so this package needs no direct pgx import.
+func isNetworkError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
 }
 
 // isNoRows reports whether err is the pgx "no rows" sentinel.

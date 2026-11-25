@@ -6,10 +6,12 @@ package s3_test
 
 import (
 	"context"
+	"encoding/xml"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -127,14 +129,34 @@ func TestDeleteAllVersions_FiltersDeleteMarkersByExactKey(t *testing.T) {
     <Key>t/OTHER/signature</Key>
     <VersionId>dm-wrong-key</VersionId>
   </DeleteMarker>
+  <DeleteMarker>
+    <Key>t/u/signature</Key>
+    <VersionId>dm-target</VersionId>
+  </DeleteMarker>
 </ListVersionsResult>`)
 	tr := &listVersionsMockTransport{listBodies: [][]byte{mixedXML}}
 	store := newAdapterWithTransport(tr, "test-bucket")
 
 	err := store.DeleteAllVersions(context.Background(), targetKey)
 	require.NoError(t, err)
-	assert.Equal(t, 1, tr.deleteCalled,
-		"DeleteObjects called once (for the target version); wrong-key DeleteMarker filtered out")
+	require.Equal(t, 1, tr.deleteCalled, "one DeleteObjects call for the target key")
+
+	// The DeleteObjects body must name exactly the target key's version and
+	// delete marker — never the other user's marker.
+	var del struct {
+		Objects []struct {
+			Key       string `xml:"Key"`
+			VersionID string `xml:"VersionId"`
+		} `xml:"Object"`
+	}
+	require.NoError(t, xml.Unmarshal(tr.deleteBody, &del))
+	got := make([]string, 0, len(del.Objects))
+	for _, o := range del.Objects {
+		got = append(got, o.Key+"@"+o.VersionID)
+	}
+	assert.ElementsMatch(t, []string{"t/u/signature@v1", "t/u/signature@dm-target"}, got)
+	assert.NotContains(t, string(tr.deleteBody), "dm-wrong-key")
+	assert.NotContains(t, string(tr.deleteBody), "t/OTHER/signature")
 }
 
 // ── LLD-v10 T-51: ComputeHash on 404 maps to ErrUserNotFound ────────────────
@@ -148,5 +170,9 @@ func TestComputeHash_NoSuchKey_ReturnsErrUserNotFound(t *testing.T) {
 	store := newMockS3Store(tr, "test-bucket")
 	_, _, err := store.ComputeHash(context.Background(), "missing/key")
 	require.Error(t, err)
-	// wrapS3Err maps NoSuchKey to ErrUserNotFound per object_store.go docstring.
+	// NoSuchKey maps to the domain not-found error so the handler answers 404.
+	assert.ErrorIs(t, err, domain.ErrUserNotFound)
+	var de *domain.DomainError
+	require.ErrorAs(t, err, &de)
+	assert.Equal(t, "user_not_found", de.Code)
 }

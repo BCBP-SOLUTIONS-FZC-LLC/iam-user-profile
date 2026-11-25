@@ -875,9 +875,12 @@ func validateRequiredEnv(appEnv string) {
 		// alert fires. devOK: local dev commonly runs one Postgres role.
 		{"SYSTEM_DATABASE_URL", true, "BYPASSRLS DSN for the system pool; without it cross-tenant sweeps and exporters silently RLS-filter to zero rows with no alert"},
 		{"RAG_SERVICE_URL", true, "RAG service URL required for LLM model allow-list; service starts on built-in defaults without it"},
-		// Empty means the consumer idles with an Info log: TenantOffboarded
-		// GDPR scrubs and DelegationEnded pointer clears would never run, and
-		// no consumer alert can fire because nothing is ever received.
+		// Empty in dev/local/test: the check is skipped and the consumer
+		// goroutine is never started (see "Only start the SQS consumer
+		// goroutine" below), so nothing is consumed and nothing is logged —
+		// no idle line, no error. TenantOffboarded GDPR scrubs and
+		// DelegationEnded pointer clears would never run, and no consumer
+		// alert can fire. In prod/staging an empty value panics at startup.
 		{"SQS_QUEUE_URL", true, "TenantOffboarded queue; without it tenant offboarding never scrubs this service's PII"},
 		{"DELEGATION_EVENTS_QUEUE_URL", true, "DelegationEnded queue; without it ended delegations leave stale delegate pointers"},
 	}

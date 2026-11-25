@@ -150,3 +150,44 @@ func TestEventbusPublisher_Enqueue_UnderPGBouncerSimpleProtocol(t *testing.T) {
 			"have been rejected by Postgres at INSERT time with SQLSTATE 22P02")
 	assert.Equal(t, domain.EventUserUpdated, decoded["type"])
 }
+
+// TestMaintenanceSweeper_CleanOldRows_UnderPGBouncerSimpleProtocol is a
+// regression test for SQLSTATE 22007 under PgBouncer mode: with
+// pgx.QueryExecModeSimpleProtocol the cutoff time.Time is sent as a quoted
+// literal, so "$1 - interval '7 days'" made Postgres parse the timestamp as an
+// interval ("invalid input syntax for type interval"). The explicit
+// $1::timestamptz cast in pruneRLSViolationLog fixes it.
+func TestMaintenanceSweeper_CleanOldRows_UnderPGBouncerSimpleProtocol(t *testing.T) {
+	simplePool, rawPool := setupOutboxPGBouncerTestDB(t)
+	ctx := context.Background()
+
+	now := time.Now().UTC()
+	for _, row := range []struct {
+		age      time.Duration
+		exported bool
+	}{
+		{2 * time.Hour, true},       // expired and counted → deleted
+		{time.Minute, true},         // within TTL → kept
+		{2 * time.Hour, false},      // expired but never exported → kept (7-day grace)
+		{8 * 24 * time.Hour, false}, // past the grace too → deleted
+	} {
+		var exportedAt *time.Time
+		if row.exported {
+			exportedAt = &now
+		}
+		_, err := rawPool.Exec(ctx,
+			`INSERT INTO rls_violation_log (table_name, violation_type, occurred_at, exported_at) VALUES ($1, $2, $3, $4)`,
+			"users", "tenant_mismatch", now.Add(-row.age), exportedAt,
+		)
+		require.NoError(t, err)
+	}
+
+	sweeper := pgadapter.NewMaintenanceSweeper(simplePool)
+	deleted, err := sweeper.CleanOldRows(ctx, time.Hour)
+	require.NoError(t, err, "CleanOldRows must work under PGBouncerMode:true (simple protocol)")
+	assert.Equal(t, int64(2), deleted)
+
+	var left int
+	require.NoError(t, rawPool.QueryRow(ctx, `SELECT count(*) FROM rls_violation_log`).Scan(&left))
+	assert.Equal(t, 2, left)
+}

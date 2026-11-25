@@ -18,14 +18,33 @@ import (
 const delegationEndedEventType = "DelegationEnded"
 
 // delegationEndedPayload is the subset of iam-delegation's DelegationEndedPayload
-// that User Profile needs — only delegator_id to clear the stale pointer.
-// Other fields are silently ignored — the decoder uses lenient (non-strict) mode.
+// that User Profile needs: delegator_id (whose pointer to clear) and the ended
+// delegation's delegate. Other fields are silently ignored — the decoder uses
+// lenient (non-strict) mode.
 type delegationEndedPayload struct {
 	DelegatorID string `json:"delegator_id"`
-	// DelegateID is the delegate of the delegation that ended: the pointer is
-	// cleared only while it still points there, so a late DelegationEnded
-	// for an old delegation cannot wipe a newer delegate.
-	DelegateID string `json:"delegate_id"`
+	// DelegateUserID is the delegate of the delegation that ended: the pointer
+	// is cleared only while it still points there, so a late DelegationEnded for
+	// an old delegation cannot wipe a newer delegate. Preferred name.
+	DelegateUserID string `json:"delegate_user_id"`
+	// LegacyDelegateID is the name iam-delegation sends today ("delegate_id").
+	// Read only when delegate_user_id is absent; remove once iam-delegation
+	// sends delegate_user_id.
+	LegacyDelegateID string `json:"delegate_id"`
+}
+
+// endedDelegate returns the ended delegation's delegate and the JSON field it
+// came from: delegate_user_id when present, else the legacy delegate_id. When
+// both are present and differ, delegate_user_id wins and conflict is true.
+func (p delegationEndedPayload) endedDelegate() (value, field string, conflict bool) {
+	switch {
+	case p.DelegateUserID != "":
+		return p.DelegateUserID, "delegate_user_id", p.LegacyDelegateID != "" && p.LegacyDelegateID != p.DelegateUserID
+	case p.LegacyDelegateID != "":
+		return p.LegacyDelegateID, "delegate_id", false
+	default:
+		return "", "", false
+	}
 }
 
 // DelegationEventConsumer handles inbound events from iam.delegation.events.
@@ -81,13 +100,22 @@ func (c *DelegationEventConsumer) handleDelegationEnded(ctx context.Context, env
 	if err != nil || delegatorID == uuid.Nil {
 		return rejectPermanent(ctx, c.dlq, c.log, env, "consumed_schema_violation", "delegator_id is missing or not a UUID: "+payload.DelegatorID)
 	}
-	// delegate_id is part of iam-delegation's DelegationEndedPayload; without
-	// it the clear falls back to unconditional (older producers).
+	// The ended delegation's delegate (delegate_user_id, or iam-delegation's
+	// current delegate_id) makes the clear conditional; with neither the clear
+	// falls back to unconditional (older producers).
 	var endedDelegate *uuid.UUID
-	if payload.DelegateID != "" {
-		d, err := uuid.Parse(payload.DelegateID)
+	if raw, field, conflict := payload.endedDelegate(); raw != "" {
+		if conflict {
+			c.log.Warn("DelegationEnded: delegate_user_id and delegate_id differ — using delegate_user_id", map[string]interface{}{
+				"event_id":         env.ID,
+				"tenant_id":        tenantID.String(),
+				"delegate_user_id": payload.DelegateUserID,
+				"delegate_id":      payload.LegacyDelegateID,
+			})
+		}
+		d, err := uuid.Parse(raw)
 		if err != nil {
-			return rejectPermanent(ctx, c.dlq, c.log, env, "consumed_schema_violation", "delegate_id is not a UUID: "+payload.DelegateID)
+			return rejectPermanent(ctx, c.dlq, c.log, env, "consumed_schema_violation", field+" is not a UUID: "+raw)
 		}
 		endedDelegate = &d
 	}

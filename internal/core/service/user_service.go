@@ -544,11 +544,18 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 		logCtx(ctx, s.log).Warn("provision lock unavailable — proceeding without lock",
 			"user_id", rc.UserID.String(), "error", lockErr.Error())
 	} else if !acquired {
-		// Another goroutine holds the lock and is provisioning this user right now.
-		// Re-read the row the winner created (or return ErrUserNotFound to retry next request).
-		return s.users.FindByID(ctx, rc.TenantID, rc.UserID)
+		// Another request holds the lock and is provisioning this user right now.
+		// Wait briefly for its commit instead of 404ing a valid first login.
+		return s.awaitProvisionedUser(ctx, rc)
 	} else {
-		defer s.cache.Delete(ctx, lockKey) //nolint:errcheck
+		defer func() {
+			if delErr := s.cache.Delete(ctx, lockKey); delErr != nil {
+				// The lock then lives its full TTL; concurrent first loads wait
+				// on it and may still 404 if no row is ever committed.
+				logCtx(ctx, s.log).Warn("provision lock release failed",
+					"user_id", rc.UserID.String(), "error", delErr.Error())
+			}
+		}()
 	}
 
 	// Lazy self-provision: create the user, seed availability and LLM preference
@@ -613,4 +620,40 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 		}
 	}
 	return s.users.FindByID(ctx, rc.TenantID, rc.UserID)
+}
+
+// provisionReadAttempts and provisionReadInterval bound how long a lock loser
+// in EnsureSelfProvisioned waits for the winner's commit: at most
+// (provisionReadAttempts-1) × provisionReadInterval = 400 ms, well inside the
+// 30 s request deadline. Each read is one short pool checkout.
+const (
+	provisionReadAttempts = 5
+	provisionReadInterval = 100 * time.Millisecond
+)
+
+// awaitProvisionedUser re-reads the user a concurrent winner is provisioning.
+// The winner's row is invisible until its transaction commits, so a single
+// immediate read raced it and returned 404. It retries only ErrUserNotFound,
+// stops on the first success, any other error, or ctx cancellation, and still
+// returns ErrUserNotFound when the row never appears (e.g. the winner failed).
+func (s *UserService) awaitProvisionedUser(ctx context.Context, rc *requestctx.RequestContext) (*domain.User, error) {
+	var (
+		user *domain.User
+		err  error
+	)
+	for attempt := 1; ; attempt++ {
+		user, err = s.users.FindByID(ctx, rc.TenantID, rc.UserID)
+		if err == nil || !isDomainError(err, domain.ErrUserNotFound) || attempt >= provisionReadAttempts {
+			return user, err
+		}
+		timer := time.NewTimer(provisionReadInterval)
+		select {
+		case <-ctx.Done():
+			// Stop waiting; answer as before the retry existed (404),
+			// not with a new ctx error.
+			timer.Stop()
+			return nil, err
+		case <-timer.C:
+		}
+	}
 }

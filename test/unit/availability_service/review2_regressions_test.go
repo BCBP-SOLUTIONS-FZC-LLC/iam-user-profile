@@ -141,11 +141,11 @@ func TestClearDelegatePointer_UserDeletedMeanwhile_NoOp(t *testing.T) {
 	live := *deleted
 	live.Status = domain.UserStatusActive
 	avail := fixtures.NewFakeAvailabilityRepo()
-	avail.Avails[userID] = &domain.Availability{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateID: &delegate}
+	avail.Avails[userID] = &domain.Availability{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateUserID: &delegate}
 	svc := service.NewAvailabilityService(avail, &staleUsers{fakeUserRepo: users, snapshot: &live}, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 
 	require.NoError(t, svc.ClearDelegatePointer(context.Background(), tenantID, userID, nil))
-	assert.Equal(t, &delegate, avail.Avails[userID].DelegateID, "nothing written for a deleted user")
+	assert.Equal(t, &delegate, avail.Avails[userID].DelegateUserID, "nothing written for a deleted user")
 }
 
 // An overlapping window that ends before the current one keeps the later end.
@@ -195,7 +195,7 @@ func TestSetAvailability_DelegateChecks(t *testing.T) {
 		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 	set := func(delegate uuid.UUID) error {
 		_, err := svc.SetAvailability(context.Background(), tenantID, userID, service.SetAvailabilityInput{
-			Status: domain.AvailabilityBusy, DelegateID: &delegate,
+			Status: domain.AvailabilityBusy, DelegateUserID: &delegate,
 		})
 		return err
 	}

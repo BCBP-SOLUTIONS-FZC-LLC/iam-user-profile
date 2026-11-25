@@ -93,22 +93,30 @@ Reachable only from the in-cluster callers admitted by the Helm `networkPolicy.i
 | `GET` | `/internal/users/:id/llm-context` | Composed LLM context snapshot (consumed by RAG service) |
 | `GET` | `/internal/users/:id/signature` | Presigned GET URL (consumed by Approver service) |
 | `PUT` | `/internal/users/:id/availability` | Admin/system availability override |
-| `DELETE` | `/internal/users/:id/availability/delegate` | Clear the delegate pointer (status/window kept); optional `?delegate_id=` clears only if the pointer still names that delegate. `204`, idempotent |
+| `DELETE` | `/internal/users/:id/availability/delegate` | Clear the delegate pointer (status/window kept); optional `?delegate_user_id=` (deprecated alias `?delegate_id=`) clears only if the pointer still names that delegate — mismatch is `204` with no write; both names with different values → `400`. `204`, idempotent |
 
 ---
 
 ## Input validation
 
-All write endpoints collect **all** field errors before responding. Validation failures return **`422 Unprocessable Entity`** with a structured body:
+Validation runs in two layers and both answer `errorCode: VALIDATION_FAILED` in an RFC 9457 body, with `validationErrors[]` (`field` + `message`) for field-rule failures:
+
+- **Binding (struct tags) → `400`**, type `…/platform/validation-failed` — length limits, `required`; unknown JSON keys or malformed JSON get the same code with no `validationErrors`. Example: `{"locale":""}` → `400`, `locale: must be at least 2 characters`.
+- **Service rules → `422`**, type `…/user-profile/validation-failed` — the rules below; all failing fields are collected before responding:
 
 ```json
 {
-  "errors": [
-    { "field": "phone", "code": "invalid_format", "message": "must be in E.164 format (+<digits>, e.g. +12125551234) or empty" },
-    { "field": "timezone", "code": "invalid_timezone", "message": "must be a valid IANA timezone (e.g. America/New_York)" }
+  "type": "https://errors.company.com/user-profile/validation-failed",
+  "status": 422,
+  "errorCode": "VALIDATION_FAILED",
+  "validationErrors": [
+    { "field": "phone", "message": "must be in E.164 format (+<digits>, e.g. +12125551234) or empty" },
+    { "field": "timezone", "message": "must be a valid IANA timezone (e.g. America/New_York)" }
   ]
 }
 ```
+
+The "Error codes" column below names the internal rule codes; they are not returned in the response (only `field` and `message` are).
 
 ### Field rules
 
@@ -118,10 +126,10 @@ All write endpoints collect **all** field errors before responding. Validation f
 | `email` | RFC 5321 + RFC 5322, fully lowercase, max 254 chars total, local part ≤ 64 chars, no consecutive dots, no leading/trailing dot in local part, TLD ≥ 2 chars, ASCII domain only (IDN must be punycode-encoded). IdP is source of truth — validated on ingest from the IdP but not user-mutable here. | `required` · `too_long` · `invalid_format` · `not_lowercase` · `invalid_tld` |
 | `phone` | E.164 format (`+` followed by 7–15 digits, no spaces/dashes) or empty | `invalid_format` |
 | `timezone` | Non-empty valid IANA timezone name (e.g. `America/New_York`) | `invalid_timezone` |
-| `locale` | BCP-47 tag (e.g. `en-US`, `zh-Hans-CN`) or empty | `invalid_locale` |
+| `locale` | BCP-47 tag (e.g. `en-US`, `zh-Hans-CN`), 2–20 chars; `""` is rejected with `400` by the length rule | `invalid_locale` |
 | `username` | 3–64 chars, lowercase alphanumeric + `_` and `-` only (no spaces, no unicode). Immutable from IdP — normalised to lowercase on ingest. | `too_short` · `too_long` · `invalid_format` |
 | `credentials` | Map of ≤ 32 keys (each key ≤ 64 chars); each value a comma-separated list, each item 1–64 chars, `[a-zA-Z0-9\-/(). ]` only (e.g. `AWS-SAA, GCP-Associate`) | `too_many_keys` · `key_too_long` · `invalid_item` · `item_too_long` · `invalid_chars` |
-| `ooo_from` / `ooo_until` | Both required when `status=ooo`; `until` must be after `from`; window ≤ 180 days. With a non-`ooo` status, a window that has already started is dropped and a future one must be complete (half windows → `422 invalid_ooo_window`) | `required` · `invalid_window` · `window_too_large` |
+| `ooo_from` / `ooo_until` | Both required when `status=ooo`; `until` must be after `from`; window ≤ 180 days. With a non-`ooo` status, a window that has already started is dropped and a future one must be complete: a future `ooo_from` without `ooo_until` → `422 INVALID_OOO_WINDOW`; an `ooo_until` sent alone is stored as sent | `required` · `invalid_window` · `window_too_large` |
 | `writing_tone` | One of `formal`, `technical`, `concise`, `persuasive`, `neutral` or empty | `invalid_tone` |
 | `sha256` | Exactly 64 lowercase hex characters (SHA-256); field on `ConfirmSignatureRequest` (previously `signature_image_hash`) | `invalid_hash` |
 | `byte_size` | Integer, `1..1_048_576`; required on `PresignRequest` — server rejects mismatched uploads | `required` · `out_of_range` |
@@ -234,7 +242,7 @@ Read endpoints (`GET /users/:id`, `POST /users:batch`, `GET /users/:id/availabil
 |---|---|---|
 | **RAG & Generation Service** | `GET /internal/users/:id/llm-context` | Fetch personalised LLM context (model, tone, templates, context docs) for system-prompt assembly |
 | **Approver Service** | `GET /internal/users/:id/signature` | Fetch presigned S3 URL to render the user's signature in approval documents |
-| **Delegation Service** | `GET /users/:id/availability`, `PUT /internal/users/:id/availability`, `DELETE /internal/users/:id/availability/delegate?delegate_id=` | OOO pre-flight check; set delegator to OOO with delegate pointer; clear delegate pointer on delegation end (conditional on the ended delegate) |
+| **Delegation Service** | `GET /users/:id/availability`, `PUT /internal/users/:id/availability`, `DELETE /internal/users/:id/availability/delegate?delegate_user_id=` (iam-delegation still sends the deprecated alias `delegate_id`) | OOO pre-flight check; set delegator to OOO with delegate pointer; clear delegate pointer on delegation end (conditional on the ended delegate) |
 | **Event Consumer** (`iam-event-consumer`) | `POST /internal/users`, `PATCH /internal/users/:id`, `DELETE /internal/users/:id` | Keycloak webhook bridge — provisions, patches, and soft-deletes user rows based on Keycloak events (`REGISTER`, `USER-UPDATE`, `USER-DELETE`) |
 | **Realm Provisioner** | — (event producer only) | Publishes `TenantOffboarded` on `iam.tenant.events`; this service consumes it to run tenant-wide GDPR PII scrub (`ScrubTenant`) |
 
@@ -245,7 +253,7 @@ Read endpoints (`GET /users/:id`, `POST /users:batch`, `GET /users/:id/availabil
 | Queue | Producer | Events | Action |
 |---|---|---|---|
 | `tenant-lifecycle-user-profile-q` | Realm Provisioner | `TenantOffboarded` | Scrubs all user PII for the offboarded tenant (`ScrubTenant`) |
-| `delegation-ended-user-profile-q` | Delegation Service | `DelegationEnded` | Self-heals stale `delegate_id` pointer in `user_availability` (Gap 7 Option C) |
+| `delegation-ended-user-profile-q` | Delegation Service | `DelegationEnded` | Self-heals stale `delegate_user_id` pointer in `user_availability` (Gap 7 Option C) |
 
 **Events this service produces** (via `iam.user.events` SNS) and their downstream consumers:
 
@@ -345,7 +353,7 @@ x-tenant-id:  <tenant UUID>
 | `timezone` | string | Schedule localisation |
 | `locale` | string | i18n formatting |
 | `availability.status` | `available` \| `busy` \| `ooo` | Routing, assignment logic |
-| `availability.delegate_id` | UUID? | Who to assign work to when OOO |
+| `availability.delegate_user_id` | UUID? | Who to assign work to when OOO |
 | `record_version` | int64 | Pass back as `expected_version` on writes |
 
 **Handling 404:** If the user has never logged in, the record may not exist yet. Either treat 404 as "available" (default) or trigger a lazy provision via `POST /internal/users`.
@@ -447,11 +455,13 @@ Content-Type:   application/json
   "status":           "ooo",
   "ooo_from":         "2026-07-01T00:00:00Z",
   "ooo_until":        "2026-07-14T23:59:59Z",
-  "delegate_id":      "b2c3d4e5-...",
+  "delegate_user_id": "b2c3d4e5-...",
   "note":             "Annual leave",
   "expected_version": 3
 }
 ```
+
+`delegate_id` is a deprecated alias of `delegate_user_id` (iam-delegation still sends it; remove the alias once it sends `delegate_user_id`); both with different values → `400 VALIDATION_FAILED`.
 
 **Call order is critical:**
 1. The Delegation service validates delegate (active, same tenant).
@@ -462,7 +472,7 @@ This ordering guarantees no `DelegationStarted` event without a matching `user_a
 
 Scheduling rules: a future `ooo_from` stores the window without activating it (the OOO sweep activates it); a window that starts no later than the current absence ends extends it, while one starting after it ends returns `409 ooo_window_conflict` until the current absence is over. The write locks the user's row (`UserRepository.LockLive`, `FOR NO KEY UPDATE`) and the delegate's row `FOR SHARE`, so a concurrent disable/delete of either cannot interleave.
 
-When a delegation ends, clear the pointer with `DELETE /api/v1/internal/users/:id/availability/delegate?delegate_id=<ended delegate>` — with `delegate_id` the clear is skipped if a newer delegation has already set a different delegate.
+When a delegation ends, clear the pointer with `DELETE /api/v1/internal/users/:id/availability/delegate?delegate_user_id=<ended delegate>` (deprecated alias `?delegate_id=`) — the clear is skipped (`204`, no write, no event) if a newer delegation has already set a different delegate; UUIDs are compared parsed, so case does not matter.
 
 ### 8. Event Consumer (Keycloak provisioning)
 
@@ -577,8 +587,8 @@ All error responses return `Content-Type: application/problem+json` — the [RFC
 | 404 | `USER_NOT_FOUND`, `SIGNATURE_NOT_FOUND` |
 | 409 | `VERSION_CONFLICT`, `USER_ALREADY_EXISTS`, `DUPLICATE_REQUEST`, `SIGNATURE_ERASURE_PENDING`, `OOO_WINDOW_CONFLICT` |
 | 413 / 415 | `INVALID_SIZE` / `UNSUPPORTED_MEDIA_TYPE` |
-| 422 | `VALIDATION_FAILED` (service-layer field errors with `validationErrors[]`), `INVALID_VERSION`, `INVALID_DELEGATE`, `INVALID_TIMEZONE`, `INVALID_LOCALE`, `UNKNOWN_MODEL`, `INVALID_CHANNEL`, `INVALID_URGENCY_THRESHOLD`, `INVALID_CONTENT_TYPE`, `HASH_MISMATCH`, `INVALID_OOO_WINDOW`, `IDEMPOTENCY_KEY_REUSE` |
-| 429 / 503 | `RATE_LIMITED` / `DEPENDENCY_UNAVAILABLE` (database or S3 unavailable, including statement/lock timeouts) |
+| 422 | `VALIDATION_FAILED` (service-layer field errors with `validationErrors[]`, incl. timezone/locale), `INVALID_DELEGATE`, `UNKNOWN_MODEL`, `INVALID_CHANNEL`, `INVALID_URGENCY_THRESHOLD`, `INVALID_CONTENT_TYPE`, `HASH_MISMATCH`, `INVALID_OOO_WINDOW`, `IDEMPOTENCY_KEY_REUSE`. `INVALID_TIMEZONE`, `INVALID_LOCALE` and `INVALID_VERSION` are defined but never returned by the HTTP API (LLD §17). |
+| 429 / 503 | `RATE_LIMITED` / `DEPENDENCY_UNAVAILABLE` (database or S3 unavailable, including statement/lock timeouts and a refused DB connection). Known limitation: the first requests after an outage that reuse stale pooled connections (up to the pool size per pod — `PG_MAX_CONNS` 10 locally, 15 in Helm — because pgx skips the liveness ping for connections idle ≤ 1 s) get pgx's `conn closed` error, which carries no SQLSTATE or network type, and still return `500 INTERNAL_ERROR` until platform-pgcommon classifies it (tracked, cross-service). |
 | 500 | `INTERNAL_ERROR` (no internal detail disclosed to client) |
 
 ```go

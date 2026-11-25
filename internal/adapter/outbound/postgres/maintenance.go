@@ -64,7 +64,10 @@ func (s *MaintenanceSweeper) pruneRLSViolationLog(ctx context.Context, cutoff ti
 					  -- Not-yet-exported rows get a week's grace: an exporter
 					  -- outage longer than the retention would otherwise
 					  -- delete violations before they ever reach the counter.
-					  AND (exported_at IS NOT NULL OR occurred_at < $1 - interval '7 days')
+					  -- $1::timestamptz: in PgBouncer (simple protocol) mode the
+					  -- cutoff arrives as a text literal, which "literal - interval"
+					  -- would otherwise parse as an interval (SQLSTATE 22007).
+					  AND (exported_at IS NOT NULL OR occurred_at < $1::timestamptz - interval '7 days')
 					LIMIT $2
 				)`, cutoff, limit)
 			if e != nil {

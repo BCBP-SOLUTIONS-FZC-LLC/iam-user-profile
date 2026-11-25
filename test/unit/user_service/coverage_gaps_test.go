@@ -76,10 +76,15 @@ func TestGetSignatureRef_NoSignature_SkipsCacheWrite(t *testing.T) {
 	)
 
 	ref, err := svc.GetSignatureRef(context.Background(), tenantID, userID)
+	require.NoError(t, err, "no signature is not an error")
+	assert.Empty(t, ref.ObjectKey, "no signature: empty object key")
+	assert.Empty(t, ref.Hash, "no signature: empty hash")
+	assert.Empty(t, ref.VersionID, "no signature: empty version id")
+
+	// No negative-cache entry: the up:sig key must stay empty.
+	cached, err := cache.Get(context.Background(), cache.SignatureKey(tenantID, userID))
 	require.NoError(t, err)
-	assert.Empty(t, ref.ObjectKey, "empty signature key returned as empty ref")
-	// The `if ref.ObjectKey != ""` guard prevents the cache write branch; no
-	// hard assertion needed on cache internals, but the code path is exercised.
+	assert.Nil(t, cached, "an empty ref must not be written to the signature cache")
 }
 
 // ── LLD-v10 T-77: UpdateUser federated + display_name auto-sets override ────

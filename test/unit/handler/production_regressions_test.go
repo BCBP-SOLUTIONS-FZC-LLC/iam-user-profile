@@ -128,7 +128,7 @@ func TestInternalDeleteDelegatePointer(t *testing.T) {
 	tenantID, userID, delegate := uuid.New(), uuid.New(), uuid.New()
 	repo.users[userID] = fixtures.NewUser(tenantID, userID)
 	until := time.Now().UTC().Add(24 * time.Hour)
-	availRepo.Avails[userID] = &domain.Availability{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO, OOOUntil: &until, DelegateID: &delegate}
+	availRepo.Avails[userID] = &domain.Availability{UserID: userID, TenantID: tenantID, Status: domain.AvailabilityOOO, OOOUntil: &until, DelegateUserID: &delegate}
 	availSvc := service.NewAvailabilityService(availRepo, repo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 	h := inboundhttp.NewAvailabilityHandler(availSvc, nopLogger{})
 
@@ -138,7 +138,7 @@ func TestInternalDeleteDelegatePointer(t *testing.T) {
 
 	w := serveWith(r, http.MethodDelete, "/internal/users/"+userID.String()+"/availability/delegate")
 	require.Equal(t, http.StatusNoContent, w.Code)
-	assert.Nil(t, availRepo.Avails[userID].DelegateID)
+	assert.Nil(t, availRepo.Avails[userID].DelegateUserID)
 	assert.Equal(t, domain.AvailabilityOOO, availRepo.Avails[userID].Status, "status is preserved")
 
 	w = serveWith(r, http.MethodDelete, "/internal/users/"+userID.String()+"/availability/delegate")

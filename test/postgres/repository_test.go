@@ -256,7 +256,7 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 		{unrelatedDelegator, unrelatedTarget},
 	} {
 		_, err := rawPool.Exec(ctx, `
-			INSERT INTO user_availability (user_id, tenant_id, status, delegate_id, ooo_from, ooo_until)
+			INSERT INTO user_availability (user_id, tenant_id, status, delegate_user_id, ooo_from, ooo_until)
 			VALUES ($1, $2, 'ooo', $3, $4, $5)`,
 			row.user, tenantID, row.delegate, now, now.Add(24*time.Hour),
 		)
@@ -274,7 +274,7 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 		affectedIDs[i] = a.UserID
 	}
 	assert.ElementsMatch(t, []uuid.UUID{delegatorA, delegatorB}, affectedIDs,
-		"ClearInboundDelegates must return every user_id whose delegate_id was cleared")
+		"ClearInboundDelegates must return every user_id whose delegate_user_id was cleared")
 
 	// Bug 2 regression: both delegators were seeded 'ooo' (with ooo_from/
 	// ooo_until) — ClearInboundDelegates must return their ACTUAL status,
@@ -287,23 +287,23 @@ func TestAvailabilityRepository_ClearInboundDelegates(t *testing.T) {
 		require.NotNil(t, a.OOOUntil)
 		assert.WithinDuration(t, now, *a.OOOFrom, time.Second)
 		assert.WithinDuration(t, now.Add(24*time.Hour), *a.OOOUntil, time.Second)
-		assert.Nil(t, a.DelegateID, "returned row must reflect the just-cleared delegate_id")
+		assert.Nil(t, a.DelegateUserID, "returned row must reflect the just-cleared delegate_user_id")
 	}
 
 	// T-66: unrelated delegator's pointer is untouched.
 	var stillDelegating uuid.UUID
-	err = rawPool.QueryRow(ctx, `SELECT delegate_id FROM user_availability WHERE user_id = $1`,
+	err = rawPool.QueryRow(ctx, `SELECT delegate_user_id FROM user_availability WHERE user_id = $1`,
 		unrelatedDelegator).Scan(&stillDelegating)
 	require.NoError(t, err)
 	assert.Equal(t, unrelatedTarget, stillDelegating,
 		"delegators pointing at a different user must not be swept")
 
-	// Verify the affected rows' delegate_id is now NULL.
+	// Verify the affected rows' delegate_user_id is now NULL.
 	for _, uid := range []uuid.UUID{delegatorA, delegatorB} {
 		var d *uuid.UUID
-		err = rawPool.QueryRow(ctx, `SELECT delegate_id FROM user_availability WHERE user_id = $1`, uid).Scan(&d)
+		err = rawPool.QueryRow(ctx, `SELECT delegate_user_id FROM user_availability WHERE user_id = $1`, uid).Scan(&d)
 		require.NoError(t, err)
-		assert.Nil(t, d, "delegator %s must have delegate_id=NULL after sweep", uid)
+		assert.Nil(t, d, "delegator %s must have delegate_user_id=NULL after sweep", uid)
 	}
 }
 
@@ -406,23 +406,44 @@ func TestUserRepository_ListSignatureErasurePending_ZeroLimitUsesDefault(t *test
 	ctx := context.Background()
 	repo := pgadapter.NewUserRepository(pool)
 
-	tenantID, userID := uuid.New(), uuid.New()
+	// Seed 101 pending rows in one tenant: one more than the default limit,
+	// so the default (100) is observable.
+	tenantID := uuid.New()
 	now := time.Now().UTC()
-	_, err := rawPool.Exec(ctx, `
-		INSERT INTO users (id, tenant_id, email, status, signature_key,
-		                    signature_erasure_pending, record_version, created_at, updated_at)
-		VALUES ($1, $2, $3, 'active', 'k', true, 1, $4, $4)`,
-		userID, tenantID, fmt.Sprintf("z-%s@example.com", userID), now,
-	)
-	require.NoError(t, err)
+	var firstUser uuid.UUID
+	for i := 0; i < 101; i++ {
+		userID := uuid.New()
+		if i == 0 {
+			firstUser = userID
+		}
+		_, err := rawPool.Exec(ctx, `
+			INSERT INTO users (id, tenant_id, email, status, signature_key,
+			                    signature_erasure_pending, record_version, created_at, updated_at)
+			VALUES ($1, $2, $3, 'active', $4, true, 1, $5, $5)`,
+			userID, tenantID, fmt.Sprintf("z-%s@example.com", userID), tenantID.String()+"/"+userID.String()+"/signature", now,
+		)
+		require.NoError(t, err)
+	}
 
-	rc := &requestctx.RequestContext{UserID: userID, TenantID: tenantID}
+	rc := &requestctx.RequestContext{UserID: firstUser, TenantID: tenantID}
 	ctxWithGUC := withGUC(ctx, rc)
 
-	// limit=0 → guard fires and internal default (100) is applied. Row still returned.
+	// limit=0 → the repository applies its default of 100.
 	pending, err := repo.ListSignatureErasurePending(ctxWithGUC, 0)
 	require.NoError(t, err)
-	require.Len(t, pending, 1)
+	require.Len(t, pending, 100, "limit 0 must return exactly the default 100 of 101 pending rows")
+	seen := make(map[uuid.UUID]bool, len(pending))
+	for _, p := range pending {
+		assert.Equal(t, tenantID, p.TenantID)
+		assert.NotEmpty(t, p.SignatureKey)
+		assert.False(t, seen[p.UserID], "no duplicate rows")
+		seen[p.UserID] = true
+	}
+
+	// Control: an explicit limit above 101 returns every pending row.
+	all, err := repo.ListSignatureErasurePending(ctxWithGUC, 500)
+	require.NoError(t, err)
+	assert.Len(t, all, 101)
 }
 
 // ── LLD-v10 T-73: ResetExpiredOOOAtomic without sysPool errors ──────────────

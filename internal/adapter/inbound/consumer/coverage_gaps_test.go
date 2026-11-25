@@ -175,7 +175,7 @@ func TestDelegationEnded_ClearFails_ReturnsError(t *testing.T) {
 	tenantID, delegator, delegate := uuid.New(), uuid.New(), uuid.New()
 	userRepo.users[delegator] = newUser(tenantID, delegator)
 	availRepo := fixtures.NewFakeAvailabilityRepo()
-	availRepo.Avails[delegator] = &domain.Availability{UserID: delegator, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateID: &delegate}
+	availRepo.Avails[delegator] = &domain.Availability{UserID: delegator, TenantID: tenantID, Status: domain.AvailabilityOOO, DelegateUserID: &delegate}
 	failing := failingAvailRepo{FakeAvailabilityRepo: availRepo}
 	svc := service.NewAvailabilityService(failing, userRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 	c := NewDelegationEventConsumer(svc, newFakeLedger(domain.ConsumerDelegationEvents), nil, testLogger{})

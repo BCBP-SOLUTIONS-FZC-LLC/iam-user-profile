@@ -112,17 +112,17 @@ func TestAvailabilityRepository_ActivatePendingOOOAtomic_MissedWindow_ClearsInst
 	// Both ooo_from and ooo_until are already in the past, and status was
 	// never flipped to 'ooo' (simulates a long outage spanning the whole
 	// scheduled window) — must clear, not activate a window that's closed.
-	delegateID := uuid.New()
+	delegateUserID := uuid.New()
 	_, err = rawPool.Exec(ctx, `
 		INSERT INTO users (id, tenant_id, email, status, record_version, created_at, updated_at)
 		VALUES ($1, $2, $3, 'active', 1, $4, $4)`,
-		delegateID, tenantID, fmt.Sprintf("d-%s@example.com", delegateID), now,
+		delegateUserID, tenantID, fmt.Sprintf("d-%s@example.com", delegateUserID), now,
 	)
 	require.NoError(t, err)
 	_, err = rawPool.Exec(ctx, `
-		INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until, delegate_id, note)
+		INSERT INTO user_availability (user_id, tenant_id, status, ooo_from, ooo_until, delegate_user_id, note)
 		VALUES ($1, $2, 'busy', $3, $4, $5, 'missed window')`,
-		missedUser, tenantID, now.Add(-48*time.Hour), now.Add(-1*time.Hour), delegateID,
+		missedUser, tenantID, now.Add(-48*time.Hour), now.Add(-1*time.Hour), delegateUserID,
 	)
 	require.NoError(t, err)
 
@@ -142,13 +142,13 @@ func TestAvailabilityRepository_ActivatePendingOOOAtomic_MissedWindow_ClearsInst
 	var from, until *time.Time
 	var delegate *uuid.UUID
 	err = rawPool.QueryRow(ctx,
-		`SELECT status, ooo_from, ooo_until, delegate_id, note FROM user_availability WHERE user_id = $1`,
+		`SELECT status, ooo_from, ooo_until, delegate_user_id, note FROM user_availability WHERE user_id = $1`,
 		missedUser).Scan(&status, &from, &until, &delegate, &note)
 	require.NoError(t, err)
 	assert.Equal(t, "busy", status, "prior status must be preserved, not forced to available or ooo")
 	assert.Nil(t, from, "stale ooo_from must be cleared")
 	assert.Nil(t, until, "stale ooo_until must be cleared")
-	assert.Nil(t, delegate, "stale delegate_id must be cleared")
+	assert.Nil(t, delegate, "stale delegate_user_id must be cleared")
 	assert.Empty(t, note, "stale note must be cleared")
 }
 

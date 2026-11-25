@@ -96,7 +96,7 @@ func TestSoftDelete_SweepEnqueueFails_TxAborts(t *testing.T) {
 	availRepo := fixtures.NewFakeAvailabilityRepo()
 	availRepo.Avails[delegator] = &domain.Availability{
 		UserID: delegator, TenantID: tenantID,
-		Status: domain.AvailabilityOOO, DelegateID: &target,
+		Status: domain.AvailabilityOOO, DelegateUserID: &target,
 	}
 
 	// failOnAvailability lets the primary UserDeleted event through but fails

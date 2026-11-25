@@ -61,7 +61,7 @@ iam-user-profile/
 │       ├── inbound/
 │       │   ├── http/                  # Gin handlers, DTOs, middleware
 │       │   │   ├── user_handler.go        # incl. POST /users:batch per-caller limiter (batchLimiterKey: user id, or iam-system + client IP)
-│       │   │   ├── availability_handler.go # incl. internal PUT /internal/users/:id/availability + DELETE …/availability/delegate[?delegate_id=] (conditional clear)
+│       │   │   ├── availability_handler.go # incl. internal PUT /internal/users/:id/availability + DELETE …/availability/delegate[?delegate_user_id=] (conditional clear; deprecated alias delegate_id)
 │       │   │   ├── preferences_handler.go
 │       │   │   ├── llm_context_handler.go
 │       │   │   ├── signature_handler.go

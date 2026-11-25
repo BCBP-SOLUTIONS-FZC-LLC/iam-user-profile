@@ -84,7 +84,7 @@ func scanUUIDRows(rows scanRows) ([]uuid.UUID, error) {
 // UserAvailabilityChanged event — not a synthetic 'available' one).
 // tenantID is the caller's known tenant (not itself a RETURNING column,
 // since ClearInboundDelegates already scopes the UPDATE to a single tenant).
-// DelegateID is left nil: this row's delegate_id was just cleared.
+// DelegateUserID is left nil: this row's delegate_user_id was just cleared.
 func scanClearedDelegateRows(tenantID uuid.UUID) func(scanRows) ([]*domain.Availability, error) {
 	return func(rows scanRows) ([]*domain.Availability, error) {
 		defer rows.Close()
@@ -239,7 +239,7 @@ type activationPayload struct {
 	UserID, TenantID  uuid.UUID
 	Status            domain.AvailabilityStatus
 	OOOFrom, OOOUntil *time.Time
-	DelegateID        *uuid.UUID
+	DelegateUserID    *uuid.UUID
 	Note              string
 }
 
@@ -267,7 +267,7 @@ func activateOnePendingRow(
 	err := runInTx(ctx, func(ctx context.Context, tx resetOneRowTx) error {
 		a := &activationPayload{}
 		if err := tx.QueryRow(ctx, updateSQL, cand.UserID, cand.TenantID).
-			Scan(&a.UserID, &a.TenantID, &a.Status, &a.OOOFrom, &a.OOOUntil, &a.DelegateID, &a.Note); err != nil {
+			Scan(&a.UserID, &a.TenantID, &a.Status, &a.OOOFrom, &a.OOOUntil, &a.DelegateUserID, &a.Note); err != nil {
 			if isNoRows(err) {
 				// Row no longer matches (concurrent update); nothing to do —
 				// commit the (empty) transaction rather than error.
