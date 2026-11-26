@@ -461,14 +461,14 @@ sequenceDiagram
     participant OB as outbox_events
     participant Cache as Valkey
 
-    User ->>+ DEL: POST /delegations<br/>{delegate_id, ooo_from, ooo_until}
+    User ->>+ DEL: POST /delegations<br/>{delegate_user_id, ooo_from, ooo_until}
     Note over DEL: pre-flight: load delegate user<br/>verify active + same tenant
 
     alt delegate invalid (not found / inactive / wrong tenant)
         DEL -->> User: 422 invalid_delegate
     else delegate valid
 
-        DEL ->>+ UPAvail: PUT /api/v1/internal/users/:id/availability<br/>{status:ooo, ooo_from, ooo_until, delegate_id (deprecated alias of delegate_user_id), ...}<br/>x-tenant-roles: iam-system
+        DEL ->>+ UPAvail: PUT /api/v1/internal/users/:id/availability<br/>{status:ooo, ooo_from, ooo_until, delegate_user_id, ...}<br/>x-tenant-roles: iam-system
         Note over UPAvail: validate OOO window (until>from, max 180 days)
 
         UPAvail ->>+ AvailSVC: SetAvailability(ctx, tenantID, userID, input)
@@ -833,7 +833,7 @@ sequenceDiagram
     else already in processed_events (inbox.Store.IsProcessed)
         Own -->> InQ: ack — duplicate (platform_duplicate_messages_total + iam_user_profile_processed_events_duplicates_total)
     else new event
-        Own ->> Own: handler — TenantOffboarded → ScrubTenant · DelegationEnded → ClearDelegatePointer(delegate_user_id, fallback delegate_id) · other types → ackUnknown
+        Own ->> Own: handler — TenantOffboarded → ScrubTenant · DelegationEnded → ClearDelegatePointer(delegate_user_id) · other types → ackUnknown
         alt never-succeeding message (bad tenant_id, invalid payload, payload tenant ≠ envelope tenant)
             Own ->> DLQ: rejectPermanent → SendToDLQ (DLQReason invalid_tenant_id / consumed_schema_violation / tenant_id_mismatch) — not recorded, redrive replays it
         else handler succeeds

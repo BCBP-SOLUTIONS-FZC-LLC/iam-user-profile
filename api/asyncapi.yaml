@@ -1942,10 +1942,9 @@ components:
         Consumer-side subset of iam-delegation's DelegationEndedPayload. This
         service reads delegator_id (the user whose availability pointer must be
         cleared) and the ended delegation's delegate for the conditional clear:
-        delegate_user_id, falling back to delegate_id (the name iam-delegation
-        still sends); if both differ, delegate_user_id wins. With neither, the
-        clear is unconditional. All other upstream fields are ignored (no
-        DisallowUnknownFields in the Go decoder). Keeping
+        delegate_user_id. Without it, the clear is unconditional. All other
+        upstream fields are ignored (no DisallowUnknownFields in the Go
+        decoder). Keeping
         additionalProperties: true ensures schema-gov register treats this copy
         as open/compatible with the upstream definition rather than a competing
         narrower schema. Canonical ownership: iam-delegation's own asyncapi.yaml.

@@ -84,7 +84,7 @@ sequenceDiagram
     else already in processed_events (inbox.Store.IsProcessed)
         Own -->> InQ: ack — duplicate (platform_duplicate_messages_total + iam_user_profile_processed_events_duplicates_total)
     else new event
-        Own ->> Own: handler — TenantOffboarded → ScrubTenant · DelegationEnded → ClearDelegatePointer(delegate_user_id, fallback delegate_id) · other types → ackUnknown
+        Own ->> Own: handler — TenantOffboarded → ScrubTenant · DelegationEnded → ClearDelegatePointer(delegate_user_id) · other types → ackUnknown
         alt never-succeeding message (bad tenant_id, invalid payload, payload tenant ≠ envelope tenant)
             Own ->> DLQ: rejectPermanent → SendToDLQ (DLQReason invalid_tenant_id / consumed_schema_violation / tenant_id_mismatch) — not recorded, redrive replays it
         else handler succeeds
