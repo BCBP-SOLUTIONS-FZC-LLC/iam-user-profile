@@ -159,9 +159,9 @@ func TestDelegationEnded_InvalidMessages_Rejected(t *testing.T) {
 	c, _, _, _ := setupConsumerTest()
 	tenant := uuid.New().String()
 	for name, env := range map[string]events.Envelope[json.RawMessage]{
-		"invalid tenant":  delegationEndedEnv("nope", `{"delegator_id":"`+uuid.NewString()+`"}`),
-		"not an object":   delegationEndedEnv(tenant, `[1,2]`),
-		"bad delegate_id": delegationEndedEnv(tenant, `{"delegator_id":"`+uuid.NewString()+`","delegate_id":"x"}`),
+		"invalid tenant":       delegationEndedEnv("nope", `{"delegator_id":"`+uuid.NewString()+`"}`),
+		"not an object":        delegationEndedEnv(tenant, `[1,2]`),
+		"bad delegate_user_id": delegationEndedEnv(tenant, `{"delegator_id":"`+uuid.NewString()+`","delegate_user_id":"x"}`),
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.NoError(t, c.handleDelegationEnded(context.Background(), env))
@@ -180,6 +180,6 @@ func TestDelegationEnded_ClearFails_ReturnsError(t *testing.T) {
 	svc := service.NewAvailabilityService(failing, userRepo, fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{})
 	c := NewDelegationEventConsumer(svc, newFakeLedger(domain.ConsumerDelegationEvents), nil, testLogger{})
 
-	env := delegationEndedEnv(tenantID.String(), `{"delegator_id":"`+delegator.String()+`","delegate_id":"`+delegate.String()+`"}`)
+	env := delegationEndedEnv(tenantID.String(), `{"delegator_id":"`+delegator.String()+`","delegate_user_id":"`+delegate.String()+`"}`)
 	require.Error(t, c.handleDelegationEnded(context.Background(), env))
 }
