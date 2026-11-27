@@ -146,7 +146,7 @@ UPDATE ... SET ... WHERE id=$1 AND deleted_at IS NULL AND record_version=$2
 
 The version is optional for the client, but `UserRepository.Update` (a full-row write from a pre-tx snapshot) always compare-and-swaps: without a pinned version the service retries on a fresh snapshot (up to 3 attempts), so a PATCH never reverts a concurrent commit — an IdP disable, a signature-erasure request. A pinned stale version fails even on a no-op. `PatchIdentity` (recency guard re-evaluated on retry), signature confirm/delete use the same loop; `ClearDelegatePointer` CASes the availability row. Reads return the current version so clients can round-trip it.
 
-**Delegation clear.** `ClearDelegatePointer(ctx, tenant, user, endedDelegate)` clears only while the pointer still names `endedDelegate` (the `DelegationEnded.delegate_user_id` (falling back to `delegate_id`, which iam-delegation still sends); `nil` from DEL-6 clears whatever is set), writes nothing when the pointer is empty or the user is soft-deleted, and CASes the row — a late event for an old delegation cannot wipe a newer delegate.
+**Delegation clear.** `ClearDelegatePointer(ctx, tenant, user, endedDelegate)` clears only while the pointer still names `endedDelegate` (the `DelegationEnded.delegate_user_id`; `nil` from DEL-6 clears whatever is set), writes nothing when the pointer is empty or the user is soft-deleted, and CASes the row — a late event for an old delegation cannot wipe a newer delegate.
 
 **Soft-deleted users.** Every write path returns 404 for a soft-deleted user (also via the cache-hit path of `GetUser`), so GDPR-erased child rows are never recreated; `SoftDelete` itself is guarded by `deleted_at IS NULL` (a concurrent second delete emits no second `UserDeleted`).
 

@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed
+
+- **`delegate_id` alias and `DelegationEnded` fallback:** iam-delegation main (`7034688`, #37) now sends only `delegate_user_id`, so the temporary alias is gone. `PUT /users/:id/availability` and `PUT /internal/users/:id/availability` reject body key `delegate_id` as an unknown field (`400 VALIDATION_FAILED`); `DELETE /internal/users/:id/availability/delegate` reads only `?delegate_user_id=` (`?delegate_id=` is ignored → unconditional clear); the `DelegationEnded` consumer reads only `delegate_user_id` (no fallback, no conflict warning). Unchanged: without `delegate_user_id` the clear is unconditional; a non-UUID `delegate_user_id` is `400 INVALID_ID` / dead-lettered (`consumed_schema_violation`). Swagger regenerated.
+
 ### Fixed
 
 - **iam-delegation contract (delegate pointer):** `DELETE /internal/users/:id/availability/delegate` takes `?delegate_user_id=` (primary) and accepts `?delegate_id=` again as a deprecated alias — the name iam-delegation still sends; #73 had silently renamed it, making every clear unconditional. The clear is conditional on a matching delegate (mismatch → `204`, no write, no event); neither name → unconditional clear. `PUT /users/:id/availability` and `PUT /internal/users/:id/availability` accept body key `delegate_id` as a deprecated alias of `delegate_user_id` (it was rejected with 400). Both aliases stay until iam-delegation sends `delegate_user_id`. Both names with different values → `400 VALIDATION_FAILED`.

@@ -197,7 +197,7 @@ On `409 VERSION_CONFLICT` from `PUT /internal/users/:id/availability`: re-`GET` 
 
 ### `delegate_user_id` field name
 
-The delegate field uses the key `delegate_user_id` on **both** transport paths — HTTP response bodies (`GET /users/:id/availability`, `PUT /users/:id/availability`) and `UserAvailabilityChanged` SNS event payloads. The database column is `delegate_user_id` too (renamed from `delegate_id` by migration `000002`). `delegate_id` survives only as a deprecated alias on the `PUT …/availability` body and the `DELETE …/availability/delegate` query, and in iam-delegation's `DelegationEnded` payload, because iam-delegation still sends it.
+The delegate field uses the key `delegate_user_id` on **both** transport paths — HTTP response bodies (`GET /users/:id/availability`, `PUT /users/:id/availability`) and `UserAvailabilityChanged` SNS event payloads. The database column is `delegate_user_id` too (renamed from `delegate_id` by migration `000002`).
 
 ## Branch naming
 

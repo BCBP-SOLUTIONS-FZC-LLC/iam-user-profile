@@ -165,7 +165,7 @@ The two consumers: `tenant-lifecycle-user-profile-q` (`TenantOffboarded` → ten
 1. `reason` (metric label): `max_receive_count` (the handler kept failing — see `IAMUserProfileConsumerHandlerFailing`), `malformed` / `decode_error` (producer bug — check the producer's schema and Glue registration), `explicit` (this service rejected the message as one that can never succeed — the cause is in the message's `DLQReason` attribute, step 2).
 2. Read the DLQ message: its `DLQReason` and `ConsumerName` attributes, the original body and attributes are preserved. `DLQReason` values set by this service:
    - `invalid_tenant_id` — the envelope `tenant_id` is missing or not a UUID;
-   - `consumed_schema_violation` — the payload is not a valid `TenantOffboarded` (missing `tenant_id`/`realm`/`export_s3_key`/`offboarded_at`, bad timestamp) or `DelegationEnded` (bad `delegator_id`, or a non-UUID `delegate_user_id` / `delegate_id`);
+   - `consumed_schema_violation` — the payload is not a valid `TenantOffboarded` (missing `tenant_id`/`realm`/`export_s3_key`/`offboarded_at`, bad timestamp) or `DelegationEnded` (bad `delegator_id`, or a non-UUID `delegate_user_id`);
    - `tenant_id_mismatch` — a `TenantOffboarded` whose payload `tenant_id` differs from the envelope's: the tenant-wide scrub was **not** run. Treat as a producer bug or a misrouted message; confirm with iam-realm-provisioner which tenant was offboarded before redriving.
 
 **Mitigate.** Fix the cause, then redrive the DLQ to the source queue (SQS console "Start DLQ redrive" or `aws sqs start-message-move-task`). Redriven messages are processed normally: the inbox never recorded a dead-lettered message.

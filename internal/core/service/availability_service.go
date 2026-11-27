@@ -309,7 +309,7 @@ func (s *AvailabilityService) ActivatePendingOOO(ctx context.Context) (int64, er
 // back to "available" (Gap 3 Option B fix).
 //
 // endedDelegate, when non-nil, is the delegate of the delegation that ended
-// (DelegationEnded.delegate_user_id, or iam-delegation's current delegate_id): the pointer is cleared only while it still
+// (DelegationEnded.delegate_user_id): the pointer is cleared only while it still
 // points at that delegate. A DelegationEnded for an old delegation that
 // arrives after a newer one was set up (outbox/SNS latency, retry, DLQ
 // redrive) must not wipe the newer delegate. nil clears whatever is set

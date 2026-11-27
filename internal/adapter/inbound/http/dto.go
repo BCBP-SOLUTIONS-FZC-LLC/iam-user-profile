@@ -88,11 +88,6 @@ type PutAvailabilityRequest struct {
 	DelegateUserID  *uuid.UUID         `json:"delegate_user_id"  format:"uuid"                                                  example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
 	Note            string             `json:"note"             binding:"omitempty,max=500"                  example:"Annual leave — contact delegate"`
 	ExpectedVersion *int64             `json:"expected_version" binding:"omitempty,min=1"                    example:"1"`
-	// Deprecated wire alias: remove when iam-delegation sends delegate_user_id.
-	// Kept in its own comment group so it does not become the Swagger description.
-
-	// Accepted alias of delegate_user_id (the name iam-delegation sends). If both are given they must be equal, otherwise 400 VALIDATION_FAILED.
-	DelegateIDAlias *uuid.UUID `json:"delegate_id,omitempty" format:"uuid" example:"b2c3d4e5-f6a7-8901-bcde-f12345678901"`
 }
 
 // ── LLM Preferences ───────────────────────────────────────────────────────────
