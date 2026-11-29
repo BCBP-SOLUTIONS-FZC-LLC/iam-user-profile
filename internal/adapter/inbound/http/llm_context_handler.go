@@ -21,15 +21,16 @@ func NewLLMContextHandler(svc *service.LLMContextService, log HandlerLogger) *LL
 // GetLLMContext returns the composed LLM context snapshot for a user.
 //
 // @Summary      Get LLM context (internal)
-// @Description  Returns a denormalised snapshot combining identity, availability, and LLM preference fields. Consumed by the RAG & Generation Service to build personalised system prompts.
+// @Description  Returns a denormalised snapshot combining identity, availability, and LLM preference fields. Consumed by the RAG & Generation Service and the llm-workers Temporal workers (x-user-id and x-tenant-roles: llm-system) to build personalised system prompts. The subject is the path id, never the caller. Never 404 for a missing user record: a defaults-populated context is returned.
 // @Tags         Internal
 // @Produce      json
 // @Param        id   path      string              true  "User UUID"  format(uuid)
 // @Success      200  {object}  LLMContextResponse
 // @Failure      400  {object}  ProblemDetails
-// @Failure      403  {object}  ProblemDetails  "caller lacks the iam-system role"
+// @Failure      403  {object}  ProblemDetails  "caller lacks the iam-system or llm-system role"
 // @Failure      404  {object}  ProblemDetails
 // @Failure      500  {object}  ProblemDetails
+// @Failure      503  {object}  ProblemDetails  "database unavailable or request deadline exceeded"
 // @Security     UserID
 // @Security     TenantID
 // @Security     TenantRoles
@@ -40,8 +41,11 @@ func (h *LLMContextHandler) GetLLMContext(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !rc.HasRole("iam-system") {
-		abortForbidden(c, "internal endpoint requires iam-system role")
+	// iam-system (RAG & Generation and other internal callers) or the
+	// llm-system principal (llm-workers, LLD rev 0.76). The subject is always
+	// the path :id, never the caller's x-user-id — llm-system is not a user.
+	if !rc.HasRole("iam-system") && !rc.IsLLMSystem() {
+		abortForbidden(c, "internal endpoint requires iam-system or llm-system role")
 		return
 	}
 

@@ -285,13 +285,16 @@ func registerAPIRoutes(r *gin.Engine, cfg RouterConfig) {
 	)
 	v1 := r.Group("/api/v1", protected...)
 
-	u := v1.Group("/users")
+	// User-facing routes refuse the llm-system service principal (it is never
+	// a user, LLD rev 0.76); the internal group below holds it to
+	// llmSystemAllowedRoutes.
+	u := v1.Group("/users", RejectLLMSystemPrincipal())
 	u.GET("/:id", userH.GetUser)
 	// LLD §5.4 (2): Google custom-method colon syntax — /users:batch (not
 	// /users/batch). Gin treats ANY unescaped `:` as a param prefix, so
 	// "/users:batch" registered "/users" + param `batch` and also matched
 	// POST /api/v1/usersXYZ; the escaped colon registers the literal path.
-	v1.POST(`/users\:batch`, userH.BatchGetUsers)
+	v1.POST(`/users\:batch`, RejectLLMSystemPrincipal(), userH.BatchGetUsers)
 	u.PATCH("/:id", userH.PatchUser)
 	u.GET("/:id/availability", availH.GetAvailability)
 	u.PUT("/:id/availability", availH.PutAvailability)
@@ -308,9 +311,11 @@ func registerAPIRoutes(r *gin.Engine, cfg RouterConfig) {
 	// strips client-supplied values and sets them from validated JWT claims
 	// (accepted infrastructure dependency, LLD §10.2). Defence in depth here:
 	// the chart's HTTPRoute does not route /api/v1/internal at all
-	// (ingress.blockedPathPrefixes), RequireSystemRole gates the group, every
-	// handler re-checks the role, and NetworkPolicy limits in-cluster ingress.
-	i := v1.Group("/internal", RequireSystemRole())
+	// (ingress.blockedPathPrefixes), RequireInternalCaller gates the group
+	// (iam-system everywhere; llm-system on llmSystemAllowedRoutes only),
+	// every handler re-checks the role, and NetworkPolicy limits in-cluster
+	// ingress (networkPolicy.internalCallers, llmWorkersCaller).
+	i := v1.Group("/internal", RequireInternalCaller())
 	i.GET("/users/:id/llm-context", llmH.GetLLMContext)
 	i.GET("/users/:id/signature", sigH.GetSignatureURL)
 	i.POST("/users", internalH.ProvisionUser)

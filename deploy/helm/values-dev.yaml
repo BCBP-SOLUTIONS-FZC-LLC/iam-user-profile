@@ -1,0 +1,17 @@
+# Dev environment overrides for iam-user-profile.
+# Merge with base values.yaml: helm upgrade ... -f values.yaml -f values-dev.yaml
+# release.yml applies it when the HELM_VALUES_FILE variable names this file.
+
+env:
+  APP_ENV: "dev"
+  LOG_LEVEL: "debug"
+  OTEL_TRACES_SAMPLER_RATIO: "1.0"   # full sampling in dev
+  DOCS_ENABLED: "true"
+
+# LLM Workers — llm-context (LLD v0.76). No Istio AuthorizationPolicy in this
+# chart, so the NetworkPolicy is the only network gate: it admits only pods
+# labelled app.kubernetes.io/name: llm-workers in llm-workers (see
+# values.yaml), and llmSystemAllowedRoutes limits the llm-system principal to
+# GET /api/v1/internal/users/:id/llm-context.
+llmWorkersCaller:
+  enabled: true

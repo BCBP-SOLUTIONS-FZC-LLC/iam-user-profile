@@ -1,0 +1,22 @@
+# Staging environment overrides for iam-user-profile.
+# Merge with base values.yaml: helm upgrade ... -f values.yaml -f values-staging.yaml
+# release.yml applies it when the HELM_VALUES_FILE variable names this file.
+
+env:
+  APP_ENV: "staging"
+  LOG_LEVEL: "info"
+  OTEL_TRACES_SAMPLER_RATIO: "0.5"
+
+# Still to set for staging (the chart fails the render without them —
+# iam-user-profile.validateProdValues in _helpers.tpl): env.GLUE_REGISTRY_NAME,
+# env.RAG_SERVICE_URL, env.SQS_QUEUE_URL, env.DELEGATION_EVENTS_QUEUE_URL and,
+# while signatureErasure.enabled, env.PROMETHEUS_PUSHGATEWAY_URL. Point the
+# release.yml HELM_VALUES_FILE variable at this file once they are filled in.
+
+# LLM Workers — llm-context (LLD v0.76). No Istio AuthorizationPolicy in this
+# chart, so the NetworkPolicy is the only network gate: it admits only pods
+# labelled app.kubernetes.io/name: llm-workers in llm-workers (see
+# values.yaml), and llmSystemAllowedRoutes limits the llm-system principal to
+# GET /api/v1/internal/users/:id/llm-context.
+llmWorkersCaller:
+  enabled: true

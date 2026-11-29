@@ -23,14 +23,26 @@ func GUCBridgeMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		// "iam-system" is the documented system principal used by internal callers
-		// (Event Consumer, Org & Membership). It is intentionally not a UUID; the
-		// typed RequestContext stores uuid.Nil and handlers check HasRole("iam-system").
+		// Two reserved principals are not UUIDs and are bridged here:
+		//   - "iam-system" (Event Consumer, Delegation, Org & Membership) →
+		//     uuid.Nil; handlers check HasRole("iam-system").
+		//   - "llm-system" (llm-workers, LLD rev 0.76) → LLMSystemUUID (…00d1);
+		//     RequireInternalCaller / RejectLLMSystemPrincipal hold it to
+		//     llmSystemAllowedRoutes.
 		// Any other non-UUID user ID is a misconfigured gateway and gets a 401.
-		userID, err := uuid.Parse(platformRc.UserID)
-		if err != nil && platformRc.UserID != "iam-system" {
-			gincommon.AbortWithProblem(c, problem.NewUnauthorizedError("x-user-id header is not a valid UUID"))
-			return
+		var userID uuid.UUID
+		switch platformRc.UserID {
+		case requestctx.IamSystemPrincipal:
+			userID = uuid.Nil
+		case requestctx.LLMSystemPrincipal:
+			userID = requestctx.LLMSystemUUID
+		default:
+			id, err := uuid.Parse(platformRc.UserID)
+			if err != nil {
+				gincommon.AbortWithProblem(c, problem.NewUnauthorizedError("x-user-id header is not a valid UUID"))
+				return
+			}
+			userID = id
 		}
 		tenantID, err := uuid.Parse(platformRc.TenantID)
 		if err != nil {
@@ -97,6 +109,10 @@ func RequireJSONContentType() gin.HandlerFunc {
 // RequireSystemRole is a Gin middleware that rejects any caller that does not
 // present the "iam-system" role. Apply to internal route groups as defense-in-depth
 // alongside the Kubernetes NetworkPolicy that prevents external traffic.
+//
+// The router's internal group uses RequireInternalCaller instead, which also
+// admits llm-system on llmSystemAllowedRoutes; this stays for gates that
+// must accept iam-system only.
 func RequireSystemRole() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		rc, ok := mustRC(c)
@@ -105,6 +121,67 @@ func RequireSystemRole() gin.HandlerFunc {
 		}
 		if !rc.HasRole("iam-system") {
 			gincommon.AbortWithProblem(c, problem.NewForbiddenError("internal routes require iam-system role"))
+			return
+		}
+		c.Next()
+	}
+}
+
+// llmSystemAllowedRoutes is the per-route allow-list of the llm-system
+// principal (the llm-workers Temporal workers, LLD rev 0.76), keyed
+// "METHOD fullpath" as Gin registers it. Workers have no user request, so
+// before each section they read the principal's llm-context (prompt layer 3);
+// that is the only route of this service they need. Every other route answers
+// llm-system with 403.
+var llmSystemAllowedRoutes = map[string]bool{
+	"GET /api/v1/internal/users/:id/llm-context": true, // #13 — llm-workers prompt layer 3
+}
+
+// llmSystemAllowed reports whether the matched route is on llm-system's
+// allow-list.
+func llmSystemAllowed(c *gin.Context) bool {
+	return llmSystemAllowedRoutes[c.Request.Method+" "+c.FullPath()]
+}
+
+// RequireInternalCaller gates the /api/v1/internal group. It accepts:
+//   - the llm-system principal (by x-user-id or role) only on
+//     llmSystemAllowedRoutes — even when it also claims iam-system, so it
+//     cannot widen its access by adding roles;
+//   - any other caller holding the iam-system role, on every internal route.
+//
+// Everything else gets 403. NetworkPolicy is the primary control; this is the
+// application-layer defence in depth, and handlers re-check their own role.
+func RequireInternalCaller() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		rc, ok := mustRC(c)
+		if !ok {
+			return
+		}
+		if rc.IsLLMSystem() {
+			if llmSystemAllowed(c) {
+				c.Next()
+				return
+			}
+			gincommon.AbortWithProblem(c, problem.NewForbiddenError("llm-system is not authorised on this internal route"))
+			return
+		}
+		if !rc.HasRole(requestctx.IamSystemPrincipal) {
+			gincommon.AbortWithProblem(c, problem.NewForbiddenError("internal routes require iam-system role"))
+			return
+		}
+		c.Next()
+	}
+}
+
+// RejectLLMSystemPrincipal refuses the llm-system principal (by x-user-id or
+// role) on the user-facing /api/v1/users routes with 403. It is a service
+// principal, never a user: it must not read or write a profile as "self",
+// and roles sent beside it (tenant_admin, …) must not widen what it reaches.
+func RejectLLMSystemPrincipal() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		rc, ok := requestctx.FromContext(c.Request.Context())
+		if ok && rc.IsLLMSystem() {
+			gincommon.AbortWithProblem(c, problem.NewForbiddenError("the llm-system principal is accepted only on GET /api/v1/internal/users/:id/llm-context"))
 			return
 		}
 		c.Next()

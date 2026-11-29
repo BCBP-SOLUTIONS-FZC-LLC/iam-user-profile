@@ -42,7 +42,7 @@
 | 10 | `POST` | `/users/:id/signature` | Request presigned S3 upload URL |
 | 11 | `PUT` | `/users/:id/signature` | Confirm signature upload |
 | 12 | `DELETE` | `/users/:id/signature` | Remove signature (204 No Content) |
-| 13 | `GET` | `/internal/users/:id/llm-context` | RAG & Generation Service personalised context — **never 404**: returns 200 with defaults if the user is missing/scrubbed (LLD contract) |
+| 13 | `GET` | `/internal/users/:id/llm-context` | RAG & Generation Service (`iam-system`) and llm-workers (`llm-system`, rev 0.76 — the only route `llmSystemAllowedRoutes` admits it to) personalised context; subject is the path `:id` — **never 404**: returns 200 with defaults if the user is missing/scrubbed (LLD contract) |
 | 14 | `GET` | `/internal/users/:id/signature` | Approver Service signature (presigned URL) |
 | 15 | `POST` | `/internal/users` | Event Consumer — provision/JIT-create. **Returns 200 OK** (LLD §8.8.15, not 201). Supports `Idempotency-Key`. |
 | 16 | `PATCH` | `/internal/users/:id` | Event Consumer — apply Keycloak-derived change; accepts optional `event_time` (RFC 3339); recency guard compares against `last_idp_sync_at` and skips (no-op, 200) if the event is older. **Rejects `status="deleted"` with 422 `invalid_status_transition`** — deletion must use endpoint 17. |

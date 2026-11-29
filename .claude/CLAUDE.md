@@ -15,7 +15,7 @@ This file provides guidance to Claude Code when working with the **User Profile 
 
 **Does NOT own:** credentials, JWT issuance, MFA, tenant/department/roles (Keycloak), delegation grants (Delegation Service — `iam-delegation`), audit logs.
 
-**Source of truth for:** `signature_key` (bare S3 object key used by Approver workflow); `GET /users/:id/llm-context` (consumed by RAG & Generation Service for personalized system prompts).
+**Source of truth for:** `signature_key` (bare S3 object key used by Approver workflow); `GET /internal/users/:id/llm-context` (consumed by RAG & Generation Service as `iam-system`, and by the llm-workers Temporal workers as the `llm-system` principal — the only route that principal may call, LLD rev 0.76).
 
 ## Common Commands
 

@@ -110,6 +110,30 @@ spec:
           protocol: TCP
     {{- end }}
 
+    {{- if .Values.llmWorkersCaller.enabled }}
+
+    # LLM Workers (llmWorkersCaller, LLD rev 0.76) — the llm-workers pods
+    # only, never the whole llm-workers namespace. L4 only (this chart has no
+    # Istio AuthorizationPolicy): llmSystemAllowedRoutes limits the
+    # llm-system principal to GET /api/v1/internal/users/:id/llm-context.
+    {{- if not .Values.llmWorkersCaller.podSelector }}
+    {{- fail "llmWorkersCaller.podSelector is required: an empty selector would admit every pod in the llm-workers namespace." }}
+    {{- end }}
+    {{- if not .Values.llmWorkersCaller.namespaceSelector }}
+    {{- fail "llmWorkersCaller.namespaceSelector is required: without it the peer would match this release's namespace instead of llm-workers." }}
+    {{- end }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.llmWorkersCaller.namespaceSelector | nindent 14 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.llmWorkersCaller.podSelector | nindent 14 }}
+      ports:
+        - port: {{ .Values.service.port }}
+          protocol: TCP
+    {{- end }}
+
     # Allow Prometheus to scrape :9090/metrics — restricted to the
     # monitoring namespace. Metrics live on a SEPARATE port from the API,
     # so this rule (unlike the two above) does not grant any API access.

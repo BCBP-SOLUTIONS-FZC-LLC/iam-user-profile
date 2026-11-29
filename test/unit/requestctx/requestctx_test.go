@@ -95,3 +95,22 @@ func TestIsAdmin_TableDriven(t *testing.T) {
 		assert.Equal(t, tc.isAdmin, rc.IsAdmin(), "roles=%v", tc.roles)
 	}
 }
+
+// llm-system is recognised by its sentinel user ID or by its role; a real
+// user or an iam-system caller is not llm-system.
+func TestIsLLMSystem(t *testing.T) {
+	assert.Equal(t, "00000000-0000-0000-0000-0000000000d1", requestctx.LLMSystemUUID.String())
+	cases := map[string]struct {
+		rc   requestctx.RequestContext
+		want bool
+	}{
+		"sentinel user id":         {requestctx.RequestContext{UserID: requestctx.LLMSystemUUID}, true},
+		"role only":                {requestctx.RequestContext{UserID: uuid.New(), Roles: []string{"llm-system"}}, true},
+		"with iam-system role too": {requestctx.RequestContext{UserID: requestctx.LLMSystemUUID, Roles: []string{"iam-system", "llm-system"}}, true},
+		"iam-system":               {requestctx.RequestContext{UserID: uuid.Nil, Roles: []string{"iam-system"}}, false},
+		"real user":                {requestctx.RequestContext{UserID: uuid.New(), Roles: []string{"tenant_admin"}}, false},
+	}
+	for name, tc := range cases {
+		assert.Equal(t, tc.want, tc.rc.IsLLMSystem(), name)
+	}
+}

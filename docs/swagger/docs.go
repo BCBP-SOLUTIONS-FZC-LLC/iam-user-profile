@@ -563,7 +563,7 @@ const docTemplate = `{
         },
         "/internal/users/{id}/llm-context": {
             "get": {
-                "description": "Returns a denormalised snapshot combining identity, availability, and LLM preference fields. Consumed by the RAG \u0026 Generation Service to build personalised system prompts.",
+                "description": "Returns a denormalised snapshot combining identity, availability, and LLM preference fields. Consumed by the RAG \u0026 Generation Service and the llm-workers Temporal workers (x-user-id and x-tenant-roles: llm-system) to build personalised system prompts. The subject is the path id, never the caller. Never 404 for a missing user record: a defaults-populated context is returned.",
                 "produces": [
                     "application/json"
                 ],
@@ -595,7 +595,7 @@ const docTemplate = `{
                         }
                     },
                     "403": {
-                        "description": "caller lacks the iam-system role",
+                        "description": "caller lacks the iam-system or llm-system role",
                         "schema": {
                             "$ref": "#/definitions/http.ProblemDetails"
                         }
@@ -608,6 +608,12 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/http.ProblemDetails"
+                        }
+                    },
+                    "503": {
+                        "description": "database unavailable or request deadline exceeded",
                         "schema": {
                             "$ref": "#/definitions/http.ProblemDetails"
                         }
