@@ -108,7 +108,8 @@ iam-user-profile/
 │               └── standard_test.go       # TestStandard_LibrariesShareRegistryCollectors — production registration order, no library collector refused, obsregistry.Validate; METRICS_SCRAPE_OUT writes the scrape metricslint uses
 ├── pkg/
 │   ├── requestctx/
-│   │   └── context.go                 # typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}, IsAdmin()
+│   │   ├── context.go                 # typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}, IsAdmin()
+│   │   └── principals.go              # reserved principals: iam-system, llm-system (LLMSystemUUID …00d1), IsLLMSystem() (rev 0.76)
 │   └── txcontext/
 │       └── txcontext.go               # WithTx(ctx, pgcommon.Tx) + TxFromContext(ctx) — neutral context carrier for the active DB transaction; allows postgres adapter (writer) and eventbus adapter (enqueuer) to share the same pgcommon.Tx without importing each other (go-arch-lint: adapters_outbound members may not depend on each other)
 ├── docs/
@@ -136,12 +137,12 @@ iam-user-profile/
 │   ├── merge_coverage.py              # merges per-suite coverage profiles for the CI gate
 │   └── validate-metrics.sh            # legacy metric-naming check — not wired into make or CI (superseded by .github/scripts/check-metric-naming.sh)
 ├── deploy/
-│   ├── helm/                          # Helm chart + values.yaml
+│   ├── helm/                          # Helm chart + values.yaml, values-{dev,staging,prod}.yaml (per-env overrides)
 │   │   └── templates/
 │   │       ├── _helpers.tpl           # incl. iam-user-profile.metricsService (= APP_NAME) — the `service` label alert rules filter on, never the release fullname; validateProdValues (prod/staging render guard)
 │   │       ├── deployment.yaml  service.yaml  serviceaccount.yaml  secret.yaml  pdb.yaml  NOTES.txt
 │   │       ├── hpa.yaml               # CPU + memory; optional Pods RPS metric when autoscaling.targetRPSPerReplica > 0 (needs prometheus-adapter — no fallback, an unavailable metric blocks scale-down)
-│   │       ├── networkpolicy.yaml     # gateway + Prometheus ingress, networkPolicy.internalCallers allow-list (never podSelector {}), egress incl. httpEgressPorts
+│   │       ├── networkpolicy.yaml     # gateway + Prometheus ingress, networkPolicy.internalCallers allow-list (never podSelector {}), llmWorkersCaller peer (fails on empty selector), egress incl. httpEgressPorts
 │   │       ├── prometheusrule.yaml    # 18 alert rules (also in deploy/monitoring/app-alerts.yml)
 │   │       ├── servicemonitor.yaml    # scrapes the metrics port; honorLabels keeps the app's `service` label
 │   │       ├── httproute.yaml         # Gateway API HTTPRoute (ingress.type: HTTPRoute — Envoy Gateway); ingress.blockedPathPrefixes (/api/v1/internal) matched with no backend

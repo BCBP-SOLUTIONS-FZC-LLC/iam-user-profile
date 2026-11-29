@@ -83,14 +83,14 @@ Base path: `/api/v1` · Developer tools (outside `prod`, or `DOCS_ENABLED=true` 
 
 ### Internal (service-to-service only — requires `iam-system` role)
 
-Reachable only from the in-cluster callers admitted by the Helm `networkPolicy.internalCallers` allow-list (the gateway route blocks `/api/v1/internal`), and every route also checks the `iam-system` role.
+Reachable only from the in-cluster callers admitted by the Helm `networkPolicy.internalCallers` allow-list and the `llmWorkersCaller` peer (the gateway route blocks `/api/v1/internal`), and every route also checks the `iam-system` role — except `GET /internal/users/:id/llm-context`, which also accepts the `llm-system` principal (llm-workers, LLD rev 0.76). `llm-system` is refused (`403`) on every other route, internal or user-facing.
 
 | Method | Path | Description |
 |--------|------|-------------|
 | `POST` | `/internal/users` | Provision / upsert profile (triggered by Keycloak) |
 | `PATCH` | `/internal/users/:id` | Sync identity fields from Keycloak update event |
 | `DELETE` | `/internal/users/:id` | Soft-delete + GDPR PII erasure |
-| `GET` | `/internal/users/:id/llm-context` | Composed LLM context snapshot (consumed by RAG service) |
+| `GET` | `/internal/users/:id/llm-context` | Composed LLM context snapshot (consumed by the RAG service and the llm-workers; `iam-system` or `llm-system`) |
 | `GET` | `/internal/users/:id/signature` | Presigned GET URL (consumed by Approver service) |
 | `PUT` | `/internal/users/:id/availability` | Admin/system availability override |
 | `DELETE` | `/internal/users/:id/availability/delegate` | Clear the delegate pointer (status/window kept); optional `?delegate_user_id=` clears only if the pointer still names that delegate — mismatch is `204` with no write; absent → unconditional clear. `204`, idempotent |
@@ -241,6 +241,7 @@ Read endpoints (`GET /users/:id`, `POST /users:batch`, `GET /users/:id/availabil
 | Caller | Endpoints used | Purpose |
 |---|---|---|
 | **RAG & Generation Service** | `GET /internal/users/:id/llm-context` | Fetch personalised LLM context (model, tone, templates, context docs) for system-prompt assembly |
+| **LLM Workers** (`llm-workers` namespace, ServiceAccount `llm-workers`, pod label `app.kubernetes.io/name: llm-workers`) | `GET /internal/users/:id/llm-context` only | Temporal workers with no user request read the principal's prompt layer 3 before each section, as `x-user-id: llm-system`, `x-tenant-roles: llm-system`, `x-tenant-id: <target tenant>`. Admitted by `llmWorkersCaller` (NetworkPolicy, API port) and `llmSystemAllowedRoutes` (app layer; `403` elsewhere) |
 | **Approver Service** | `GET /internal/users/:id/signature` | Fetch presigned S3 URL to render the user's signature in approval documents |
 | **Delegation Service** | `GET /users/:id/availability`, `PUT /internal/users/:id/availability`, `DELETE /internal/users/:id/availability/delegate?delegate_user_id=` | OOO pre-flight check; set delegator to OOO with delegate pointer; clear delegate pointer on delegation end (conditional on the ended delegate) |
 | **Event Consumer** (`iam-event-consumer`) | `POST /internal/users`, `PATCH /internal/users/:id`, `DELETE /internal/users/:id` | Keycloak webhook bridge — provisions, patches, and soft-deletes user rows based on Keycloak events (`REGISTER`, `USER-UPDATE`, `USER-DELETE`) |
@@ -289,6 +290,7 @@ Every caller must:
 1. Run in-cluster **and be listed in the chart's `networkPolicy.internalCallers`** allow-list (defaults: `iam-event-consumer`, `iam-delegation`, `iam-org-membership` — add the RAG and Approver services when they call the internal routes). The public gateway never routes `/internal/*`.
 2. Forward `x-user-id`, `x-tenant-id`, and `x-tenant-roles` headers — populated by your own middleware from the incoming request context.
 3. Add `x-tenant-roles: iam-system` **only** on `/internal/*` calls. Any pod the NetworkPolicy admits can claim it, which is why the allow-list must stay limited to the real internal callers.
+4. **Exception — LLM Workers:** they send `x-user-id: llm-system` and `x-tenant-roles: llm-system` (never `iam-system`) with the target tenant's `x-tenant-id`, are admitted by the separate `llmWorkersCaller` NetworkPolicy peer, and may call only `GET /internal/users/:id/llm-context`. The subject is the path `:id`.
 
 ### 2. HTTP client setup
 
@@ -395,6 +397,15 @@ GET /api/v1/internal/users/:id/llm-context
 x-user-id:       <system UUID>
 x-tenant-id:     <tenant UUID>
 x-tenant-roles:  iam-system
+```
+
+The llm-workers send instead (LLD rev 0.76; any other route answers them `403`):
+
+```bash
+GET /api/v1/internal/users/:id/llm-context
+x-user-id:       llm-system
+x-tenant-id:     <target tenant UUID>
+x-tenant-roles:  llm-system
 ```
 
 ```json
@@ -1162,10 +1173,10 @@ See Step 2b above — floci-ui at **http://localhost:4503** is the visual resour
 | **Graceful shutdown** | `terminationGracePeriodSeconds: 85` = `preStopSleepSeconds` (5 s, lets the gateway drop the pod first) + HTTP drain (30 s) + outbox drain (`OUTBOX_DRAIN_TIMEOUT` 30 s) + SQS drain (`SQS_DRAIN_TIMEOUT` 10 s, both consumers in parallel) + pool drain (5 s) + 5 s buffer — the steps run in sequence, so raise the grace period with any of them |
 | **Scheduling / rollout** | `topologySpreadConstraints` (hostname skew ≤ 1, zone best-effort) instead of hard anti-affinity, so the HPA can scale past the node count; rollouts surge (`maxSurge: 1`, `maxUnavailable: 0`) |
 | **Gateway** | `ingress.blockedPathPrefixes` (default `/api/v1/internal`) are matched with no backend — internal routes are not reachable through the public gateway; identity headers are not in the CORS allow-list (the gateway's authentication sets them) |
-| **Network policy** | `networkPolicy.enabled` (default on): API ingress only from the gateway namespace/pods and from **`networkPolicy.internalCallers`** — an explicit allow-list of in-cluster peers (`podSelector`/`namespaceSelector` matchLabels; defaults `iam-event-consumer`, `iam-delegation`, `iam-org-membership`; `[]` admits none). Any admitted pod can claim `iam-system`, so list only real internal callers. `/metrics` only from the monitoring namespace. The reconciler pods get their own NetworkPolicy (`<fullname>-reconciler`: no ingress, same egress as the server) |
+| **Network policy** | `networkPolicy.enabled` (default on): API ingress only from the gateway namespace/pods and from **`networkPolicy.internalCallers`** — an explicit allow-list of in-cluster peers (`podSelector`/`namespaceSelector` matchLabels; defaults `iam-event-consumer`, `iam-delegation`, `iam-org-membership`, plus placeholder `rag-generation`/`ai` and `tender-service`/`workflow` entries to verify per environment; `[]` admits none), and from **`llmWorkersCaller`** (default on: pods labelled `app.kubernetes.io/name: llm-workers` in namespace `llm-workers`; the chart fails on an empty `podSelector` or `namespaceSelector`). Any admitted pod can claim `iam-system`, so list only real internal callers. `/metrics` only from the monitoring namespace. The reconciler pods get their own NetworkPolicy (`<fullname>-reconciler`: no ingress, same egress as the server) |
 | **Autoscaling** | HPA 3–10 replicas on CPU (70 %) and memory (75 %). The RPS metric is opt-in — `autoscaling.targetRPSPerReplica` defaults to `0` (off); enable it only after prometheus-adapter serves `platform_http_requests_per_second` ([`deploy/monitoring/README.md`](deploy/monitoring/README.md)) — an HPA with an unavailable metric never scales down |
 | **Prod guard** | In `prod`/`staging` the chart refuses to render without `env.GLUE_REGISTRY_NAME`, `env.RAG_SERVICE_URL` (the pod would crash-loop), `env.SQS_QUEUE_URL`, `env.DELEGATION_EVENTS_QUEUE_URL` (a blank one idles a consumer silently) and, when `signatureErasure.enabled`, `env.PROMETHEUS_PUSHGATEWAY_URL` |
-| **Release deploy** | `release.yml` needs the `HELM_EXISTING_SECRET` repository/environment variable (the Secret name) and takes an optional `HELM_VALUES_FILE` (the environment's values file) |
+| **Release deploy** | `release.yml` needs the `HELM_EXISTING_SECRET` repository/environment variable (the Secret name) and takes an optional `HELM_VALUES_FILE` (the environment's values file — `deploy/helm/values-{dev,staging,prod}.yaml`; staging and prod still need the render-required URLs filled in) |
 | **Migrations / rollback** | Migrations run at pod start (today a single `000001_schema`, see *Database migrations*); once deployed, new ones must be **expand/contract**: old and new pods share the schema during a rollout, and after `helm rollback` the older image continues on the newer schema (logged as a warning) instead of crash-looping |
 
 Startup failures are deliberate for misconfiguration — the panic or log line names the variable:
@@ -1211,7 +1222,7 @@ Everything goes through the platform libraries and follows the Enterprise Platfo
 | **PII / GDPR** | `DELETE /internal/users/:id` scrubs all PII fields (email, name, phone, credentials) with anonymous placeholders before soft-deleting. Signature keys are queued for async S3 deletion. |
 | **Username normalisation** | Usernames are normalised to lowercase on ingest from the IdP. The service validator (`ValidateUsername`) enforces `[a-z0-9_-]{3,64}` after normalisation. |
 | **Credentials** | Credential values are stored as a comma-separated list with a restricted character set (`[a-zA-Z0-9\-/(). ]`). Values containing `@`, `+`, or control characters are rejected at the API layer. |
-| **Internal endpoints** | `/internal/*` routes require the `iam-system` role, but that role is just a header — the real control is the network: the gateway does not route `/api/v1/internal`, and the chart's NetworkPolicy admits direct pod traffic only from `networkPolicy.internalCallers`. Keep that allow-list to the actual internal callers. |
+| **Internal endpoints** | `/internal/*` routes require the `iam-system` role, but that role is just a header — the real control is the network: the gateway does not route `/api/v1/internal`, and the chart's NetworkPolicy admits direct pod traffic only from `networkPolicy.internalCallers` and `llmWorkersCaller`. Keep that allow-list to the actual internal callers. The `llm-system` principal is held to `GET /internal/users/:id/llm-context` by `llmSystemAllowedRoutes` (`403` elsewhere). |
 | **Postgres TLS** | In `prod`/`staging` every Postgres DSN (`DATABASE_URL`, `MIGRATION_DATABASE_URL`, `SYSTEM_DATABASE_URL`) and `PG_SSLMODE` must require TLS (`require`/`verify-ca`/`verify-full`); otherwise startup aborts. |
 | **Valkey TLS** | `VALKEY_URL` must use `rediss://` (TLS) scheme in `prod` and `staging` (`APP_ENV`) environments. The service fails to start if a plaintext URL is detected in those environments. |
 | **Developer tools auth** | When `APP_ENV=prod`, `/swagger` and `/asyncapi` are served only with `DOCS_ENABLED=true`, and then require `Authorization: Bearer <DOCS_AUTH_TOKEN>` (constant-time compare); a wrong or missing token is a `401 UNAUTHORIZED` problem. Without a token they fail closed (`404 NOT_FOUND` problem, startup warning). |

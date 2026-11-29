@@ -356,23 +356,55 @@ networkPolicy:
         app.kubernetes.io/name: iam-delegation       # OOO availability + delegate pointer
     - podSelector:
         app.kubernetes.io/name: iam-org-membership   # internal user lookups
-  # ── REQUIRED: verify labels/namespaces match your actual deployment ────────
-  # These entries are active defaults. Override per environment via --set-json
-  # or a per-environment values file if the real pod selector or namespace
-  # differs from the placeholder below. Leaving an entry with wrong labels is
-  # equivalent to having no entry — the NetworkPolicy will silently drop calls.
-  - podSelector:
-      app.kubernetes.io/name: rag-generation       # GET /internal/users/:id/llm-context
-    namespaceSelector:
-      kubernetes.io/metadata.name: ai              # ← verify/override per env
-  - podSelector:
-      app.kubernetes.io/name: tender-service        # GET /internal/users/:id/signature (Tender Service; HLD §12.8 step 4)
-    namespaceSelector:
-      kubernetes.io/metadata.name: workflow         # ← verify/override per env
+    # ── REQUIRED: verify labels/namespaces match your actual deployment ──────
+    # These entries are active defaults. Override per environment via --set-json
+    # or a per-environment values file if the real pod selector or namespace
+    # differs from the placeholder below. Leaving an entry with wrong labels is
+    # equivalent to having no entry — the NetworkPolicy will silently drop calls.
+    # (Indented under internalCallers in rev 0.76: at the outer indent they
+    # made values.yaml unparseable and the chart could not render at all.)
+    - podSelector:
+        app.kubernetes.io/name: rag-generation       # GET /internal/users/:id/llm-context
+      namespaceSelector:
+        kubernetes.io/metadata.name: ai              # ← verify/override per env
+    - podSelector:
+        app.kubernetes.io/name: tender-service        # GET /internal/users/:id/signature (Tender Service; HLD §12.8 step 4)
+      namespaceSelector:
+        kubernetes.io/metadata.name: workflow         # ← verify/override per env
   # Extra ingress rules (raw NetworkPolicy ingress spec entries).
   additionalIngressRules: []
   # Extra egress rules (raw NetworkPolicy egress spec entries).
   additionalEgressRules: []
+
+# LLM Workers (llm-workers namespace, LLD rev 0.76) — GET
+# /api/v1/internal/users/:id/llm-context (#13) only. The Temporal workers (six
+# Deployments, one per task queue) have no user request, so before each
+# section they read the principal's llm-context as the llm-system principal
+# (x-user-id and x-tenant-roles: llm-system, x-tenant-id: target tenant).
+# Admitted per pod, never per namespace, so nothing else placed in
+# llm-workers (Temporal UI, debug pods, jobs) reaches the API port:
+#   - NetworkPolicy: only pods matching podSelector in the namespaceSelector
+#     namespace, API port only. podSelector is required — an empty selector
+#     would admit the whole namespace, so the chart fails instead.
+#   - No Istio AuthorizationPolicy in this chart: the NetworkPolicy is the only
+#     network gate (L4, no path or method restriction).
+#   - App layer: llmSystemAllowedRoutes (middleware.go) limits the llm-system
+#     principal to GET llm-context; every other route answers 403.
+# Contract for the LLM team (their chart): every worker Deployment runs as
+# ServiceAccount llm-workers and carries the pod label
+# app.kubernetes.io/name: llm-workers (queues told apart by
+# app.kubernetes.io/component).
+# Enabled by default like the other cross-namespace callers in
+# networkPolicy.internalCallers: this chart has no per-environment values
+# files, so dev/staging/prod all take this value (set false via
+# HELM_VALUES_FILE or --set to turn it off for one environment).
+llmWorkersCaller:
+  enabled: false   # base default; set true in values-{dev,staging,prod}.yaml (as Org & Membership and Tender ACL)
+  serviceAccountName: llm-workers   # documentation of the contract; NetworkPolicy matches labels, not SAs
+  namespaceSelector:
+    kubernetes.io/metadata.name: llm-workers
+  podSelector:
+    app.kubernetes.io/name: llm-workers
 
 # ServiceMonitor — requires kube-prometheus-stack (monitoring.coreos.com/v1 CRD).
 # Enable to have Prometheus auto-discover and scrape /metrics.
