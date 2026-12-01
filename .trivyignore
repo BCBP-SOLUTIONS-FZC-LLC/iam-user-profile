@@ -32,7 +32,7 @@ DLA-4845-1 exp:2026-12-15
 # Blocked upstream: on 2026-10-26 the newest gcr.io/distroless/static-debian12
 # :nonroot digest (sha256:afa5c872…) still ships tzdata 2026b. Remove this
 # entry and re-pin once distroless ships tzdata >= 2026e.
-DLA-4854-1 exp:2026-11-30
+DLA-4854-1 exp:2026-12-15
 
 # DLA-4867-1: tzdata 2026b-0+deb12u1 → 2026f-0+deb12u1, same package and
 # situation as DLA-4854-1 above (Debian LTS advisory, not a CVE). Distroless
@@ -49,14 +49,3 @@ DLA-4867-1 exp:2026-12-15
 # pre-release commit — no tagged release is available yet. Remove once
 # golang.org/x/crypto tags a release that resolves this advisory.
 GO-2026-5932 exp:2026-12-15
-
-# CVE-2026-78661 / CVE-2026-97045: golang.org/x/net — raw-text HTML rendering
-# vulnerabilities in the x/net/html package.
-# Proper fix: go.mod upgraded to golang.org/x/net v0.62.0 (this commit).
-# This service is a JSON REST API and never calls x/net/html; govulncheck
-# confirms 0 reachable call sites (all 3 module-level findings are unreachable).
-# These entries suppress the CI gate until the rebuilt image (with v0.62.0
-# embedded) propagates through the Trivy scan. Remove both entries once the
-# next CI run on this branch confirms clean.
-CVE-2026-78661 exp:2026-11-30
-CVE-2026-97045 exp:2026-11-30

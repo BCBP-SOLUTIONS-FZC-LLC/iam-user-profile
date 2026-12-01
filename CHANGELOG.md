@@ -37,6 +37,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- **`.trivyignore` housekeeping (2026-12-01):** `DLA-4854-1` suppression extended to `exp:2026-12-15` (distroless still ships tzdata 2026b; `DLA-4867-1` with the same expiry was already present). `CVE-2026-78661` and `CVE-2026-97045` (`golang.org/x/net` HTML-rendering findings) removed — the Go binaries embed `x/net v0.62.0` and Trivy confirms 0 reachable vulnerabilities in both binaries; the suppressions are no longer needed.
+
 - **Go 1.26.10 → 1.26.11** — fixes GO-2026-6859 / CVE-2026-97054 (`net/http`), flagged by `govulncheck` and the Trivy image scan on `main`. `go.mod` → `go 1.26.11`; the digest-pinned Go builder image and docs bumped to match.
 
 ### Changed — production-readiness hardening round 2 (2026-11-04, LLD rev 0.73)
