@@ -363,9 +363,9 @@ networkPolicy:
     # (Indented under internalCallers in rev 0.76: at the outer indent they
     # made values.yaml unparseable and the chart could not render at all.)
     - podSelector:
-        app.kubernetes.io/name: rag-generation       # GET /internal/users/:id/llm-context
+        app.kubernetes.io/name: llm-retrieval-generation   # GET /internal/users/:id/llm-context
       namespaceSelector:
-        kubernetes.io/metadata.name: ai              # ← verify/override per env
+        kubernetes.io/metadata.name: tender-app            # shares ns with Tender Service (IAM-1)
     - podSelector:
         app.kubernetes.io/name: tender-service        # GET /internal/users/:id/signature (Tender Service; HLD §12.8 step 4; namespace confirmed IAM-1 2026-11-27)
       namespaceSelector:
