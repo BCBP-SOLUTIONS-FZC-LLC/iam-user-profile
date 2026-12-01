@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed (2026-12-01 — llm-retrieval-generation network admission corrected)
+
+- **`networkPolicy.internalCallers` placeholder corrected: `app.kubernetes.io/name: rag-generation` in namespace `ai` → `app.kubernetes.io/name: llm-retrieval-generation` in namespace `tender-app`.** The old names were never valid — the LLM API pods run in `tender-app` as `llm-retrieval-generation` (IAM-1 2026-12-01). Without this fix, the LLM API's calls to `GET /api/v1/internal/users/:id/llm-context` would have been dropped at L4. No code, schema, event or metric change.
+
 ### Added
 
 - **LLM Workers admitted to `GET /api/v1/internal/users/:id/llm-context` and nothing else (LLD rev 0.76):** the `llm-workers` Temporal workers call it as the `llm-system` principal (`x-user-id: llm-system`, `x-tenant-roles: llm-system`, `x-tenant-id: <target tenant>`). The GUC bridge maps `llm-system` to the sentinel `00000000-0000-0000-0000-0000000000d1` (`requestctx.LLMSystemUUID`); the internal group's new `RequireInternalCaller` admits it only on `llmSystemAllowedRoutes` (llm-context) and `iam-system` everywhere as before; `RejectLLMSystemPrincipal` returns `403` for it on the `/users` routes and `/users:batch`. Recognised by user id or role, so extra roles (`iam-system`, `tenant_admin`) never widen it. The subject stays the path `:id`; the response shape is unchanged. Helm: new `llmWorkersCaller` NetworkPolicy peer (namespace `llm-workers` AND pod label `app.kubernetes.io/name: llm-workers`, API port; off in the base `values.yaml`, on in the new `deploy/helm/values-{dev,staging,prod}.yaml`, as in Org & Membership and Tender ACL; the render fails on an empty selector). The chart has no Istio AuthorizationPolicy, so the app-layer allow-list is what limits the workers to that route. Swagger: llm-context description, `403` text and a `503` response.
