@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed (2026-12-01 — llm-retrieval-generation network admission corrected)
+
+- **`networkPolicy.internalCallers` placeholder corrected: `app.kubernetes.io/name: rag-generation` in namespace `ai` → `app.kubernetes.io/name: llm-retrieval-generation` in namespace `tender-app`.** The old names were never valid — the LLM API pods run in `tender-app` as `llm-retrieval-generation` (IAM-1 2026-12-01). Without this fix, the LLM API's calls to `GET /api/v1/internal/users/:id/llm-context` would have been dropped at L4. No code, schema, event or metric change.
+
 ### Added
 
 - **LLM Workers admitted to `GET /api/v1/internal/users/:id/llm-context` and nothing else (LLD rev 0.76):** the `llm-workers` Temporal workers call it as the `llm-system` principal (`x-user-id: llm-system`, `x-tenant-roles: llm-system`, `x-tenant-id: <target tenant>`). The GUC bridge maps `llm-system` to the sentinel `00000000-0000-0000-0000-0000000000d1` (`requestctx.LLMSystemUUID`); the internal group's new `RequireInternalCaller` admits it only on `llmSystemAllowedRoutes` (llm-context) and `iam-system` everywhere as before; `RejectLLMSystemPrincipal` returns `403` for it on the `/users` routes and `/users:batch`. Recognised by user id or role, so extra roles (`iam-system`, `tenant_admin`) never widen it. The subject stays the path `:id`; the response shape is unchanged. Helm: new `llmWorkersCaller` NetworkPolicy peer (namespace `llm-workers` AND pod label `app.kubernetes.io/name: llm-workers`, API port; off in the base `values.yaml`, on in the new `deploy/helm/values-{dev,staging,prod}.yaml`, as in Org & Membership and Tender ACL; the render fails on an empty selector). The chart has no Istio AuthorizationPolicy, so the app-layer allow-list is what limits the workers to that route. Swagger: llm-context description, `403` text and a `503` response.
@@ -18,12 +22,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Helm: Tender Service NetworkPolicy namespace confirmed (`tender-app`):** the `internalCallers` entry for `tender-service` (GET `/internal/users/:id/signature`, HLD §12.8 step 4) now hardcodes `namespaceSelector: kubernetes.io/metadata.name: tender-app`, replacing the placeholder `workflow` value that would have blocked inbound requests on first deploy. The stale "Tender / Approver workflow" placeholder comment is removed (the active entry in `internalCallers` supersedes it). Namespace confirmed via IAM-1 / Tender Service reply 2026-11-27.
+
 - **Helm chart did not render:** the `rag-generation` and `tender-service` `networkPolicy.internalCallers` entries added in #73 were indented as siblings of `internalCallers`, which made `values.yaml` invalid YAML (`helm lint`: "did not find expected key"); every `helm template`/`helm upgrade` failed. They are now items of `internalCallers`.
 - **iam-delegation contract (delegate pointer):** `DELETE /internal/users/:id/availability/delegate` takes `?delegate_user_id=` (primary) and accepts `?delegate_id=` again as a deprecated alias — the name iam-delegation still sends; #73 had silently renamed it, making every clear unconditional. The clear is conditional on a matching delegate (mismatch → `204`, no write, no event); neither name → unconditional clear. `PUT /users/:id/availability` and `PUT /internal/users/:id/availability` accept body key `delegate_id` as a deprecated alias of `delegate_user_id` (it was rejected with 400). Both aliases stay until iam-delegation sends `delegate_user_id`. Both names with different values → `400 VALIDATION_FAILED`.
 - **First-login 404 under concurrent first loads:** a request that loses the `provision:lock` race now re-reads the user up to 5 times, 100 ms apart (at most 400 ms, only on that path), instead of a single immediate read that ran before the winner committed — live, 38 of 50 concurrent first GETs returned 404 before, 0 after. Still `404` if the row never appears or the request is cancelled. A failed lock release is now logged instead of ignored.
 - **Database down returned 500 instead of 503:** a refused/unreachable Postgres or PgBouncer connection (pgx `ConnectError` wrapping `*net.OpError`, no SQLSTATE) is now classified as unavailable → `503 DEPENDENCY_UNAVAILABLE`. **Known limitation:** the first requests after an outage that reuse stale pooled connections (up to the pool size per pod — `PG_MAX_CONNS` 10 locally, 15 in Helm — because pgx skips the liveness ping for connections idle ≤ 1 s) get pgx's `conn closed` error, which carries no SQLSTATE or network type, and still return `500 INTERNAL_ERROR` until platform-pgcommon classifies it (tracked, cross-service).
 
 ### Changed
+
+- **`floci-ui` v0.5.0 → v0.9.0 (local dev):** `docker-compose.yml` and the README prerequisites table now reference `floci/floci-ui:0.9.0`. No impact on production; the UI console for the local floci stack only.
 
 - **`delegate_user_id` everywhere:** migration `000002_rename_delegate_user_id` renames `user_availability.delegate_id` to `delegate_user_id` (`idx_user_avail_delegate` keeps its name and follows the column; down migration reverses it), and the Go names are now `DelegateUserID`. The `DelegationEnded` consumer reads `delegate_user_id` and falls back to `delegate_id` (the name iam-delegation still sends); if both differ, `delegate_user_id` wins with a warning; with neither, the clear stays unconditional. The `up:user` Valkey cache keeps the JSON key `DelegateID` for `domain.Availability` on purpose, so entries written before and after the rename stay readable during a rolling deploy. Wire names are unchanged (`delegate_user_id`, plus the deprecated `delegate_id` aliases).
 
@@ -32,6 +40,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **LLD rev 0.74 / README aligned with the code:** two-layer validation (binding `400` / service rules `422`, both `VALIDATION_FAILED`); `INVALID_TIMEZONE`, `INVALID_LOCALE` and `INVALID_VERSION` marked as defined but never returned by the HTTP API (e.g. `locale:""` is `400 VALIDATION_FAILED`); the §17 example and README validation body now show the real RFC 9457 shape; 503 scope and its stale-pooled-connection limitation (up to pool size per pod); hard-coded 180-day OOO cap; empty internal `status` = not provided; override flags set implicitly only for federated users; first-login re-read retry; `delegate_user_id` / `delegate_id` names. Swagger: `delegate_user_id` is the primary DELETE query name; `PATCH /users/:id` 400/409/422 descriptions name the real error codes.
 
 ### Security
+
+- **`.trivyignore` housekeeping (2026-12-01):** `DLA-4854-1` suppression extended to `exp:2026-12-15` (distroless still ships tzdata 2026b; `DLA-4867-1` with the same expiry was already present). `CVE-2026-78661` and `CVE-2026-97045` (`golang.org/x/net` HTML-rendering findings) removed — the Go binaries embed `x/net v0.62.0` and Trivy confirms 0 reachable vulnerabilities in both binaries; the suppressions are no longer needed.
 
 - **Go 1.26.10 → 1.26.11** — fixes GO-2026-6859 / CVE-2026-97054 (`net/http`), flagged by `govulncheck` and the Trivy image scan on `main`. `go.mod` → `go 1.26.11`; the digest-pinned Go builder image and docs bumped to match.
 

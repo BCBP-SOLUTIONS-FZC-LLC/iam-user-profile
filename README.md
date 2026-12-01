@@ -1288,7 +1288,7 @@ The Helm CronJob template runs the same image with a `command: ["/reconciler"]` 
 | `pgbouncer` | `edoburu/pgbouncer` | `5433 → 5432` | Connection pooler (transaction mode) — app connects here |
 | `redis` | `valkey/valkey:8-alpine` | `6379` | Cache (Valkey is Redis-compatible) |
 | `floci` | `floci/floci:2.1.0-compat` | `4566` | S3, SNS, SQS, Glue Schema Registry — real `GlueCodec` locally, no Pro tier needed; `FLOCI_INIT_HOOKS_TIMEOUT_SECONDS=180` so `init-floci.sh` can finish |
-| `floci-ui` | `floci/floci-ui:0.5.0` | `4503 → 4500` | Web console for `floci` — http://localhost:4503 |
+| `floci-ui` | `floci/floci-ui:0.9.0` | `4503 → 4500` | Web console for `floci` — http://localhost:4503 |
 
 > **floci vs LocalStack:** floci is an open-source (MIT), always-free drop-in LocalStack replacement. Unlike LocalStack Community, it includes Glue Schema Registry in its free tier, so `GLUE_REGISTRY_NAME=iam-events` is the `.env-example` default and the service runs with the real `GlueCodec` wire format locally out of the box — no Pro licence or auth token needed. Set `GLUE_REGISTRY_NAME=""` to fall back to `NoopCodec` (plain JSON, no wire-format header) instead.
 
