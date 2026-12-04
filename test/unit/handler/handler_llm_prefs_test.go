@@ -1045,6 +1045,52 @@ func TestGetLLMContext_UserNotFound_ReturnsDefaultsAsOK(t *testing.T) {
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	assert.Equal(t, missingID.String(), body["user_id"])
+	assert.Equal(t, false, body["deleted"], "missing user is not reported as deleted")
+}
+
+// GetLLMContext — a soft-deleted user is returned scrubbed with deleted=true.
+func TestGetLLMContext_SoftDeletedUser_ReturnsDeletedTrue(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	u.DisplayName = "Deleted user"
+	u.Status = domain.UserStatusDeleted
+	repo.users[userID] = u
+
+	r, h := makeLLMCtxRouter(repo)
+	r.Use(withRC(uuid.Nil, tenantID, "iam-system"))
+	r.GET("/internal/users/:id/llm-context", h.GetLLMContext)
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+		"/internal/users/"+userID.String()+"/llm-context", nil)
+	w := doRequest(r, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	var body map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
+	assert.Equal(t, true, body["deleted"])
+}
+
+// GetLLMContext — a live user reports deleted=false.
+func TestGetLLMContext_ActiveUser_ReturnsDeletedFalse(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+
+	r, h := makeLLMCtxRouter(repo)
+	r.Use(withRC(uuid.Nil, tenantID, "iam-system"))
+	r.GET("/internal/users/:id/llm-context", h.GetLLMContext)
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+		"/internal/users/"+userID.String()+"/llm-context", nil)
+	w := doRequest(r, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	var body map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
+	assert.Equal(t, false, body["deleted"])
 }
 
 // HDL-UA-37: GetLLMContext — missing RequestContext returns 401.
@@ -1087,7 +1133,7 @@ func TestGetLLMContext_ResponseShape(t *testing.T) {
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
 	// LLD §5.4 (13): expected keys — tenant_id and availability_status removed.
 	for _, key := range []string{"user_id", "display_name", "job_title",
-		"timezone", "locale", "templates", "context_documents"} {
+		"timezone", "locale", "templates", "context_documents", "deleted"} {
 		assert.Contains(t, body, key, "expected key %q in LLM context response", key)
 	}
 	assert.NotContains(t, body, "tenant_id")

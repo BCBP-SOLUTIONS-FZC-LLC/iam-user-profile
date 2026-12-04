@@ -418,11 +418,12 @@ x-tenant-roles:  llm-system
   "preferred_model":     "claude-opus-4-7",
   "writing_tone":        "technical",
   "templates":           ["Summarise in 3 bullets:", "Draft a reply:"],
-  "context_documents":   ["s3://docs/glossary.pdf"]
+  "context_documents":   ["s3://docs/glossary.pdf"],
+  "deleted":             false
 }
 ```
 
-The field set is the exact contract from LLD §5.4 (13): `tenant_id` is intentionally omitted (the caller already scopes by `x-tenant-id`), and `availability_status` is no longer part of the LLM context — consumers who need it should call `GET /users/:id/availability` instead.
+The field set is the exact contract from LLD §5.4 (13): `tenant_id` is intentionally omitted (the caller already scopes by `x-tenant-id`), and `availability_status` is no longer part of the LLM context — consumers who need it should call `GET /users/:id/availability` instead. `deleted` is `true` for a GDPR soft-deleted user (the other fields are then scrubbed placeholders such as `display_name: "Deleted user"` — callers must not put them in a prompt); a missing or other-tenant user still returns `200` with defaults and `deleted: false`.
 
 **Caching:** This endpoint is served from a Valkey projection key (`up:llmctx:{tenant}:{user}`, TTL 300 s). Safe to call on every generation request without a local cache.
 

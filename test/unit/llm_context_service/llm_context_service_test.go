@@ -80,6 +80,21 @@ func TestGetLLMContext_FromDB(t *testing.T) {
 	assert.Equal(t, "Alice", lc.DisplayName)
 	assert.Equal(t, "Eng", lc.JobTitle)
 	assert.Equal(t, domain.AvailabilityAvailable, lc.AvailabilityStatus)
+	assert.False(t, lc.Deleted)
+}
+
+// A soft-deleted row is still returned (scrubbed); the Deleted flag marks it.
+func TestGetLLMContext_SoftDeletedUser_FlagsDeleted(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {ID: userID, TenantID: tenantID, DisplayName: "Deleted user",
+			Timezone: "UTC", Locale: "en-US", Status: domain.UserStatusDeleted,
+			Credentials: map[string]string{}},
+	}}
+	lc, err := newSvc(repo).GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.True(t, lc.Deleted)
 }
 
 func TestGetLLMContext_CacheHit(t *testing.T) {
@@ -283,6 +298,44 @@ func TestGetLLMContext_DefaultsWhenNoPrefsRow(t *testing.T) {
 	assert.Equal(t, "Bob", lc.DisplayName)
 	// Service must not panic or return nil — empty slices are acceptable
 	assert.NotNil(t, lc)
+}
+
+// Deleted survives the cache round trip: the second call is served from the
+// projection key and must still report deleted=true.
+func TestGetLLMContext_DeletedFlag_SurvivesCache(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := &fakeUserRepo{users: map[uuid.UUID]*domain.User{
+		userID: {ID: userID, TenantID: tenantID, DisplayName: "Deleted user",
+			Status: domain.UserStatusDeleted, Credentials: map[string]string{}},
+	}}
+	svc := newSvc(repo)
+
+	first, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	require.True(t, first.Deleted)
+
+	repo.users = map[uuid.UUID]*domain.User{} // force a cache hit on the next call
+	second, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.True(t, second.Deleted, "cached projection must keep the deleted flag")
+}
+
+// A projection cached before the flag existed has no Deleted key and must
+// decode as false (not an error, not a cache eviction).
+func TestGetLLMContext_LegacyCacheEntry_DeletedDefaultsFalse(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	cache := fixtures.NewMockCache()
+	legacy := []byte(`{"UserID":"` + userID.String() + `","DisplayName":"Alice","Templates":[],"ContextDocuments":[],"Credentials":{}}`)
+	require.NoError(t, cache.Fill(context.Background(), cache.LLMContextKey(tenantID, userID), legacy, time.Minute))
+	svc := service.NewLLMContextService(&fakeUserRepo{users: map[uuid.UUID]*domain.User{}},
+		fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(), cache)
+
+	lc, err := svc.GetLLMContext(context.Background(), tenantID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "Alice", lc.DisplayName)
+	assert.False(t, lc.Deleted)
 }
 
 // TC LC-05: Soft-deleted user is not found (fake repo simulates the real DB behaviour)

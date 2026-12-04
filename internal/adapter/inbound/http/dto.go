@@ -244,6 +244,9 @@ type LLMContextResponse struct {
 	JobTitle         string            `json:"job_title"                      example:"Staff Engineer"`
 	Locale           string            `json:"locale"                         example:"en-US"`
 	Timezone         string            `json:"timezone"                       example:"America/New_York"`
+	// Deleted is true for a GDPR soft-deleted user; the other fields are then
+	// scrubbed placeholders and must not be used to build a prompt.
+	Deleted bool `json:"deleted" example:"false"`
 }
 
 type SignatureConfirmResponse struct {
@@ -355,5 +358,6 @@ func toLLMContextResponse(lc *domain.LLMContext) LLMContextResponse {
 		JobTitle:         lc.JobTitle,
 		Locale:           lc.Locale,
 		Timezone:         lc.Timezone,
+		Deleted:          lc.Deleted,
 	}
 }
