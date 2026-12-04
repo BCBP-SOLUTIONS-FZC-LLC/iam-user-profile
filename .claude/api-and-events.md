@@ -75,7 +75,7 @@ The `error` and `code` fields carry the same value; new clients should read `err
 - Signature presign response: `expires_in_seconds` renamed to `expires_in`.
 - `PresignRequest.byte_size` is now **required** (used to bind `content-length-range` on the presigned PUT and passed through to `s3.ObjectStore.PresignPut`).
 - `GET /internal/users/:id/signature` response now includes `user_id` and `updated_at` alongside the presigned URL.
-- `GET /internal/users/:id/llm-context` response no longer includes `tenant_id` or `availability_status` (RAG & Generation Service only needs display + LLM prefs).
+- `GET /internal/users/:id/llm-context` response no longer includes `tenant_id` or `availability_status` (RAG & Generation Service only needs display + LLM prefs). It adds `deleted` (bool, `true` for soft-deleted users, whose scrubbed row is still returned).
 
 # Caching
 

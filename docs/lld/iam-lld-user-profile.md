@@ -1342,11 +1342,12 @@ Returns exactly the shape the RAG & Generation Service expects (HLD §8.7 step 2
   "display_name": "Asha Menon",
   "job_title": "Principal Engineer",
 "locale": "en-US",          // user locale only; no tenant-level locale is injected — there is no tenant default language, correspondence language is determined by the Tender (§16 B4)
-  "timezone": "Asia/Kolkata"
+  "timezone": "Asia/Kolkata",
+  "deleted": false            // true for a GDPR soft-deleted user: the row is still returned, scrubbed (display_name "Deleted user"); consumers must not render it into a prompt
 }
 ```
 
-Composed from `users` + `user_llm_preferences` in a single tenant-scoped read, cached in Valkey under `up:llmctx:{tenant}:{user}` (§6). If the user has no `user_llm_preferences` row, empty values are returned (empty `preferred_model`/`writing_tone` sentinels and empty `templates`/`context_documents` arrays); the RAG & Generation Service applies its own model/tone fallback at inference time. The endpoint never 404s for an existing user. Tenant-level locale is intentionally *not* injected here. There is no `tenants.default_locale` for the RAG & Generation Service to resolve — the locked design has no tenant-level language input; correspondence language is determined by the Tender document. This service returns only the user's own `users.locale`.
+Composed from `users` + `user_llm_preferences` in a single tenant-scoped read, cached in Valkey under `up:llmctx:{tenant}:{user}` (§6). If the user has no `user_llm_preferences` row, empty values are returned (empty `preferred_model`/`writing_tone` sentinels and empty `templates`/`context_documents` arrays); the RAG & Generation Service applies its own model/tone fallback at inference time. The endpoint never 404s for an existing user. `deleted` is `true` when `users.status = 'deleted'` (derived from the same read; no extra query) — an explicit signal so consumers need not match the `"Deleted user"` placeholder text. Tenant-level locale is intentionally *not* injected here. There is no `tenants.default_locale` for the RAG & Generation Service to resolve — the locked design has no tenant-level language input; correspondence language is determined by the Tender document. This service returns only the user's own `users.locale`.
 
 **`templates` and `context_documents`:** both are returned as arrays of **inline free text** — `templates` are prompt-template strings, `context_documents` are context snippets the user always wants included. They are not UUID references, so the RAG & Generation Service injects the strings directly into the system prompt (generation-flow step 5) with nothing to resolve or look up. User Profile stores and returns the text verbatim and does not interpret it; there is no cross-service ownership split and no dangling-reference risk.
 

@@ -89,6 +89,7 @@ func (s *LLMContextService) GetLLMContext(ctx context.Context, tenantID, userID 
 		Templates:          templates,
 		ContextDocuments:   contextDocs,
 		AvailabilityStatus: avail.Status,
+		Deleted:            user.Status == domain.UserStatusDeleted,
 	}
 
 	if raw, err := json.Marshal(lc); err == nil {

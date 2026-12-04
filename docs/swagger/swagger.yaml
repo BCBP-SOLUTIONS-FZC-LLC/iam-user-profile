@@ -131,6 +131,12 @@ definitions:
         additionalProperties:
           type: string
         type: object
+      deleted:
+        description: |-
+          Deleted is true for a GDPR soft-deleted user; the other fields are then
+          scrubbed placeholders and must not be used to build a prompt.
+        example: false
+        type: boolean
       display_name:
         example: Alice Smith
         type: string
