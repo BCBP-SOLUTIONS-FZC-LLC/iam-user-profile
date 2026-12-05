@@ -6,20 +6,12 @@ import (
 	"errors"
 	"fmt"
 
-	// otel/trace is imported solely to read the active OTel span installed by
-	// platform-gincommon's ObservabilityMiddlewares and populate
-	// events.WithTraceID / events.WithCorrelationID on outbound envelopes.
-	// platform-events v1.4.0 TraceIDFromContext reads from the *consumer*
-	// handler context (envelope-injected trace ID), not from the active span,
-	// so it is not a drop-in replacement for the publisher side.
-	// See traceEnvelopeOpts for where this import is used.
-	"go.opentelemetry.io/otel/trace"
-
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/txcontext"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/events"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2/pkg/outbox"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon"
 )
 
 // Publisher implements port.EventPublisher. It JSON-marshals the event
@@ -110,24 +102,21 @@ func (p *Publisher) Enqueue(ctx context.Context, event *domain.DomainEvent) erro
 	return nil
 }
 
-// traceEnvelopeOpts reads the active OTel span installed by platform-gincommon's
-// ObservabilityMiddlewares and returns platform-events envelope options that
-// carry the trace ID and correlation ID (span ID) so downstream services and
-// the event consumer can correlate events with originating HTTP requests.
-//
-// This is the only place in this package where the otel/trace package is used.
-// The TraceID bridges gincommon's OTel TracerProvider into platform-events'
-// envelope fields; events.TraceIDFromContext is NOT used here because it reads
-// from a consumer handler context (envelope-injected trace ID), which is empty
-// in the HTTP-handler → service → publisher call path.
+// traceEnvelopeOpts reads the active span installed by platform-gincommon's
+// ObservabilityMiddlewares via gincommon.SpanRefFromContext and returns
+// platform-events envelope options carrying the trace and correlation IDs so
+// downstream services and consumers can correlate events with originating
+// HTTP requests. events.TraceIDFromContext is NOT used here — it reads from a
+// consumer handler context (envelope-injected trace ID), which is empty in the
+// HTTP-handler → service → publisher path.
 func traceEnvelopeOpts(ctx context.Context) []events.EnvelopeOpt {
-	spanCtx := trace.SpanFromContext(ctx).SpanContext()
-	if !spanCtx.IsValid() {
+	ref, ok := gincommon.SpanRefFromContext(ctx)
+	if !ok {
 		return nil
 	}
 	return []events.EnvelopeOpt{
-		events.WithTraceID(spanCtx.TraceID().String()),
-		events.WithCorrelationID(spanCtx.SpanID().String()),
+		events.WithTraceID(ref.TraceID),
+		events.WithCorrelationID(ref.SpanID),
 	}
 }
 

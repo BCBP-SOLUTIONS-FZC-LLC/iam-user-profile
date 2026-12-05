@@ -145,11 +145,11 @@ Put steps 1+2 inside `RunInTx` using the tx-bound publisher (`port.EventPublishe
 | `rate_limited` | Request limit exceeded | 429 | Presign (10/min/user, Valkey window with per-replica fallback) or `POST /users:batch` (20 rps, burst 5 per caller per replica) |
 | `dependency_unavailable` | Required downstream is down | 503 | Database unavailable (SQLSTATE 08/53/57/58, closed pool) or too slow (statement timeout 57014, lock timeout 55P03 — `wrapConnErr`/`isDBUnavailable`), RAG allow-list not yet fetched, or a transient AWS/S3/Valkey failure on a hard-dependency path |
 
-Every error response uses the hybrid `ErrorResponse` shape (LLD §17 fields `{error, status, trace_id, request_id}` + legacy `{code, message, details}`). `code == error` always. Status mapping is enforced by `domainErrorStatus` in `internal/adapter/inbound/http/middleware.go` — any code not listed there falls through to 500.
+Every error response uses RFC 9457 `application/problem+json` via `gincommon.AbortWithProblem` (platform-gincommon). The 42 problem types are registered at startup in `internal/adapter/inbound/http/problem_types.go` via `problem.MustType`; `handleError` in `errors.go` maps `*domain.DomainError` codes to those types. Any unmapped error becomes a generic 500 `INTERNAL_ERROR` with no internal detail exposed.
 
 ---
 
-**Document version:** 0.10 (aligned with platform-gincommon v1.6.0, platform-pgcommon/v2 v2.0.0 and platform-events/v2 v2.1.0; LLD rev 0.67)
+**Document version:** 0.11 (aligned with platform-gincommon v2.9.0, platform-pgcommon/v2 v2.2.0 and platform-events/v2 v2.4.0; LLD rev 0.76; PostgreSQL 19)
 
 **Date:** October 2026
 

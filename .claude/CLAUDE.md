@@ -95,15 +95,15 @@ See [File Map](file-map.md) for the full annotated directory tree.
 
 ```go
 require (
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2  v2.3.0
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2     v2.2.1
-    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2   v2.0.2
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2  v2.9.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-events/v2     v2.4.0
+    github.com/BCBP-SOLUTIONS-FZC-LLC/platform-pgcommon/v2   v2.2.0
 )
 ```
 
-- `platform-gincommon/v2` — HTTP middleware, logging (Zap), tracing (`InitTracingWithConfig`, `NewSpanTracer` for DB query spans, `NewTracer` for S3/Glue instrumentation scopes), metrics (registry-shared `NewShared*Vec`, Tier 3 `NewCounterVec`/`NewGauge`, `MetricsHandler`), type aliases (`Tx`, `TxOptions`, `ErrNoRows`) so adapters import pgcommon not pgx, **RFC 9457 Problem Details** (`pkg/problem` — `MustType`, `NewError`, `New*Error`, `FromResponse`, `FieldError`; `pkg/gincommon` — `AbortWithProblem`, `BindingError`, `ShouldBindJSON`, `PropagateIdentityHeaders`). Import path is `/v2`: `github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon` and `.../pkg/problem`.
-- `platform-pgcommon/v2` — PostgreSQL pool (`pgx/v5` under the hood, exposed via type aliases in pgcommon), RLS GUC injection, migrations, error helpers. All postgres adapters use `pgcommon.Tx`/`pgcommon.TxOptions`/`pgcommon.ErrNoRows` — **no direct `jackc/pgx/v5` import** in any adapter or port file.
-- `platform-events/v2` — transactional outbox, SNS publisher, SQS consumers (TenantOffboarded → ScrubTenant, DelegationEnded → ClearDelegatePointer; other event types acked via `ackUnknown`), DLQ forwarding, `inbox` consumer dedup, `GlueDecodeCodec`
+- `platform-gincommon/v2` — HTTP middleware, logging (Zap), tracing (`InitTracingWithConfig`, `NewSpanTracer` for DB query spans, `NewTracer` for S3/Glue instrumentation scopes), metrics (registry-shared `NewShared*Vec`, Tier 3 `NewCounterVec`/`NewGauge`, `MetricsHandler`), type aliases (`Tx`, `TxOptions`, `ErrNoRows`) so adapters import pgcommon not pgx, **RFC 9457 Problem Details** (`pkg/problem` — `MustType`, `NewError`, `New*Error`, `FromResponse`, `FieldError`; `pkg/gincommon` — `AbortWithProblem`, `BindingError`, `ShouldBindJSON`, `StrictShouldBindJSON`, `PropagateIdentityHeaders`), **span extraction without OTel import** (`SpanRefFromContext(ctx) → SpanRef{TraceID, SpanID}` — use instead of `trace.SpanFromContext`), **Pushgateway for CronJobs** (`PushMetrics(ctx, PushConfig)` — use instead of `prometheus/push`). Import path is `/v2`: `github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon` and `.../pkg/problem`.
+- `platform-pgcommon/v2` — PostgreSQL pool (`pgx/v5` under the hood, exposed via type aliases in pgcommon), RLS GUC injection, migrations, error helpers (`IsUniqueViolation`, `IsQueryCanceled`, `IsLockNotAvailable`, `IsSystemError`, `IsPoolClosed`, `IsConnectError`, `IsUnavailable`, `IsInsufficientPrivilege`, `IsRLSViolation`), `MigrationDSNFromEnvStrict`, `ConfigFromEnvWith`. All postgres adapters use `pgcommon.Tx`/`pgcommon.TxOptions`/`pgcommon.ErrNoRows` — **no direct `jackc/pgx/v5` import** in any adapter or port file.
+- `platform-events/v2` — transactional outbox (`outbox.Enqueue`, `outbox.EnqueueOrdered`, `outbox.Runner`), SNS publisher, SQS consumers (single-message `NewSQSConsumerWithClient`; batch `NewSQSBatchConsumer` + `inbox.Store.ProcessBatch`), `GlueDecodeCodec` (inbound decode) + `GlueCodec` (outbound encode), `QueueInspector.Stats/Health`, `WithPollObserver`, `SentTimestamp` on `SourceMessage`, DLQ forwarding, `inbox` consumer dedup (TenantOffboarded → ScrubTenant, DelegationEnded → ClearDelegatePointer; other event types acked via `ackUnknown`)
 
 **Not a dependency:** `iam-keycloakclient` (User Profile never calls Keycloak Admin API).
 
