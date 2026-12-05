@@ -319,6 +319,7 @@ func main() {
 	availSvc := service.NewAvailabilityService(availRepo, userRepo, cache, outboxPublisher, txRunner).WithLogger(log)
 	prefsSvc := service.NewPreferencesService(prefsRepo, cache, txRunner, allowedModels).WithLogger(log).WithUserLock(userRepo)
 	llmCtxSvc := service.NewLLMContextService(userRepo, availRepo, prefsRepo, cache).WithLogger(log)
+	notifCtxSvc := service.NewNotificationContextService(userRepo, prefsRepo)
 	// WithTenantScrubbing wires GAP-02's TenantOffboarded → ScrubTenant path:
 	// userRepo also implements port.TenantUserLister (ListActiveUserIDs),
 	// letting ScrubTenant enumerate a tenant's users without a second
@@ -468,6 +469,7 @@ func main() {
 	llmH := httpadapter.NewLLMContextHandler(llmCtxSvc, log)
 	sigH := httpadapter.NewSignatureHandler(userSvc, objectStore, cache, log)
 	internalH := httpadapter.NewInternalHandler(provSvc, cache, log)
+	notifCtxH := httpadapter.NewNotificationContextHandler(notifCtxSvc, log)
 
 	// Rate-limiter sweep evicts idle per-user entries on a 1 h timer alongside
 	// the existing size-threshold sweep, preventing unbounded memory growth.
@@ -482,12 +484,13 @@ func main() {
 			AuthToken:   os.Getenv("DOCS_AUTH_TOKEN"),
 		},
 
-		UserHandler:         userH,
-		AvailabilityHandler: availH,
-		PreferencesHandler:  prefsH,
-		LLMContextHandler:   llmH,
-		SignatureHandler:    sigH,
-		InternalHandler:     internalH,
+		UserHandler:                userH,
+		AvailabilityHandler:        availH,
+		PreferencesHandler:         prefsH,
+		LLMContextHandler:          llmH,
+		SignatureHandler:           sigH,
+		InternalHandler:            internalH,
+		NotificationContextHandler: notifCtxH,
 
 		Postgres: pingerFunc(func(ctx context.Context) error {
 			if hs := pool.Health(ctx); !hs.Healthy {

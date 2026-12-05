@@ -8,6 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-05 — `notification-system` principal, LLD rev 0.77)
+
+- Notification presents its own **`notification-system`** principal instead of `iam-system` (least privilege and attribution; Notification's request, reply §5). `x-user-id` / `x-tenant-roles: notification-system`; the GUC bridge maps the id to `00000000-0000-0000-0000-0000000000e1`. `notificationSystemAllowedRoutes` (`middleware.go`) limits it to `POST /api/v1/internal/users:notification-context`; every other route, internal or user-facing, answers `403` (also when it adds `iam-system` or `tenant_admin`). `iam-system` keeps access to the whole internal group; `llm-system` stays refused on the notification route. New: `requestctx.NotificationSystemPrincipal`, `NotificationSystemUUID`, `IsNotificationSystem()`, `RejectNotificationSystemPrincipal()`.
+
+### Added (2026-12-05 — Notification hand-off: C-UP-2, C-UP-1, C-IAM-2)
+
+- `POST /api/v1/internal/users:notification-context` (C-UP-2): batch read for `notification-router` / `notification-dispatcher` — per user `email` (primary or null), `email_verified`, `display_name`, `locale`, `status`, active notification preferences; unknown IDs omitted; max 100 IDs; tenant-checked against `x-tenant-id`; `notification-system` (or `iam-system`); not on `llmSystemAllowedRoutes`. Helm `networkPolicy.internalCallers` admits the two callers from namespace `notification`. `email_verified` is true exactly when `email` is non-null (`user_emails.verified_at` exists; `chk_primary_must_be_verified` guarantees primaries are verified).
+- `UserProvisioned` gains optional `tenant_id` and `invited_by`; `UserUpdated` gains optional `previous_email` (only when `email` is in `changed_fields`). `POST /internal/users` accepts optional `invited_by`. Schemas stay open and additive. AsyncAPI records the `user-notification-q` fan-out row (`UserProvisioned`, `UserUpdated`, `UserStatusChanged`, `UserDeleted`).
+
+### Changed (2026-12-05)
+
+- Notification channel vocabulary is now `email`, `push`, `slack`, `teams` (C-UP-1). `sms` and `in_app` are rejected with 422 `invalid_channel`. Migration `000003` strips stored `sms`/`in_app` values (a row left empty becomes muted) and replaces the documenting `notification_channel` enum; it is one-way for the data.
+
 ### Fixed (2026-12-01 — llm-retrieval-generation network admission corrected)
 
 - **`networkPolicy.internalCallers` placeholder corrected: `app.kubernetes.io/name: rag-generation` in namespace `ai` → `app.kubernetes.io/name: llm-retrieval-generation` in namespace `tender-app`.** The old names were never valid — the LLM API pods run in `tender-app` as `llm-retrieval-generation` (IAM-1 2026-12-01). Without this fix, the LLM API's calls to `GET /api/v1/internal/users/:id/llm-context` would have been dropped at L4. No code, schema, event or metric change.

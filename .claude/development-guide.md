@@ -22,7 +22,7 @@
 
 # Extending the Service
 
-- **New endpoint:** Register it in `internal/adapter/inbound/http/router.go` (`NewRouter`; public `u` group or internal `i` group, which is `RequireInternalCaller()`-gated; add a route to `llmSystemAllowedRoutes` in `middleware.go` only if the llm-workers must call it) → handler in `adapter/inbound/http/` → service method → repository method. Per-user writes take `UserRepository.LockLive(txCtx, tenant, user, true)` as the first statement of their `RunInTx` (see `flows-and-concurrency.md`). When constructing user response DTOs, `toUserResponse(user, showPhone bool)` takes a `showPhone` parameter (LLD v10 phone gating) — pass `canSeePhone(rc, targetID)` for public endpoints (self / `tenant_admin` / `tenant_owner` only), `true` for internal handlers.
+- **New endpoint:** Register it in `internal/adapter/inbound/http/router.go` (`NewRouter`; public `u` group or internal `i` group, which is `RequireInternalCaller()`-gated; add a route to `llmSystemAllowedRoutes` / `notificationSystemAllowedRoutes` in `middleware.go` only if the llm-workers / Notification must call it) → handler in `adapter/inbound/http/` → service method → repository method. Per-user writes take `UserRepository.LockLive(txCtx, tenant, user, true)` as the first statement of their `RunInTx` (see `flows-and-concurrency.md`). When constructing user response DTOs, `toUserResponse(user, showPhone bool)` takes a `showPhone` parameter (LLD v10 phone gating) — pass `canSeePhone(rc, targetID)` for public endpoints (self / `tenant_admin` / `tenant_owner` only), `true` for internal handlers.
 - **IdP-derived patches:** `PatchIdentity` returns `PatchIdentityResult{User *domain.User, Skipped bool}`. When `Skipped=true` the service rejected the patch as stale (event_time older than `last_idp_sync_at`). Handlers must emit the `metrics.StaleIdpSyncSkipped` counter and return the current record with HTTP 200 (idempotent no-op) — do NOT surface a 4xx.
 - **Signature presign wiring:** `s3.ObjectStore.PresignPut(ctx, key, contentType, byteSize int64)` now takes an explicit `byteSize` parameter (LLD v10). Handlers must pass `req.ByteSize` (validated as required) so S3 enforces `content-length-range=byteSize,byteSize` on the presigned PUT.
 - **Signature erasure reconciler:** Do not delete S3 versions inline in the soft-delete path. Set `signature_erasure_pending=true` in the same transaction; `cmd/reconciler/` (CronJob every 5 min, invokes `signature_erasure_service.go`) will delete versions and clear the flag out-of-band.
@@ -128,7 +128,7 @@ Put steps 1+2 inside `RunInTx` using the tx-bound publisher (`port.EventPublishe
 | `invalid_timezone` | Unknown IANA timezone | 422 | `timezone` not in IANA database |
 | `invalid_locale` | Invalid BCP-47 locale tag | 422 | `locale` failed BCP-47 parsing |
 | `unknown_model` | LLM model not in allow-list | 422 | `preferred_model` not fetched from RAG & Generation Service |
-| `invalid_channel` | Notification channel not in {email, sms, in_app, push} | 422 | Notification pref validation failed |
+| `invalid_channel` | Notification channel not in {email, push, slack, teams} | 422 | Notification pref validation failed |
 | `invalid_urgency_threshold` | Urgency not in {any, normal, high, critical} | 422 | Notification pref validation failed |
 | `invalid_content_type` | Content-Type not image/png or image/jpeg | 422 | Signature upload content-type rejected (body-level) |
 | `unsupported_media_type` | Content-Type not application/json | 415 | `RequireJSONContentType` middleware — HTTP-level protocol error |

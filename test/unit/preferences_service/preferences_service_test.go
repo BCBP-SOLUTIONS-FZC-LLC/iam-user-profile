@@ -160,7 +160,7 @@ func TestReplaceNotifPrefs_Valid(t *testing.T) {
 
 	prefs := []*domain.NotificationPreference{
 		{EventType: "task.assigned", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
-		{EventType: "approval.required", Channels: []domain.NotificationChannel{domain.ChannelInApp}, UrgencyThreshold: domain.UrgencyHigh},
+		{EventType: "approval.required", Channels: []domain.NotificationChannel{domain.ChannelTeams}, UrgencyThreshold: domain.UrgencyHigh},
 	}
 	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
 	require.NoError(t, err)
@@ -200,8 +200,8 @@ func TestReplaceNotifPrefs_AllChannels(t *testing.T) {
 
 	prefs := []*domain.NotificationPreference{
 		{EventType: "a", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
-		{EventType: "b", Channels: []domain.NotificationChannel{domain.ChannelSMS}, UrgencyThreshold: domain.UrgencyNormal},
-		{EventType: "c", Channels: []domain.NotificationChannel{domain.ChannelInApp}, UrgencyThreshold: domain.UrgencyHigh},
+		{EventType: "b", Channels: []domain.NotificationChannel{domain.ChannelSlack}, UrgencyThreshold: domain.UrgencyNormal},
+		{EventType: "c", Channels: []domain.NotificationChannel{domain.ChannelTeams}, UrgencyThreshold: domain.UrgencyHigh},
 		{EventType: "d", Channels: []domain.NotificationChannel{domain.ChannelPush}, UrgencyThreshold: domain.UrgencyCritical},
 	}
 	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
@@ -252,7 +252,7 @@ func TestReplaceNotifPrefs_TooManyChannels_Error(t *testing.T) {
 		[]*domain.NotificationPreference{
 			{
 				EventType:        "x",
-				Channels:         []domain.NotificationChannel{domain.ChannelEmail, domain.ChannelSMS, domain.ChannelInApp, domain.ChannelPush, domain.ChannelEmail},
+				Channels:         []domain.NotificationChannel{domain.ChannelEmail, domain.ChannelSlack, domain.ChannelTeams, domain.ChannelPush, domain.ChannelEmail},
 				UrgencyThreshold: domain.UrgencyAny,
 			},
 		})
@@ -268,14 +268,14 @@ func TestReplaceNotifPrefs_MultipleChannels_Succeeds(t *testing.T) {
 	prefs := []*domain.NotificationPreference{
 		{
 			EventType:        "task.assigned",
-			Channels:         []domain.NotificationChannel{domain.ChannelEmail, domain.ChannelInApp},
+			Channels:         []domain.NotificationChannel{domain.ChannelEmail, domain.ChannelTeams},
 			UrgencyThreshold: domain.UrgencyHigh,
 		},
 	}
 	result, err := svc.ReplaceNotifPrefs(context.Background(), tenantID, userID, prefs)
 	require.NoError(t, err)
 	require.Len(t, result, 1)
-	assert.Equal(t, []domain.NotificationChannel{domain.ChannelEmail, domain.ChannelInApp}, result[0].Channels)
+	assert.Equal(t, []domain.NotificationChannel{domain.ChannelEmail, domain.ChannelTeams}, result[0].Channels)
 }
 
 // ── GetLLMPrefs: cache hit ─────────────────────────────────────────────────────

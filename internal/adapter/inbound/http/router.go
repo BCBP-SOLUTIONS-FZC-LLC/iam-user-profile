@@ -67,6 +67,8 @@ type RouterConfig struct {
 	LLMContextHandler   *LLMContextHandler
 	SignatureHandler    *SignatureHandler
 	InternalHandler     *InternalHandler
+	// NotificationContextHandler serves POST /internal/users:notification-context (C-UP-2).
+	NotificationContextHandler *NotificationContextHandler
 
 	Postgres Pinger
 	// SysPostgres is optional — the BYPASSRLS *pgcommon.Pool used by
@@ -274,6 +276,7 @@ func registerAPIRoutes(r *gin.Engine, cfg RouterConfig) {
 	llmH := cfg.LLMContextHandler
 	sigH := cfg.SignatureHandler
 	internalH := cfg.InternalHandler
+	notifCtxH := cfg.NotificationContextHandler
 
 	// Protected API group — GUCBridge writes the tx-local RLS GUC on every
 	// checkout (RLS-6). Order: ProtectedMiddlewares (auth + context) →
@@ -287,14 +290,14 @@ func registerAPIRoutes(r *gin.Engine, cfg RouterConfig) {
 
 	// User-facing routes refuse the llm-system service principal (it is never
 	// a user, LLD rev 0.76); the internal group below holds it to
-	// llmSystemAllowedRoutes.
-	u := v1.Group("/users", RejectLLMSystemPrincipal())
+	// llmSystemAllowedRoutes; notification-system is refused the same way.
+	u := v1.Group("/users", RejectLLMSystemPrincipal(), RejectNotificationSystemPrincipal())
 	u.GET("/:id", userH.GetUser)
 	// LLD §5.4 (2): Google custom-method colon syntax — /users:batch (not
 	// /users/batch). Gin treats ANY unescaped `:` as a param prefix, so
 	// "/users:batch" registered "/users" + param `batch` and also matched
 	// POST /api/v1/usersXYZ; the escaped colon registers the literal path.
-	v1.POST(`/users\:batch`, RejectLLMSystemPrincipal(), userH.BatchGetUsers)
+	v1.POST(`/users\:batch`, RejectLLMSystemPrincipal(), RejectNotificationSystemPrincipal(), userH.BatchGetUsers)
 	u.PATCH("/:id", userH.PatchUser)
 	u.GET("/:id/availability", availH.GetAvailability)
 	u.PUT("/:id/availability", availH.PutAvailability)
@@ -312,13 +315,18 @@ func registerAPIRoutes(r *gin.Engine, cfg RouterConfig) {
 	// (accepted infrastructure dependency, LLD §10.2). Defence in depth here:
 	// the chart's HTTPRoute does not route /api/v1/internal at all
 	// (ingress.blockedPathPrefixes), RequireInternalCaller gates the group
-	// (iam-system everywhere; llm-system on llmSystemAllowedRoutes only),
+	// (iam-system everywhere; llm-system on llmSystemAllowedRoutes and
+	// notification-system on notificationSystemAllowedRoutes only),
 	// every handler re-checks the role, and NetworkPolicy limits in-cluster
 	// ingress (networkPolicy.internalCallers, llmWorkersCaller).
 	i := v1.Group("/internal", RequireInternalCaller())
 	i.GET("/users/:id/llm-context", llmH.GetLLMContext)
 	i.GET("/users/:id/signature", sigH.GetSignatureURL)
 	i.POST("/users", internalH.ProvisionUser)
+	// C-UP-2: Notification batch read. On notificationSystemAllowedRoutes
+	// (Notification presents notification-system); iam-system is also
+	// admitted. NOT on llmSystemAllowedRoutes — llm-system is refused.
+	i.POST(`/users\:notification-context`, notifCtxH.GetNotificationContext)
 	i.PATCH("/users/:id", internalH.PatchIdentity)
 	i.DELETE("/users/:id", internalH.DeleteUser)
 	i.PUT("/users/:id/availability", availH.PutAvailability)

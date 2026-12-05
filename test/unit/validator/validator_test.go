@@ -775,9 +775,17 @@ func TestAvailabilityStatus_Empty(t *testing.T) {
 
 func TestNotificationChannel_Valid(t *testing.T) {
 	t.Parallel()
-	for _, ch := range []string{"email", "sms", "in_app", "push"} {
+	for _, ch := range []string{"email", "slack", "teams", "push"} {
 		errs := service.ValidateNotificationChannel("channel", ch)
 		assert.Empty(t, errs, "channel=%q must be valid", ch)
+	}
+}
+
+func TestNotificationChannel_RetiredChannelsRejected(t *testing.T) {
+	t.Parallel()
+	for _, ch := range []string{"sms", "in_app"} {
+		errs := service.ValidateNotificationChannel("channel", ch)
+		assert.True(t, hasErr(errs, "channel", "invalid_channel"), "channel=%q was retired by C-UP-1", ch)
 	}
 }
 

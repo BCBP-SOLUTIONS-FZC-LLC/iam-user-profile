@@ -330,7 +330,7 @@ func (s *UserService) updateUserOnce(ctx context.Context, tenantID, userID uuid.
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok && len(changedFields) > 0 {
-			return pub.Enqueue(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields))
+			return pub.Enqueue(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields, nil))
 		}
 		return nil
 	})
@@ -606,7 +606,7 @@ func (s *UserService) EnsureSelfProvisioned(ctx context.Context, rc *requestctx.
 			return err
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok {
-			return pub.Enqueue(txCtx, buildUserProvisionedEvent(txCtx, newUser))
+			return pub.Enqueue(txCtx, buildUserProvisionedEvent(txCtx, newUser, nil))
 		}
 		return nil
 	})

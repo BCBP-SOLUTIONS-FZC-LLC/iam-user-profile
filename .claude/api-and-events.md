@@ -43,6 +43,7 @@
 | 11 | `PUT` | `/users/:id/signature` | Confirm signature upload |
 | 12 | `DELETE` | `/users/:id/signature` | Remove signature (204 No Content) |
 | 13 | `GET` | `/internal/users/:id/llm-context` | RAG & Generation Service (`iam-system`) and llm-workers (`llm-system`, rev 0.76 — the only route `llmSystemAllowedRoutes` admits it to) personalised context; subject is the path `:id` — **never 404**: returns 200 with defaults if the user is missing/scrubbed (LLD contract) |
+| 20 | `POST` | `/internal/users:notification-context` | **Notification** (`notification-router`, `notification-dispatcher`; C-UP-2) — batch read, body `{tenant_id, user_ids ≤100}`; per user `email` (primary or null), `email_verified` (true iff email non-null — `chk_primary_must_be_verified`), `display_name`, `locale`, `status`, active `preferences[]`; unknown IDs omitted; `tenant_id` must equal `x-tenant-id` (400 `tenant_mismatch`); `notification-system` or `iam-system` (llm-system 403; `notificationSystemAllowedRoutes` holds notification-system to this route only), not cached |
 | 14 | `GET` | `/internal/users/:id/signature` | Approver Service signature (presigned URL) |
 | 15 | `POST` | `/internal/users` | Event Consumer — provision/JIT-create. **Returns 200 OK** (LLD §8.8.15, not 201). Supports `Idempotency-Key`. |
 | 16 | `PATCH` | `/internal/users/:id` | Event Consumer — apply Keycloak-derived change; accepts optional `event_time` (RFC 3339); recency guard compares against `last_idp_sync_at` and skips (no-op, 200) if the event is older. **Rejects `status="deleted"` with 422 `invalid_status_transition`** — deletion must use endpoint 17. |
@@ -132,6 +133,7 @@ Return hits + DB rows in request order
 | `user-audit-q` | `user-audit-q-dlq` | all event types (no filter) |
 | `user-authz-q` | `user-authz-q-dlq` | `UserUpdated`, `UserAvailabilityChanged`, `UserDeleted` |
 | `user-wf-q` | `user-wf-q-dlq` | `UserAvailabilityChanged`, `UserDeleted` |
+| `user-notification-q` | `user-notification-q-dlq` | `UserProvisioned`, `UserUpdated`, `UserStatusChanged`, `UserDeleted` (Notification creates it and sets its own filter; not created by `init-floci.sh`) |
 | `delegation-cascade-q` | `delegation-cascade-q-dlq` | `UserStatusChanged` — cutover complete (DLG-AL-GAP-003); `EndForDisabledDelegate` acts on `new_status=disabled`, idempotent |
 
 In production each consuming service owns its queue; `init-floci.sh` creates them so the full publish → fan-out pipeline works in local dev without running the consuming services.

@@ -83,7 +83,7 @@ func TestGetNotifPrefs_GN02_MultiplePrefsReturned_Returns200(t *testing.T) {
 
 	prefsRepo.NotifPrefs[userID] = []*domain.NotificationPreference{
 		{EventType: "document.approved", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyNormal},
-		{EventType: "task.assigned", Channels: []domain.NotificationChannel{domain.ChannelInApp}, UrgencyThreshold: domain.UrgencyHigh},
+		{EventType: "task.assigned", Channels: []domain.NotificationChannel{domain.ChannelTeams}, UrgencyThreshold: domain.UrgencyHigh},
 	}
 
 	w := serveHTTP(
@@ -437,7 +437,7 @@ func TestPutNotifPrefs_DuplicateEventType_422(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{
 		"preferences": []map[string]any{
 			{"event_type": "document.approved", "channels": []string{"email"}, "urgency_threshold": "normal"},
-			{"event_type": "document.approved", "channels": []string{"sms"}, "urgency_threshold": "high"},
+			{"event_type": "document.approved", "channels": []string{"slack"}, "urgency_threshold": "high"},
 		},
 	})
 	w := serveHTTP(

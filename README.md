@@ -83,7 +83,7 @@ Base path: `/api/v1` · Developer tools (outside `prod`, or `DOCS_ENABLED=true` 
 
 ### Internal (service-to-service only — requires `iam-system` role)
 
-Reachable only from the in-cluster callers admitted by the Helm `networkPolicy.internalCallers` allow-list and the `llmWorkersCaller` peer (the gateway route blocks `/api/v1/internal`), and every route also checks the `iam-system` role — except `GET /internal/users/:id/llm-context`, which also accepts the `llm-system` principal (llm-workers, LLD rev 0.76). `llm-system` is refused (`403`) on every other route, internal or user-facing.
+Reachable only from the in-cluster callers admitted by the Helm `networkPolicy.internalCallers` allow-list and the `llmWorkersCaller` peer (the gateway route blocks `/api/v1/internal`), and every route also checks the `iam-system` role — except `POST /internal/users:notification-context`, which Notification calls as its own `notification-system` principal (admitted there and nowhere else; LLD rev 0.77), and except `GET /internal/users/:id/llm-context`, which also accepts the `llm-system` principal (llm-workers, LLD rev 0.76). `llm-system` is refused (`403`) on every other route, internal or user-facing.
 
 | Method | Path | Description |
 |--------|------|-------------|
