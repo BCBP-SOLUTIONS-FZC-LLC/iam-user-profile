@@ -49,7 +49,7 @@ func NewFlociGlue(ctx context.Context, t *testing.T) *FlociGlue {
 	}
 
 	req := testcontainers.ContainerRequest{
-		Image:        "floci/floci:2.1.0-compat",
+		Image:        "floci/floci:2.6.0-compat",
 		ExposedPorts: []string{"4566/tcp"},
 		WaitingFor: wait.ForLog("Ready.").
 			WithOccurrence(1).

@@ -89,7 +89,7 @@ func moduleRoot(t *testing.T) string {
 // stack) and Valkey, and returns the env the server needs to reach them.
 func bootDeps(ctx context.Context, t *testing.T, root string) []string {
 	t.Helper()
-	pg, err := tcpostgres.Run(ctx, "postgres:17-alpine",
+	pg, err := tcpostgres.Run(ctx, "postgres:19-alpine",
 		tcpostgres.WithDatabase("user_profile"),
 		tcpostgres.WithUsername("postgres"),
 		tcpostgres.WithPassword("postgres"),
@@ -106,7 +106,7 @@ func bootDeps(ctx context.Context, t *testing.T, root string) []string {
 
 	vk, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "valkey/valkey:8-alpine",
+			Image:        "valkey/valkey:9.2.1-alpine",
 			ExposedPorts: []string{"6379/tcp"},
 			WaitingFor:   wait.ForLog("Ready to accept connections"),
 		},
@@ -191,7 +191,7 @@ func waitExit(cmd *exec.Cmd, timeout time.Duration) (exited bool, err error) {
 		return true, err
 	case <-time.After(timeout):
 		_ = cmd.Process.Kill()
-		<-done
+		<-done //nolint:errcheck // the channel carries cmd.Wait's error for a process we just killed
 		return false, nil
 	}
 }

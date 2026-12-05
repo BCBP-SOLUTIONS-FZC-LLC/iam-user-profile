@@ -40,7 +40,7 @@ func startMigrationDB(t *testing.T) (string, *dbseed.Pool) {
 		t.Skip("skipping postgres integration test in short mode")
 	}
 	ctx := context.Background()
-	c, err := tcpostgres.Run(ctx, "postgres:17-alpine",
+	c, err := tcpostgres.Run(ctx, "postgres:19-alpine",
 		tcpostgres.WithDatabase("user_profile"),
 		tcpostgres.WithUsername("postgres"),
 		tcpostgres.WithPassword("testpassword"),
