@@ -32,7 +32,7 @@ func NewTestDB(ctx context.Context, t *testing.T) (pool *pgcommon.Pool, rawPool 
 	}
 
 	pgContainer, err := tcpostgres.Run(ctx,
-		"postgres:17-alpine",
+		"postgres:19-alpine",
 		tcpostgres.WithDatabase("user_profile"),
 		tcpostgres.WithUsername("postgres"),
 		tcpostgres.WithPassword("testpassword"),

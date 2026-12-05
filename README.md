@@ -1285,11 +1285,11 @@ The Helm CronJob template runs the same image with a `command: ["/reconciler"]` 
 
 | Container | Image | Port | Purpose |
 |-----------|-------|------|---------|
-| `postgres` | `postgres:17-alpine` | `5434 → 5432` | Primary store with RLS (direct connections: migrations, system pool) |
+| `postgres` | `postgres:19-alpine` | `5434 → 5432` | Primary store with RLS (direct connections: migrations, system pool) |
 | `pgbouncer` | `edoburu/pgbouncer` | `5433 → 5432` | Connection pooler (transaction mode) — app connects here |
-| `redis` | `valkey/valkey:8-alpine` | `6379` | Cache (Valkey is Redis-compatible) |
-| `floci` | `floci/floci:2.1.0-compat` | `4566` | S3, SNS, SQS, Glue Schema Registry — real `GlueCodec` locally, no Pro tier needed; `FLOCI_INIT_HOOKS_TIMEOUT_SECONDS=180` so `init-floci.sh` can finish |
-| `floci-ui` | `floci/floci-ui:0.9.0` | `4503 → 4500` | Web console for `floci` — http://localhost:4503 |
+| `redis` | `valkey/valkey:9.2.1-alpine` | `6379` | Cache (Valkey is Redis-compatible) |
+| `floci` | `floci/floci:2.6.0-compat` | `4566` | S3, SNS, SQS, Glue Schema Registry — real `GlueCodec` locally, no Pro tier needed; `FLOCI_INIT_HOOKS_TIMEOUT_SECONDS=180` so `init-floci.sh` can finish |
+| `floci-ui` | `floci/floci-ui:0.10.0` | `4503 → 4500` | Web console for `floci` — http://localhost:4503 |
 
 > **floci vs LocalStack:** floci is an open-source (MIT), always-free drop-in LocalStack replacement. Unlike LocalStack Community, it includes Glue Schema Registry in its free tier, so `GLUE_REGISTRY_NAME=iam-events` is the `.env-example` default and the service runs with the real `GlueCodec` wire format locally out of the box — no Pro licence or auth token needed. Set `GLUE_REGISTRY_NAME=""` to fall back to `NoopCodec` (plain JSON, no wire-format header) instead.
 
@@ -1342,7 +1342,7 @@ services:
 
   # ── iam-user-profile and its dependencies ────────────────────────────────
   iam-postgres:
-    image: postgres:17-alpine
+    image: postgres:19-alpine
     environment:
       # Bootstrap superuser for the init script only. The service refuses to
       # start if its app role is a superuser or BYPASSRLS (RLS would not apply).
@@ -1350,7 +1350,7 @@ services:
       POSTGRES_PASSWORD: devpassword
       POSTGRES_DB:       user_profile
     volumes:
-      - iam_postgres_data:/var/lib/postgresql/data
+      - iam_postgres_data:/var/lib/postgresql
       # Copy of this repo's scripts/init-db.sql: creates user_profile_migrator
       # (migrations + BYPASSRLS system pool) and user_profile_app (RLS-bound).
       - ./iam-user-profile-init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
@@ -1361,7 +1361,7 @@ services:
       retries: 5
 
   iam-valkey:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:9.2.1-alpine
     healthcheck:
       test: ["CMD", "valkey-cli", "ping"]
       interval: 5s
@@ -1371,7 +1371,7 @@ services:
   iam-floci:
     # Floci — open-source (MIT), always-free AWS emulator; drop-in
     # LocalStack replacement, Glue Schema Registry included for free.
-    image: floci/floci:2.1.0-compat
+    image: floci/floci:2.6.0-compat
     healthcheck:
       test: ["CMD", "aws", "--region", "ap-south-1", "s3", "ls"]
       interval: 5s
