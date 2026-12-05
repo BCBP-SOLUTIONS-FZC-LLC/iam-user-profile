@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/rand"
 	"slices"
+	"strings"
 	"time"
 	"unicode"
 
@@ -82,13 +83,20 @@ func userAgentFromContext(ctx context.Context) string {
 	return ""
 }
 
-func buildUserUpdatedEvent(ctx context.Context, u *domain.User, changedFields []string) *domain.DomainEvent {
+// buildUserUpdatedEvent builds a UserUpdated event. prevEmail is the primary
+// address before this change (nil when unknown or the email did not change);
+// it is emitted as previous_email only when "email" is in changedFields.
+func buildUserUpdatedEvent(ctx context.Context, u *domain.User, changedFields []string, prevEmail *string) *domain.DomainEvent {
 	payload := domain.UserUpdatedPayload{
 		UserID:        u.ID,
 		ChangedFields: changedFields,
 	}
 	if slices.Contains(changedFields, domain.FieldEmail) {
 		payload.Email = u.Email
+		if prevEmail != nil && *prevEmail != "" && !strings.HasSuffix(*prevEmail, "@invalid") {
+			pe := *prevEmail
+			payload.PreviousEmail = &pe
+		}
 	}
 	if slices.Contains(changedFields, domain.FieldStatus) {
 		payload.Status = &u.Status
@@ -126,7 +134,7 @@ func buildUserStatusChangedEvent(ctx context.Context, u *domain.User, previousSt
 	}
 }
 
-func buildUserProvisionedEvent(ctx context.Context, u *domain.User) *domain.DomainEvent {
+func buildUserProvisionedEvent(ctx context.Context, u *domain.User, invitedBy *uuid.UUID) *domain.DomainEvent {
 	return &domain.DomainEvent{
 		ID:         uuid.New().String(),
 		Type:       domain.EventUserProvisioned,
@@ -137,6 +145,8 @@ func buildUserProvisionedEvent(ctx context.Context, u *domain.User) *domain.Doma
 		OccurredAt: time.Now().UTC(),
 		Data: domain.UserProvisionedPayload{
 			UserID:    u.ID,
+			TenantID:  u.TenantID,
+			InvitedBy: invitedBy,
 			Email:     derefString(u.Email),
 			Username:  u.Username,
 			Source:    u.Source,

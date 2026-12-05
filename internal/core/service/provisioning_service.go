@@ -25,6 +25,9 @@ type ProvisionInput struct {
 	// recency guard is effective from the very first provision (EC-4 fix).
 	// Forwarded by iam-event-consumer from the Keycloak webhook envelope.
 	EventTime *time.Time
+	// InvitedBy is the user who sent the accepted invitation, forwarded by the
+	// caller; carried into UserProvisioned.invited_by (C-IAM-2). Optional.
+	InvitedBy *uuid.UUID
 }
 
 type PatchIdentityInput struct {
@@ -171,7 +174,7 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 					}
 				}
 				if hasPub {
-					return pub.Enqueue(txCtx, buildUserProvisionedEvent(txCtx, user))
+					return pub.Enqueue(txCtx, buildUserProvisionedEvent(txCtx, user, input.InvitedBy))
 				}
 				return nil
 			}
@@ -215,7 +218,7 @@ func (s *ProvisioningService) Provision(ctx context.Context, input ProvisionInpu
 		// preferences are not reseeded — the user may have set them since
 		// the stub was created.
 		if changed := provisionEnrichedFields(current, user); hasPub && len(changed) > 0 {
-			return pub.Enqueue(txCtx, buildUserUpdatedEvent(txCtx, user, changed))
+			return pub.Enqueue(txCtx, buildUserUpdatedEvent(txCtx, user, changed, current.Email))
 		}
 		return nil
 	})
@@ -301,6 +304,7 @@ func (s *ProvisioningService) patchIdentityOnce(ctx context.Context, input Patch
 	// after the write commits — LLD §8.8.16 K1 requires the inbound-delegate
 	// sweep on that transition.
 	prevStatus := user.Status
+	prevEmail := user.Email // before the diff below overwrites it (UserUpdated.previous_email)
 
 	// Value-equality diff: only surface a field in changedFields when the
 	// incoming value actually differs from the stored value. Prevents
@@ -406,7 +410,7 @@ func (s *ProvisioningService) patchIdentityOnce(ctx context.Context, input Patch
 			}
 		}
 		if pub, ok := port.EventPublisherFromContext(txCtx); ok && len(changedFields) > 0 {
-			if err := pub.Enqueue(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields)); err != nil {
+			if err := pub.Enqueue(txCtx, buildUserUpdatedEvent(txCtx, user, changedFields, prevEmail)); err != nil {
 				return err
 			}
 			if user.Status != prevStatus {

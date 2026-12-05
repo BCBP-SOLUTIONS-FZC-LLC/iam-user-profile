@@ -195,7 +195,7 @@ definitions:
       channels:
         example:
         - '["email"'
-        - '"in_app"]'
+        - '"push"]'
         items:
           type: string
         type: array
@@ -213,7 +213,7 @@ definitions:
       channels:
         example:
         - '["email"'
-        - '"in_app"]'
+        - '"push"]'
         items:
           type: string
         type: array
@@ -231,6 +231,77 @@ definitions:
         items:
           $ref: '#/definitions/http.NotifPrefItemResponse'
         type: array
+    type: object
+  http.NotificationContextPref:
+    properties:
+      channels:
+        example:
+        - email
+        - push
+        items:
+          type: string
+        type: array
+      event_type:
+        example: task.assigned
+        type: string
+      urgency_threshold:
+        allOf:
+        - $ref: '#/definitions/http.UrgencyThreshold'
+        example: normal
+    type: object
+  http.NotificationContextRequest:
+    properties:
+      tenant_id:
+        example: f0e1d2c3-b4a5-6789-0fed-cba987654321
+        format: uuid
+        type: string
+      user_ids:
+        items:
+          format: uuid
+          type: string
+        maxItems: 100
+        minItems: 1
+        type: array
+    required:
+    - tenant_id
+    - user_ids
+    type: object
+  http.NotificationContextResponse:
+    properties:
+      users:
+        items:
+          $ref: '#/definitions/http.NotificationContextUser'
+        type: array
+    type: object
+  http.NotificationContextUser:
+    properties:
+      display_name:
+        example: Alice Smith
+        type: string
+      email:
+        example: alice.smith@acmecorp.com
+        type: string
+      email_verified:
+        example: true
+        type: boolean
+      locale:
+        example: en-US
+        type: string
+      preferences:
+        items:
+          $ref: '#/definitions/http.NotificationContextPref'
+        type: array
+      status:
+        enum:
+        - active
+        - disabled
+        - deleted
+        example: active
+        type: string
+      user_id:
+        example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+        format: uuid
+        type: string
     type: object
   http.PaginationMeta:
     properties:
@@ -435,6 +506,13 @@ definitions:
           (manual tests, ad-hoc integrations) should omit it.
         example: "2026-06-01T12:00:00Z"
         format: date-time
+        type: string
+      invited_by:
+        description: |-
+          InvitedBy is the user who sent the accepted invitation (C-IAM-2). Optional;
+          forwarded unchanged into the UserProvisioned event's invited_by.
+        example: 11111111-2222-3333-4444-555555555555
+        format: uuid
         type: string
       job_title:
         example: Senior Engineer
@@ -1040,6 +1118,60 @@ paths:
       - TenantID: []
       - TenantRoles: []
       summary: Get signature download URL (internal)
+      tags:
+      - Internal
+  /internal/users:notification-context:
+    post:
+      consumes:
+      - application/json
+      description: 'Batch read for Notification (notification-router and notification-dispatcher).
+        Per user: primary email (null if none), email_verified (true exactly when
+        email is non-null — every primary address is verified by schema constraint),
+        display_name, locale, status (active, disabled, deleted) and the user''s active
+        notification-preference rows for the tenant (event_type, channels, urgency_threshold).
+        IDs with no user in the tenant are omitted from the response, not an error.
+        tenant_id must equal the x-tenant-id header (400 tenant_mismatch). Requires
+        the notification-system role (Notification''s router and dispatcher) or iam-system;
+        the llm-system principal is refused. Not cached.'
+      parameters:
+      - description: Tenant and up to 100 user UUIDs
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/http.NotificationContextRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.NotificationContextResponse'
+        "400":
+          description: invalid_request, tenant_mismatch
+          schema:
+            $ref: '#/definitions/http.ProblemDetails'
+        "403":
+          description: caller lacks the notification-system or iam-system role
+          schema:
+            $ref: '#/definitions/http.ProblemDetails'
+        "415":
+          description: Content-Type must be application/json
+          schema:
+            $ref: '#/definitions/http.ProblemDetails'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/http.ProblemDetails'
+        "503":
+          description: database unavailable or request deadline exceeded
+          schema:
+            $ref: '#/definitions/http.ProblemDetails'
+      security:
+      - UserID: []
+      - TenantID: []
+      - TenantRoles: []
+      summary: Batch notification context (internal)
       tags:
       - Internal
   /users/{id}:

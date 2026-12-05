@@ -116,7 +116,7 @@ type PutLLMPrefsRequest struct {
 // NotifPrefItem is a single event-type notification routing rule.
 type NotifPrefItem struct {
 	EventType        string           `json:"event_type"        binding:"omitempty,event_type,max=100" example:"document.approved"`
-	Channels         []string         `json:"channels"          binding:"omitempty"                    example:"[\"email\",\"in_app\"]"`
+	Channels         []string         `json:"channels"          binding:"omitempty"                    example:"[\"email\",\"push\"]"`
 	UrgencyThreshold UrgencyThreshold `json:"urgency_threshold" binding:"omitempty"                    example:"normal"`
 }
 
@@ -174,6 +174,9 @@ type ProvisionRequest struct {
 	// is effective from the very first provision (EC-4 fix). Optional — direct callers
 	// (manual tests, ad-hoc integrations) should omit it.
 	EventTime *time.Time `json:"event_time" format:"date-time" example:"2026-06-01T12:00:00Z"`
+	// InvitedBy is the user who sent the accepted invitation (C-IAM-2). Optional;
+	// forwarded unchanged into the UserProvisioned event's invited_by.
+	InvitedBy *uuid.UUID `json:"invited_by,omitempty" format:"uuid" example:"11111111-2222-3333-4444-555555555555"`
 }
 
 // PatchIdentityRequest updates Keycloak-sourced identity fields on an existing profile.
@@ -221,7 +224,7 @@ type AvailabilityResponse struct {
 
 type NotifPrefItemResponse struct {
 	EventType        string           `json:"event_type"        example:"document.approved"`
-	Channels         []string         `json:"channels"          example:"[\"email\",\"in_app\"]"`
+	Channels         []string         `json:"channels"          example:"[\"email\",\"push\"]"`
 	UrgencyThreshold UrgencyThreshold `json:"urgency_threshold" example:"normal"`
 }
 
@@ -360,4 +363,59 @@ func toLLMContextResponse(lc *domain.LLMContext) LLMContextResponse {
 		Timezone:         lc.Timezone,
 		Deleted:          lc.Deleted,
 	}
+}
+
+// ── Notification context (internal) ───────────────────────────────────────────
+
+// NotificationContextRequest is the body of POST /internal/users:notification-context.
+type NotificationContextRequest struct {
+	TenantID uuid.UUID   `json:"tenant_id" binding:"required"                   format:"uuid" example:"f0e1d2c3-b4a5-6789-0fed-cba987654321"`
+	UserIDs  []uuid.UUID `json:"user_ids"  binding:"required,min=1,max=100"     format:"uuid"`
+}
+
+// NotificationContextPref is one active user_notification_preferences row.
+type NotificationContextPref struct {
+	EventType        string           `json:"event_type"        example:"task.assigned"`
+	Channels         []string         `json:"channels"          example:"email,push"`
+	UrgencyThreshold UrgencyThreshold `json:"urgency_threshold" example:"normal"`
+}
+
+// NotificationContextUser is the per-user notification context.
+// email is the primary address, null when the user has none; email_verified is
+// true exactly when email is non-null (primary addresses are always verified).
+type NotificationContextUser struct {
+	UserID        uuid.UUID                 `json:"user_id"        format:"uuid" example:"a1b2c3d4-e5f6-7890-abcd-ef1234567890"`
+	Email         *string                   `json:"email"          example:"alice.smith@acmecorp.com"`
+	EmailVerified bool                      `json:"email_verified" example:"true"`
+	DisplayName   string                    `json:"display_name"   example:"Alice Smith"`
+	Locale        string                    `json:"locale"         example:"en-US"`
+	Status        string                    `json:"status"         enums:"active,disabled,deleted" example:"active"`
+	Preferences   []NotificationContextPref `json:"preferences"`
+}
+
+// NotificationContextResponse lists the users that exist in the tenant; unknown
+// IDs are omitted, not reported.
+type NotificationContextResponse struct {
+	Users []NotificationContextUser `json:"users"`
+}
+
+func toNotificationContextResponse(items []*domain.NotificationContext) NotificationContextResponse {
+	users := make([]NotificationContextUser, 0, len(items))
+	for _, nc := range items {
+		prefs := make([]NotificationContextPref, 0, len(nc.Preferences))
+		for _, p := range nc.Preferences {
+			chs := make([]string, len(p.Channels))
+			for i, ch := range p.Channels {
+				chs[i] = string(ch)
+			}
+			prefs = append(prefs, NotificationContextPref{
+				EventType: p.EventType, Channels: chs, UrgencyThreshold: UrgencyThreshold(p.UrgencyThreshold),
+			})
+		}
+		users = append(users, NotificationContextUser{
+			UserID: nc.UserID, Email: nc.Email, EmailVerified: nc.EmailVerified,
+			DisplayName: nc.DisplayName, Locale: nc.Locale, Status: string(nc.Status), Preferences: prefs,
+		})
+	}
+	return NotificationContextResponse{Users: users}
 }

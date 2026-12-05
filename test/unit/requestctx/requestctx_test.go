@@ -114,3 +114,23 @@ func TestIsLLMSystem(t *testing.T) {
 		assert.Equal(t, tc.want, tc.rc.IsLLMSystem(), name)
 	}
 }
+
+// notification-system is recognised by its sentinel user ID or by its role,
+// and is distinct from llm-system and iam-system.
+func TestIsNotificationSystem(t *testing.T) {
+	assert.Equal(t, "00000000-0000-0000-0000-0000000000e1", requestctx.NotificationSystemUUID.String())
+	cases := map[string]struct {
+		rc   requestctx.RequestContext
+		want bool
+	}{
+		"sentinel user id":         {requestctx.RequestContext{UserID: requestctx.NotificationSystemUUID}, true},
+		"role only":                {requestctx.RequestContext{UserID: uuid.New(), Roles: []string{"notification-system"}}, true},
+		"with iam-system role too": {requestctx.RequestContext{UserID: requestctx.NotificationSystemUUID, Roles: []string{"iam-system", "notification-system"}}, true},
+		"real user":                {requestctx.RequestContext{UserID: uuid.New(), Roles: []string{"tenant_admin"}}, false},
+		"iam-system":               {requestctx.RequestContext{UserID: uuid.Nil, Roles: []string{"iam-system"}}, false},
+		"llm-system":               {requestctx.RequestContext{UserID: requestctx.LLMSystemUUID, Roles: []string{"llm-system"}}, false},
+	}
+	for name, tc := range cases {
+		assert.Equal(t, tc.want, tc.rc.IsNotificationSystem(), name)
+	}
+}

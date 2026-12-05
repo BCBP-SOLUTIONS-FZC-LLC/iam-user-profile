@@ -370,6 +370,23 @@ networkPolicy:
         app.kubernetes.io/name: tender-service        # GET /internal/users/:id/signature (Tender Service; HLD §12.8 step 4; namespace confirmed IAM-1 2026-11-27)
       namespaceSelector:
         kubernetes.io/metadata.name: tender-app
+    # Notification Service (C-UP-2, hand-off C-IAM-12): POST
+    # /internal/users:notification-context only. Notification presents the
+    # notification-system principal (LLD rev 0.77); notificationSystemAllowedRoutes
+    # (middleware.go) limits it to that route (the route check is app-layer;
+    # this chart has no AuthorizationPolicy, so the NetworkPolicy names the two
+    # callers). Namespace `notification` per the Notification hand-off; the
+    # pod labels below follow the notification-api convention
+    # (app.kubernetes.io/name: <component>) — confirm against Notification's
+    # chart before first deploy, a wrong label silently drops the calls.
+    - podSelector:
+        app.kubernetes.io/name: notification-router
+      namespaceSelector:
+        kubernetes.io/metadata.name: notification
+    - podSelector:
+        app.kubernetes.io/name: notification-dispatcher
+      namespaceSelector:
+        kubernetes.io/metadata.name: notification
   # Extra ingress rules (raw NetworkPolicy ingress spec entries).
   additionalIngressRules: []
   # Extra egress rules (raw NetworkPolicy egress spec entries).

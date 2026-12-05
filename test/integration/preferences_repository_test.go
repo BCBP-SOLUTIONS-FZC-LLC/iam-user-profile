@@ -118,7 +118,7 @@ func TestPreferencesRepository_NotifPrefs_RoundTrip(t *testing.T) {
 
 	prefs := []*domain.NotificationPreference{
 		{EventType: "task.assigned", Channels: []domain.NotificationChannel{domain.ChannelEmail}, UrgencyThreshold: domain.UrgencyAny},
-		{EventType: "approval.required", Channels: []domain.NotificationChannel{domain.ChannelInApp}, UrgencyThreshold: domain.UrgencyHigh},
+		{EventType: "approval.required", Channels: []domain.NotificationChannel{domain.ChannelTeams}, UrgencyThreshold: domain.UrgencyHigh},
 	}
 	err := repo.ReplaceNotifPrefs(appCtx, tenantID, userID, prefs)
 	require.NoError(t, err)
@@ -127,7 +127,7 @@ func TestPreferencesRepository_NotifPrefs_RoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, "approval.required", got[0].EventType) // ordered by event_type
-	assert.Equal(t, []domain.NotificationChannel{domain.ChannelInApp}, got[0].Channels)
+	assert.Equal(t, []domain.NotificationChannel{domain.ChannelTeams}, got[0].Channels)
 }
 
 func TestPreferencesRepository_NotifPrefs_EmptyByDefault(t *testing.T) {

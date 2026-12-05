@@ -144,7 +144,7 @@ func TestValidateNotificationChannels_Empty_IsValid_Muted(t *testing.T) {
 // VAL-NEW-12: A single valid channel is accepted.
 func TestValidateNotificationChannels_SingleValid(t *testing.T) {
 	t.Parallel()
-	for _, ch := range []string{"email", "sms", "in_app", "push"} {
+	for _, ch := range []string{"email", "slack", "teams", "push"} {
 		errs := service.ValidateNotificationChannels("channels", []string{ch})
 		assert.Empty(t, errs, "single valid channel %q must be accepted", ch)
 	}
@@ -153,7 +153,7 @@ func TestValidateNotificationChannels_SingleValid(t *testing.T) {
 // VAL-NEW-13: All four valid channels together must be accepted (at limit).
 func TestValidateNotificationChannels_Valid(t *testing.T) {
 	t.Parallel()
-	all := []string{"email", "sms", "in_app", "push"}
+	all := []string{"email", "slack", "teams", "push"}
 	errs := service.ValidateNotificationChannels("channels", all)
 	assert.Empty(t, errs, "all four valid channels must be accepted")
 }
@@ -161,7 +161,7 @@ func TestValidateNotificationChannels_Valid(t *testing.T) {
 // VAL-NEW-14: More than four channels must be rejected.
 func TestValidateNotificationChannels_TooMany(t *testing.T) {
 	t.Parallel()
-	tooMany := []string{"email", "sms", "in_app", "push", "email"}
+	tooMany := []string{"email", "slack", "teams", "push", "email"}
 	errs := service.ValidateNotificationChannels("channels", tooMany)
 	assert.True(t, hasErr(errs, "channels", "too_many_channels"),
 		"five channels must produce too_many_channels error")
