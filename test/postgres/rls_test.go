@@ -50,7 +50,7 @@ func setupTestDB(t *testing.T) (*pgcommon.Pool, *dbseed.Pool) {
 
 	// Start with postgres superuser so we can create the app role later.
 	pgContainer, err := tcpostgres.Run(ctx,
-		"postgres:17-alpine",
+		"postgres:19-alpine",
 		tcpostgres.WithDatabase("user_profile"),
 		tcpostgres.WithUsername("postgres"),
 		tcpostgres.WithPassword("testpassword"),

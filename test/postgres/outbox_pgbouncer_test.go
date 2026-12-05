@@ -40,7 +40,7 @@ func setupOutboxPGBouncerTestDB(t *testing.T) (simplePool *pgcommon.Pool, rawPoo
 	ctx := context.Background()
 
 	pgContainer, err := tcpostgres.Run(ctx,
-		"postgres:17-alpine",
+		"postgres:19-alpine",
 		tcpostgres.WithDatabase("user_profile"),
 		tcpostgres.WithUsername("postgres"),
 		tcpostgres.WithPassword("testpassword"),
