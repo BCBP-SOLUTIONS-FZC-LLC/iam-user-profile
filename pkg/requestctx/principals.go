@@ -22,10 +22,27 @@ const (
 	// uses for the same principal, outside the a1 (iam-system) and c1
 	// (commercial-system) values so the identities stay distinguishable.
 	LLMSystemSentinelUUID = "00000000-0000-0000-0000-0000000000d1"
+
+	// NotificationSystemPrincipal is the reserved x-user-id / role string of
+	// the Notification service's system callers (notification-router,
+	// notification-dispatcher). Accepted only on the routes in the HTTP
+	// layer's notificationSystemAllowedRoutes (POST
+	// /api/v1/internal/users:notification-context) and refused on every other
+	// route. Notification never presents iam-system, which is reserved to IAM
+	// (least privilege, and audit can tell its reads from IAM's own).
+	NotificationSystemPrincipal = "notification-system"
+
+	// NotificationSystemSentinelUUID is the fixed UUID the HTTP layer maps the
+	// "notification-system" x-user-id to, distinct from the iam-system (nil),
+	// commercial-system (c1) and llm-system (d1) values.
+	NotificationSystemSentinelUUID = "00000000-0000-0000-0000-0000000000e1"
 )
 
 // LLMSystemUUID is the parsed LLMSystemSentinelUUID.
 var LLMSystemUUID = uuid.MustParse(LLMSystemSentinelUUID)
+
+// NotificationSystemUUID is the parsed NotificationSystemSentinelUUID.
+var NotificationSystemUUID = uuid.MustParse(NotificationSystemSentinelUUID)
 
 // IsLLMSystem reports whether the caller is the llm-system principal, by
 // user ID or by role. Either is enough: a request carrying llm-system in any
@@ -33,4 +50,11 @@ var LLMSystemUUID = uuid.MustParse(LLMSystemSentinelUUID)
 // so the principal can never widen its access by adding roles.
 func (rc *RequestContext) IsLLMSystem() bool {
 	return rc.UserID == LLMSystemUUID || rc.HasRole(LLMSystemPrincipal)
+}
+
+// IsNotificationSystem reports whether the caller is the notification-system
+// principal, by user ID or by role. Like llm-system, a request carrying it in
+// any form is held to its allow-list even if it also claims iam-system.
+func (rc *RequestContext) IsNotificationSystem() bool {
+	return rc.UserID == NotificationSystemUUID || rc.HasRole(NotificationSystemPrincipal)
 }

@@ -207,6 +207,7 @@ func (h *InternalHandler) ProvisionUser(c *gin.Context) {
 		Source:      domain.UserSource(req.Source),
 		Credentials: req.Credentials,
 		EventTime:   req.EventTime,
+		InvitedBy:   req.InvitedBy,
 	}
 
 	user, err := h.prov.Provision(ctx, input)

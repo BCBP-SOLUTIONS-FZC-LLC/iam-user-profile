@@ -1118,3 +1118,86 @@ func TestProvision_EnrichStub_UpsertFails_NoEvent(t *testing.T) {
 	require.Error(t, err)
 	assert.Empty(t, pub.Events())
 }
+
+// ── C-IAM-2: tenant_id + invited_by on UserProvisioned; previous_email on UserUpdated ──
+
+func TestProvision_UserProvisionedPayload_TenantIDAndInvitedBy(t *testing.T) {
+	t.Parallel()
+	tenantID, userID, inviter := uuid.New(), uuid.New(), uuid.New()
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(
+		newFakeUserRepo(), fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub})
+
+	_, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID: userID, TenantID: tenantID, Email: "invitee@example.com", InvitedBy: &inviter,
+	})
+	require.NoError(t, err)
+	events := pub.Events()
+	require.Len(t, events, 1)
+	payload := events[0].Data.(domain.UserProvisionedPayload)
+	assert.Equal(t, tenantID, payload.TenantID)
+	require.NotNil(t, payload.InvitedBy)
+	assert.Equal(t, inviter, *payload.InvitedBy)
+}
+
+func TestProvision_UserProvisionedPayload_NoInviter_OmitsInvitedBy(t *testing.T) {
+	t.Parallel()
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(
+		newFakeUserRepo(), fixtures.NewFakeAvailabilityRepo(),
+		fixtures.NewFakePreferencesRepo(), fixtures.NewMockCache(), nil,
+		&fixtures.FakeTxRunner{Publisher: pub})
+	_, err := svc.Provision(context.Background(), service.ProvisionInput{
+		UserID: uuid.New(), TenantID: uuid.New(), Email: "self@example.com",
+	})
+	require.NoError(t, err)
+	payload := pub.Events()[0].Data.(domain.UserProvisionedPayload)
+	assert.Nil(t, payload.InvitedBy)
+	raw, err := json.Marshal(payload)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "invited_by")
+}
+
+func TestPatchIdentity_EmailChange_CarriesPreviousEmail(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	u := fixtures.NewUser(tenantID, userID)
+	oldEmail := *u.Email
+	repo.users[userID] = u
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(
+		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+
+	newEmail := "changed@example.com"
+	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, Email: &newEmail,
+	})
+	require.NoError(t, err)
+	payload := pub.Events()[0].Data.(domain.UserUpdatedPayload)
+	require.NotNil(t, payload.PreviousEmail)
+	assert.Equal(t, oldEmail, *payload.PreviousEmail)
+	require.NotNil(t, payload.Email)
+	assert.Equal(t, newEmail, *payload.Email)
+}
+
+func TestPatchIdentity_NonEmailChange_NoPreviousEmail(t *testing.T) {
+	t.Parallel()
+	tenantID, userID := uuid.New(), uuid.New()
+	repo := newFakeUserRepo()
+	repo.users[userID] = fixtures.NewUser(tenantID, userID)
+	pub := fixtures.NewMockEventPublisher()
+	svc := service.NewProvisioningService(
+		repo, fixtures.NewFakeAvailabilityRepo(), fixtures.NewFakePreferencesRepo(),
+		fixtures.NewMockCache(), nil, &fixtures.FakeTxRunner{Publisher: pub})
+	name := "New Name"
+	_, err := svc.PatchIdentity(context.Background(), service.PatchIdentityInput{
+		UserID: userID, TenantID: tenantID, DisplayName: &name,
+	})
+	require.NoError(t, err)
+	payload := pub.Events()[0].Data.(domain.UserUpdatedPayload)
+	assert.Nil(t, payload.PreviousEmail, "previous_email only accompanies an email change")
+}

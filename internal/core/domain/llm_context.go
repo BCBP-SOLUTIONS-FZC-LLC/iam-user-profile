@@ -15,4 +15,8 @@ type LLMContext struct {
 	Templates          []string
 	ContextDocuments   []string
 	AvailabilityStatus AvailabilityStatus
+	// Deleted is true when the user was GDPR soft-deleted. The scrubbed row
+	// (display_name "Deleted user") is still returned; consumers must not
+	// render it into a prompt.
+	Deleted bool
 }

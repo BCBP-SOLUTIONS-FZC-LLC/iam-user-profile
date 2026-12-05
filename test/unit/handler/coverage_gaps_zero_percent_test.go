@@ -368,6 +368,7 @@ func withMinimalHandlers(cfg inboundhttp.RouterConfig) inboundhttp.RouterConfig 
 	)
 	llmSvc := service.NewLLMContextService(userRepo, availRepo, prefsRepo, cache)
 	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, nil, txRunner)
+	notifCtxSvc := service.NewNotificationContextService(userRepo, prefsRepo)
 
 	store := &mockObjectStore{}
 
@@ -377,6 +378,7 @@ func withMinimalHandlers(cfg inboundhttp.RouterConfig) inboundhttp.RouterConfig 
 	cfg.LLMContextHandler = inboundhttp.NewLLMContextHandler(llmSvc, nopLogger{})
 	cfg.SignatureHandler = inboundhttp.NewSignatureHandler(userSvc, store, cache, nopLogger{})
 	cfg.InternalHandler = inboundhttp.NewInternalHandler(provSvc, cache, nopLogger{})
+	cfg.NotificationContextHandler = inboundhttp.NewNotificationContextHandler(notifCtxSvc, nopLogger{})
 
 	// GinConfig needs a logger to avoid nil-pointer dereferences in
 	// gincommon.ObservabilityMiddlewares — we supply a minimal no-op logger.

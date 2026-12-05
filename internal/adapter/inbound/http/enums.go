@@ -25,9 +25,9 @@ type NotificationChannel string
 
 const (
 	NotificationChannelEmail NotificationChannel = "email"
-	NotificationChannelSMS   NotificationChannel = "sms"
-	NotificationChannelInApp NotificationChannel = "in_app"
 	NotificationChannelPush  NotificationChannel = "push"
+	NotificationChannelSlack NotificationChannel = "slack"
+	NotificationChannelTeams NotificationChannel = "teams"
 )
 
 // UrgencyThreshold represents the minimum event urgency level for a notification rule.

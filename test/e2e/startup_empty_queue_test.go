@@ -106,7 +106,7 @@ func bootDeps(ctx context.Context, t *testing.T, root string) []string {
 
 	vk, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "valkey/valkey:8-alpine",
+			Image:        "valkey/valkey:9.2.1-alpine",
 			ExposedPorts: []string{"6379/tcp"},
 			WaitingFor:   wait.ForLog("Ready to accept connections"),
 		},
@@ -191,7 +191,7 @@ func waitExit(cmd *exec.Cmd, timeout time.Duration) (exited bool, err error) {
 		return true, err
 	case <-time.After(timeout):
 		_ = cmd.Process.Kill()
-		<-done //nolint:errcheck // error from cmd.Wait() after kill is expected and irrelevant
+		<-done //nolint:errcheck // the channel carries cmd.Wait's error for a process we just killed
 		return false, nil
 	}
 }

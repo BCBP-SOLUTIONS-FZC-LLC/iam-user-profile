@@ -109,7 +109,7 @@ iam-user-profile/
 ├── pkg/
 │   ├── requestctx/
 │   │   ├── context.go                 # typed RequestContext{UserID, TenantID, Roles, ClientIP, UserAgent}, IsAdmin()
-│   │   └── principals.go              # reserved principals: iam-system, llm-system (LLMSystemUUID …00d1), IsLLMSystem() (rev 0.76)
+│   │   └── principals.go              # reserved principals: iam-system, llm-system (…00d1), notification-system (…00e1), IsLLMSystem()/IsNotificationSystem()
 │   └── txcontext/
 │       └── txcontext.go               # WithTx(ctx, pgcommon.Tx) + TxFromContext(ctx) — neutral context carrier for the active DB transaction; allows postgres adapter (writer) and eventbus adapter (enqueuer) to share the same pgcommon.Tx without importing each other (go-arch-lint: adapters_outbound members may not depend on each other)
 ├── docs/

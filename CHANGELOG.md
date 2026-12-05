@@ -8,6 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-05 — `notification-system` principal, LLD rev 0.77)
+
+- Notification presents its own **`notification-system`** principal instead of `iam-system` (least privilege and attribution; Notification's request, reply §5). `x-user-id` / `x-tenant-roles: notification-system`; the GUC bridge maps the id to `00000000-0000-0000-0000-0000000000e1`. `notificationSystemAllowedRoutes` (`middleware.go`) limits it to `POST /api/v1/internal/users:notification-context`; every other route, internal or user-facing, answers `403` (also when it adds `iam-system` or `tenant_admin`). `iam-system` keeps access to the whole internal group; `llm-system` stays refused on the notification route. New: `requestctx.NotificationSystemPrincipal`, `NotificationSystemUUID`, `IsNotificationSystem()`, `RejectNotificationSystemPrincipal()`.
+
+### Added (2026-12-05 — Notification hand-off: C-UP-2, C-UP-1, C-IAM-2)
+
+- `POST /api/v1/internal/users:notification-context` (C-UP-2): batch read for `notification-router` / `notification-dispatcher` — per user `email` (primary or null), `email_verified`, `display_name`, `locale`, `status`, active notification preferences; unknown IDs omitted; max 100 IDs; tenant-checked against `x-tenant-id`; `notification-system` (or `iam-system`); not on `llmSystemAllowedRoutes`. Helm `networkPolicy.internalCallers` admits the two callers from namespace `notification`. `email_verified` is true exactly when `email` is non-null (`user_emails.verified_at` exists; `chk_primary_must_be_verified` guarantees primaries are verified).
+- `UserProvisioned` gains optional `tenant_id` and `invited_by`; `UserUpdated` gains optional `previous_email` (only when `email` is in `changed_fields`). `POST /internal/users` accepts optional `invited_by`. Schemas stay open and additive. AsyncAPI records the `user-notification-q` fan-out row (`UserProvisioned`, `UserUpdated`, `UserStatusChanged`, `UserDeleted`).
+
+### Changed (2026-12-05)
+
+- Notification channel vocabulary is now `email`, `push`, `slack`, `teams` (C-UP-1). `sms` and `in_app` are rejected with 422 `invalid_channel`. Migration `000003` strips stored `sms`/`in_app` values (a row left empty becomes muted) and replaces the documenting `notification_channel` enum; it is one-way for the data.
+
 ### Changed (2026-12-05 — platform library upgrade to latest + PostgreSQL 19)
 
 - **PostgreSQL 17 → 19 (`postgres:19-alpine`):** `docker-compose.yml` image tag updated; volume mount path changed from `/var/lib/postgresql/data` to `/var/lib/postgresql` (required by PostgreSQL 18+ official images); all five testcontainer sites (`test/postgres/migrate_test.go`, `test/postgres/outbox_pgbouncer_test.go`, `test/postgres/rls_test.go`, `test/fixtures/db.go`, `test/e2e/startup_empty_queue_test.go`) updated to match; README prerequisites table and consumer example snippet updated. Run `make docker-reset` to wipe the old data volume before starting with the new image. No schema change — PostgreSQL 19 is fully backward-compatible with the existing migrations.
@@ -32,6 +45,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`deleted` flag on `GET /api/v1/internal/users/:id/llm-context`:** boolean, `true` when the user is GDPR soft-deleted (the scrubbed row is still returned with `display_name: "Deleted user"`). Lets the RAG client skip layer 3 without matching on the placeholder text. Additive; missing/other-tenant users keep returning `200` with defaults and `deleted: false`. Cached projections written before this release lack the flag (read as `false`) until the 300 s TTL expires. Swagger regenerated.
 - **LLM Workers admitted to `GET /api/v1/internal/users/:id/llm-context` and nothing else (LLD rev 0.76):** the `llm-workers` Temporal workers call it as the `llm-system` principal (`x-user-id: llm-system`, `x-tenant-roles: llm-system`, `x-tenant-id: <target tenant>`). The GUC bridge maps `llm-system` to the sentinel `00000000-0000-0000-0000-0000000000d1` (`requestctx.LLMSystemUUID`); the internal group's new `RequireInternalCaller` admits it only on `llmSystemAllowedRoutes` (llm-context) and `iam-system` everywhere as before; `RejectLLMSystemPrincipal` returns `403` for it on the `/users` routes and `/users:batch`. Recognised by user id or role, so extra roles (`iam-system`, `tenant_admin`) never widen it. The subject stays the path `:id`; the response shape is unchanged. Helm: new `llmWorkersCaller` NetworkPolicy peer (namespace `llm-workers` AND pod label `app.kubernetes.io/name: llm-workers`, API port; off in the base `values.yaml`, on in the new `deploy/helm/values-{dev,staging,prod}.yaml`, as in Org & Membership and Tender ACL; the render fails on an empty selector). The chart has no Istio AuthorizationPolicy, so the app-layer allow-list is what limits the workers to that route. Swagger: llm-context description, `403` text and a `503` response.
 
 ### Removed

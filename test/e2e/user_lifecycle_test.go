@@ -81,6 +81,45 @@ func TestE2E_UserLifecycle(t *testing.T) {
 	assert.ErrorIs(t, err, domain.ErrUserNotFound, "deleted user must not be visible")
 }
 
+// TestE2E_LLMContext_DeletedFlag soft-deletes a user through the real
+// repositories and checks llm-context reports deleted=true on the scrubbed row.
+func TestE2E_LLMContext_DeletedFlag(t *testing.T) {
+	ctx := context.Background()
+	pool, _, cleanup := fixtures.NewTestDB(ctx, t)
+	defer cleanup()
+
+	userRepo := pgadapter.NewUserRepository(pool)
+	availRepo := pgadapter.NewAvailabilityRepository(pool)
+	prefsRepo := pgadapter.NewPreferencesRepository(pool)
+	txRunner := pgadapter.NewTxRunner(pool, nil)
+
+	// One shared cache: SoftDelete must evict the llm-context projection the
+	// first read filled, as it does with the shared Valkey in production.
+	cache := fixtures.NewMockCache()
+	provSvc := service.NewProvisioningService(userRepo, availRepo, prefsRepo, cache, nil, txRunner)
+	llmSvc := service.NewLLMContextService(userRepo, availRepo, prefsRepo, cache)
+
+	tenantID, userID := uuid.New(), uuid.New()
+	appCtx := fixtures.WithGUC(ctx, fixtures.NewRC(tenantID, userID))
+	_, err := provSvc.Provision(appCtx, service.ProvisionInput{
+		UserID: userID, TenantID: tenantID, Email: "llm-del@example.com", DisplayName: "Live Name", JobTitle: "Engineer",
+	})
+	require.NoError(t, err)
+
+	lc, err := llmSvc.GetLLMContext(appCtx, tenantID, userID)
+	require.NoError(t, err)
+	assert.False(t, lc.Deleted)
+	assert.Equal(t, "Live Name", lc.DisplayName)
+
+	require.NoError(t, provSvc.SoftDelete(appCtx, tenantID, userID))
+
+	lc, err = llmSvc.GetLLMContext(appCtx, tenantID, userID)
+	require.NoError(t, err, "llm-context returns the scrubbed row, not an error")
+	assert.True(t, lc.Deleted)
+	assert.Equal(t, "Deleted user", lc.DisplayName)
+	assert.Empty(t, lc.JobTitle)
+}
+
 // TestE2E_RLSCrossTenantIsolation seeds two tenants' users and verifies each
 // sees only its own data through the repositories.
 func TestE2E_RLSCrossTenantIsolation(t *testing.T) {

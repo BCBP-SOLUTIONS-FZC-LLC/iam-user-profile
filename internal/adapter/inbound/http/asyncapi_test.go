@@ -712,6 +712,11 @@ func TestToLLMContextResponse_NilTemplates_DefaultsToEmpty(t *testing.T) {
 	assert.Empty(t, resp.Templates)
 }
 
+func TestToLLMContextResponse_Deleted_Propagates(t *testing.T) {
+	assert.True(t, toLLMContextResponse(&domain.LLMContext{Deleted: true}).Deleted)
+	assert.False(t, toLLMContextResponse(&domain.LLMContext{}).Deleted)
+}
+
 func TestToLLMContextResponse_NilContextDocuments_DefaultsToEmpty(t *testing.T) {
 	lc := &domain.LLMContext{
 		Templates:        []string{"tmpl"},

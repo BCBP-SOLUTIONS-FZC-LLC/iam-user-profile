@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/domain"
@@ -157,4 +158,50 @@ func (r *PreferencesRepository) ReplaceNotifPrefs(ctx context.Context, tenantID,
 		}
 		return nil
 	})
+}
+
+// FindNotifPrefsForUsers implements port.NotificationPrefsBatchReader (C-UP-2).
+// Runs on the app pool inside the request transaction, so the tenant GUC (RLS)
+// applies in addition to the explicit tenant_id predicate.
+func (r *PreferencesRepository) FindNotifPrefsForUsers(ctx context.Context, tenantID uuid.UUID, userIDs []uuid.UUID) (map[uuid.UUID][]*domain.NotificationPreference, error) {
+	out := make(map[uuid.UUID][]*domain.NotificationPreference)
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	// Array literal + cast: []uuid.UUID cannot be bound in PgBouncer
+	// (simple-protocol) mode — same approach as UserRepository.FindManyByIDs.
+	strs := make([]string, len(userIDs))
+	for i, id := range userIDs {
+		strs[i] = id.String()
+	}
+	pgArrayLiteral := "{" + strings.Join(strs, ",") + "}"
+	err := withPool(ctx, r.pool, func(tx pgcommon.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT user_id, tenant_id, event_type, channels, urgency_threshold,
+			       record_version, deleted_at, created_at, updated_at
+			FROM user_notification_preferences
+			WHERE user_id = ANY($1::uuid[]) AND tenant_id = $2 AND deleted_at IS NULL
+			ORDER BY user_id, event_type`, pgArrayLiteral, tenantID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var p domain.NotificationPreference
+			var channelStrs []string
+			if err := rows.Scan(
+				&p.UserID, &p.TenantID, &p.EventType, &channelStrs,
+				&p.UrgencyThreshold, &p.RecordVersion, &p.DeletedAt, &p.CreatedAt, &p.UpdatedAt,
+			); err != nil {
+				return err
+			}
+			p.Channels = make([]domain.NotificationChannel, len(channelStrs))
+			for i, s := range channelStrs {
+				p.Channels[i] = domain.NotificationChannel(s)
+			}
+			out[p.UserID] = append(out[p.UserID], &p)
+		}
+		return rows.Err()
+	})
+	return out, err
 }

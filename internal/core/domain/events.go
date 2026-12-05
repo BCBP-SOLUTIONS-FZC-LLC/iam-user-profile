@@ -28,6 +28,7 @@ const (
 	QueueAuditLog          = "user-audit-q"         // Audit Log Service — all five event types
 	QueueAuthZ             = "user-authz-q"         // AuthZ Enrichment — UserUpdated, UserAvailabilityChanged, UserDeleted
 	QueueWorkflow          = "user-wf-q"            // Workflow Service — UserAvailabilityChanged, UserDeleted
+	QueueNotification      = "user-notification-q"  // Notification Service — UserProvisioned, UserUpdated, UserStatusChanged, UserDeleted
 	QueueDelegationCascade = "delegation-cascade-q" // Delegation Service — UserStatusChanged only
 )
 
@@ -91,10 +92,17 @@ type DomainEvent struct {
 }
 
 // tenant_id is carried by DomainEvent.TenantID (and the envelope's tenant_id field);
-// it is intentionally absent from payload structs to avoid mismatch risk.
+// it is intentionally absent from payload structs to avoid mismatch risk —
+// the one exception is UserProvisionedPayload.TenantID (C-IAM-2), duplicated
+// into the body because Notification fans the payload out without the envelope.
 
 type UserProvisionedPayload struct {
-	UserID    UserID     `json:"user_id"            validate:"required"`
+	UserID UserID `json:"user_id"            validate:"required"`
+	// TenantID duplicates the envelope tenant_id (C-IAM-2) — additive.
+	TenantID TenantID `json:"tenant_id"          validate:"omitempty"`
+	// InvitedBy is the user who sent the accepted invitation (C-IAM-2).
+	// Omitted when the provision carried none (self-registration, lazy stub).
+	InvitedBy *UserID    `json:"invited_by,omitempty" validate:"omitempty"`
 	Email     string     `json:"email"              validate:"required,email"`
 	Username  string     `json:"username,omitempty" validate:"omitempty,min=1,max=255"`
 	Source    UserSource `json:"source"             validate:"required,oneof=local federated"`
@@ -105,6 +113,12 @@ type UserUpdatedPayload struct {
 	UserID        UserID   `json:"user_id"        validate:"required"`
 	ChangedFields []string `json:"changed_fields" validate:"dive,oneof=display_name job_title timezone locale phone credentials email username signature_key signature_image_hash signature_version_id preferred_model writing_tone templates context_documents notification_preferences status"`
 	Email         *string  `json:"email,omitempty" validate:"omitempty,email"`
+	// PreviousEmail is the primary address before the change, populated only
+	// when "email" is in ChangedFields and a deliverable previous address
+	// existed (C-IAM-2: security.email_changed must reach the OLD address).
+	// Omitted for the provisional-stub placeholder (@invalid), which is not
+	// deliverable.
+	PreviousEmail *string `json:"previous_email,omitempty" validate:"omitempty,email"`
 	// Status is the user's new status, populated only when "status" is in
 	// ChangedFields — mirrors Email's conditional-population pattern. Added
 	// for Bug 2: without the new value itself, a consumer (e.g. the

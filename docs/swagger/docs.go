@@ -697,6 +697,81 @@ const docTemplate = `{
                 ]
             }
         },
+        "/internal/users:notification-context": {
+            "post": {
+                "description": "Batch read for Notification (notification-router and notification-dispatcher). Per user: primary email (null if none), email_verified (true exactly when email is non-null — every primary address is verified by schema constraint), display_name, locale, status (active, disabled, deleted) and the user's active notification-preference rows for the tenant (event_type, channels, urgency_threshold). IDs with no user in the tenant are omitted from the response, not an error. tenant_id must equal the x-tenant-id header (400 tenant_mismatch). Requires the notification-system role (Notification's router and dispatcher) or iam-system; the llm-system principal is refused. Not cached.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Internal"
+                ],
+                "summary": "Batch notification context (internal)",
+                "parameters": [
+                    {
+                        "description": "Tenant and up to 100 user UUIDs",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/http.NotificationContextRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/http.NotificationContextResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "invalid_request, tenant_mismatch",
+                        "schema": {
+                            "$ref": "#/definitions/http.ProblemDetails"
+                        }
+                    },
+                    "403": {
+                        "description": "caller lacks the notification-system or iam-system role",
+                        "schema": {
+                            "$ref": "#/definitions/http.ProblemDetails"
+                        }
+                    },
+                    "415": {
+                        "description": "Content-Type must be application/json",
+                        "schema": {
+                            "$ref": "#/definitions/http.ProblemDetails"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/http.ProblemDetails"
+                        }
+                    },
+                    "503": {
+                        "description": "database unavailable or request deadline exceeded",
+                        "schema": {
+                            "$ref": "#/definitions/http.ProblemDetails"
+                        }
+                    }
+                },
+                "security": [
+                    {
+                        "UserID": []
+                    },
+                    {
+                        "TenantID": []
+                    },
+                    {
+                        "TenantRoles": []
+                    }
+                ]
+            }
+        },
         "/users/{id}": {
             "get": {
                 "description": "Returns the full user profile for any member of the same tenant (§5.3 — required for dashboards and assignee pickers). If the caller requests their own profile and it does not exist, it is provisioned lazily.",
@@ -1829,6 +1904,11 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "deleted": {
+                    "description": "Deleted is true for a GDPR soft-deleted user; the other fields are then\nscrubbed placeholders and must not be used to build a prompt.",
+                    "type": "boolean",
+                    "example": false
+                },
                 "display_name": {
                     "type": "string",
                     "example": "Alice Smith"
@@ -1918,7 +1998,7 @@ const docTemplate = `{
                     },
                     "example": [
                         "[\"email\"",
-                        "\"in_app\"]"
+                        "\"push\"]"
                     ]
                 },
                 "event_type": {
@@ -1946,7 +2026,7 @@ const docTemplate = `{
                     },
                     "example": [
                         "[\"email\"",
-                        "\"in_app\"]"
+                        "\"push\"]"
                     ]
                 },
                 "event_type": {
@@ -1971,6 +2051,108 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/http.NotifPrefItemResponse"
                     }
+                }
+            }
+        },
+        "http.NotificationContextPref": {
+            "type": "object",
+            "properties": {
+                "channels": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "email",
+                        "push"
+                    ]
+                },
+                "event_type": {
+                    "type": "string",
+                    "example": "task.assigned"
+                },
+                "urgency_threshold": {
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/http.UrgencyThreshold"
+                        }
+                    ],
+                    "example": "normal"
+                }
+            }
+        },
+        "http.NotificationContextRequest": {
+            "type": "object",
+            "required": [
+                "tenant_id",
+                "user_ids"
+            ],
+            "properties": {
+                "tenant_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "example": "f0e1d2c3-b4a5-6789-0fed-cba987654321"
+                },
+                "user_ids": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "minItems": 1,
+                    "items": {
+                        "type": "string",
+                        "format": "uuid"
+                    }
+                }
+            }
+        },
+        "http.NotificationContextResponse": {
+            "type": "object",
+            "properties": {
+                "users": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/http.NotificationContextUser"
+                    }
+                }
+            }
+        },
+        "http.NotificationContextUser": {
+            "type": "object",
+            "properties": {
+                "display_name": {
+                    "type": "string",
+                    "example": "Alice Smith"
+                },
+                "email": {
+                    "type": "string",
+                    "example": "alice.smith@acmecorp.com"
+                },
+                "email_verified": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "locale": {
+                    "type": "string",
+                    "example": "en-US"
+                },
+                "preferences": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/http.NotificationContextPref"
+                    }
+                },
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "active",
+                        "disabled",
+                        "deleted"
+                    ],
+                    "example": "active"
+                },
+                "user_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "example": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
                 }
             }
         },
@@ -2234,6 +2416,12 @@ const docTemplate = `{
                     "type": "string",
                     "format": "date-time",
                     "example": "2026-06-01T12:00:00Z"
+                },
+                "invited_by": {
+                    "description": "InvitedBy is the user who sent the accepted invitation (C-IAM-2). Optional;\nforwarded unchanged into the UserProvisioned event's invited_by.",
+                    "type": "string",
+                    "format": "uuid",
+                    "example": "11111111-2222-3333-4444-555555555555"
                 },
                 "job_title": {
                     "type": "string",

@@ -6,16 +6,20 @@ type NotificationChannel string
 
 const (
 	ChannelEmail NotificationChannel = "email"
-	ChannelSMS   NotificationChannel = "sms"
-	ChannelInApp NotificationChannel = "in_app"
 	ChannelPush  NotificationChannel = "push"
+	ChannelSlack NotificationChannel = "slack"
+	ChannelTeams NotificationChannel = "teams"
 )
 
+// ValidChannels is the stored channel vocabulary (C-UP-1, migration 000003):
+// email, push, slack, teams — exactly four, so chk_channels_max_4 fits.
+// in_app is always on and never stored; sms is out of MVP and returns when a
+// provider is chosen.
 var ValidChannels = map[NotificationChannel]struct{}{
 	ChannelEmail: {},
-	ChannelSMS:   {},
-	ChannelInApp: {},
 	ChannelPush:  {},
+	ChannelSlack: {},
+	ChannelTeams: {},
 }
 
 type UrgencyThreshold string

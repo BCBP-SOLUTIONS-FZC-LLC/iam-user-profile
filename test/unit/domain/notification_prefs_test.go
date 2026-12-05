@@ -9,7 +9,7 @@ import (
 
 func TestValidChannels_ContainsAll(t *testing.T) {
 	for _, ch := range []domain.NotificationChannel{
-		domain.ChannelEmail, domain.ChannelSMS, domain.ChannelInApp, domain.ChannelPush,
+		domain.ChannelEmail, domain.ChannelPush, domain.ChannelSlack, domain.ChannelTeams,
 	} {
 		_, ok := domain.ValidChannels[ch]
 		assert.True(t, ok, "channel %q must be in ValidChannels", ch)
@@ -19,6 +19,15 @@ func TestValidChannels_ContainsAll(t *testing.T) {
 func TestValidChannels_RejectsUnknown(t *testing.T) {
 	_, ok := domain.ValidChannels["telegram"]
 	assert.False(t, ok)
+}
+
+// C-UP-1: sms is out of MVP and in_app is always on (never stored).
+func TestValidChannels_RejectsRetiredChannels(t *testing.T) {
+	for _, ch := range []domain.NotificationChannel{"sms", "in_app"} {
+		_, ok := domain.ValidChannels[ch]
+		assert.False(t, ok, "channel %q was retired by C-UP-1", ch)
+	}
+	assert.Len(t, domain.ValidChannels, 4, "chk_channels_max_4 fits exactly the four stored channels")
 }
 
 func TestValidUrgencies_ContainsAll(t *testing.T) {
@@ -42,9 +51,9 @@ func TestChannelConstants_StringValues(t *testing.T) {
 		want string
 	}{
 		{domain.ChannelEmail, "email"},
-		{domain.ChannelSMS, "sms"},
-		{domain.ChannelInApp, "in_app"},
 		{domain.ChannelPush, "push"},
+		{domain.ChannelSlack, "slack"},
+		{domain.ChannelTeams, "teams"},
 	}
 	for _, tc := range cases {
 		assert.Equal(t, tc.want, string(tc.ch))

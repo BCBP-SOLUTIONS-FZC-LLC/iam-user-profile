@@ -319,6 +319,18 @@ servers:
     security:
       - $ref: '#/components/securitySchemes/iamRole'
 
+  sqsNotification:
+    host: "sqs.ap-south-1.amazonaws.com"
+    protocol: sqs
+    description: |
+      SQS queue for the Notification Service consumer.
+      Queue: user-notification-q  |  DLQ: user-notification-q-dlq  (maxReceiveCount=5)
+      Owned and managed by: Notification Service (it creates the queue and sets its own filter)
+      SNS subscription filter: EventType IN [UserProvisioned, UserUpdated, UserStatusChanged, UserDeleted]
+        (account.onboarding_complete, security.email_changed, account status and deletion notices)
+    security:
+      - $ref: '#/components/securitySchemes/iamRole'
+
   sqsDelegationCascade:
     host: "sqs.ap-south-1.amazonaws.com"
     protocol: sqs
@@ -623,6 +635,39 @@ channels:
           redrivePolicy:
             deadLetterQueue:
               name: user-wf-q-dlq
+            maxReceiveCount: 5
+
+  notificationQueue:
+    address: "user-notification-q"
+    servers:
+      - $ref: '#/servers/sqsNotification'
+    description: |
+      SQS queue subscribed to UserProvisioned, UserUpdated, UserStatusChanged and
+      UserDeleted. Owned and created by the Notification Service, which sets its
+      own SNS filter (hand-off C-IAM-2 / HLD §10.4). Previously referred to as
+      user-notif-q.
+      SNS subscription filter policy:
+        { "EventType": ["UserProvisioned", "UserUpdated", "UserStatusChanged", "UserDeleted"] }
+    messages:
+      UserProvisioned:
+        $ref: '#/components/messages/UserProvisioned'
+      UserUpdated:
+        $ref: '#/components/messages/UserUpdated'
+      UserStatusChanged:
+        $ref: '#/components/messages/UserStatusChanged'
+      UserDeleted:
+        $ref: '#/components/messages/UserDeleted'
+    bindings:
+      sqs:
+        queue:
+          name: user-notification-q
+          fifoQueue: false
+          receiveMessageWaitTime: 20
+          messageRetentionPeriod: 345600    # 4 days (seconds)
+          visibilityTimeout: 30
+          redrivePolicy:
+            deadLetterQueue:
+              name: user-notification-q-dlq
             maxReceiveCount: 5
 
   delegationCascadeQueue:
@@ -971,6 +1016,32 @@ operations:
     messages:
       - $ref: '#/channels/workflowServiceQueue/messages/UserAvailabilityChanged'
       - $ref: '#/channels/workflowServiceQueue/messages/UserDeleted'
+
+  receiveNotification:
+    action: receive
+    channel:
+      $ref: '#/channels/notificationQueue'
+    tags:
+      - $ref: '#/components/tags/published'
+    summary: Notification Service turns user lifecycle events into notifications
+    description: |
+      Consumer: Notification Service
+      Queue   : user-notification-q  |  DLQ: user-notification-q-dlq
+      Filter  : EventType IN [UserProvisioned, UserUpdated, UserStatusChanged, UserDeleted]
+
+      UserProvisioned: account.onboarding_complete — tells the new user and, when
+        invited_by is present, the inviting admin, in the tenant named by tenant_id.
+      UserUpdated: security.email_changed — when "email" is in changed_fields,
+        previous_email is the OLD address the warning must reach.
+      Per-user data (email, locale, preferences) is read from
+      POST /api/v1/internal/users:notification-context, not from these events.
+
+      Idempotency key: (id, consumer="notification") in processed_events.
+    messages:
+      - $ref: '#/channels/notificationQueue/messages/UserProvisioned'
+      - $ref: '#/channels/notificationQueue/messages/UserUpdated'
+      - $ref: '#/channels/notificationQueue/messages/UserStatusChanged'
+      - $ref: '#/channels/notificationQueue/messages/UserDeleted'
 
   # ── Inbound operation — the only event this service consumes (LLD §7.1) ────
   consumeTenantOffboarded:
@@ -1642,7 +1713,8 @@ components:
               $ref: '#/components/schemas/UserDeletedPayload'
 
     # ── Event payload schemas ────────────────────────────────────────────────
-    # tenant_id is NOT repeated here — it is authoritative in EventEnvelopeBase.
+    # tenant_id is authoritative in EventEnvelopeBase and is NOT repeated in
+    # most payloads; UserProvisionedPayload is the exception (C-IAM-2, additive).
     UserProvisionedPayload:
       type: object
       required:
@@ -1656,6 +1728,19 @@ components:
           type: string
           format: uuid
           description: Keycloak subject UUID (primary key in the users table).
+        tenant_id:
+          type: string
+          format: uuid
+          description: |
+            Tenant the user was provisioned into; duplicates the envelope tenant_id
+            (C-IAM-2). Optional and additive — consumers that predate it ignore it.
+        invited_by:
+          type: string
+          format: uuid
+          description: |
+            User who sent the accepted invitation (C-IAM-2). Present only when the
+            provision request carried it; absent for self-registration and the lazy
+            first-login stub. Optional and additive.
         email:
           type: string
           format: email
@@ -1771,6 +1856,14 @@ components:
             Always fully lowercase (RFC 5321+5322: local part ≤ 64 chars, no
             consecutive dots, no leading/trailing dot, ASCII domain, TLD ≥ 2 chars).
             AuthZ Enrichment Service subscribes to receive this field.
+        previous_email:
+          type: string
+          format: email
+          description: |
+            Primary email address before the change (C-IAM-2). Present only when
+            "email" is in changed_fields and a deliverable previous address existed
+            (omitted for the provisional first-login placeholder). Lets Notification
+            send security.email_changed to the OLD address. Optional and additive.
         status:
           type: string
           enum:

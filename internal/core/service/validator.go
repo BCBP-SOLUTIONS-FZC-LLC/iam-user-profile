@@ -48,7 +48,7 @@ var (
 	}
 
 	validNotificationChannels = map[string]bool{
-		"email": true, "sms": true, "in_app": true, "push": true,
+		"email": true, "push": true, "slack": true, "teams": true,
 	}
 
 	validUrgencyThresholds = map[string]bool{
@@ -347,7 +347,7 @@ func ValidateTemplates(field string, templates []string) []FieldError {
 // ValidateNotificationChannel checks v is one of the accepted delivery channels.
 func ValidateNotificationChannel(field, v string) []FieldError {
 	if !validNotificationChannels[v] {
-		return []FieldError{fe(field, "invalid_channel", "must be one of: email, sms, in_app, push")}
+		return []FieldError{fe(field, "invalid_channel", "must be one of: email, push, slack, teams")}
 	}
 	return nil
 }
@@ -362,7 +362,7 @@ func ValidateNotificationChannels(field string, vs []string) []FieldError {
 	for i, v := range vs {
 		if !validNotificationChannels[v] {
 			errs = append(errs, fe(fmt.Sprintf("%s[%d]", field, i), "invalid_channel",
-				"must be one of: email, sms, in_app, push"))
+				"must be one of: email, push, slack, teams"))
 		}
 	}
 	return errs

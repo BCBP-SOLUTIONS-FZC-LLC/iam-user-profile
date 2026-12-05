@@ -176,6 +176,17 @@ func (r *FakePreferencesRepo) ReplaceNotifPrefs(_ context.Context, _, userID uui
 	return nil
 }
 
+// FindNotifPrefsForUsers implements port.NotificationPrefsBatchReader.
+func (r *FakePreferencesRepo) FindNotifPrefsForUsers(_ context.Context, _ uuid.UUID, userIDs []uuid.UUID) (map[uuid.UUID][]*domain.NotificationPreference, error) {
+	out := make(map[uuid.UUID][]*domain.NotificationPreference)
+	for _, id := range userIDs {
+		if p := r.NotifPrefs[id]; len(p) > 0 {
+			out[id] = p
+		}
+	}
+	return out, nil
+}
+
 // ── Fake TxRunner ─────────────────────────────────────────────────────────────
 
 // FakeTxRunner simulates a transaction boundary. When Publisher is set it is

@@ -23,12 +23,14 @@ func GUCBridgeMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		// Two reserved principals are not UUIDs and are bridged here:
+		// Three reserved principals are not UUIDs and are bridged here:
 		//   - "iam-system" (Event Consumer, Delegation, Org & Membership) →
 		//     uuid.Nil; handlers check HasRole("iam-system").
 		//   - "llm-system" (llm-workers, LLD rev 0.76) → LLMSystemUUID (…00d1);
 		//     RequireInternalCaller / RejectLLMSystemPrincipal hold it to
 		//     llmSystemAllowedRoutes.
+		//   - "notification-system" (Notification) → NotificationSystemUUID
+		//     (…00e1); held to notificationSystemAllowedRoutes the same way.
 		// Any other non-UUID user ID is a misconfigured gateway and gets a 401.
 		var userID uuid.UUID
 		switch platformRc.UserID {
@@ -36,6 +38,8 @@ func GUCBridgeMiddleware() gin.HandlerFunc {
 			userID = uuid.Nil
 		case requestctx.LLMSystemPrincipal:
 			userID = requestctx.LLMSystemUUID
+		case requestctx.NotificationSystemPrincipal:
+			userID = requestctx.NotificationSystemUUID
 		default:
 			id, err := uuid.Parse(platformRc.UserID)
 			if err != nil {
@@ -143,10 +147,26 @@ func llmSystemAllowed(c *gin.Context) bool {
 	return llmSystemAllowedRoutes[c.Request.Method+" "+c.FullPath()]
 }
 
+// notificationSystemAllowedRoutes is the per-route allow-list of the
+// notification-system principal (Notification's router and dispatcher),
+// keyed "METHOD fullpath" as c.FullPath reports it (the registered `\:` escape
+// comes back as a plain colon). Every other route answers
+// notification-system with 403.
+var notificationSystemAllowedRoutes = map[string]bool{
+	"POST /api/v1/internal/users:notification-context": true, // C-UP-2 — batch recipient context
+}
+
+// notificationSystemAllowed reports whether the matched route is on
+// notification-system's allow-list.
+func notificationSystemAllowed(c *gin.Context) bool {
+	return notificationSystemAllowedRoutes[c.Request.Method+" "+c.FullPath()]
+}
+
 // RequireInternalCaller gates the /api/v1/internal group. It accepts:
 //   - the llm-system principal (by x-user-id or role) only on
-//     llmSystemAllowedRoutes — even when it also claims iam-system, so it
-//     cannot widen its access by adding roles;
+//     llmSystemAllowedRoutes, and the notification-system principal only on
+//     notificationSystemAllowedRoutes — even when either also claims
+//     iam-system, so neither can widen its access by adding roles;
 //   - any other caller holding the iam-system role, on every internal route.
 //
 // Everything else gets 403. NetworkPolicy is the primary control; this is the
@@ -163,6 +183,14 @@ func RequireInternalCaller() gin.HandlerFunc {
 				return
 			}
 			gincommon.AbortWithProblem(c, problem.NewForbiddenError("llm-system is not authorised on this internal route"))
+			return
+		}
+		if rc.IsNotificationSystem() {
+			if notificationSystemAllowed(c) {
+				c.Next()
+				return
+			}
+			gincommon.AbortWithProblem(c, problem.NewForbiddenError("notification-system is not authorised on this internal route"))
 			return
 		}
 		if !rc.HasRole(requestctx.IamSystemPrincipal) {
@@ -182,6 +210,19 @@ func RejectLLMSystemPrincipal() gin.HandlerFunc {
 		rc, ok := requestctx.FromContext(c.Request.Context())
 		if ok && rc.IsLLMSystem() {
 			gincommon.AbortWithProblem(c, problem.NewForbiddenError("the llm-system principal is accepted only on GET /api/v1/internal/users/:id/llm-context"))
+			return
+		}
+		c.Next()
+	}
+}
+
+// RejectNotificationSystemPrincipal is the notification-system counterpart of
+// RejectLLMSystemPrincipal for the user-facing routes.
+func RejectNotificationSystemPrincipal() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		rc, ok := requestctx.FromContext(c.Request.Context())
+		if ok && rc.IsNotificationSystem() {
+			gincommon.AbortWithProblem(c, problem.NewForbiddenError("the notification-system principal is accepted only on POST /api/v1/internal/users:notification-context"))
 			return
 		}
 		c.Next()
