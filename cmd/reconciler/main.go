@@ -18,7 +18,6 @@ import (
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/prometheus/client_golang/prometheus/push"
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/metrics"
 	pgadapter "github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/adapter/outbound/postgres"
@@ -260,16 +259,12 @@ const pushGroupingJob = "signature-erasure"
 // the job. Its own timeout is independent of the run's context, so a run
 // that used up its budget still reports.
 func pushMetrics(log port.Logger) {
-	url := os.Getenv("PROMETHEUS_PUSHGATEWAY_URL")
-	if url == "" {
-		return
-	}
-	pushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	err := push.New(url, "iam-user-profile-reconciler").
-		Grouping("cronjob", pushGroupingJob).
-		Gatherer(gincommon.MetricsGatherer()).
-		PushContext(pushCtx)
+	err := gincommon.PushMetrics(context.Background(), gincommon.PushConfig{
+		URL:      os.Getenv("PROMETHEUS_PUSHGATEWAY_URL"),
+		Job:      "iam-user-profile-reconciler",
+		Grouping: map[string]string{"cronjob": pushGroupingJob},
+		Timeout:  10 * time.Second,
+	})
 	if err != nil {
 		log.Warn("pushgateway push failed — this run's metrics are lost", map[string]interface{}{"error": err.Error()})
 	}

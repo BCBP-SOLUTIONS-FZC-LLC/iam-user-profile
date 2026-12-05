@@ -85,7 +85,7 @@ services:
       start_period: 30s
 
   postgres:
-    image: postgres:17-alpine
+    image: postgres:19-alpine
     environment:
       # Bootstrap superuser — used only by scripts/init-db.sql to create the
       # migrator and app roles. The service never connects as it: the app
@@ -97,7 +97,7 @@ services:
     ports:
       - "5434:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql
       - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d user_profile"]

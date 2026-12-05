@@ -89,7 +89,7 @@ func moduleRoot(t *testing.T) string {
 // stack) and Valkey, and returns the env the server needs to reach them.
 func bootDeps(ctx context.Context, t *testing.T, root string) []string {
 	t.Helper()
-	pg, err := tcpostgres.Run(ctx, "postgres:17-alpine",
+	pg, err := tcpostgres.Run(ctx, "postgres:19-alpine",
 		tcpostgres.WithDatabase("user_profile"),
 		tcpostgres.WithUsername("postgres"),
 		tcpostgres.WithPassword("postgres"),
@@ -191,7 +191,7 @@ func waitExit(cmd *exec.Cmd, timeout time.Duration) (exited bool, err error) {
 		return true, err
 	case <-time.After(timeout):
 		_ = cmd.Process.Kill()
-		<-done
+		<-done //nolint:errcheck // error from cmd.Wait() after kill is expected and irrelevant
 		return false, nil
 	}
 }

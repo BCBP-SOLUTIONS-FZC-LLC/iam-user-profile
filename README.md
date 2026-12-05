@@ -207,7 +207,7 @@ Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, 
 
 | Concern | Technology | Notes |
 |---------|-----------|-------|
-| **Primary store** | PostgreSQL 17 | Row-Level Security on every table; GUC `app.user_id` / `app.tenant_id` set per transaction |
+| **Primary store** | PostgreSQL 19 | Row-Level Security on every table; GUC `app.user_id` / `app.tenant_id` set per transaction |
 | **Cache** | Valkey (Redis-compatible) | User profiles cached 5 min ± 30 s jitter. A write invalidates by writing a 60 s **tombstone**; read-through misses use `Fill` (SET NX) and upgrades use `Refresh` (replace unless tombstoned), so a slow reader can never re-cache data older than a committed write |
 | **Events** | AWS SNS + transactional outbox | `platform-events` — outbox runner polls every 500 ms |
 | **Signature storage** | AWS S3 | One object per user, `<tenant_id>/<user_id>/signature`; presigned URLs expire after `S3_PRESIGN_EXPIRY_SECONDS` (default 300, allowed 30–900); a new upload is refused (`409 signature_erasure_pending`) while the previous one is being erased |
@@ -218,9 +218,9 @@ Smoke tests are shell-level HTTP probes under `.github/scripts/smoke-tests.sh`, 
 
 | Library | Version | Purpose |
 |---------|---------|---------|
-| `platform-gincommon/v2` | v2.3.0 | HTTP middleware, Zap logging (`logger.NewLogger`), OTel tracing (`InitTracingWithConfig`, `NewSpanTracer` for DB query spans, `NewTracer` for S3/Glue spans), metrics (`NewSharedCounterVec` for registry Tier 1/2, `NewCounterVec`/`NewGauge` for Tier 3, `MetricsHandler` for `/metrics`), type aliases (`pgcommon.Tx`, `pgcommon.TxOptions`, `pgcommon.ErrNoRows`) eliminating direct pgx imports from adapters, **RFC 9457 Problem Details** (`gincommon.AbortWithProblem`, `gincommon.BindingError`, `pkg/problem.New*Error`, `pkg/problem.FromResponse`) — all logs/metrics/traces/errors route through this library only |
-| `platform-pgcommon/v2` | v2.0.2 | pgx/v5 pool (`NewPool`, `ConfigFromEnv` — incl. `PG_STATEMENT_TIMEOUT`/`PG_LOCK_TIMEOUT`, applied per transaction with `SET LOCAL`), `MigrationDSNFromEnv`, RLS GUC injection, migrations, pool/query metrics (`pgmetrics.InitWithIdentity`), error helpers (`IsUniqueViolation`, `ConstraintName`, `IsConnectionException`, `IsInsufficientResources`, `IsOperatorIntervention`, `IsQueryCanceled`, `IsLockNotAvailable`, `IsSystemError`, `IsPoolClosed`) — all DB connections/config/operations route through this library only |
-| `platform-events/v2` | v2.2.1 | Transactional outbox (`outbox.Enqueue`, `outbox.Runner`), SNS publisher (`events.NewSNSPublisher`), SQS consumer (`events.NewSQSConsumerWithClient`, `events.GlueDecodeCodec`), consumer dedup (`inbox.Store`, `inbox.Handler`, `Store.Prune`), DLQ forwarding (`events.NewSQSDLQPublisherWithClient`, `events.WithDLQForwarding`, `ResolveDLQ` preflight), env config (`config.LoadSQS`/`LoadOutbox`/`LoadSNS`), metrics (`events.InitMetrics`), codec (`events.Codec`, `events.NoopCodec`) — all event/outbox/dedup operations route through this library only |
+| `platform-gincommon/v2` | v2.9.0 | HTTP middleware, Zap logging (`logger.NewLogger`), OTel tracing (`InitTracingWithConfig`, `NewSpanTracer` for DB query spans, `NewTracer` for S3/Glue spans), span extraction without OTel import (`SpanRefFromContext(ctx) → SpanRef{TraceID, SpanID}`), Pushgateway for CronJobs (`PushMetrics(ctx, PushConfig)`), metrics (`NewSharedCounterVec` for registry Tier 1/2, `NewCounterVec`/`NewGauge` for Tier 3, `MetricsHandler` for `/metrics`), type aliases (`pgcommon.Tx`, `pgcommon.TxOptions`, `pgcommon.ErrNoRows`) eliminating direct pgx imports from adapters, **RFC 9457 Problem Details** (`gincommon.AbortWithProblem`, `gincommon.BindingError`, `gincommon.ShouldBindJSON`, `gincommon.StrictShouldBindJSON`, `pkg/problem.New*Error`, `pkg/problem.FromResponse`, `FieldError.Code`) — all logs/metrics/traces/errors route through this library only |
+| `platform-pgcommon/v2` | v2.2.0 | pgx/v5 pool (`NewPool`, `ConfigFromEnv` — incl. `PG_STATEMENT_TIMEOUT`/`PG_LOCK_TIMEOUT`, applied per transaction with `SET LOCAL`), `MigrationDSNFromEnv`, `MigrationDSNFromEnvStrict`, `ConfigFromEnvWith`, RLS GUC injection, migrations, pool/query metrics (`pgmetrics.InitWithIdentity`), error helpers (`IsUniqueViolation`, `ConstraintName`, `IsConnectionException`, `IsInsufficientResources`, `IsOperatorIntervention`, `IsQueryCanceled`, `IsLockNotAvailable`, `IsSystemError`, `IsPoolClosed`, `IsConnectError`, `IsUnavailable`, `IsInsufficientPrivilege`, `IsRLSViolation`) — all DB connections/config/operations route through this library only |
+| `platform-events/v2` | v2.4.0 | Transactional outbox (`outbox.Enqueue`, `outbox.EnqueueOrdered`, `outbox.Runner`), SNS publisher (`events.NewSNSPublisher`), SQS consumer (single-message `events.NewSQSConsumerWithClient`; batch `events.NewSQSBatchConsumer` + `inbox.Store.ProcessBatch`), `GlueDecodeCodec` (inbound decode) and `GlueCodec` (outbound encode — symmetric), `QueueInspector.Stats/Health`, `WithPollObserver`, `SentTimestamp` on `SourceMessage`, consumer dedup (`inbox.Store`, `inbox.Handler`, `Store.Prune`), DLQ forwarding (`events.NewSQSDLQPublisherWithClient`, `events.WithDLQForwarding`, `ResolveDLQ` preflight), env config (`config.LoadSQS`/`LoadOutbox`/`LoadSNS`), metrics (`events.InitMetrics`), codec (`events.Codec`, `events.NoopCodec`) — all event/outbox/dedup operations route through this library only |
 
 ---
 
@@ -1284,7 +1284,7 @@ The Helm CronJob template runs the same image with a `command: ["/reconciler"]` 
 
 | Container | Image | Port | Purpose |
 |-----------|-------|------|---------|
-| `postgres` | `postgres:17-alpine` | `5434 → 5432` | Primary store with RLS (direct connections: migrations, system pool) |
+| `postgres` | `postgres:19-alpine` | `5434 → 5432` | Primary store with RLS (direct connections: migrations, system pool) |
 | `pgbouncer` | `edoburu/pgbouncer` | `5433 → 5432` | Connection pooler (transaction mode) — app connects here |
 | `redis` | `valkey/valkey:8-alpine` | `6379` | Cache (Valkey is Redis-compatible) |
 | `floci` | `floci/floci:2.1.0-compat` | `4566` | S3, SNS, SQS, Glue Schema Registry — real `GlueCodec` locally, no Pro tier needed; `FLOCI_INIT_HOOKS_TIMEOUT_SECONDS=180` so `init-floci.sh` can finish |
@@ -1341,7 +1341,7 @@ services:
 
   # ── iam-user-profile and its dependencies ────────────────────────────────
   iam-postgres:
-    image: postgres:17-alpine
+    image: postgres:19-alpine
     environment:
       # Bootstrap superuser for the init script only. The service refuses to
       # start if its app role is a superuser or BYPASSRLS (RLS would not apply).
@@ -1349,7 +1349,7 @@ services:
       POSTGRES_PASSWORD: devpassword
       POSTGRES_DB:       user_profile
     volumes:
-      - iam_postgres_data:/var/lib/postgresql/data
+      - iam_postgres_data:/var/lib/postgresql
       # Copy of this repo's scripts/init-db.sql: creates user_profile_migrator
       # (migrations + BYPASSRLS system pool) and user_profile_app (RLS-bound).
       - ./iam-user-profile-init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro

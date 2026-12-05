@@ -5,7 +5,7 @@ import (
 
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/internal/core/port"
 	"github.com/BCBP-SOLUTIONS-FZC-LLC/iam-user-profile/pkg/requestctx"
-	"go.opentelemetry.io/otel/trace"
+	"github.com/BCBP-SOLUTIONS-FZC-LLC/platform-gincommon/v2/pkg/gincommon"
 )
 
 // contextLogger enriches every Info/Warn call with correlation attributes
@@ -34,8 +34,8 @@ type contextLogger struct {
 // dashboards don't over-fill on background-worker log volume.
 func logCtx(ctx context.Context, log port.Logger) contextLogger {
 	attrs := make([]any, 0, 4)
-	if span := trace.SpanFromContext(ctx); span.SpanContext().IsValid() {
-		attrs = append(attrs, "trace_id", span.SpanContext().TraceID().String())
+	if ref, ok := gincommon.SpanRefFromContext(ctx); ok {
+		attrs = append(attrs, "trace_id", ref.TraceID)
 	}
 	if rc, ok := requestctx.FromContext(ctx); ok {
 		attrs = append(attrs, "user_id", rc.UserID.String(), "tenant_id", rc.TenantID.String())
