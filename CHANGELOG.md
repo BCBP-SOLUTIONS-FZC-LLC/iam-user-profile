@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-11 — Go 1.26.11 → 1.26.12; fix 3 reachable net/http CVEs)
+
+- **Go 1.26.11 → 1.26.12** (`go.mod`, `Dockerfile`, `.docker-digests`): fixes three reachable `net/http` standard-library vulnerabilities (GO-2026-7049 — HTTPS proxy HTTP/2 connection pooled under wrong authority; GO-2026-7051 — excessive CPU in IDNA processing; and a third `net/http` advisory). All three had reachable call sites via `internal/adapter/outbound/s3/object_store.go`. `govulncheck` and Trivy CI gates blocked the previous patch. No API, schema, event, or behaviour change.
+
 ### Changed (2026-12-10 — tender-departure and notification-api admitted to notification-context, LLD rev 0.78)
 
 - **Helm: `tender-departure` (namespace `tender-app`) admitted to `POST /api/v1/internal/users:notification-context`.** The departure-export notify flow in Tender Service resolves the Tenant Owner's email via this endpoint (I-22, §16.4, §19.6). NetworkPolicy ingress rule added for pod `app.kubernetes.io/name: tender-departure`, mirroring the existing `tender-service` pattern on the same namespace and route.
