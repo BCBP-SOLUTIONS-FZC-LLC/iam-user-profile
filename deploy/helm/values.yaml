@@ -378,7 +378,7 @@ networkPolicy:
     # /internal/users:notification-context only. Notification presents the
     # notification-system principal (LLD rev 0.77); notificationSystemAllowedRoutes
     # (middleware.go) limits it to that route (the route check is app-layer;
-    # this chart has no AuthorizationPolicy, so the NetworkPolicy names the two
+    # this chart has no AuthorizationPolicy, so the NetworkPolicy names the three
     # callers). Namespace `notification` per the Notification hand-off; the
     # pod labels below follow the notification-api convention
     # (app.kubernetes.io/name: <component>) — confirm against Notification's
@@ -389,6 +389,10 @@ networkPolicy:
         kubernetes.io/metadata.name: notification
     - podSelector:
         app.kubernetes.io/name: notification-dispatcher
+      namespaceSelector:
+        kubernetes.io/metadata.name: notification
+    - podSelector:
+        app.kubernetes.io/name: notification-api     # U-9 GET /api/v1/me/channels — single-user email suppression check (NA-OQ-1 resolved)
       namespaceSelector:
         kubernetes.io/metadata.name: notification
   # Extra ingress rules (raw NetworkPolicy ingress spec entries).
