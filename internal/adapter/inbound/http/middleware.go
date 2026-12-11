@@ -148,7 +148,7 @@ func llmSystemAllowed(c *gin.Context) bool {
 }
 
 // notificationSystemAllowedRoutes is the per-route allow-list of the
-// notification-system principal (Notification's router and dispatcher),
+// notification-system principal (Notification's router, dispatcher, and api),
 // keyed "METHOD fullpath" as c.FullPath reports it (the registered `\:` escape
 // comes back as a plain colon). Every other route answers
 // notification-system with 403.

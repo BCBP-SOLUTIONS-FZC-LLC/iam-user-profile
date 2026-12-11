@@ -25,8 +25,8 @@ const (
 
 	// NotificationSystemPrincipal is the reserved x-user-id / role string of
 	// the Notification service's system callers (notification-router,
-	// notification-dispatcher). Accepted only on the routes in the HTTP
-	// layer's notificationSystemAllowedRoutes (POST
+	// notification-dispatcher, notification-api). Accepted only on the routes
+	// in the HTTP layer's notificationSystemAllowedRoutes (POST
 	// /api/v1/internal/users:notification-context) and refused on every other
 	// route. Notification never presents iam-system, which is reserved to IAM
 	// (least privilege, and audit can tell its reads from IAM's own).

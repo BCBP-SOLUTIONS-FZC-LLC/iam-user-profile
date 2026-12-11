@@ -8,6 +8,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-11 — Go 1.26.11 → 1.26.12; fix 3 reachable net/http CVEs)
+
+- **Go 1.26.11 → 1.26.12** (`go.mod`, `Dockerfile`, `.docker-digests`): fixes three reachable `net/http` standard-library vulnerabilities (GO-2026-7049 — HTTPS proxy HTTP/2 connection pooled under wrong authority; GO-2026-7051 — excessive CPU in IDNA processing; and a third `net/http` advisory). All three had reachable call sites via `internal/adapter/outbound/s3/object_store.go`. `govulncheck` and Trivy CI gates blocked the previous patch. No API, schema, event, or behaviour change.
+
+### Changed (2026-12-10 — tender-departure and notification-api admitted to notification-context, LLD rev 0.78)
+
+- **Helm: `tender-departure` (namespace `tender-app`) admitted to `POST /api/v1/internal/users:notification-context`.** The departure-export notify flow in Tender Service resolves the Tenant Owner's email via this endpoint (I-22, §16.4, §19.6). NetworkPolicy ingress rule added for pod `app.kubernetes.io/name: tender-departure`, mirroring the existing `tender-service` pattern on the same namespace and route.
+- **Comment-only: `notification-api` documented as a third `notification-system` caller** in `pkg/requestctx/principals.go` and `internal/adapter/inbound/http/middleware.go`. Network admission for notification-api was already present in `networkPolicy.internalCallers` (NA-OQ-1 resolved prior release; `notification-api` calls the single-user form for the U-9 email suppression check); these comments align the Go source with that fact. No behaviour change.
+
 ### Changed (2026-12-05 — `notification-system` principal, LLD rev 0.77)
 
 - Notification presents its own **`notification-system`** principal instead of `iam-system` (least privilege and attribution; Notification's request, reply §5). `x-user-id` / `x-tenant-roles: notification-system`; the GUC bridge maps the id to `00000000-0000-0000-0000-0000000000e1`. `notificationSystemAllowedRoutes` (`middleware.go`) limits it to `POST /api/v1/internal/users:notification-context`; every other route, internal or user-facing, answers `403` (also when it adds `iam-system` or `tenant_admin`). `iam-system` keeps access to the whole internal group; `llm-system` stays refused on the notification route. New: `requestctx.NotificationSystemPrincipal`, `NotificationSystemUUID`, `IsNotificationSystem()`, `RejectNotificationSystemPrincipal()`.
