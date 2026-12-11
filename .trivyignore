@@ -49,3 +49,13 @@ DLA-4867-1 exp:2026-12-15
 # pre-release commit — no tagged release is available yet. Remove once
 # golang.org/x/crypto tags a release that resolves this advisory.
 GO-2026-5932 exp:2026-12-15
+
+# CVE-2026-97050 / GO-2026-7038: memory exhaustion via malformed input in
+# encoding/json decoding. Fixed in stdlib@go1.27.5. The 1.26.x line has no
+# patch release for this advisory; the earliest fix requires a Go major-version
+# bump (1.26 → 1.27) which is out of scope for this change.
+# govulncheck ./internal/... ./pkg/... (run 2026-12-11) reports 0 reachable
+# call sites — this service's JSON decoding paths do not reach the vulnerable
+# code. Remove this entry and upgrade to Go 1.27.x once platform compatibility
+# is confirmed.
+CVE-2026-97050 exp:2027-03-11
