@@ -516,4 +516,130 @@
     <cve>CVE-2026-1524</cve>
   </suppress>
 
+  <!-- ── coder/websocket ────────────────────────────────────────────────────
+       CVEs target Coder the product (a cloud dev environment platform), matched
+       by CPE name to this Go WebSocket library. Graph-only (golangci-lint dep).
+       govulncheck 0 reachable call sites. Same as commercial-billing.
+       Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVEs target Coder product; coder/websocket is a Go WebSocket library. CPE name match. Graph-only via golangci-lint. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/coder/websocket@.*$</packageUrl>
+    <cve>CVE-2024-27918</cve>
+    <cve>CVE-2026-44454</cve>
+    <cve>CVE-2026-46354</cve>
+    <cve>CVE-2026-55075</cve>
+    <cve>CVE-2026-55076</cve>
+    <cve>CVE-2026-55077</cve>
+    <cve>CVE-2026-55427</cve>
+    <cve>CVE-2026-55428</cve>
+    <cve>CVE-2026-55429</cve>
+  </suppress>
+
+  <!-- ── envoyproxy/go-control-plane (all variants) ────────────────────────
+       CVEs target Envoy Proxy the product, matched by CPE to these Go xDS/
+       ratelimit client libraries. Graph-only (platform-gincommon OTel dep).
+       govulncheck 0 reachable call sites. Same as commercial-billing.
+       Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVEs target Envoy Proxy; go-control-plane is a Go xDS client library. Graph-only via OTel/platform dep. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/envoyproxy/go\-control\-plane@.*$</packageUrl>
+    <cve>CVE-2026-27706</cve>
+    <cve>CVE-2026-30242</cve>
+    <cve>CVE-2026-30244</cve>
+    <cve>CVE-2026-39374</cve>
+    <cve>CVE-2026-46558</cve>
+  </suppress>
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVEs target Envoy Proxy; go-control-plane/ratelimit is a Go ratelimit client. Graph-only. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/envoyproxy/go\-control\-plane/ratelimit@.*$</packageUrl>
+    <cve>CVE-2026-27706</cve>
+    <cve>CVE-2026-30242</cve>
+    <cve>CVE-2026-30244</cve>
+    <cve>CVE-2026-39374</cve>
+    <cve>CVE-2026-46558</cve>
+  </suppress>
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVE-2026-111497 matched to envoy sub-module by name. Graph-only. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/envoyproxy/go\-control\-plane/envoy@.*$</packageUrl>
+    <cve>CVE-2026-111497</cve>
+  </suppress>
+
+  <!-- ── googlecloudplatform/grpc-gcp-go/grpcgcp ───────────────────────────
+       CVEs target the C/C++ gRPC library, matched by CPE name to this Go
+       gRPC extension for GCP. Graph-only (OTel dep). govulncheck 0 call sites.
+       Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVEs target C/C++ gRPC; grpcgcp is a Go GCP extension. CPE name match. Graph-only. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/googlecloudplatform/grpc\-gcp\-go/grpcgcp@.*$</packageUrl>
+    <cve>CVE-2020-7768</cve>
+    <cve>CVE-2023-33953</cve>
+    <cve>CVE-2023-44487</cve>
+    <cve>CVE-2026-33186</cve>
+  </suppress>
+
+  <!-- ── googlecloudplatform/opentelemetry-operations-go/detectors/gcp ─────
+       CVEs matched by CPE name to OTel/GCP detector library. Graph-only
+       (OTel contrib dep). govulncheck 0 call sites. Same as commercial-billing.
+       Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVEs matched by CPE name to OTel GCP detector library. Graph-only. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/googlecloudplatform/opentelemetry\-operations\-go/detectors/gcp@.*$</packageUrl>
+    <cve>CVE-2026-24051</cve>
+    <cve>CVE-2026-39883</cve>
+  </suppress>
+
+  <!-- ── andybalholm/brotli + apache/arrow + envoy (CVE-2026-111497) ───────
+       CVE-2026-111497 matches to multiple packages by CPE name pattern.
+       All graph-only. govulncheck 0 call sites. Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>CVE-2026-111497 matched by CPE name; andybalholm/brotli is a Go Brotli compressor. Graph-only. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/andybalholm/brotli@.*$</packageUrl>
+    <cve>CVE-2026-111497</cve>
+  </suppress>
+  <suppress until="2027-03-15Z">
+    <notes>CVE-2024-52338 and CVE-2026-111497 matched by CPE name; apache/arrow/go is the Go Arrow columnar library. Graph-only (testcontainers dep). govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/apache/arrow/go/v10@.*$</packageUrl>
+    <cve>CVE-2024-52338</cve>
+    <cve>CVE-2026-111497</cve>
+  </suppress>
+
+  <!-- ── cloudflare/golz4 ───────────────────────────────────────────────────
+       CVE-2014-125026 targets lz4 C library, matched by CPE to golz4 Go
+       bindings. Graph-only. govulncheck 0 call sites. Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVE-2014-125026 targets lz4 C library; golz4 is Go bindings. Graph-only. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/cloudflare/golz4@.*$</packageUrl>
+    <cve>CVE-2014-125026</cve>
+  </suppress>
+
+  <!-- ── danieljoos/wincred ─────────────────────────────────────────────────
+       CVE-2021-23399 matched to this Windows credential store Go library.
+       Graph-only (golangci-lint dep; not compiled on linux/amd64 target).
+       govulncheck 0 call sites. Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>CVE-2021-23399 matched by CPE name. Graph-only; not compiled on linux/amd64. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/danieljoos/wincred@.*$</packageUrl>
+    <cve>CVE-2021-23399</cve>
+  </suppress>
+
+  <!-- ── distribution/reference ────────────────────────────────────────────
+       CVEs target Docker Distribution (registry), matched by CPE name to this
+       Go Docker image reference parser library. Graph-only (testcontainers dep).
+       govulncheck 0 call sites. Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVEs target Docker Distribution; distribution/reference is a reference parser library. Graph-only via testcontainers. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/distribution/reference@.*$</packageUrl>
+    <cve>CVE-2026-33540</cve>
+    <cve>CVE-2026-35172</cve>
+  </suppress>
+
+  <!-- ── form3tech-oss/jwt-go ───────────────────────────────────────────────
+       CVE-2025-45770 matched to this JWT library by CPE name. Graph-only
+       (tool dep). govulncheck 0 call sites. Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>CVE-2025-45770 matched by CPE name. Graph-only via tool dep. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/form3tech\-oss/jwt\-go@.*$</packageUrl>
+    <cve>CVE-2025-45770</cve>
+  </suppress>
+
 </suppressions>
