@@ -8,6 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-15 — Go 1.26.12 → 1.27.5; platform lib upgrades; OWASP dependency scan)
+
+- **Go 1.26.12 → 1.27.5** (`go.mod`, `Dockerfile`, `Makefile`): adopts the latest Go 1.27.x patch. `Dockerfile` builder image updated from `golang:1.26.12-alpine` to `golang:1.27.5-alpine`; base-image digests re-pinned. `Makefile`'s `pin-base-images` target updated to reference the new image tag.
+- **`platform-gincommon/v2` v2.9.0 → v2.10.2** (additive; backward-compatible).
+- **`platform-events/v2` v2.4.0 → v2.5.0** (additive; backward-compatible).
+- **`platform-pgcommon/v2` v2.2.0 → v2.2.1** (patch; backward-compatible).
+- **OWASP Dependency-Check added to CI pipeline** (`validate-dependencies.yml`, `.github/scripts/dependency-check.sh`, `config/dependency-check-suppressions.xml`): second-opinion vulnerability scan (CVSS >= 7.0 blocks) alongside the existing govulncheck (`validate-quality.yml`) and Trivy (`ci.yml`). Uses the same DC 12.1.3 binary and NVD-API-key-required approach as platform-gincommon and commercial-billing. Requires the `NVD_API_KEY` secret. Runs in parallel with `validate-test`, `validate-quality`, and `build-image`; gates `pr-summary` and the GHCR push.
+
 ### Fixed (2026-12-15 — notification-api integration gaps: docs + e2e tests)
 
 - **README: `POST /internal/users:notification-context` added to internal endpoints table (Gap 1).** The endpoint was described in the introductory paragraph of the Internal section but absent from the route table. Row added with the full batch request/response contract.
