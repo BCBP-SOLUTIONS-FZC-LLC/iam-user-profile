@@ -50,7 +50,7 @@ RUN CGO_ENABLED=0 GOOS=linux \
 # it still carries the emSign root. Drop this stage, the COPY below and the
 # .trivyignore entry once distroless ships deb12u2. Same fix as
 # iam-org-membership 9bc235e.
-FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS certs
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS certs
 # hadolint ignore=DL3008
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
