@@ -16,5 +16,61 @@
   with govulncheck and Trivy, (3) recording reason + owner + expiry.
 -->
 <suppressions xmlns="https://jeremylong.github.io/DependencyCheck/dependency-suppression.1.3.xsd">
-  <!-- Add suppression entries here as needed. -->
+
+  <!-- ── modernc.org/sqlite ─────────────────────────────────────────────────
+       In the module graph only (`go mod why modernc.org/sqlite` → "(main module
+       does not need package modernc.org/sqlite)"). NOT compiled into
+       iam-user-profile (confirmed: `go list -deps ./internal/... ./pkg/...
+       ./cmd/...` with build tags integration,e2e). Pulled in transitively by
+       testcontainers-go or golangci-lint tool dependencies. The SQLite CVEs
+       match the C library by CPE name; modernc.org/sqlite is a pure-Go
+       reimplementation without the C library — the CPE match is a false positive
+       at the product level AND the package is not compiled in. govulncheck
+       confirms 0 reachable call sites. Owner: IAM Team (iam-user-profile).
+       Remove once modernc.org/sqlite leaves the module graph.                -->
+  <suppress until="2027-03-15Z">
+    <notes>In the module graph only; not compiled into iam-user-profile (go list -deps ./internal/... ./pkg/... ./cmd/... with integration,e2e tags, checked 2026-12-15). Pure-Go SQLite reimplementation — C-library CVEs matched by CPE name are false positives. govulncheck 0 reachable call sites. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/modernc\.org/sqlite@.*$</packageUrl>
+    <cve>CVE-2017-10989</cve>
+    <cve>CVE-2015-3414</cve>
+    <cve>CVE-2015-3415</cve>
+    <cve>CVE-2015-3416</cve>
+    <cve>CVE-2015-3717</cve>
+    <cve>CVE-2015-5895</cve>
+    <cve>CVE-2018-8740</cve>
+    <cve>CVE-2018-20346</cve>
+    <cve>CVE-2018-20505</cve>
+    <cve>CVE-2018-20506</cve>
+    <cve>CVE-2019-19646</cve>
+    <cve>CVE-2020-11655</cve>
+    <cve>CVE-2020-11656</cve>
+    <cve>CVE-2020-13630</cve>
+    <cve>CVE-2022-35737</cve>
+    <cve>CVE-2023-7104</cve>
+    <cve>CVE-2025-6965</cve>
+    <cve>CVE-2025-70873</cve>
+    <cve>CVE-2026-11824</cve>
+    <cve>CVE-2026-119373</cve>
+    <cve>CVE-2026-119374</cve>
+    <cve>CVE-2026-119379</cve>
+    <cve>CVE-2026-119586</cve>
+  </suppress>
+
+  <!-- ── sigs.k8s.io/yaml ───────────────────────────────────────────────────
+       CVE-2022-3064 (GHSA-6q6q-88xp-6f2r) affects gopkg.in/yaml.v2 before
+       v2.2.4. sigs.k8s.io/yaml is a separate implementation matched to the
+       yaml CPE by name — it wraps gopkg.in/yaml.v2 internally but is NOT
+       the vulnerable package. Additionally, sigs.k8s.io/yaml is in the
+       module graph only as a transitive dep of swag (the Swagger generator
+       tool declared as a go.mod `tool` directive): `go mod why sigs.k8s.io/
+       yaml` → swaggo/swag → sigs.k8s.io/yaml. Not compiled into the service.
+       govulncheck 0 reachable call sites. Same finding and reason as the
+       commercial-billing and platform-gincommon suppressions files.
+       Owner: IAM Team (iam-user-profile). Remove once swag drops this dep. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive by name: CVE-2022-3064 targets gopkg.in/yaml.v2 &lt; 2.2.4; sigs.k8s.io/yaml is a different project. Also in the module graph only (transitive via swaggo/swag tool dep; not compiled in). govulncheck 0 reachable call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/sigs\.k8s\.io/yaml@.*$</packageUrl>
+    <cve>CVE-2022-3064</cve>
+  </suppress>
+
 </suppressions>
