@@ -73,4 +73,164 @@
     <cve>CVE-2022-3064</cve>
   </suppress>
 
+  <!-- ── pb33f/go-yaml ──────────────────────────────────────────────────────
+       CVE-2022-3064 (GHSA-6q6q-88xp-6f2r) targets gopkg.in/yaml.v2 < 2.2.4.
+       pb33f/go-yaml is a different project matched by CPE name. Graph-only
+       (transitive via swaggo/swag tool dep). govulncheck 0 reachable call sites.
+       Same finding and reason as commercial-billing suppression file. Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVE-2022-3064 targets gopkg.in/yaml.v2 &lt; 2.2.4; pb33f/go-yaml is a different project. Graph-only via swaggo/swag tool dep. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/pb33f/go\-yaml@.*$</packageUrl>
+    <cve>CVE-2022-3064</cve>
+  </suppress>
+
+  <!-- ── sourcegraph/conc ───────────────────────────────────────────────────
+       CVEs are for Sourcegraph the product, not the `conc` concurrent execution
+       library. CPE match by name. Graph-only (golangci-lint tool dep).
+       govulncheck 0 reachable call sites. Same as commercial-billing. Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVEs target Sourcegraph product, not the conc Go library. CPE name match only. Graph-only via golangci-lint tool dep. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/sourcegraph/conc@.*$</packageUrl>
+    <cve>CVE-2022-41943</cve>
+    <cve>CVE-2022-29171</cve>
+    <cve>CVE-2022-41942</cve>
+    <cve>CVE-2022-23642</cve>
+  </suppress>
+
+  <!-- ── urfave/cli/v2 ──────────────────────────────────────────────────────
+       CVE-2024-52308 and CVE-2026-48501 affect the GitHub CLI (gh), matched by
+       CPE to urfave/cli by name. urfave/cli is a Go CLI framework — different
+       product. Graph-only (swaggo/swag tool dep). govulncheck 0 call sites.
+       Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVE-2024-52308 and CVE-2026-48501 target GitHub CLI (gh), not the urfave/cli framework. CPE name match only. Graph-only via swag tool dep. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/urfave/cli/v2@.*$</packageUrl>
+    <cve>CVE-2026-48501</cve>
+    <cve>CVE-2024-52308</cve>
+  </suppress>
+
+  <!-- ── xanzy/go-gitlab ────────────────────────────────────────────────────
+       All CVEs are for GitLab the product, matched by CPE name to xanzy/go-gitlab
+       which is a Go API client library — not GitLab itself. Graph-only
+       (golangci-lint tool dep). govulncheck 0 reachable call sites. Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVEs target GitLab product; xanzy/go-gitlab is a Go client library. CPE name match only. Graph-only via golangci-lint tool dep. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/xanzy/go\-gitlab@.*$</packageUrl>
+    <cve>CVE-2017-0919</cve>
+    <cve>CVE-2017-0921</cve>
+    <cve>CVE-2017-12426</cve>
+    <cve>CVE-2018-8971</cve>
+    <cve>CVE-2018-14364</cve>
+    <cve>CVE-2018-14602</cve>
+    <cve>CVE-2018-14603</cve>
+    <cve>CVE-2018-15472</cve>
+    <cve>CVE-2018-17449</cve>
+    <cve>CVE-2018-17451</cve>
+    <cve>CVE-2018-17452</cve>
+    <cve>CVE-2018-17455</cve>
+    <cve>CVE-2018-19856</cve>
+    <cve>CVE-2018-20229</cve>
+    <cve>CVE-2019-5486</cve>
+    <cve>CVE-2019-6240</cve>
+    <cve>CVE-2019-6797</cve>
+    <cve>CVE-2019-9174</cve>
+    <cve>CVE-2019-9217</cve>
+    <cve>CVE-2019-9218</cve>
+    <cve>CVE-2019-9220</cve>
+    <cve>CVE-2019-9222</cve>
+    <cve>CVE-2019-9223</cve>
+    <cve>CVE-2019-9485</cve>
+    <cve>CVE-2019-10112</cve>
+    <cve>CVE-2019-10113</cve>
+    <cve>CVE-2019-10114</cve>
+    <cve>CVE-2019-10640</cve>
+    <cve>CVE-2019-13003</cve>
+    <cve>CVE-2019-15575</cve>
+    <cve>CVE-2019-15576</cve>
+    <cve>CVE-2019-15589</cve>
+    <cve>CVE-2019-15736</cve>
+    <cve>CVE-2020-7968</cve>
+    <cve>CVE-2020-10087</cve>
+    <cve>CVE-2020-10954</cve>
+    <cve>CVE-2020-11505</cve>
+    <cve>CVE-2020-13274</cve>
+    <cve>CVE-2020-13296</cve>
+    <cve>CVE-2020-13302</cve>
+    <cve>CVE-2020-13304</cve>
+    <cve>CVE-2020-13306</cve>
+    <cve>CVE-2020-13309</cve>
+    <cve>CVE-2020-13315</cve>
+    <cve>CVE-2020-13321</cve>
+    <cve>CVE-2020-13340</cve>
+    <cve>CVE-2021-22189</cve>
+    <cve>CVE-2021-39908</cve>
+    <cve>CVE-2021-39913</cve>
+    <cve>CVE-2021-39937</cve>
+    <cve>CVE-2022-2326</cve>
+    <cve>CVE-2022-2428</cve>
+    <cve>CVE-2022-2931</cve>
+    <cve>CVE-2022-3031</cve>
+    <cve>CVE-2022-3060</cve>
+    <cve>CVE-2022-3283</cve>
+    <cve>CVE-2022-3613</cve>
+    <cve>CVE-2022-4037</cve>
+    <cve>CVE-2022-4138</cve>
+    <cve>CVE-2023-0756</cve>
+    <cve>CVE-2023-3904</cve>
+    <cve>CVE-2023-3917</cve>
+    <cve>CVE-2023-5226</cve>
+    <cve>CVE-2024-45409</cve>
+    <cve>CVE-2025-1677</cve>
+    <cve>CVE-2025-4979</cve>
+    <cve>CVE-2025-10858</cve>
+    <cve>CVE-2025-21613</cve>
+    <cve>CVE-2025-21614</cve>
+    <cve>CVE-2026-14814</cve>
+    <cve>CVE-2026-41506</cve>
+    <cve>CVE-2026-45022</cve>
+    <cve>CVE-2026-45570</cve>
+    <cve>CVE-2026-129252</cve>
+  </suppress>
+
+  <!-- ── xen0n/gosmopolitan ─────────────────────────────────────────────────
+       CVE-2011-1763 is a Xen hypervisor CVE matched to gosmopolitan (a Go i18n
+       linter) by the "xen" string in the CPE. Entirely different product.
+       Graph-only (golangci-lint tool dep). govulncheck 0 call sites. Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVE-2011-1763 is a Xen hypervisor CVE; gosmopolitan is a Go linter matched by "xen" in CPE name. Graph-only via golangci-lint. govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/xen0n/gosmopolitan@.*$</packageUrl>
+    <cve>CVE-2011-1763</cve>
+  </suppress>
+
+  <!-- ── otelgrpc ───────────────────────────────────────────────────────────
+       CVEs target the C/C++ gRPC library, matched by CPE to the Go OTel gRPC
+       instrumentation package by name. Different language, different product.
+       Graph-only (`go list -deps ./internal/... ./pkg/... ./cmd/...` returns
+       nothing). govulncheck 0 reachable call sites. Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVEs target C/C++ gRPC library; otelgrpc is a Go OTel instrumentation wrapper. Graph-only (not compiled in). govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/go\.opentelemetry\.io/contrib/instrumentation/google\.golang\.org/grpc/otelgrpc@.*$</packageUrl>
+    <cve>CVE-2023-44487</cve>
+    <cve>CVE-2017-8359</cve>
+    <cve>CVE-2023-33953</cve>
+    <cve>CVE-2026-33186</cve>
+    <cve>CVE-2020-7768</cve>
+    <cve>CVE-2017-7861</cve>
+    <cve>CVE-2017-9431</cve>
+    <cve>CVE-2017-7860</cve>
+  </suppress>
+
+  <!-- ── modernc.org/file ───────────────────────────────────────────────────
+       CVEs are for the Unix `file` command matched by CPE name to the
+       modernc.org/file Go package. Different product entirely. Graph-only
+       (transitive dep of modernc.org/sqlite, itself graph-only).
+       govulncheck 0 reachable call sites. Owner: IAM Team. -->
+  <suppress until="2027-03-15Z">
+    <notes>False positive: CVEs target Unix `file` command; modernc.org/file is a Go package. CPE name match only. Graph-only (transitive via modernc.org/sqlite). govulncheck 0 call sites. Checked 2026-12-15. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/modernc\.org/file@.*$</packageUrl>
+    <cve>CVE-2019-18218</cve>
+    <cve>CVE-2014-9653</cve>
+    <cve>CVE-2007-1536</cve>
+  </suppress>
+
 </suppressions>
