@@ -94,6 +94,46 @@ Reachable only from the in-cluster callers admitted by the Helm `networkPolicy.i
 | `GET` | `/internal/users/:id/signature` | Presigned GET URL (consumed by Approver service) |
 | `PUT` | `/internal/users/:id/availability` | Admin/system availability override |
 | `DELETE` | `/internal/users/:id/availability/delegate` | Clear the delegate pointer (status/window kept); optional `?delegate_user_id=` clears only if the pointer still names that delegate — mismatch is `204` with no write; absent → unconditional clear. `204`, idempotent |
+| `POST` | `/internal/users:notification-context` | Batch fetch notification-relevant fields for up to 100 users. Accepts `notification-system` **or** `iam-system`; refuses `llm-system`. Called by notification-api for recipient resolution (C-IAM-12). Unknown IDs are omitted silently — never a `404`. See request/response schema below. |
+
+**`POST /internal/users:notification-context` — request/response contract**
+
+Request body (all fields required):
+```json
+{
+  "tenant_id": "<uuid>",
+  "user_ids":  ["<uuid>", "…"]
+}
+```
+Constraints: `tenant_id` must equal the `x-tenant-id` header (`400 tenant_mismatch` otherwise); `user_ids` must have 1–100 entries (`400 VALIDATION_FAILED` for 0 or >100).
+
+Response body (`200`):
+```json
+{
+  "users": [
+    {
+      "user_id":        "<uuid>",
+      "email":          "<string | null>",
+      "email_verified": true,
+      "display_name":   "<string>",
+      "locale":         "<string>",
+      "status":         "active | disabled | deleted",
+      "preferences": [
+        {
+          "event_type":        "<string>",
+          "channels":          ["email", "push"],
+          "urgency_threshold": "normal | high | critical"
+        }
+      ]
+    }
+  ]
+}
+```
+Field notes:
+- `email` is **always present** in the JSON object — it is `null` (not absent/omitted) when the user has no primary address, the user is deleted, or the address is still the provisional placeholder (ends in `@invalid`). It is a string (the verified primary email) in all other cases.
+- `email_verified` is `true` exactly when `email` is non-null; every stored primary address is verified by a schema constraint.
+- `preferences` is an empty array `[]` for deleted users or users with no saved notification preferences.
+- Soft-deleted users are included in the response with `"status": "deleted"`, `"email": null`, and `"preferences": []`.
 
 ---
 

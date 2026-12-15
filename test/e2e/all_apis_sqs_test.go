@@ -116,6 +116,7 @@ func TestE2E_All18APIs_1By1_WithSQSVerification(t *testing.T) {
 	}
 	prefsSvc := service.NewPreferencesService(prefsRepo, cache, txRunner, allowedModelsFunc)
 	llmCtxSvc := service.NewLLMContextService(userRepo, availRepo, prefsRepo, cache)
+	notifCtxSvc := service.NewNotificationContextService(userRepo, prefsRepo)
 
 	logger := &tLogger{t}
 
@@ -126,6 +127,7 @@ func TestE2E_All18APIs_1By1_WithSQSVerification(t *testing.T) {
 	llmCtxH := httpadapter.NewLLMContextHandler(llmCtxSvc, logger)
 	sigH := httpadapter.NewSignatureHandler(userSvc, mockS3, cache, logger)
 	internalH := httpadapter.NewInternalHandler(provSvc, cache, logger)
+	notifCtxH := httpadapter.NewNotificationContextHandler(notifCtxSvc, logger)
 
 	pinger := mockPinger{}
 	router := httpadapter.NewRouter(httpadapter.RouterConfig{
@@ -133,15 +135,16 @@ func TestE2E_All18APIs_1By1_WithSQSVerification(t *testing.T) {
 			Domain: "iam", Environment: "test",
 			ServiceName: "iam-user-profile",
 		},
-		UserHandler:         userH,
-		AvailabilityHandler: availH,
-		PreferencesHandler:  prefsH,
-		LLMContextHandler:   llmCtxH,
-		SignatureHandler:    sigH,
-		InternalHandler:     internalH,
-		Postgres:            pinger,
-		Cache:               pinger,
-		Outbox:              pinger,
+		UserHandler:                userH,
+		AvailabilityHandler:        availH,
+		PreferencesHandler:         prefsH,
+		LLMContextHandler:          llmCtxH,
+		SignatureHandler:           sigH,
+		InternalHandler:            internalH,
+		NotificationContextHandler: notifCtxH,
+		Postgres:                   pinger,
+		Cache:                      pinger,
+		Outbox:                     pinger,
 	})
 
 	server := httptest.NewServer(router.Handler())
