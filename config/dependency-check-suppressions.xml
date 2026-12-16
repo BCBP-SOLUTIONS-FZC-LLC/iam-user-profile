@@ -642,4 +642,22 @@
     <cve>CVE-2025-45770</cve>
   </suppress>
 
+  <!-- ── azure/azure-sdk-for-go/sdk/storage/azblob ─────────────────────────
+       CVE-2021-20291 is a Podman/containers-storage deadlock vulnerability
+       matched by CPE name `storage_project:storage` to azblob — an Azure Blob
+       Storage client library with no relation to containers/storage. Also
+       matched under the generic `cpe:2.3:a:go:go` CPE. The package is in the
+       module graph only as a transitive dep of golang-migrate/migrate/v4
+       (`go mod graph` → migrate → azblob; `go mod why` → "(main module does
+       not need package)"). NOT compiled into iam-user-profile (confirmed:
+       `go list -deps ./internal/... ./pkg/... ./cmd/...` returns nothing for
+       any azure package, checked 2026-12-16). govulncheck confirms 0 reachable
+       call sites. Owner: IAM Team (iam-user-profile).
+       Remove when golang-migrate drops the azblob dep or azblob is upgraded. -->
+  <suppress until="2027-06-15Z">
+    <notes>False positive: CVE-2021-20291 targets containers/storage (Podman deadlock); azblob is an Azure Blob client matched by CPE name coincidence. Graph-only via golang-migrate/migrate/v4 (not compiled in). go list -deps returns nothing for azure, checked 2026-12-16. govulncheck 0 reachable call sites. Owner: IAM Team.</notes>
+    <packageUrl regex="true">^pkg:golang/github\.com/azure/azure\-sdk\-for\-go/sdk/storage/azblob@.*$</packageUrl>
+    <cve>CVE-2021-20291</cve>
+  </suppress>
+
 </suppressions>
