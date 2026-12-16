@@ -3,7 +3,7 @@
 # Current digests are tracked in .docker-digests; CI (validate-quality.yml,
 # "Dockerfile base image digest check") fails when the two disagree — a bump to
 # one (e.g. a Dependabot PR) must update the other.
-FROM golang:1.26.12-alpine@sha256:e48d0fb2a2d1aa6959b08cc4424ac6ec0f166af3812b6beec13b56dfc401c674 AS builder
+FROM golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS builder
 
 WORKDIR /build
 
@@ -50,7 +50,7 @@ RUN CGO_ENABLED=0 GOOS=linux \
 # it still carries the emSign root. Drop this stage, the COPY below and the
 # .trivyignore entry once distroless ships deb12u2. Same fix as
 # iam-org-membership 9bc235e.
-FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS certs
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS certs
 # hadolint ignore=DL3008
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \

@@ -8,6 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-15 — Go 1.26.12 → 1.27.5; platform lib upgrades; OWASP dependency scan)
+
+- **Go 1.26.12 → 1.27.5** (`go.mod`, `Dockerfile`, `Makefile`): adopts the latest Go 1.27.x patch. `Dockerfile` builder image updated from `golang:1.26.12-alpine` to `golang:1.27.5-alpine`; base-image digests re-pinned. `Makefile`'s `pin-base-images` target updated to reference the new image tag.
+- **`platform-gincommon/v2` v2.9.0 → v2.10.2** (additive; backward-compatible).
+- **`platform-events/v2` v2.4.0 → v2.5.0** (additive; backward-compatible).
+- **`platform-pgcommon/v2` v2.2.0 → v2.2.1** (patch; backward-compatible).
+- **OWASP Dependency-Check added to CI pipeline** (`validate-dependencies.yml`, `.github/scripts/dependency-check.sh`, `config/dependency-check-suppressions.xml`): second-opinion vulnerability scan (CVSS >= 7.0 blocks) alongside the existing govulncheck (`validate-quality.yml`) and Trivy (`ci.yml`). Uses the same DC 12.1.3 binary and NVD-API-key-required approach as platform-gincommon and commercial-billing. Requires the `NVD_API_KEY` secret. Runs in parallel with `validate-test`, `validate-quality`, and `build-image`; gates `pr-summary` and the GHCR push.
+
+### Fixed (2026-12-15 — notification-api integration gaps: docs + e2e tests)
+
+- **README: `POST /internal/users:notification-context` added to internal endpoints table (Gap 1).** The endpoint was described in the introductory paragraph of the Internal section but absent from the route table. Row added with the full batch request/response contract.
+- **README: response schema documented (Gap 3).** New schema block below the table clarifies: `email` is always present in the JSON object — `null` (not absent/omitted) when the user has no primary address, is soft-deleted, or holds a provisional placeholder; `email_verified` mirrors `email != null`; `preferences` is always an array (empty `[]` when no rows exist or the user is deleted); soft-deleted users are returned with `"status": "deleted"`, `"email": null`, `"preferences": []`.
+- **NetworkPolicy: `notification-api` admission was already in place (Gap 2 closed in #84).** No change required; gap confirmed closed.
+- **LLD: "single-user form" language corrected.** Endpoint #20 in the route table previously described `notification-api` as using a "single-user form" — the endpoint is batch-only (`user_ids` array, 1–100); `notification-api` passes one user ID per call but via the same batch endpoint. Corrected in LLD and CHANGELOG.
+- **e2e tests: three acceptance tests added (`test/e2e/notification_context_test.go`).** Cover the notification-system principal happy path (provisioned user with email → full response body verification), unknown-IDs-omitted contract, and email-null-for-deleted-user (soft-delete → `status=deleted`, `email=null`, `preferences=[]`). All three run against a real Postgres container.
+- **e2e router: `NotificationContextHandler` wired into `TestE2E_All18APIs_1By1_WithSQSVerification`.** The handler was nil in the existing e2e setup — a nil method value is safe at route-registration time but would panic at request time. Fixed.
+- **Trivy: expired suppression entries renewed.** `DLA-4845-1`, `DLA-4854-1`, `DLA-4867-1` (certs-stage Debian packages), and `GO-2026-5932` (`x/crypto` openpgp advisory) expired 2026-12-15; re-checked upstream — distroless still does not ship the fixed versions. Expiry extended to 2027-03-15. Base images re-pinned with `make pin-base-images`.
+
 ### Changed (2026-12-11 — Go 1.26.11 → 1.26.12; fix 3 reachable net/http CVEs)
 
 - **Go 1.26.11 → 1.26.12** (`go.mod`, `Dockerfile`, `.docker-digests`): fixes three reachable `net/http` standard-library vulnerabilities (GO-2026-7049 — HTTPS proxy HTTP/2 connection pooled under wrong authority; GO-2026-7051 — excessive CPU in IDNA processing; and a third `net/http` advisory). All three had reachable call sites via `internal/adapter/outbound/s3/object_store.go`. `govulncheck` and Trivy CI gates blocked the previous patch. No API, schema, event, or behaviour change.
@@ -15,7 +33,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed (2026-12-10 — tender-departure and notification-api admitted to notification-context, LLD rev 0.78)
 
 - **Helm: `tender-departure` (namespace `tender-app`) admitted to `POST /api/v1/internal/users:notification-context`.** The departure-export notify flow in Tender Service resolves the Tenant Owner's email via this endpoint (I-22, §16.4, §19.6). NetworkPolicy ingress rule added for pod `app.kubernetes.io/name: tender-departure`, mirroring the existing `tender-service` pattern on the same namespace and route.
-- **Comment-only: `notification-api` documented as a third `notification-system` caller** in `pkg/requestctx/principals.go` and `internal/adapter/inbound/http/middleware.go`. Network admission for notification-api was already present in `networkPolicy.internalCallers` (NA-OQ-1 resolved prior release; `notification-api` calls the single-user form for the U-9 email suppression check); these comments align the Go source with that fact. No behaviour change.
+- **Comment-only: `notification-api` documented as a third `notification-system` caller** in `pkg/requestctx/principals.go` and `internal/adapter/inbound/http/middleware.go`. Network admission for notification-api was already present in `networkPolicy.internalCallers` (NA-OQ-1 resolved prior release; `notification-api` calls this batch endpoint with one user ID per call for the U-9 email suppression check); these comments align the Go source with that fact. No behaviour change.
 
 ### Changed (2026-12-05 — `notification-system` principal, LLD rev 0.77)
 
